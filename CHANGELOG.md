@@ -2,8 +2,12 @@
 
 All notable changes to Lexe are documented in this file.
 
-## [Unreleased]
+## [0.1.12] - 2026-11-30
 
+- Hardened server `accept()` fault tolerance and socket FD lifecycle across `node:http`, `node:http2`, `node:net`, and `node:tls`:
+  - Added shared `lexe_utils::accept` error classification and rate-limited exponential backoff (`5ms`..`100ms`), preventing transient errors (`ECONNABORTED`, `ECONNRESET`, `EPIPE`, `EINTR`) and descriptor exhaustion (`EMFILE`/`ENFILE`) from terminating listener loops or hanging `server.close()`.
+  - Removed per-connection `try_clone()` (`raw_shutdown`) in `lexe_http`, replacing it with a `watch` destroy signal (`raw_destroy`) wired into `HttpServerIo` writer/reader and upgrade tasks (`1` kernel FD per connection instead of `2`).
+  - Deterministically `.take()` and clear `raw_destroy`/`raw_writer`/`raw_reader` handles in `Socket::destroy_inner` and on normal connection, `clientError`, and upgrade exits without waiting for JS garbage collection.
 - Resolved remaining Node.js API-surface compatibility gaps and graduated `node:console`, `node:events`, `node:fs`, `node:http`, `node:perf_hooks`, `node:util`, `node:worker_threads`, `node:zlib`, `node:buffer`, `node:sea`, `ECMASCRIPT`, `WEBIDL`, and `XHR` in `docs/compatibility.md`:
   - `node:console`: Added `console.context()`, `console.createTask()`, and internal stream/timer fields (`_stdout`, `_stderr`, `_ignoreErrors`, `_times`, `_stdoutErrorHandler`, `_stderrErrorHandler`).
   - `node:events`: Added `init()`, `usingDomains`, `kMaxEventTargetListeners`, and `kMaxEventTargetListenersWarned`.
