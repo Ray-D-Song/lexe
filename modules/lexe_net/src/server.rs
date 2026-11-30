@@ -13,7 +13,11 @@ use lexe_context::CtxExtension;
 use lexe_events::{EmitError, Emitter, EventEmitter, EventList};
 use lexe_stream::{impl_stream_events, SteamEvents};
 use lexe_utils::{
-    event_loop::EventLoopRef, object::ObjectExt, result::ResultExt, reuse_list::ReuseList,
+    accept::{classify_accept_error, AcceptBackoff, AcceptErrorAction},
+    event_loop::EventLoopRef,
+    object::ObjectExt,
+    result::ResultExt,
+    reuse_list::ReuseList,
 };
 #[cfg(any(unix, windows))]
 use rquickjs::IntoJs;
@@ -325,6 +329,7 @@ impl<'js> Server<'js> {
 
             let notify = Arc::new(Notify::new());
             let close_notify = notify.notified();
+            let mut accept_backoff = AcceptBackoff::new();
 
             loop {
                 let ctx3 = ctx2.clone();
@@ -338,11 +343,32 @@ impl<'js> Server<'js> {
                     _ = lexe_utils::event_loop::wait_until_io_unref(listen_loop_ref.clone()) => {
                         break;
                     }
-                    socket = listener.accept(&ctx3) => {
+                    accepted = listener.accept_io() => {
+                        let socket = match accepted {
+                            Ok(socket) => {
+                                accept_backoff.reset();
+                                socket
+                            },
+                            Err(err) => match classify_accept_error(&err) {
+                                AcceptErrorAction::IgnoreAndContinue => continue,
+                                AcceptErrorAction::BackoffAndRetry => {
+                                    let delay = accept_backoff.next_delay("net.Server", &err);
+                                    select! {
+                                        _ = lexe_utils::event_loop::wait_until_io_unref(listen_loop_ref.clone()) => break,
+                                        _ = close_rx.recv() => break,
+                                        _ = tokio::time::sleep(delay) => continue,
+                                    }
+                                },
+                                AcceptErrorAction::Fatal => {
+                                    Err::<(), _>(err).or_throw(&ctx3).emit_error("accept", &ctx3, this2)?;
+                                    break;
+                                },
+                            },
+                        };
                         Self::handle_socket_connection(
                             this2.clone(),
                             ctx3.clone(),
-                            socket,
+                            Ok(socket),
                             notify.clone(),
                             options,
                         ).emit_error("handle_socket_connection",&ctx3, this2)?;

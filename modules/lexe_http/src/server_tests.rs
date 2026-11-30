@@ -1,5 +1,5 @@
 use lexe_test::{call_test, test_async_with, ModuleEvaluator};
-use rquickjs::{Ctx, Function};
+use rquickjs::{Class, Ctx, Function};
 
 use super::HttpModule;
 use crate::HttpsModule;
@@ -1238,6 +1238,131 @@ async fn server_check_expectation_and_max_requests_per_socket() {
             let get_dropped: Function = module.get("getDropped").unwrap();
             let dropped: Vec<String> = get_dropped.call(()).unwrap();
             assert_eq!(dropped, vec!["/two".to_string()]);
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn normal_connection_clears_raw_destroy_without_gc() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    test_async_with(|ctx| {
+        Box::pin(async move {
+            eval_http_module(ctx.clone()).await;
+            let module = ModuleEvaluator::eval_js(
+                ctx.clone(),
+                "test",
+                r#"
+                import { createServer } from 'http';
+                export function test() {
+                  globalThis.retained = [];
+                  const s1 = createServer((req, res) => {
+                    globalThis.retained.push({ req, res, sock: req.socket });
+                    res.end('hyper-ok');
+                  });
+                  const s2 = createServer({ insecureHTTPParser: true }, (req, res) => {
+                    globalThis.retained.push({ req, res, sock: req.socket });
+                    res.end('lenient-ok');
+                  });
+                  s1.listen(0, '127.0.0.1');
+                  s2.listen(0, '127.0.0.1');
+                  return new Promise(resolve => {
+                    s1.once('listening', () => {
+                      s2.once('listening', () => resolve([s1.address().port, s2.address().port]));
+                    });
+                  });
+                }
+                export function retainedSockets() {
+                  return globalThis.retained.map(item => item.sock);
+                }
+            "#,
+            )
+            .await
+            .unwrap();
+            let ports: Vec<u16> = call_test(&ctx, &module, ()).await;
+
+            for (idx, port) in ports.into_iter().enumerate() {
+                let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                stream
+                    .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.unwrap();
+                let body = String::from_utf8(buf).unwrap();
+                let expected = if idx == 0 { "hyper-ok" } else { "lenient-ok" };
+                assert!(body.contains(expected), "{body}");
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let get_sockets: Function = module.get("retainedSockets").unwrap();
+            let sockets: Vec<Class<lexe_net::Socket>> = get_sockets.call(()).unwrap();
+            assert_eq!(sockets.len(), 2);
+            for sock in sockets {
+                assert!(
+                    !sock.borrow().has_raw_destroy(),
+                    "raw_destroy must be cleared when HTTP connection finishes, even without GC"
+                );
+            }
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn socket_destroy_on_retained_request_aborts_connection_and_clears_handle() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    test_async_with(|ctx| {
+        Box::pin(async move {
+            eval_http_module(ctx.clone()).await;
+            let module = ModuleEvaluator::eval_js(
+                ctx.clone(),
+                "test",
+                r#"
+                import { createServer } from 'http';
+                export function test() {
+                  globalThis.retainedSock = null;
+                  const server = createServer((req, _res) => {
+                    globalThis.retainedSock = req.socket;
+                    req.socket.destroy();
+                  });
+                  server.listen(0, '127.0.0.1');
+                  return new Promise(resolve => server.once('listening', () => resolve(server.address().port)));
+                }
+                export function retainedSock() {
+                  return globalThis.retainedSock;
+                }
+            "#,
+            )
+            .await
+            .unwrap();
+            let port: u16 = call_test(&ctx, &module, ()).await;
+
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = Vec::new();
+            let read_res = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                stream.read_to_end(&mut buf),
+            )
+            .await;
+            assert!(read_res.is_ok(), "destroyed socket must close promptly");
+
+            let get_sock: Function = module.get("retainedSock").unwrap();
+            let sock: Class<lexe_net::Socket> = get_sock.call(()).unwrap();
+            assert!(
+                !sock.borrow().has_raw_destroy(),
+                "raw_destroy must be cleared immediately by destroy()"
+            );
         })
     })
     .await;

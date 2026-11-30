@@ -853,8 +853,9 @@ async fn dispatch_lenient_request<'js, R: AsyncRead + Unpin>(
                 let value = Buffer(bytes).into_js(&event_ctx)?;
                 Socket::emit_str(event_socket.clone(), &event_ctx, "data", vec![value], false)?;
             }
-            Socket::emit_str(event_socket, &event_ctx, "end", vec![], false)?;
-            Ok(())
+            let res = Socket::emit_str(event_socket.clone(), &event_ctx, "end", vec![], false);
+            Socket::clear_raw_handles(&event_socket);
+            res
         });
 
         let head_buf = ObjectBytes::Vec(std::mem::take(buf))

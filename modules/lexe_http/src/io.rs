@@ -11,7 +11,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
 };
 
 pub(crate) enum WriteCmd {
@@ -67,6 +67,7 @@ where
 {
     pub(crate) fn split_with_writer(
         stream: T,
+        destroy_rx: watch::Receiver<bool>,
     ) -> (
         Self,
         mpsc::UnboundedSender<WriteCmd>,
@@ -75,7 +76,12 @@ where
         let (read, write) = tokio::io::split(stream);
         let (write_tx, write_rx) = mpsc::unbounded_channel();
         let write_err = SharedWriteError::new();
-        let writer_handle = tokio::spawn(run_writer_task(write, write_rx, write_err.clone()));
+        let writer_handle = tokio::spawn(run_writer_task(
+            write,
+            write_rx,
+            write_err.clone(),
+            destroy_rx,
+        ));
         let io = Self {
             read,
             write_tx: write_tx.clone(),
@@ -230,10 +236,31 @@ async fn write_bytes_checked<T: AsyncWrite + Unpin>(
     }
 }
 
+pub(crate) async fn wait_destroy(destroy_rx: &mut watch::Receiver<bool>) {
+    while !*destroy_rx.borrow() {
+        if destroy_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 async fn run_writer_task<T: AsyncWrite + Unpin>(
     mut writer: WriteHalf<T>,
     mut write_rx: mpsc::UnboundedReceiver<WriteCmd>,
     err_store: SharedWriteError,
+    mut destroy_rx: watch::Receiver<bool>,
+) {
+    tokio::select! {
+        biased;
+        _ = wait_destroy(&mut destroy_rx) => {},
+        _ = run_writer_loop(&mut writer, &mut write_rx, &err_store) => {},
+    }
+}
+
+async fn run_writer_loop<T: AsyncWrite + Unpin>(
+    writer: &mut WriteHalf<T>,
+    write_rx: &mut mpsc::UnboundedReceiver<WriteCmd>,
+    err_store: &SharedWriteError,
 ) {
     let mut inject_close_next = false;
     let mut pending_head: Vec<u8> = Vec::new();
@@ -244,7 +271,7 @@ async fn run_writer_task<T: AsyncWrite + Unpin>(
             WriteCmd::InjectCloseNextHeader => {
                 if !failed && !pending_head.is_empty() {
                     let drained = std::mem::take(&mut pending_head);
-                    if !write_bytes_checked(&mut writer, &drained, &err_store).await {
+                    if !write_bytes_checked(writer, &drained, err_store).await {
                         failed = true;
                     }
                 }
@@ -255,7 +282,7 @@ async fn run_writer_task<T: AsyncWrite + Unpin>(
                     continue;
                 }
                 if !inject_close_next {
-                    if !write_bytes_checked(&mut writer, &bytes, &err_store).await {
+                    if !write_bytes_checked(writer, &bytes, err_store).await {
                         failed = true;
                     }
                     continue;
@@ -266,7 +293,7 @@ async fn run_writer_task<T: AsyncWrite + Unpin>(
                         if pending_head.len() > 256 * 1024 {
                             // Safety bound: stop buffering if malformed large write arrives.
                             let drained = std::mem::take(&mut pending_head);
-                            if !write_bytes_checked(&mut writer, &drained, &err_store).await {
+                            if !write_bytes_checked(writer, &drained, err_store).await {
                                 failed = true;
                             }
                             inject_close_next = false;
@@ -279,7 +306,7 @@ async fn run_writer_task<T: AsyncWrite + Unpin>(
                         .position(|w| w == b"\r\n")
                         .unwrap_or(end);
                     if is_1xx_status_line(&head_block[..first_line_end]) {
-                        if !write_bytes_checked(&mut writer, &head_block, &err_store).await {
+                        if !write_bytes_checked(writer, &head_block, err_store).await {
                             failed = true;
                             inject_close_next = false;
                             break;
@@ -288,13 +315,13 @@ async fn run_writer_task<T: AsyncWrite + Unpin>(
                     }
                     let rewritten = rewrite_header_with_close(&head_block[..end]);
                     inject_close_next = false;
-                    if !write_bytes_checked(&mut writer, &rewritten, &err_store).await {
+                    if !write_bytes_checked(writer, &rewritten, err_store).await {
                         failed = true;
                         break;
                     }
                     if !pending_head.is_empty() {
                         let rest = std::mem::take(&mut pending_head);
-                        if !write_bytes_checked(&mut writer, &rest, &err_store).await {
+                        if !write_bytes_checked(writer, &rest, err_store).await {
                             failed = true;
                         }
                     }
@@ -303,7 +330,7 @@ async fn run_writer_task<T: AsyncWrite + Unpin>(
             WriteCmd::Flush(ack) => {
                 if !failed && !pending_head.is_empty() {
                     let drained = std::mem::take(&mut pending_head);
-                    if !write_bytes_checked(&mut writer, &drained, &err_store).await {
+                    if !write_bytes_checked(writer, &drained, err_store).await {
                         failed = true;
                     }
                     inject_close_next = false;
@@ -326,7 +353,7 @@ async fn run_writer_task<T: AsyncWrite + Unpin>(
             WriteCmd::Shutdown(ack) => {
                 if !failed && !pending_head.is_empty() {
                     let drained = std::mem::take(&mut pending_head);
-                    if !write_bytes_checked(&mut writer, &drained, &err_store).await {
+                    if !write_bytes_checked(writer, &drained, err_store).await {
                         failed = true;
                     }
                 }

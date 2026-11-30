@@ -15,7 +15,12 @@ use crate::tls_socket::{rw_join, TlsSocket};
 use lexe_context::CtxExtension;
 use lexe_events::{EmitError, Emitter, EventEmitter, EventList};
 use lexe_net::{get_address_parts, get_hostname};
-use lexe_utils::{object::ObjectExt, result::ResultExt, reuse_list::ReuseList};
+use lexe_utils::{
+    accept::{classify_accept_error, AcceptBackoff, AcceptErrorAction},
+    object::ObjectExt,
+    result::ResultExt,
+    reuse_list::ReuseList,
+};
 use rquickjs::{
     class::Trace,
     prelude::{Opt, Rest, This},
@@ -338,6 +343,7 @@ impl<'js> Server<'js> {
 
                 let notify = Arc::new(Notify::new());
                 let close_notify = notify.notified();
+                let mut accept_backoff = AcceptBackoff::new();
 
                 loop {
                     let ctx3 = ctx2.clone();
@@ -345,10 +351,30 @@ impl<'js> Server<'js> {
 
                     select! {
                         accept_result = listener.accept() => {
+                            let accepted = match accept_result {
+                                Ok(pair) => {
+                                    accept_backoff.reset();
+                                    pair
+                                },
+                                Err(err) => match classify_accept_error(&err) {
+                                    AcceptErrorAction::IgnoreAndContinue => continue,
+                                    AcceptErrorAction::BackoffAndRetry => {
+                                        let delay = accept_backoff.next_delay("tls.Server", &err);
+                                        select! {
+                                            _ = close_rx.recv() => break,
+                                            _ = tokio::time::sleep(delay) => continue,
+                                        }
+                                    },
+                                    AcceptErrorAction::Fatal => {
+                                        Err::<(), _>(err).or_throw(&ctx3).emit_error("accept", &ctx3, server2)?;
+                                        break;
+                                    },
+                                },
+                            };
                             Self::handle_connection(
                                 server2.clone(),
                                 ctx3.clone(),
-                                accept_result,
+                                Ok(accepted),
                                 notify.clone(),
                                 allow_half_open,
                                 secure_context.clone(),

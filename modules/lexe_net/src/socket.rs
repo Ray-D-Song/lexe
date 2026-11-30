@@ -37,7 +37,7 @@ use tokio::net::UnixStream;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{lookup_host, tcp::OwnedReadHalf, tcp::OwnedWriteHalf, TcpStream},
-    sync::{mpsc::UnboundedSender, oneshot::Receiver},
+    sync::{mpsc::UnboundedSender, oneshot::Receiver, watch},
     task::JoinSet,
 };
 use tracing::trace;
@@ -99,12 +99,6 @@ pub struct TcpSocketOptions {
     pub keep_alive: Option<KeepAliveOptions>,
 }
 
-enum RawShutdown {
-    Tcp(Arc<std::net::TcpStream>),
-    #[cfg(unix)]
-    Unix(Arc<std::os::unix::net::UnixStream>),
-}
-
 #[rquickjs::class]
 #[allow(dead_code)]
 pub struct Socket<'js> {
@@ -124,7 +118,7 @@ pub struct Socket<'js> {
     allow_half_open: bool,
     raw_writer: Option<UnboundedSender<Vec<u8>>>,
     raw_reader: Option<Arc<Mutex<Vec<u8>>>>,
-    raw_shutdown: Option<RawShutdown>,
+    raw_destroy: Option<watch::Sender<bool>>,
     transport_state: TransportState,
     tcp_read_half: Option<OwnedReadHalf>,
     tcp_write_half: Option<OwnedWriteHalf>,
@@ -132,7 +126,7 @@ pub struct Socket<'js> {
     tcp_options: TcpSocketOptions,
     auto_select_family_attempted_addresses: Vec<String>,
     /// Control handle for TCP socket options / force-close. Not shared with
-    /// the raw HTTP shutdown handle (`raw_shutdown`).
+    /// raw HTTP connection handles (`raw_destroy`).
     pub(crate) tcp_control: Option<Arc<std::net::TcpStream>>,
     loop_ref: Arc<EventLoopRef>,
     /// The JS `net.Socket` (a Duplex) owning this handle, when one exists.
@@ -401,19 +395,13 @@ impl<'js> Socket<'js> {
                     let _ = control.shutdown(Shutdown::Both);
                 }
             }
-            if shutdown {
-                if let Some(stream) = &borrow.raw_shutdown {
-                    match stream {
-                        RawShutdown::Tcp(stream) => {
-                            let _ = stream.shutdown(Shutdown::Both);
-                        },
-                        #[cfg(unix)]
-                        RawShutdown::Unix(stream) => {
-                            let _ = stream.shutdown(Shutdown::Both);
-                        },
-                    }
+            if let Some(destroy_tx) = borrow.raw_destroy.take() {
+                if shutdown {
+                    let _ = destroy_tx.send(true);
                 }
             }
+            borrow.raw_writer.take();
+            borrow.raw_reader.take();
         }
         this.borrow_mut().destroyed = true;
         // `destroy()` can happen before the connect path ever runs, so release
@@ -826,7 +814,7 @@ impl<'js> Socket<'js> {
                 allow_half_open,
                 raw_writer: None,
                 raw_reader: None,
-                raw_shutdown: None,
+                raw_destroy: None,
                 transport_state: TransportState::Closed,
                 tcp_read_half: None,
                 tcp_write_half: None,
@@ -1147,16 +1135,19 @@ impl<'js> Socket<'js> {
         this.borrow_mut().raw_reader = Some(reader);
     }
 
-    pub fn attach_raw_tcp_shutdown(this: &Class<'js, Self>, stream: Arc<std::net::TcpStream>) {
-        this.borrow_mut().raw_shutdown = Some(RawShutdown::Tcp(stream));
+    pub fn attach_raw_destroy(this: &Class<'js, Self>, destroy_tx: watch::Sender<bool>) {
+        this.borrow_mut().raw_destroy = Some(destroy_tx);
     }
 
-    #[cfg(unix)]
-    pub fn attach_raw_unix_shutdown(
-        this: &Class<'js, Self>,
-        stream: Arc<std::os::unix::net::UnixStream>,
-    ) {
-        this.borrow_mut().raw_shutdown = Some(RawShutdown::Unix(stream));
+    pub fn clear_raw_handles(this: &Class<'js, Self>) {
+        let mut borrow = this.borrow_mut();
+        borrow.raw_destroy = None;
+        borrow.raw_writer = None;
+        borrow.raw_reader = None;
+    }
+
+    pub fn has_raw_destroy(&self) -> bool {
+        self.raw_destroy.is_some()
     }
 
     /// Marks a socket supplied by a server listener as an already-open

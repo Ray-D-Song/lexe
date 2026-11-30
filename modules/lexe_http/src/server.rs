@@ -30,6 +30,10 @@ use lexe_events::{Emitter, EventEmitter, EventList};
 use lexe_net::Socket;
 use lexe_timers::{poll_timers, resume_timer_loop_if_idle, ExecutingTimer};
 use lexe_utils::{
+    accept::{
+        classify_accept_error, warn_accept_fatal, warn_connection_init, AcceptBackoff,
+        AcceptErrorAction,
+    },
     bytes::ObjectBytes,
     event_loop::{self, EventLoopRef},
     module::{export_default, ModuleInfo},
@@ -51,7 +55,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::TcpListener,
-    sync::{broadcast, mpsc, oneshot},
+    sync::{broadcast, mpsc, oneshot, watch},
 };
 use tokio_stream::{wrappers::UnboundedReceiverStream, StreamExt};
 
@@ -62,7 +66,7 @@ use crate::{
         validate_header_name_str, validate_header_value, validate_header_value_str, ErrorKind,
         HeaderStore,
     },
-    io::{HttpServerIo, WriteCmd},
+    io::{wait_destroy, HttpServerIo, WriteCmd},
     lenient_http1::{serve_lenient_connection, LenientClientError, LenientConnConfig},
 };
 
@@ -2674,6 +2678,7 @@ impl<'js> Server<'js> {
             server.borrow_mut().address = address;
             server.borrow().listening.store(true, Ordering::Relaxed);
             Self::emit_str(server.clone(), &ctx2, "listening", vec![], false)?;
+            let mut accept_backoff = AcceptBackoff::new();
             loop {
                 if !lexe_utils::event_loop::keeps_event_loop_alive(&listen_loop_ref) {
                     break;
@@ -2684,7 +2689,27 @@ impl<'js> Server<'js> {
                     }
                     _ = close.recv() => break,
                     accepted = listener.accept() => {
-                        let stream = accepted.map_err(|e| Exception::throw_message(&ctx2, &e.to_string()))?;
+                        let stream = match accepted {
+                            Ok(stream) => {
+                                accept_backoff.reset();
+                                stream
+                            },
+                            Err(err) => match classify_accept_error(&err) {
+                                AcceptErrorAction::IgnoreAndContinue => continue,
+                                AcceptErrorAction::BackoffAndRetry => {
+                                    let delay = accept_backoff.next_delay("http.Server", &err);
+                                    tokio::select! {
+                                        _ = lexe_utils::event_loop::wait_until_io_unref(listen_loop_ref.clone()) => break,
+                                        _ = close.recv() => break,
+                                        _ = tokio::time::sleep(delay) => continue,
+                                    }
+                                },
+                                AcceptErrorAction::Fatal => {
+                                    warn_accept_fatal("http.Server", &err);
+                                    break;
+                                },
+                            },
+                        };
                         let drop_exceeded = {
                             let borrow = server.borrow();
                             if let Some(max) = borrow.max_connections.as_number() {
@@ -2701,12 +2726,15 @@ impl<'js> Server<'js> {
                         }
                         let ctx3 = ctx2.clone();
                         let srv = server.clone();
-                        match stream {
-                            AcceptedStream::Tcp(stream) => spawn_tcp_connection(ctx3, srv, stream)?,
+                        let spawn_res = match stream {
+                            AcceptedStream::Tcp(stream) => spawn_tcp_connection(ctx3, srv, stream),
                             #[cfg(unix)]
-                            AcceptedStream::Unix(stream) => spawn_unix_connection(ctx3, srv, stream)?,
+                            AcceptedStream::Unix(stream) => spawn_unix_connection(ctx3, srv, stream),
                             #[cfg(windows)]
-                            AcceptedStream::NamedPipe(pipe) => spawn_pipe_connection(ctx3, srv, pipe)?,
+                            AcceptedStream::NamedPipe(pipe) => spawn_pipe_connection(ctx3, srv, pipe),
+                        };
+                        if let Err(err) = spawn_res {
+                            warn_connection_init("http.Server", &format!("{err:?}"));
                         }
                     }
                 }
@@ -2751,19 +2779,6 @@ fn spawn_tcp_connection<'js>(
     Socket::js_unref(This(socket.clone()));
     Socket::set_addresses(&socket, &ctx, &stream)?;
     Socket::mark_connected(&socket);
-    let std_stream = stream
-        .into_std()
-        .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))?;
-    Socket::attach_raw_tcp_shutdown(
-        &socket,
-        Arc::new(
-            std_stream
-                .try_clone()
-                .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))?,
-        ),
-    );
-    let stream = tokio::net::TcpStream::from_std(std_stream)
-        .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))?;
     spawn_connection(ctx, server, socket.into_value(), stream)
 }
 
@@ -2776,19 +2791,6 @@ fn spawn_unix_connection<'js>(
     let socket = Socket::new(ctx.clone(), false)?;
     Socket::js_unref(This(socket.clone()));
     Socket::mark_connected(&socket);
-    let std_stream = stream
-        .into_std()
-        .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))?;
-    Socket::attach_raw_unix_shutdown(
-        &socket,
-        Arc::new(
-            std_stream
-                .try_clone()
-                .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))?,
-        ),
-    );
-    let stream = UnixStream::from_std(std_stream)
-        .map_err(|error| Exception::throw_message(&ctx, &error.to_string()))?;
     spawn_connection(ctx, server, socket.into_value(), stream)
 }
 
@@ -2877,6 +2879,10 @@ where
     let requests_on_socket = Arc::new(AtomicUsize::new(0));
     let (activity_tx, mut activity_rx) = mpsc::unbounded_channel();
     ctx.clone().spawn_exit_simple(async move {
+        let (destroy_tx, mut destroy_rx) = watch::channel(false);
+        if let Ok(sock_cls) = socket_class(&ctx, &socket) {
+            Socket::attach_raw_destroy(&sock_cls, destroy_tx);
+        }
         let _ = Server::emit_str(
             server.clone(),
             &ctx,
@@ -2884,8 +2890,10 @@ where
             vec![socket.clone()],
             false,
         );
-        let (server_io, write_tx, _writer_task) = HttpServerIo::split_with_writer(stream);
+        let (server_io, write_tx, _writer_task) =
+            HttpServerIo::split_with_writer(stream, destroy_rx.clone());
         let err_write_tx = write_tx.clone();
+        let hyper_upgraded = Arc::new(AtomicBool::new(false));
 
         let idle_timeout = tokio::time::sleep(Duration::from_secs(86_400));
         tokio::pin!(idle_timeout);
@@ -2904,7 +2912,10 @@ where
         let request_socket_for_timeout = socket.clone();
         let mut keep_alive_armed = false;
 
-        let outcome = if insecure_http_parser {
+        let outcome = if *destroy_rx.borrow() {
+            drop(server_io);
+            ConnectionOutcome::ClosedByServer
+        } else if insecure_http_parser {
             let read_half = server_io.into_read_half();
             let lenient_conn = serve_lenient_connection(
                 request_ctx,
@@ -2928,6 +2939,7 @@ where
             tokio::pin!(lenient_conn);
             loop {
                 tokio::select! {
+                    _ = wait_destroy(&mut destroy_rx) => break ConnectionOutcome::ClosedByServer,
                     _ = connection_close.recv() => break ConnectionOutcome::ClosedByServer,
                     _ = idle_close.recv() => {
                         if active_requests.load(Ordering::Relaxed) == 0 {
@@ -2972,6 +2984,8 @@ where
             let service_activity_tx = activity_tx;
             let service_write_tx = write_tx;
             let service_requests_on_socket = requests_on_socket;
+            let service_destroy_rx = destroy_rx.clone();
+            let service_hyper_upgraded = hyper_upgraded.clone();
             let service = service_fn(move |request: HyperRequest<Incoming>| {
                 let active_requests = service_active_requests.clone();
                 let request_ctx = request_ctx.clone();
@@ -2980,6 +2994,8 @@ where
                 let activity_tx = service_activity_tx.clone();
                 let write_tx = service_write_tx.clone();
                 let requests_on_socket = service_requests_on_socket.clone();
+                let destroy_rx = service_destroy_rx.clone();
+                let hyper_upgraded = service_hyper_upgraded.clone();
                 async move {
                     HTTP_DISPATCH_NEST
                         .scope(Cell::new(0), async {
@@ -3000,6 +3016,8 @@ where
                                 write_tx,
                                 requests_on_socket,
                                 http_rt_key,
+                                destroy_rx,
+                                hyper_upgraded,
                             )
                             .await;
                             event_loop::adjust_http_inflight(http_rt_key, -1);
@@ -3034,6 +3052,7 @@ where
             tokio::pin!(connection);
             loop {
                 tokio::select! {
+                    _ = wait_destroy(&mut destroy_rx) => break ConnectionOutcome::ClosedByServer,
                     _ = connection_close.recv() => break ConnectionOutcome::ClosedByServer,
                     _ = idle_close.recv() => {
                         if active_requests.load(Ordering::Relaxed) == 0 {
@@ -3075,24 +3094,46 @@ where
 
         match outcome {
             ConnectionOutcome::ClosedByServer => {
-                // Retained requests/responses can keep the socket's duplicated fd alive.
+                // Ensure the connection socket's raw handles and writer task are released
+                // even when JS retains references to req/res/socket.
                 if let Ok(socket) = socket_class(&ctx, &socket) {
-                    Socket::destroy(This(socket), Opt(None));
+                    Socket::destroy(This(socket.clone()), Opt(None));
+                    Socket::clear_raw_handles(&socket);
                 }
             },
             ConnectionOutcome::HyperResult(Err(error)) => {
-                if let Ok(sock_cls) = socket_class(&ctx, &socket) {
-                    attach_upgrade_writer(&sock_cls, err_write_tx);
+                if server.borrow().has_listener_str("clientError") {
+                    if let Ok(sock_cls) = socket_class(&ctx, &socket) {
+                        attach_upgrade_writer(&sock_cls, err_write_tx);
+                    }
+                    emit_client_error(&ctx, &server, &socket, &error.to_string(), "HPE_INVALID_REQUEST")?;
+                } else {
+                    drop(err_write_tx);
+                    if let Ok(sock_cls) = socket_class(&ctx, &socket) {
+                        Socket::clear_raw_handles(&sock_cls);
+                    }
                 }
-                emit_client_error(&ctx, &server, &socket, &error.to_string(), "HPE_INVALID_REQUEST")?;
             },
             ConnectionOutcome::LenientResult(Err(error)) => {
-                if let Ok(sock_cls) = socket_class(&ctx, &socket) {
-                    attach_upgrade_writer(&sock_cls, err_write_tx);
+                if server.borrow().has_listener_str("clientError") {
+                    if let Ok(sock_cls) = socket_class(&ctx, &socket) {
+                        attach_upgrade_writer(&sock_cls, err_write_tx);
+                    }
+                    emit_client_error(&ctx, &server, &socket, &error.message, error.code)?;
+                } else {
+                    drop(err_write_tx);
+                    if let Ok(sock_cls) = socket_class(&ctx, &socket) {
+                        Socket::clear_raw_handles(&sock_cls);
+                    }
                 }
-                emit_client_error(&ctx, &server, &socket, &error.message, error.code)?;
             },
-            _ => {},
+            ConnectionOutcome::HyperResult(Ok(())) | ConnectionOutcome::LenientResult(Ok(())) => {
+                if !hyper_upgraded.load(Ordering::Acquire) {
+                    if let Ok(sock_cls) = socket_class(&ctx, &socket) {
+                        Socket::clear_raw_handles(&sock_cls);
+                    }
+                }
+            },
         }
         count.fetch_sub(1, Ordering::Relaxed);
         emit_close_if_ready(&ctx, server)?;
@@ -3175,6 +3216,8 @@ async fn dispatch<'js>(
     write_tx: mpsc::UnboundedSender<WriteCmd>,
     requests_on_socket: Arc<AtomicUsize>,
     http_rt_key: usize,
+    destroy_rx: watch::Receiver<bool>,
+    hyper_upgraded: Arc<AtomicBool>,
 ) -> std::result::Result<HyperResponse<BoxBody<Bytes, Infallible>>, Infallible> {
     let _js_serial = HttpJsSerialGuard::acquire(http_rt_key).await;
     let empty = || {
@@ -3274,6 +3317,7 @@ async fn dispatch<'js>(
             Ok(socket) => socket,
             Err(_) => return Ok(empty()),
         };
+        hyper_upgraded.store(true, Ordering::Release);
         let (sock_write_tx, mut sock_write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         Socket::attach_raw_writer(&socket, sock_write_tx);
         let reader = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3286,8 +3330,9 @@ async fn dispatch<'js>(
                 let value = Buffer(bytes).into_js(&event_ctx)?;
                 Socket::emit_str(event_socket.clone(), &event_ctx, "data", vec![value], false)?;
             }
-            Socket::emit_str(event_socket, &event_ctx, "end", vec![], false)?;
-            Ok(())
+            let res = Socket::emit_str(event_socket.clone(), &event_ctx, "end", vec![], false);
+            Socket::clear_raw_handles(&event_socket);
+            res
         });
         let event = if is_connect { "connect" } else { "upgrade" };
         let head = ObjectBytes::Vec(Vec::new())
@@ -3301,9 +3346,15 @@ async fn dispatch<'js>(
             false,
         );
         let upgrade_write_tx = write_tx;
+        let mut upgrade_destroy_rx = destroy_rx;
         tokio::spawn(async move {
-            let Ok(upgraded) = on_upgrade.await else {
-                return;
+            let upgraded = tokio::select! {
+                biased;
+                _ = wait_destroy(&mut upgrade_destroy_rx) => return,
+                res = on_upgrade => match res {
+                    Ok(u) => u,
+                    Err(_) => return,
+                },
             };
             tokio::spawn(async move {
                 while let Some(bytes) = sock_write_rx.recv().await {
@@ -3320,12 +3371,16 @@ async fn dispatch<'js>(
             tokio::spawn(async move {
                 let mut buffer = [0u8; 8192];
                 loop {
-                    match reader_stream.read(&mut buffer).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(count) => {
-                            let bytes = buffer[..count].to_vec();
-                            reader_buffer.lock().unwrap().extend_from_slice(&bytes);
-                            let _ = event_tx.send(bytes);
+                    tokio::select! {
+                        biased;
+                        _ = wait_destroy(&mut upgrade_destroy_rx) => break,
+                        res = reader_stream.read(&mut buffer) => match res {
+                            Ok(0) | Err(_) => break,
+                            Ok(count) => {
+                                let bytes = buffer[..count].to_vec();
+                                reader_buffer.lock().unwrap().extend_from_slice(&bytes);
+                                let _ = event_tx.send(bytes);
+                            },
                         },
                     }
                 }

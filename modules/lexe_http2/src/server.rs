@@ -26,6 +26,7 @@ use lexe_tls::{
     sni::SniRegistry,
 };
 use lexe_utils::{
+    accept::{classify_accept_error, AcceptBackoff, AcceptErrorAction},
     event_loop::{self, EventLoopRef},
     object::ObjectExt,
     perf::{self, PerfEntryKind},
@@ -185,6 +186,7 @@ impl<'js> Http2Server<'js> {
                 .listening
                 .store(true, Ordering::Relaxed);
             Self::emit_str(server.clone(), &ctx2, "listening", vec![], false)?;
+            let mut accept_backoff = AcceptBackoff::new();
             loop {
                 if !event_loop::keeps_event_loop_alive(&listen_loop_ref) {
                     break;
@@ -193,7 +195,24 @@ impl<'js> Http2Server<'js> {
                     _ = event_loop::wait_until_io_unref(listen_loop_ref.clone()) => break,
                     _ = close.recv() => break,
                     accepted = listener.accept() => {
-                        let (tcp, _) = accepted.map_err(|e| Exception::throw_message(&ctx2, &e.to_string()))?;
+                        let (tcp, _) = match accepted {
+                            Ok(pair) => {
+                                accept_backoff.reset();
+                                pair
+                            },
+                            Err(err) => match classify_accept_error(&err) {
+                                AcceptErrorAction::IgnoreAndContinue => continue,
+                                AcceptErrorAction::BackoffAndRetry => {
+                                    let delay = accept_backoff.next_delay("http2.Server", &err);
+                                    tokio::select! {
+                                        _ = event_loop::wait_until_io_unref(listen_loop_ref.clone()) => break,
+                                        _ = close.recv() => break,
+                                        _ = tokio::time::sleep(delay) => continue,
+                                    }
+                                },
+                                AcceptErrorAction::Fatal => break,
+                            },
+                        };
                         let ctx3 = ctx2.clone();
                         let srv = server.clone();
                         let tls_ctx = secure_context.clone();

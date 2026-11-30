@@ -136,25 +136,21 @@ enum Listener {
 }
 
 impl Listener {
-    async fn accept(&mut self, ctx: &Ctx<'_>) -> Result<NetStream> {
+    async fn accept_io(&mut self) -> std::io::Result<NetStream> {
         match self {
             Listener::Tcp(tcp) => tcp
                 .accept()
                 .await
-                .map(|(stream, addr)| NetStream::Tcp((stream, addr)))
-                .or_throw(ctx),
+                .map(|(stream, addr)| NetStream::Tcp((stream, addr))),
             #[cfg(unix)]
             Listener::Unix(unix) => unix
                 .accept()
                 .await
-                .map(|(stream, addr)| NetStream::Unix((stream, addr)))
-                .or_throw(ctx),
+                .map(|(stream, addr)| NetStream::Unix((stream, addr))),
             #[cfg(windows)]
             Listener::NamedPipe { path, server } => {
-                server.connect().await.or_throw(ctx)?;
-                let next = NamedPipeServerOptions::new()
-                    .create(path.as_str())
-                    .or_throw(ctx)?;
+                server.connect().await?;
+                let next = NamedPipeServerOptions::new().create(path.as_str())?;
                 let connected = std::mem::replace(server, next);
                 Ok(NetStream::NamedPipe(connected))
             },
