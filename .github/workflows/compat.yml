@@ -576,7 +576,7 @@ jobs:
         run: |
           cargo test -p lexe_tty --lib
           cargo test -p lexe_napi --lib -- --test-threads=1
-          cargo test -p lexe_fs --lib
+          cargo test -p lexe_fs --lib -- --test-threads=1
           cargo clippy -p lexe_fs -p lexe_napi --all-targets --no-deps -- -D warnings
           cargo build -p lexe --features napi
 

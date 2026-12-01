@@ -1371,8 +1371,18 @@ mod tests {
             !crate::fd_sync::is_open(fd),
             "drop must remove the shared fd entry"
         );
-        let osf_after = unsafe { super::_get_osfhandle(fd) };
-        assert_eq!(osf_after, -1, "CRT fd invalid after FileHandle drop");
+        // UCRT aborts on a closed descriptor; query its former native HANDLE instead.
+        let mut flags = 0;
+        assert_eq!(
+            unsafe {
+                windows_sys::Win32::Foundation::GetHandleInformation(
+                    osf as windows_sys::Win32::Foundation::HANDLE,
+                    &mut flags,
+                )
+            },
+            0,
+            "native HANDLE invalid after FileHandle drop"
+        );
         tokio::fs::remove_file(&path).await.unwrap();
     }
 
