@@ -1,11 +1,13 @@
 [package]
 name = "lexe"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2021"
 license-file = "LICENSE"
 build = "build.rs"
 
 [features]
+# Use the system allocator so native allocation tools can observe Rust allocations.
+native-heap-profile = []
 default = ["base", "macro", "tls-ring", "crypto-rust", "napi", "ffi"]
 base = ["lexe_core/base", "sqlite", "dep:lexe_http"]
 console = ["lexe_core/console"]
@@ -42,6 +44,7 @@ napi = ["lexe_core/napi", "dep:lexe_napi"]
 v8-compat = ["napi", "lexe_napi/v8-compat", "lexe_core/v8-compat", "dep:lexe_napi", "dep:v8_compat"]
 
 [dependencies]
+shlex = "1.3"
 constcat = { version = "0.6", default-features = false }
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-concatenated"] }
 lexe_core = { path = "../lexe_core", default-features = false }
@@ -72,7 +75,7 @@ crossterm = { version = "0.29", features = [
 ], default-features = false }
 http-body-util = { version = "0.1", default-features = false }
 hyper = { version = "1", features = ["client"], default-features = false }
-lexe_sea = { version = "0.1.12", path = "../modules/lexe_sea" }
+lexe_sea = { version = "0.1.13", path = "../modules/lexe_sea" }
 libsui = "0.16"
 sha2 = { version = "0.10", default-features = false, features = ["std"] }
 simd-json = { version = "0.17", default-features = false }
@@ -88,7 +91,7 @@ snmalloc-rs = { version = "0.7", features = [
 libc = "0.2"
 
 [dev-dependencies]
-lexe_test = { version = "0.1.12", path = "../libs/lexe_test" }
+lexe_test = { version = "0.1.13", path = "../libs/lexe_test" }
 
 [build-dependencies]
 cc = "1"

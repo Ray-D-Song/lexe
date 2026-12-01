@@ -1,3 +1,4 @@
+/// <reference types="./diagnostics.d.ts" />
 /// <reference types="./abort.d.ts" />
 /// <reference types="./assert.d.ts" />
 /// <reference types="./async_hooks.d.ts" />

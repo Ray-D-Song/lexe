@@ -270,7 +270,9 @@ impl ModuleBuilder {
         }
         #[cfg(feature = "v8")]
         {
-            builder = builder.with_module(crate::modules::v8::V8Module);
+            builder = builder
+                .with_module(crate::modules::v8::V8Module)
+                .with_module(crate::modules::v8::diagnostics::DiagnosticsModule);
         }
         #[cfg(feature = "vm")]
         {

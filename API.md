@@ -799,7 +799,7 @@ when `malloc_limit === 0`, `heap_size_limit` is `Number.MAX_SAFE_INTEGER`).
 `setFlagsFromString` is a compatibility no-op (does not configure QuickJS).
 `serialize`/`deserialize`/`Serializer`/`Deserializer`/`DefaultSerializer`/`DefaultDeserializer`
 use Lexe's structured-clone wire codec (`clone_wire`) plus V8 header/primitive framing (`0xFF 0x0F`).
-Heap snapshots, profilers, `queryObjects`, `startupSnapshot`, and coverage APIs are not implemented.
+QuickJS heap snapshots and allocation sampling are available with the coverage limitations described in [Memory diagnostics](docs/memory-diagnostics.md). `queryObjects`, `startupSnapshot`, and coverage APIs are not implemented.
 
 [cachedDataVersionTag](https://nodejs.org/api/v8.html#v8cacheddataversiontag)
 
@@ -1110,7 +1110,7 @@ Workers run on **OS threads** with a **separate QuickJS `AsyncRuntime` isolate**
 - `getEnvironmentData` / `setEnvironmentData` with worker sync
 - `postMessageToThread()` / `process` `"workerMessage"` cross-thread messaging, `resourceLimits`
 
-`Worker.prototype.getHeapSnapshot()` is unimplemented (V8-specific). `MessagePort.ref()` / `unref()` tie into the event-loop ref model.
+`Worker.prototype.getHeapSnapshot()` returns a QuickJS graph captured on the worker thread ([coverage limits](docs/memory-diagnostics.md)). `MessagePort.ref()` / `unref()` tie into the event-loop ref model.
 
 ## zlib
 
@@ -1533,3 +1533,7 @@ Not implemented: `WebAssembly.Function`, `Tag`, `Exception`, JSPI (`Suspending`/
 ## XHR
 
 [FormData](https://developer.mozilla.org/en-US/docs/Web/API/FormData)
+
+## lexe:diagnostics
+
+Explicit QuickJS heap snapshots, live-allocation sampling, garbage collection and memory statistics. See [Memory diagnostics](docs/memory-diagnostics.md) for APIs, startup options, native builds and current coverage limits.

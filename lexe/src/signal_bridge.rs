@@ -54,6 +54,17 @@ pub async fn install(
             // so the process dies by signal (exit code 128+signum) without running
             // `exit` handlers. Doing that here also avoids waiting for the runtime
             // lock, which a parked `idle` can hold indefinitely.
+            #[cfg(feature = "base")]
+            if name == "SIGUSR2" && crate::diagnostics_cli::snapshot_signal() {
+                let mut pending = PENDING_SIGNALS.lock().unwrap();
+                if !pending.contains(&name) {
+                    pending.push_back(name);
+                }
+                drop(pending);
+                driver_poll::wake_native_drivers(rt_addr as *mut rquickjs::qjs::JSRuntime);
+                SIGNAL_WAKE.notify_one();
+                continue;
+            }
             if name != "SIGWINCH"
                 && lexe_process::lifecycle::signal_listener_count_snapshot() == Some(0)
             {
@@ -93,6 +104,10 @@ fn spawn_unix_listeners(
         });
     }
 
+    #[cfg(feature = "base")]
+    if crate::diagnostics_cli::snapshot_signal() {
+        forward(SignalKind::user_defined2(), "SIGUSR2", tx.clone());
+    }
     forward(SignalKind::interrupt(), "SIGINT", tx.clone());
     forward(SignalKind::terminate(), "SIGTERM", tx.clone());
     forward(SignalKind::hangup(), "SIGHUP", tx.clone());

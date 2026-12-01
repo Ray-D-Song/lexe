@@ -23,7 +23,7 @@
 | node:http | ✔︎ | ✔︎ | — |
 | node:http2 | ✔︎ | ✔︎⚠️ | Native HTTP/2 surface; `performServerHandshake`, server push, and streaming server request bodies are unimplemented ([notes](#nodehttp2)) |
 | node:https | ✔︎ | — | Requires TLS feature build; follows `node:tls` security policy ([notes](#nodehttps)) |
-| node:inspector | ✔︎ | ✔︎⚠️ | `url()` returns `undefined`; `Session` shim reports unavailable protocol operations ([details](#nodeinspector)) |
+| node:inspector | ✔︎ | ✔︎⚠️ | `url()` returns `undefined`; `Session` supports in-process memory profiling; no remote server ([details](#nodeinspector)) |
 | node:inspector/promises | ✔︎ | ✘ | Not implemented |
 | node:module | ✔︎ | ✔︎ | TypeScript stripping, worker `register`, on-disk bytecode compile cache, `Module._load`, and CJS/ESM loader ([notes](#nodemodule)) |
 | node:net | ✔︎ | ✔︎⚠️ | Missing internal `_createServerHandle` |
@@ -49,10 +49,10 @@
 | node:url | ✔︎ | ✔︎ | — |
 | node:util | ✔︎ | ✔︎ | — |
 | node:util/types | ✔︎ | ✔︎ | — |
-| node:v8 | ✔︎ | ✔︎⚠️ | QuickJS memory stats (`"quickjs"` heap space); `setFlagsFromString` no-op; structured-clone-backed serialization; missing V8 heap snapshots and `GCProfiler` ([details](#nodev8)) |
+| node:v8 | ✔︎ | ✔︎⚠️ | QuickJS memory stats (`"quickjs"` heap space); `setFlagsFromString` no-op; structured-clone-backed serialization; experimental QuickJS heap snapshots; missing `GCProfiler` ([details](#nodev8)) |
 | node:vm | ✔︎ | ✔︎ | Full API (`Script`, `createContext`/`isContext`, `runIn*Context`, `compileFunction`, `SourceTextModule`, `SyntheticModule`, `measureMemory`, `cachedData`, `timeout`, `codeGeneration`, `microtaskMode`, `importModuleDynamically`) |
 | node:wasi | ✔︎ | ✔︎⚠️ | WASI Preview 1 (`WASI({ version: 'preview1', args, env, preopens, returnOnExit, stdin, stdout, stderr })`, `wasiImport`, `getImportObject()`, `start()`, `initialize()`, JS overrides); backed by `wasmz` (no WASI Preview 2) ([details](#nodewasi)) |
-| node:worker_threads | ✔︎ | ✔︎ | OS-thread worker isolates, `SHARE_ENV`, piped stdio, `resourceLimits`, and `SharedArrayBuffer`; omits V8-only `Worker.prototype.getHeapSnapshot()` ([notes](#nodeworker_threads)) |
+| node:worker_threads | ✔︎ | ✔︎ | OS-thread worker isolates, `SHARE_ENV`, piped stdio, `resourceLimits`, and `SharedArrayBuffer`; QuickJS-backed `Worker.prototype.getHeapSnapshot()` ([notes](#nodeworker_threads)) |
 | node:zlib | ✔︎ | ✔︎ | — |
 
 | [lexe API](https://github.com/Ray-D-Song/lexe/blob/main/API.md) | Node.js | lexe |
@@ -116,14 +116,14 @@ See [`compat/README.md`](../compat/README.md) for exact fixture scope, commands,
 
 #### `node:inspector`
 
-- `url()` always returns `undefined`. A `Session` shim supports startup probes but reports `ERR_INSPECTOR_NOT_AVAILABLE` for protocol requests.
+- `url()` always returns `undefined`. `Session` supports in-process HeapProfiler snapshot, GC and allocation-sampling commands. Other domains and cross-thread session routing report `ERR_INSPECTOR_NOT_AVAILABLE`.
 - No CDP/WebSocket debugging protocol server; `open()`, `close()`, `waitForDebugger()`, `Network`, and `console` are omitted by design.
 
 #### `node:v8`
 
 - Backed by QuickJS `JS_ComputeMemoryUsage` rather than V8: `getHeapSpaceStatistics()` always returns a single `"quickjs"` space, and `heap_size_limit` falls back to `Number.MAX_SAFE_INTEGER` when `malloc_limit === 0`.
 - `setFlagsFromString()` is a no-op; `cachedDataVersionTag()`, `serialize()`, `deserialize()`, `Serializer`, `Deserializer`, `DefaultSerializer`, and `DefaultDeserializer` are implemented (backed by structured clone wire format rather than V8 binary snapshots).
-- Missing V8-specific heap snapshots (`writeHeapSnapshot`, `getHeapSnapshot`), `GCProfiler`, `queryObjects`, `startupSnapshot`, and coverage APIs (`takeCoverage`, `stopCoverage`).
+- `writeHeapSnapshot` and `getHeapSnapshot` export a QuickJS graph with [documented coverage limits](memory-diagnostics.md). Sampling is available through `lexe:diagnostics` and in-process HeapProfiler commands. `GCProfiler`, `queryObjects`, `startupSnapshot`, and coverage APIs (`takeCoverage`, `stopCoverage`) remain unavailable.
 
 #### `node:wasi`
 
@@ -157,7 +157,7 @@ See [`compat/README.md`](../compat/README.md) for exact fixture scope, commands,
 
 ## Pending Decisions
 
-All previously tracked architectural/product decisions have been resolved: QuickJS engine limits (`ArrayBuffer` 31-bit limit, no `ShadowRealm`/V8 heap snapshots), no CDP inspector server, Lexe's native SEA container format, no `XMLHttpRequest`, and compact WebIDL coercions are accepted as documented runtime positioning. Remaining internal-only or platform/engine API-surface exclusions are enforced in [`compat/api-surface/allowlist.json`](../compat/api-surface/allowlist.json).
+All previously tracked architectural/product decisions have been resolved: QuickJS engine limits (`ArrayBuffer` 31-bit limit, no `ShadowRealm` or V8 engine integration), no CDP inspector server, Lexe's native SEA container format, no `XMLHttpRequest`, and compact WebIDL coercions are accepted as documented runtime positioning. Remaining internal-only or platform/engine API-surface exclusions are enforced in [`compat/api-surface/allowlist.json`](../compat/api-surface/allowlist.json).
 
 ## Other notes
 
@@ -172,7 +172,7 @@ All previously tracked architectural/product decisions have been resolved: Quick
 ### `node:worker_threads`
 
 - Uses **OS-thread worker isolates** (QuickJS per thread) with structured-clone `postMessage`, in-process `MessageChannel`, environment data sync, `SHARE_ENV`, `postMessageToThread()`, `moveMessagePortToContext()`, piped worker stdio (`stdin`, `stdout`, `stderr`), QuickJS-backed `resourceLimits` (`stackSizeMb` via QuickJS max stack size, `maxOldGenerationSizeMb` via `JS_SetMemoryLimit`), and **SharedArrayBuffer** hooks for shared memory within the process.
-- Omits `Worker.prototype.getHeapSnapshot()` (V8 engine-specific).
+- `Worker.prototype.getHeapSnapshot()` requests a QuickJS snapshot on the worker thread and returns a file-backed Readable; see [Memory diagnostics](memory-diagnostics.md).
 
 ### `ECMASCRIPT`
 

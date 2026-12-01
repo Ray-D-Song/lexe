@@ -17,6 +17,8 @@ use tokio::{
 pub(crate) enum WriteCmd {
     Bytes(Vec<u8>),
     InjectCloseNextHeader,
+    /// Hyper needs an internal response to hand off an upgrade; the application writes the wire response.
+    SuppressNextHeader,
     Flush(oneshot::Sender<io::Result<()>>),
     Shutdown(oneshot::Sender<io::Result<()>>),
 }
@@ -263,11 +265,15 @@ async fn run_writer_loop<T: AsyncWrite + Unpin>(
     err_store: &SharedWriteError,
 ) {
     let mut inject_close_next = false;
+    let mut suppress_header: Option<usize> = None;
     let mut pending_head: Vec<u8> = Vec::new();
     let mut failed = false;
 
     while let Some(cmd) = write_rx.recv().await {
         match cmd {
+            WriteCmd::SuppressNextHeader => {
+                suppress_header = Some(0);
+            },
             WriteCmd::InjectCloseNextHeader => {
                 if !failed && !pending_head.is_empty() {
                     let drained = std::mem::take(&mut pending_head);
@@ -281,13 +287,39 @@ async fn run_writer_loop<T: AsyncWrite + Unpin>(
                 if failed {
                     continue;
                 }
+                // Consume only the internal header, including when Hyper splits it
+                // across writes/flushes. Bytes following its terminator are raw data.
+                let mut bytes = bytes.as_slice();
+                if let Some(mut matched) = suppress_header {
+                    let terminator = b"\r\n\r\n";
+                    let mut consumed = 0;
+                    for &byte in bytes {
+                        consumed += 1;
+                        matched = if byte == terminator[matched] {
+                            matched + 1
+                        } else if byte == b'\r' {
+                            1
+                        } else {
+                            0
+                        };
+                        if matched == terminator.len() {
+                            break;
+                        }
+                    }
+                    if matched < terminator.len() {
+                        suppress_header = Some(matched);
+                        continue;
+                    }
+                    suppress_header = None;
+                    bytes = &bytes[consumed..];
+                }
                 if !inject_close_next {
-                    if !write_bytes_checked(writer, &bytes, err_store).await {
+                    if !write_bytes_checked(writer, bytes, err_store).await {
                         failed = true;
                     }
                     continue;
                 }
-                pending_head.extend_from_slice(&bytes);
+                pending_head.extend_from_slice(bytes);
                 while inject_close_next {
                     let Some(end) = find_header_end(&pending_head) else {
                         if pending_head.len() > 256 * 1024 {
@@ -373,5 +405,44 @@ async fn run_writer_loop<T: AsyncWrite + Unpin>(
                 break;
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn upgrade_suppresses_only_internal_header_across_writes_and_flushes() {
+        let (stream, mut peer) = tokio::io::duplex(4096);
+        let (destroy, receiver) = watch::channel(false);
+        let (_io, tx, writer) = HttpServerIo::split_with_writer(stream, receiver);
+        tx.send(WriteCmd::Bytes(b"earlier response".to_vec()))
+            .unwrap();
+        tx.send(WriteCmd::SuppressNextHeader).unwrap();
+        tx.send(WriteCmd::Bytes(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r".to_vec(),
+        ))
+        .unwrap();
+        let (ack, flushed) = oneshot::channel();
+        tx.send(WriteCmd::Flush(ack)).unwrap();
+        flushed.await.unwrap().unwrap();
+        tx.send(WriteCmd::Bytes(b"\n\r".to_vec())).unwrap();
+        tx.send(WriteCmd::Bytes(b"\napplication handshake".to_vec()))
+            .unwrap();
+        tx.send(WriteCmd::Bytes(b" and websocket frame".to_vec()))
+            .unwrap();
+        let (ack, closed) = oneshot::channel();
+        tx.send(WriteCmd::Shutdown(ack)).unwrap();
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).await.unwrap();
+        closed.await.unwrap().unwrap();
+        writer.await.unwrap();
+        assert_eq!(
+            bytes,
+            b"earlier responseapplication handshake and websocket frame"
+        );
+        drop(destroy);
     }
 }

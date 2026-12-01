@@ -684,6 +684,21 @@ mod tests {
     }
 }
 
+/// Share accepted-socket construction with HTTP so upgrades expose a Duplex,
+/// rather than the native backend that lacks stream methods such as cork().
+pub fn create_accepted_socket<'js>(
+    ctx: &Ctx<'js>,
+    allow_half_open: bool,
+) -> Result<(Value<'js>, Class<'js, Socket<'js>>)> {
+    build_accepted_socket(
+        ctx,
+        ServerOptions {
+            allow_half_open,
+            ..ServerOptions::default()
+        },
+    )
+}
+
 /// Build an accepted connection as the JS `net.Socket` class.
 ///
 /// Returns the user-facing object plus the native handle taken out of it, so

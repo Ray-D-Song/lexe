@@ -377,6 +377,33 @@ fn spawn_worker<'js>(
         ),
     )?;
 
+    let state_snapshot = state.clone();
+    out.set(
+        "getHeapSnapshot",
+        Func::from(rquickjs::prelude::Async(
+            move |ctx: Ctx<'js>, filename: String| {
+                let sender = state_snapshot.to_worker.clone();
+                async move {
+                    let (response, receiver) = tokio::sync::oneshot::channel();
+                    sender
+                        .send(MainToWorker::HeapSnapshot { filename, response })
+                        .map_err(|_| {
+                            rquickjs::Exception::throw_message(&ctx, "worker is not running")
+                        })?;
+                    receiver
+                        .await
+                        .map_err(|_| {
+                            rquickjs::Exception::throw_message(
+                                &ctx,
+                                "worker exited during heap snapshot",
+                            )
+                        })?
+                        .map_err(|message| rquickjs::Exception::throw_message(&ctx, &message))
+                }
+            },
+        )),
+    )?;
+
     let state_term = state.clone();
     out.set(
         "terminate",

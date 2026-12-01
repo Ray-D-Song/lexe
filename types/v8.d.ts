@@ -2,8 +2,8 @@
  * Node-compatible `v8` surface backed by QuickJS heap statistics.
  *
  * Field names follow Node's snake_case. Values are derived from QuickJS
- * `JS_ComputeMemoryUsage`, not Google V8. Serialization, snapshots, and
- * profilers are not implemented. `setFlagsFromString` is a compatibility no-op.
+ * `JS_ComputeMemoryUsage`, not Google V8. Heap snapshots export the QuickJS
+ * graph with documented ownership coverage limits. `setFlagsFromString` is a compatibility no-op.
  */
 declare module "v8" {
   export interface HeapStatistics {
@@ -38,6 +38,10 @@ declare module "v8" {
     external_script_source_size: number;
     cpu_profiler_metadata_size: number;
   }
+
+  /** Capture this runtime to a Chrome-compatible file; pauses execution. */
+  export function writeHeapSnapshot(filename?: string): string;
+  export function getHeapSnapshot(): import("node:stream").Readable;
 
   export function getHeapStatistics(): HeapStatistics;
   export function getHeapSpaceStatistics(): HeapSpaceStatistics[];

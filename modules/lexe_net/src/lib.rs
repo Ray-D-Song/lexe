@@ -37,7 +37,7 @@ mod server;
 mod socket;
 mod transport;
 
-pub use self::server::Server;
+pub use self::server::{create_accepted_socket, Server};
 pub use self::socket::{
     apply_keep_alive, apply_tcp_options, parse_port_value, prepare_keep_alive_option,
     prepare_no_delay_option, reset_tcp_linger, Socket, TcpSocketOptions, TransportState,

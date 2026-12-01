@@ -376,6 +376,31 @@ async fn handle_main_event(
     ev: Option<MainToWorker>,
 ) -> bool {
     match ev {
+        Some(MainToWorker::HeapSnapshot { filename, response }) => {
+            #[cfg(feature = "base")]
+            let result = vm
+                .ctx
+                .with(|ctx| {
+                    lexe_core::modules::v8::heap::write_heap_snapshot(
+                        ctx.clone(),
+                        rquickjs::function::Opt(Some(filename)),
+                    )
+                    .map_err(|error| {
+                        let exception = ctx.catch();
+                        format!("{error}: {exception:?}")
+                    })
+                })
+                .await;
+            #[cfg(not(feature = "base"))]
+            let result = {
+                let _ = filename;
+                Err("heap snapshots are unavailable in this build".into())
+            };
+            if let Err(Ok(filename)) = response.send(result) {
+                let _ = std::fs::remove_file(filename);
+            }
+            false
+        },
         Some(MainToWorker::Terminate) => {
             let _ = to_main.send(WorkerToMain::Exit {
                 code: 0,

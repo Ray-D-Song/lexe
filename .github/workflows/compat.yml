@@ -427,6 +427,12 @@ jobs:
           else
             cargo build -p lexe --features napi
           fi
+      - name: Memory diagnostic unit and integration checks
+        run: |
+          cargo test -p lexe_v8 -p lexe_inspector --lib
+          node compat/memory/check.mjs target/debug/lexe --compiled
+          cargo test -p lexe_http --lib upgrade_suppresses
+          node compat/http-upgrade/check.mjs target/debug/lexe
       - name: JS unit gates
         run: |
           for filter in events readline util module fs sqlite worker_threads child_process executable webassembly wasi; do
@@ -531,6 +537,10 @@ jobs:
           if (-not (Test-Path compat/node-sqlite/build/sqlite_extension.dll)) {
             throw "missing compat/node-sqlite/build/sqlite_extension.dll"
           }
+      - name: Memory diagnostic integration checks
+        run: |
+          node compat/memory/check.mjs target/debug/lexe.exe --compiled
+          node compat/http-upgrade/check.mjs target/debug/lexe.exe
       - name: JS sqlite unit tests
         run: ./target/debug/lexe.exe test -d bundle/js/__tests__/unit --filter sqlite
       - name: Parity differential (Lexe only on Windows CI)
@@ -653,6 +663,10 @@ jobs:
           shared-key: compatibility
           key: macos-latest-napi
       - run: cargo build -p lexe --features napi
+      - name: Memory diagnostic integration checks
+        run: |
+          node compat/memory/check.mjs target/debug/lexe --compiled
+          node compat/http-upgrade/check.mjs target/debug/lexe
       - name: Run napi-hello and vite-plus
         env:
           COMPAT_VP_VERSION_LOOPS: "100"

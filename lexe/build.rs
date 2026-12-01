@@ -5,6 +5,10 @@ use std::env;
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(lexe_asan)");
+    println!("cargo::rustc-check-cfg=cfg(lexe_native_heap_profile)");
+    if env::var_os("CARGO_FEATURE_NATIVE_HEAP_PROFILE").is_some() {
+        println!("cargo::rustc-cfg=lexe_native_heap_profile");
+    }
     if env::var("CARGO_CFG_SANITIZE")
         .map(|s| s.split(',').any(|f| f == "address"))
         .unwrap_or(false)

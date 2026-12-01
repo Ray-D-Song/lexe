@@ -29,8 +29,12 @@ pub enum WorkerToMain {
     Exit { code: i32, signal: Option<String> },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum MainToWorker {
+    HeapSnapshot {
+        filename: String,
+        response: tokio::sync::oneshot::Sender<Result<String, String>>,
+    },
     Message(CloneWirePayload),
     EnvPatch {
         key: CloneWirePayload,

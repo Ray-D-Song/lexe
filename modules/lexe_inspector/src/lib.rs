@@ -1,12 +1,9 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-//! Minimal Node `inspector` compatibility surface.
+//! In-process Node `inspector` memory profiling; no remote debugger endpoint.
 //!
-//! Lexe does **not** implement the Node Inspector debugging protocol.
-//! `url()` always returns `undefined`, and `Session` is exported for callers
-//! like `@effect/platform` / profilers that instantiate `new inspector.Session()`:
-//! `connect()` / `disconnect()` succeed as no-ops while `post()` invokes its
-//! callback / rejects with `ERR_INSPECTOR_NOT_AVAILABLE`.
+//! `url()` remains undefined. Session implements only in-process HeapProfiler
+//! operations; unsupported protocol domains return ERR_INSPECTOR_NOT_AVAILABLE.
 
 use lexe_utils::module::{export_default, ModuleInfo};
 use rquickjs::{
@@ -30,35 +27,83 @@ const SESSION_JS: &str = r#"(function () {
   } catch {}
   class Session extends Base {
     #connected = false;
+    #sampling = false;
 
     connect() {
       this.#connected = true;
     }
 
     connectToMainThread() {
-      this.#connected = true;
+      const error = new Error("Cross-thread Inspector sessions are not available");
+      error.code = "ERR_INSPECTOR_NOT_AVAILABLE";
+      throw error;
     }
 
     disconnect() {
+      if (this.#sampling) {
+        try { require("lexe:diagnostics").stopHeapSampling(); } catch {}
+        this.#sampling = false;
+      }
       this.#connected = false;
     }
 
     post(method, params, callback) {
-      if (typeof params === "function") {
-        callback = params;
-        params = undefined;
-      }
-      const err = new Error(
-        this.#connected
-          ? `Inspector protocol is not available in Lexe (method: ${method})`
-          : "Session is not connected"
-      );
-      err.code = this.#connected ? "ERR_INSPECTOR_NOT_AVAILABLE" : "ERR_INSPECTOR_NOT_CONNECTED";
+      if (typeof params === "function") { callback = params; params = undefined; }
+      const run = async () => {
+        if (!this.#connected) {
+          const error = new Error("Session is not connected");
+          error.code = "ERR_INSPECTOR_NOT_CONNECTED";
+          throw error;
+        }
+        const supported = ["HeapProfiler.enable", "HeapProfiler.disable", "HeapProfiler.collectGarbage", "HeapProfiler.startSampling", "HeapProfiler.getSamplingProfile", "HeapProfiler.stopSampling", "HeapProfiler.takeHeapSnapshot"];
+        if (!supported.includes(method)) {
+          const error = new Error(`Inspector protocol is not available in Lexe (method: ${method})`);
+          error.code = "ERR_INSPECTOR_NOT_AVAILABLE";
+          throw error;
+        }
+        const diagnostics = require("lexe:diagnostics");
+        switch (method) {
+          case "HeapProfiler.enable": return {};
+          case "HeapProfiler.disable":
+            if (this.#sampling) { diagnostics.stopHeapSampling(); this.#sampling = false; }
+            return {};
+          case "HeapProfiler.collectGarbage": diagnostics.collectGarbage(); return {};
+          case "HeapProfiler.startSampling": diagnostics.startHeapSampling(params); this.#sampling = true; return {};
+          case "HeapProfiler.getSamplingProfile":
+            if (!this.#sampling) throw new Error("This session has no active heap sampling");
+            return { profile: diagnostics.getHeapSamplingProfile() };
+          case "HeapProfiler.stopSampling": {
+            if (!this.#sampling) throw new Error("This session has no active heap sampling");
+            const profile = diagnostics.stopHeapSampling(); this.#sampling = false;
+            return { profile };
+          }
+          case "HeapProfiler.takeHeapSnapshot": {
+            const stream = diagnostics.getHeapSnapshot();
+            stream.setEncoding("utf8");
+            await new Promise((resolve, reject) => {
+              stream.on("data", chunk => {
+                const message = { method: "HeapProfiler.addHeapSnapshotChunk", params: { chunk: chunk.toString("utf8") } };
+                this.emit("HeapProfiler.addHeapSnapshotChunk", message);
+                this.emit("inspectorNotification", message);
+              });
+              stream.once("end", resolve);
+              stream.once("error", reject);
+            });
+            return {};
+          }
+          default: {
+            const error = new Error(`Inspector protocol is not available in Lexe (method: ${method})`);
+            error.code = "ERR_INSPECTOR_NOT_AVAILABLE";
+            throw error;
+          }
+        }
+      };
+      const result = run();
       if (typeof callback === "function") {
-        queueMicrotask(() => callback(err));
+        result.then(value => callback(null, value), error => callback(error));
         return;
       }
-      return Promise.reject(err);
+      return result;
     }
   }
   return Session;

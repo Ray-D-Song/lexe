@@ -268,6 +268,13 @@ typedef struct JSValueLink {
 } JSValueLink;
 
 struct JSRuntime {
+    void (*lexe_free_observer)(JSRuntime *, void *, size_t);
+    void (*lexe_alloc_observer)(JSRuntime *, void *, size_t);
+    bool lexe_observer_busy;
+    bool lexe_heap_weak_mark;
+    void *lexe_heap_visitor;
+    void *lexe_heap_opaque;
+    uintptr_t lexe_heap_parent;
     JSMallocFunctions mf;
     JSMallocState malloc_state;
     const char *rt_info;
@@ -1615,6 +1622,8 @@ static void js_trigger_gc(JSRuntime *rt, size_t size)
     }
 }
 
+static void lexe_notify_alloc(JSRuntime *rt, void *ptr, size_t size);
+
 static size_t js_malloc_usable_size_unknown(const void *ptr)
 {
     return 0;
@@ -1643,6 +1652,7 @@ void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
 
     s->malloc_count++;
     s->malloc_size += rt->mf.js_malloc_usable_size(ptr) + MALLOC_OVERHEAD;
+    if (rt->lexe_alloc_observer) lexe_notify_alloc(rt, ptr, rt->mf.js_malloc_usable_size(ptr));
     return ptr;
 }
 
@@ -1666,6 +1676,7 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
 
     s->malloc_count++;
     s->malloc_size += rt->mf.js_malloc_usable_size(ptr) + MALLOC_OVERHEAD;
+    if (rt->lexe_alloc_observer) lexe_notify_alloc(rt, ptr, rt->mf.js_malloc_usable_size(ptr));
     return ptr;
 }
 
@@ -1684,6 +1695,7 @@ void js_free_rt(JSRuntime *rt, void *ptr)
     }
     s->malloc_count--;
     s->malloc_size -= free_size;
+    if (rt->lexe_free_observer) rt->lexe_free_observer(rt, ptr, free_size - MALLOC_OVERHEAD);
     rt->mf.js_free(s->opaque, ptr);
 }
 
@@ -1707,11 +1719,20 @@ void *js_realloc_rt(JSRuntime *rt, void *ptr, size_t size)
     if (s->malloc_size + size - old_size > s->malloc_limit - 1)
         return NULL;
 
+    uintptr_t lexe_old_address = (uintptr_t)ptr;
     ptr = rt->mf.js_realloc(s->opaque, ptr, size);
     if (!ptr)
         return NULL;
 
-    s->malloc_size += rt->mf.js_malloc_usable_size(ptr) - old_size;
+    size_t new_size = rt->mf.js_malloc_usable_size(ptr);
+    if (rt->lexe_free_observer) {
+        if ((uintptr_t)ptr != lexe_old_address)
+            rt->lexe_free_observer(rt, (void *)lexe_old_address, old_size);
+        else if (new_size < old_size)
+            rt->lexe_free_observer(rt, (uint8_t *)ptr + new_size, old_size - new_size);
+    }
+    s->malloc_size += new_size - old_size;
+    if (rt->lexe_alloc_observer) lexe_notify_alloc(rt, ptr, new_size);
     return ptr;
 }
 
@@ -2567,6 +2588,7 @@ void JS_FreeRuntime(JSRuntime *rt)
 
     {
         JSMallocState *ms = &rt->malloc_state;
+        if (rt->lexe_free_observer) rt->lexe_free_observer(rt, rt, sizeof(*rt));
         rt->mf.js_free(ms->opaque, rt);
     }
 
@@ -6936,8 +6958,12 @@ static void remove_gc_object(JSGCObjectHeader *h)
     list_del(&h->link);
 }
 
+static void lexe_heap_value(JSRuntime *, const void *, JSValueConst, int, const char *);
+
 void JS_MarkValue(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func)
 {
+    if (rt->lexe_heap_visitor && JS_VALUE_GET_TAG(val) != JS_TAG_OBJECT && JS_VALUE_GET_TAG(val) != JS_TAG_FUNCTION_BYTECODE)
+        lexe_heap_value(rt, (void *)rt->lexe_heap_parent, val, rt->lexe_heap_weak_mark ? 6 : 3, "GC reference");
     if (JS_VALUE_HAS_REF_COUNT(val)) {
         switch(JS_VALUE_GET_TAG(val)) {
         case JS_TAG_OBJECT:
@@ -6961,7 +6987,10 @@ static void mark_weak_map_value(JSRuntime *rt, JSWeakRefRecord *first_weak_ref, 
             s = mr->map;
             assert(s->is_weak);
             assert(!mr->empty); /* no iterator on WeakMap/WeakSet */
+            bool was_weak = rt->lexe_heap_weak_mark;
+            rt->lexe_heap_weak_mark = true;
             JS_MarkValue(rt, mr->value, mark_func);
+            rt->lexe_heap_weak_mark = was_weak;
         }
     }
 }
@@ -58363,6 +58392,7 @@ static void js_array_buffer_finalizer(JSRuntime *rt, JSValueConst val)
                 p1->u.array.u.ptr = NULL;
             }
         }
+        if (rt->lexe_free_observer && abuf->data) rt->lexe_free_observer(rt, abuf->data, abuf->byte_length);
         if (abuf->shared && rt->sab_funcs.sab_free) {
             rt->sab_funcs.sab_free(rt->sab_funcs.sab_opaque, abuf->data);
         } else {
@@ -63945,3 +63975,5 @@ uintptr_t js_std_cmd(int cmd, ...) {
 #undef malloc
 #undef free
 #undef realloc
+
+#include "lexe-heap.h"

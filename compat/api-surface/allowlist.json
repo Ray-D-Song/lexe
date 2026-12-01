@@ -143,15 +143,13 @@
       "missingExports": [
         "GCProfiler",
         "getCppHeapStatistics",
-        "getHeapSnapshot",
         "isStringOneByteRepresentation",
         "promiseHooks",
         "queryObjects",
         "setHeapSnapshotNearHeapLimit",
         "startupSnapshot",
         "stopCoverage",
-        "takeCoverage",
-        "writeHeapSnapshot"
+        "takeCoverage"
       ]
     }
   },

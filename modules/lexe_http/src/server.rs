@@ -2775,11 +2775,11 @@ fn spawn_tcp_connection<'js>(
     server: Class<'js, Server<'js>>,
     stream: tokio::net::TcpStream,
 ) -> Result<()> {
-    let socket = Socket::new(ctx.clone(), false)?;
+    let (socket_value, socket) = lexe_net::create_accepted_socket(&ctx, false)?;
     Socket::js_unref(This(socket.clone()));
     Socket::set_addresses(&socket, &ctx, &stream)?;
     Socket::mark_connected(&socket);
-    spawn_connection(ctx, server, socket.into_value(), stream)
+    spawn_connection(ctx, server, socket_value, stream)
 }
 
 #[cfg(unix)]
@@ -2788,10 +2788,10 @@ fn spawn_unix_connection<'js>(
     server: Class<'js, Server<'js>>,
     stream: UnixStream,
 ) -> Result<()> {
-    let socket = Socket::new(ctx.clone(), false)?;
+    let (socket_value, socket) = lexe_net::create_accepted_socket(&ctx, false)?;
     Socket::js_unref(This(socket.clone()));
     Socket::mark_connected(&socket);
-    spawn_connection(ctx, server, socket.into_value(), stream)
+    spawn_connection(ctx, server, socket_value, stream)
 }
 
 #[cfg(windows)]
@@ -2800,10 +2800,10 @@ fn spawn_pipe_connection<'js>(
     server: Class<'js, Server<'js>>,
     pipe: NamedPipeServer,
 ) -> Result<()> {
-    let socket = Socket::new(ctx.clone(), false)?;
+    let (socket_value, socket) = lexe_net::create_accepted_socket(&ctx, false)?;
     Socket::js_unref(This(socket.clone()));
     Socket::mark_connected(&socket);
-    spawn_connection(ctx, server, socket.into_value(), pipe)
+    spawn_connection(ctx, server, socket_value, pipe)
 }
 
 pub(crate) fn socket_class<'js>(
@@ -2814,6 +2814,11 @@ pub(crate) fn socket_class<'js>(
         .as_object()
         .ok_or_else(|| Exception::throw_type(ctx, "Invalid socket"))?;
     Class::<Socket>::from_object(obj)
+        .or_else(|| {
+            obj.get::<_, Value>("_handle")
+                .ok()
+                .and_then(|handle| Class::<Socket>::from_value(&handle).ok())
+        })
         .ok_or_else(|| Exception::throw_type(ctx, "Expected net.Socket"))
 }
 
@@ -3317,20 +3322,39 @@ async fn dispatch<'js>(
             Ok(socket) => socket,
             Err(_) => return Ok(empty()),
         };
+        // Hyper's response below only completes its internal upgrade state.
+        // Node gives the application ownership of the actual handshake/rejection.
+        let _ = write_tx.send(WriteCmd::SuppressNextHeader);
         hyper_upgraded.store(true, Ordering::Release);
         let (sock_write_tx, mut sock_write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         Socket::attach_raw_writer(&socket, sock_write_tx);
         let reader = Arc::new(std::sync::Mutex::new(Vec::new()));
-        Socket::attach_raw_reader(&socket, reader.clone());
+        let owner = socket.borrow().js_owner(&ctx);
+        let has_stream_owner = owner.is_some();
+        if !has_stream_owner {
+            Socket::attach_raw_reader(&socket, reader.clone());
+        }
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let event_socket = socket.clone();
         let event_ctx = ctx.clone();
         ctx.spawn_exit_simple(async move {
             while let Some(bytes) = event_rx.recv().await {
                 let value = Buffer(bytes).into_js(&event_ctx)?;
-                Socket::emit_str(event_socket.clone(), &event_ctx, "data", vec![value], false)?;
+                if let Some(owner) = &owner {
+                    let push: Function = owner.get("push")?;
+                    push.call::<_, bool>((This(owner.clone()), value))?;
+                } else {
+                    Socket::emit_str(event_socket.clone(), &event_ctx, "data", vec![value], false)?;
+                }
             }
-            let res = Socket::emit_str(event_socket.clone(), &event_ctx, "end", vec![], false);
+            let res = if let Some(owner) = &owner {
+                owner
+                    .get::<_, Function>("push")
+                    .and_then(|push| push.call::<_, bool>((This(owner.clone()), Null)))
+                    .map(|_| ())
+            } else {
+                Socket::emit_str(event_socket.clone(), &event_ctx, "end", vec![], false)
+            };
             Socket::clear_raw_handles(&event_socket);
             res
         });
@@ -3378,7 +3402,9 @@ async fn dispatch<'js>(
                             Ok(0) | Err(_) => break,
                             Ok(count) => {
                                 let bytes = buffer[..count].to_vec();
-                                reader_buffer.lock().unwrap().extend_from_slice(&bytes);
+                                // Duplex owns queued bytes; a second copy here would
+                                // grow for the lifetime of every WebSocket connection.
+                                if !has_stream_owner { reader_buffer.lock().unwrap().extend_from_slice(&bytes); }
                                 let _ = event_tx.send(bytes);
                             },
                         },

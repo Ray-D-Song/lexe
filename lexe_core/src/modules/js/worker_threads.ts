@@ -16,6 +16,7 @@ declare global {
       ) => {
         threadId: number;
         postMessage: (data: unknown, transfer?: unknown[]) => void;
+        getHeapSnapshot: (filename: string) => Promise<string>;
         terminate: () => void;
         ref: () => void;
         unref: () => void;
@@ -509,6 +510,7 @@ export class Worker extends EventEmitter {
   #resourceLimits: Required<ResourceLimits>;
   #handle: {
     postMessage: (data: unknown, transfer?: { transfer?: unknown[] }) => void;
+    getHeapSnapshot: (filename: string) => Promise<string>;
     terminate: () => void;
     writeStdin: (chunk: unknown) => void;
     endStdin: () => void;
@@ -612,6 +614,23 @@ export class Worker extends EventEmitter {
       this.#handle.postMessage(value, transferOptions(transfer));
     } catch (err) {
       throw toDataCloneError(err);
+    }
+  }
+
+  async getHeapSnapshot(): Promise<unknown> {
+    if (this.#exited) throw new Error("worker is not running");
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const os = require("node:os");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-worker-heap-"));
+    try {
+      const filename = await this.#handle.getHeapSnapshot(path.join(dir, "heap.heapsnapshot"));
+      const stream = fs.createReadStream(filename);
+      stream.once("close", () => fs.rmSync(dir, { recursive: true, force: true }));
+      return stream;
+    } catch (error) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      throw error;
     }
   }
 

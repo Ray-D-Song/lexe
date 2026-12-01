@@ -83,3 +83,11 @@ Set to `1` or `true` to skip pre-downloading the native `lexe` binary during `np
 ### `LEXE_TLS_VERSION=value`
 
 Set the TLS version to be used for network connections. By default only TLS 1.2 is enabled. TLS 1.3 can also be enabled by setting this variable to `1.3`
+
+### `LEXE_OPTIONS="diagnostic options"`
+
+Pass memory diagnostic startup options to regular or compiled applications. Only the options documented in [Memory diagnostics](memory-diagnostics.md) are accepted. Sampling and the Unix SIGUSR2 snapshot handler are disabled by default.
+
+### `LEXE_DIAGNOSTIC_DIR=dir`
+
+Default directory for programmatic heap snapshots without an explicit filename. The directory must exist. CLI signal snapshots use `--diagnostic-dir`; heap profiles use `--heap-prof-dir`.

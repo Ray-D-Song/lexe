@@ -13,6 +13,8 @@ use std::{
 };
 
 mod base;
+#[cfg(feature = "base")]
+mod diagnostics_cli;
 mod drain;
 #[cfg(unix)]
 mod fork_child;
@@ -51,7 +53,12 @@ use crate::base::{
     VERSION,
 };
 
-#[cfg(not(any(target_os = "windows", target_family = "wasm", lexe_asan)))]
+#[cfg(not(any(
+    target_os = "windows",
+    target_family = "wasm",
+    lexe_asan,
+    lexe_native_heap_profile
+)))]
 #[global_allocator]
 static ALLOC: snmalloc_rs::SnMalloc = snmalloc_rs::SnMalloc;
 
@@ -145,6 +152,9 @@ async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
         if payload.is_sea {
             lexe_sea::init_sea(payload.keys, payload.assets);
         }
+        #[cfg(feature = "base")]
+        let raw_args = diagnostics_cli::arguments(env::args().collect(), true)?;
+        #[cfg(not(feature = "base"))]
         let raw_args: Vec<String> = env::args().collect();
         let app_argv = if payload.sea_argv_mode {
             let mut v = Vec::with_capacity(raw_args.len() + 1);
@@ -169,7 +179,11 @@ async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     let embedded_bytecode: Option<Vec<u8>> = None;
 
     let sqlite_enabled = if embedded_bytecode.is_none() {
-        let cli = parse_node_cli_flags(env::args().collect());
+        #[cfg(feature = "base")]
+        let raw_args = diagnostics_cli::arguments(env::args().collect(), false)?;
+        #[cfg(not(feature = "base"))]
+        let raw_args = env::args().collect();
+        let cli = parse_node_cli_flags(raw_args);
         set_argv(cli.argv);
         set_exec_argv(cli.exec_argv);
         NO_WARNINGS.store(cli.no_warnings, Ordering::Relaxed);
@@ -206,6 +220,9 @@ async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
             })
             .await;
     }
+
+    #[cfg(feature = "base")]
+    vm.ctx.with(|ctx| diagnostics_cli::initialize(&ctx)).await?;
 
     start_cli(&vm, embedded_bytecode).await;
 

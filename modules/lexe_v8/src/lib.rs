@@ -3,8 +3,12 @@
 //! Node-compatible `v8` surface backed by QuickJS heap statistics.
 //!
 //! Values come from QuickJS `JS_ComputeMemoryUsage`, not from Google V8.
-//! Unsupported V8 features (serialization, snapshots, profilers) are not exposed.
+//! Heap graph export is QuickJS-backed and has documented ownership coverage limits.
 //! `setFlagsFromString` is a compatibility no-op.
+
+pub mod diagnostics;
+pub mod heap;
+pub mod sampling;
 
 use lexe_utils::{
     clone_wire::{deserialize, serialize, CloneWirePayload},
@@ -487,6 +491,8 @@ pub struct V8Module;
 impl ModuleDef for V8Module {
     fn declare(declare: &Declarations) -> Result<()> {
         declare.declare("cachedDataVersionTag")?;
+        declare.declare("writeHeapSnapshot")?;
+        declare.declare("getHeapSnapshot")?;
         declare.declare("getHeapStatistics")?;
         declare.declare("getHeapSpaceStatistics")?;
         declare.declare("getHeapCodeStatistics")?;
@@ -515,6 +521,15 @@ impl ModuleDef for V8Module {
         let deserialize_fn: Value = ser_api.get("deserialize")?;
 
         export_default(ctx, exports, |default| {
+            default.set("writeHeapSnapshot", Func::from(heap::write_heap_snapshot))?;
+            default.set(
+                "getHeapSnapshot",
+                ctx.eval::<Function, _>(heap::SNAPSHOT_STREAM_FACTORY)?
+                    .call::<_, Function>((Function::new(
+                        ctx.clone(),
+                        heap::write_heap_snapshot,
+                    )?,))?,
+            )?;
             default.set("cachedDataVersionTag", Func::from(cached_data_version_tag))?;
             default.set("getHeapStatistics", Func::from(get_heap_statistics))?;
             default.set(

@@ -11,6 +11,9 @@
     "types": [],
     "baseUrl": "..",
     "paths": {
+      "lexe:diagnostics": ["./diagnostics.d.ts"],
+      "v8": ["./v8.d.ts"],
+      "node:v8": ["./v8.d.ts"],
       "fs": ["./fs.d.ts"],
       "util": ["./util.d.ts"],
       "dns/promises": ["./dns/promises.d.ts"],

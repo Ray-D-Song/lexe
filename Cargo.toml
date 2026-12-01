@@ -59,6 +59,11 @@ members = [
   "lexe",
 ]
 
+[profile.diagnostics]
+inherits = "release"
+strip = false
+debug = 2
+
 [profile.flame]
 inherits = "release"
 strip = false

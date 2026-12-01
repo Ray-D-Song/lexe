@@ -179,6 +179,12 @@ jobs:
           else
             docker run --rm -v "$PWD/$bin:/lexe:ro" alpine:3.20 /lexe --version
           fi
+      - name: Memory diagnostics on release runtime and compiled executable
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          node compat/memory/check.mjs "target/${{ matrix.target }}/release/lexe${{ endsWith(matrix.asset, '.exe') && '.exe' || '' }}" --compiled
+          node compat/http-upgrade/check.mjs "target/${{ matrix.target }}/release/lexe${{ endsWith(matrix.asset, '.exe') && '.exe' || '' }}"
       - name: Verify binary and stage release asset
         shell: bash
         run: |

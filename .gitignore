@@ -38,3 +38,7 @@ compat/**/build/
 tests/wpt/revision
 /wpt
 wpt_errors.tmp
+
+/target-memory-*/
+*.heapsnapshot
+*.heapprofile

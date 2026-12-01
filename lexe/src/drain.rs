@@ -235,6 +235,11 @@ async fn schedule_signals(vm: &Vm) -> Result<bool, Box<dyn std::error::Error + S
 /// Emit `process` `"signal"`; without a listener request the default
 /// termination (`128 + signum`) instead of exiting from inside the runtime.
 fn dispatch_signal(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<()> {
+    #[cfg(feature = "base")]
+    if name == "SIGUSR2" && crate::diagnostics_cli::snapshot_signal() {
+        crate::diagnostics_cli::snapshot(ctx);
+        return Ok(());
+    }
     if emit_os_signal(ctx, name)? {
         return Ok(());
     }
