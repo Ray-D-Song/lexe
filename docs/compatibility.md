@@ -9,7 +9,7 @@
 | node:async_hooks | ✔︎ | ✔︎ | `AsyncLocalStorage`, `AsyncResource`, and on-demand `createHook()` lifecycle tracking ([notes](#nodeasync_hooks)) |
 | node:buffer | ✔︎ | ✔︎ | 31-bit `MAX_LENGTH` (`2147483647`) due to QuickJS-ng `ArrayBuffer` limit ([notes](#nodebuffer)) |
 | node:child_process | ✔︎ | ✔︎⚠️ | Missing internal `_forkChild` |
-| node:cluster | ✔︎ | ✘ | Not implemented |
+| node:cluster | ✔︎ | ✔︎\*⚠️ | JS cluster coordination via `node:child_process.fork` (Unix workers, IPC, `setupPrimary()`, `schedulingPolicy`, `SO_REUSEPORT` on `net.Server`); omits TCP handle passing and Windows `fork` workers |
 | node:console | ✔︎ | ✔︎ | — |
 | node:constants | ✔︎ | ✔︎ | — |
 | node:crypto | ✔︎ | ✔︎⚠️ | WebCrypto + classic APIs (`hash`, `Hash`/`Hmac`, `createSign`/`createVerify`, `pbkdf2*`, `scrypt*`, `generateKey*`/`generateKeyPair*`, `DiffieHellman*`, `checkPrime*`/`generatePrime*`, RSA encrypt/decrypt, `chacha20-poly1305`, `getCipherInfo`, Ed448/X448); omits OpenSSL engine/FIPS/SPKAC `Certificate` ([details](#nodecrypto)) |

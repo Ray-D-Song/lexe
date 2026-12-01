@@ -454,7 +454,12 @@ impl<'js> Server<'js> {
                 socket2::Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
                     .or_throw(&ctx)?;
             #[cfg(unix)]
-            sock.set_reuse_address(true).or_throw(&ctx)?;
+            {
+                sock.set_reuse_address(true).or_throw(&ctx)?;
+                if std::env::var_os("NODE_UNIQUE_ID").is_some() && port_u16 != 0 {
+                    let _ = sock.set_reuse_port(true);
+                }
+            }
             sock.set_nonblocking(true).or_throw(&ctx)?;
             sock.bind(&SockAddr::from(addr)).or_throw(&ctx)?;
             sock.listen(backlog).or_throw(&ctx)?;

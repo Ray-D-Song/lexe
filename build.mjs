@@ -10,6 +10,7 @@ const TESTS_SUB_DIR = process.env.TEST_SUB_DIR || "unit";
 const OUT_DIR = "bundle/js";
 const MINIFY_JS = process.env.JS_MINIFY !== "0";
 const ENTRYPOINTS = [
+  "cluster",
   "stream",
   "stream/consumers",
   "stream/promises",
@@ -66,6 +67,8 @@ const ES_BUILD_OPTIONS = {
     "node:buffer",
     "child_process",
     "node:child_process",
+    "cluster",
+    "node:cluster",
     "console",
     "node:console",
     "crypto",

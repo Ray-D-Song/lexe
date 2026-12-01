@@ -4,6 +4,8 @@ All notable changes to Lexe are documented in this file.
 
 ## [Unreleased]
 
+- Implement `node:cluster` (`Worker`, `isPrimary`/`isMaster`/`isWorker`, `setupPrimary`/`setupMaster`, `fork`, `disconnect`, `SCHED_NONE`/`SCHED_RR`/`schedulingPolicy`, worker IPC & lifecycle events, and `SO_REUSEPORT` on Unix `net.Server` cluster workers).
+
 - Implement `node:repl` (`start`, `REPLServer`, `writer`, `Recoverable`, `REPL_MODE_SLOPPY`/`REPL_MODE_STRICT`, multiline evaluation, dot commands, tab completion, and `setupHistory`).
 
 - Implement `node:inspector/promises` (`url()` and promise-based `Session` subclass delegating to in-process `HeapProfiler` diagnostics).
