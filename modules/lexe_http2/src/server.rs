@@ -369,12 +369,20 @@ impl<'js> Http2Server<'js> {
         let sni_registry = server.borrow().sni_registry.clone();
         let h2_settings = server.borrow().h2_settings.clone();
         ctx.spawn_exit_simple(async move {
-            let listener = TcpListener::bind(format!("{host}:{port}"))
-                .await
-                .map_err(|e| Exception::throw_message(&ctx2, &e.to_string()))?;
-            let addr = listener
-                .local_addr()
-                .map_err(|e| Exception::throw_message(&ctx2, &e.to_string()))?;
+            let listener = match TcpListener::bind(format!("{host}:{port}")).await {
+                Ok(l) => l,
+                Err(e) => {
+                    listen_loop_ref.unreference();
+                    return Err(Exception::throw_message(&ctx2, &e.to_string()));
+                },
+            };
+            let addr = match listener.local_addr() {
+                Ok(a) => a,
+                Err(e) => {
+                    listen_loop_ref.unreference();
+                    return Err(Exception::throw_message(&ctx2, &e.to_string()));
+                },
+            };
             let address = Object::new(ctx2.clone())?;
             address.set("address", addr.ip().to_string())?;
             address.set("port", addr.port())?;
@@ -442,6 +450,7 @@ impl<'js> Http2Server<'js> {
                 .borrow()
                 .listening
                 .store(false, Ordering::Relaxed);
+            listen_loop_ref.unreference();
             Self::emit_str(server, &ctx2, "close", vec![], false)?;
             Ok(())
         });
@@ -775,12 +784,23 @@ where
     }
 
     let loop_ref = session.borrow().loop_ref.clone();
+    let mut srv_close_rx = server.as_ref().map(|s| s.borrow().close_tx.subscribe());
     let mut graceful_closing = false;
 
     loop {
         tokio::select! {
             _ = event_loop::wait_until_io_unref(loop_ref.clone()), if server.is_none() => {
                 break;
+            }
+            _ = async {
+                if let Some(ref mut rx) = srv_close_rx {
+                    let _ = rx.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if srv_close_rx.is_some() && !graceful_closing => {
+                graceful_closing = true;
+                connection.graceful_shutdown();
             }
             close_cmd = close_rx.recv(), if !graceful_closing => {
                 match close_cmd {

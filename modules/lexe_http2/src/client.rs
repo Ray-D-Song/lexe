@@ -425,11 +425,19 @@ impl<'js> ClientHttp2Session<'js> {
                 });
             }
 
+            let (push_stop_tx, mut push_stop_rx) = oneshot::channel::<()>();
             let mut push_promises = resp_future.push_promises();
             let push_ctx = ctx2.clone();
             let push_session = session.clone();
             ctx2.spawn_exit_simple(async move {
-                while let Some(Ok(push)) = push_promises.push_promise().await {
+                loop {
+                    let push = tokio::select! {
+                        _ = &mut push_stop_rx => break,
+                        res = push_promises.push_promise() => match res {
+                            Some(Ok(push)) => push,
+                            _ => break,
+                        },
+                    };
                     let (push_req, push_resp_fut) = push.into_parts();
                     let p_method = push_req.method().to_string();
                     let p_path = push_req
@@ -521,6 +529,7 @@ impl<'js> ClientHttp2Session<'js> {
             let resp = match resp_future.await {
                 Ok(r) => r,
                 Err(e) => {
+                    let _ = push_stop_tx.send(());
                     emit_stream_error_and_close(&ctx2, &stream, &e.to_string(), false);
                     return Ok(());
                 },
@@ -548,6 +557,7 @@ impl<'js> ClientHttp2Session<'js> {
             let (bytes_read, completed) =
                 pump_h2_recv_stream(&ctx2, &stream, &mut body, &paused, &resume_notify, false)
                     .await?;
+            let _ = push_stop_tx.send(());
             if completed && !stream.borrow().destroyed {
                 let already_closed = {
                     let mut borrow = stream.borrow_mut();
