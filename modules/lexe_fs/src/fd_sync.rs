@@ -25,7 +25,7 @@ pub(crate) struct FdEntry {
     /// A clone of the caller's file, sharing the offset with the async side.
     pub(crate) file: std::fs::File,
     pub(crate) path: PathBuf,
-    /// True when opened by `openSync` (original raw fd was forgotten via `into_raw_fd`).
+    /// True when `openSync` transferred ownership of the OS/CRT descriptor.
     pub(crate) owns_raw_fd: bool,
 }
 
@@ -352,17 +352,27 @@ pub fn open_sync<'js>(
     #[cfg(windows)]
     let fd = {
         use std::os::windows::io::{AsRawHandle, IntoRawHandle};
-        let raw = file.as_raw_handle() as usize as i32;
+        // Use the same CRT namespace as FileHandle, so synchronous HANDLE values
+        // cannot collide with callback descriptors in the shared table.
+        let raw = unsafe { libc::open_osfhandle(file.as_raw_handle() as isize, _crt) };
+        if raw < 0 {
+            return Err(throw_fs_error(
+                &ctx,
+                std::io::Error::other("_open_osfhandle failed"),
+                "open",
+                &path,
+            ));
+        }
+        let _ = file.into_raw_handle(); // CRT owns the original HANDLE now.
         let mut guard = FDS.lock().unwrap_or_else(|e| e.into_inner());
         guard.get_or_insert_with(HashMap::new).insert(
             raw,
             FdEntry {
                 file: shared,
                 path: path_buf,
-                owns_raw_fd: false,
+                owns_raw_fd: true,
             },
         );
-        let _ = file.into_raw_handle();
         raw
     };
     #[cfg(not(any(unix, windows)))]
@@ -385,13 +395,13 @@ pub fn close_sync(ctx: Ctx<'_>, fd: i32) -> Result<()> {
     if let Some(entry) = removed {
         let owns_raw_fd = entry.owns_raw_fd;
         drop(entry);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if owns_raw_fd {
             unsafe {
                 libc::close(fd);
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = owns_raw_fd;
         Ok(())
     } else {
@@ -781,5 +791,38 @@ pub(crate) fn read_at(
             Ok(n)
         },
         None => file.read(chunk),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sync_open_uses_crt_descriptors_and_shares_the_read_offset() {
+        let path = lexe_test::given_file("crt-sync").await;
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            let fd = open_sync(
+                ctx.clone(),
+                path.to_string_lossy().into(),
+                Opt(None),
+                Opt(None),
+            )
+            .unwrap();
+            let mut prefix = [0u8; 3];
+            assert_eq!(unsafe { libc::read(fd, prefix.as_mut_ptr().cast(), 3) }, 3);
+            assert_eq!(&prefix, b"crt");
+            let mut suffix = [0u8; 5];
+            assert_eq!(
+                with_fd(&ctx, fd, "read", |entry| entry.file.read(&mut suffix)).unwrap(),
+                5
+            );
+            assert_eq!(&suffix, b"-sync");
+            close_sync(ctx, fd).unwrap();
+            assert!(!is_open(fd));
+        });
+        std::fs::remove_file(path).unwrap();
     }
 }
