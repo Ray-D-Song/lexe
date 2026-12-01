@@ -66,6 +66,10 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
         if (typeof this.push === "function") this.push(null);
         else if (typeof this.emit === "function") this.emit("end");
       });
+      stream.on("trailers", (trailers) => {
+        this._trailers = trailers || {};
+        this._rawTrailers = buildRawHeaders(this._trailers);
+      });
       stream.on("aborted", () => {
         this._aborted = true;
         if (typeof this.emit === "function") this.emit("aborted");
@@ -451,17 +455,18 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
       cb = encoding;
       enc = undefined;
     }
-    const buf = toBufferChunk(chunk, enc);
-    if (buf !== null) {
-      this._chunks.push(buf);
-    }
     if (!this._headersSent) {
       this.flushHeaders();
+    }
+    const buf = toBufferChunk(chunk, enc);
+    let ok = true;
+    if (buf !== null && this._stream && typeof this._stream.write === "function") {
+      ok = this._stream.write(buf) !== false;
     }
     if (typeof cb === "function") {
       queueMicrotask(cb);
     }
-    return true;
+    return ok;
   };
 
   Http2ServerResponse.prototype.end = function end(chunk, encoding, callback) {
@@ -483,30 +488,20 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
     }
 
     const lastBuf = toBufferChunk(data, enc);
-    if (lastBuf !== null) {
-      this._chunks.push(lastBuf);
-    }
 
     if (!this._headersSent) {
       this.flushHeaders();
     }
 
-    let payload;
-    if (this._chunks.length === 0) {
-      payload = undefined;
-    } else if (this._chunks.length === 1) {
-      payload = this._chunks[0];
-    } else if (typeof Buffer === "function") {
-      payload = Buffer.concat(this._chunks);
-    } else {
-      payload = this._chunks.join("");
-    }
     this._chunks.length = 0;
     this._writableEnded = true;
     this._writableFinished = true;
 
+    if (this._trailers && this._stream && typeof this._stream.addTrailers === "function") {
+      this._stream.addTrailers(this._trailers);
+    }
     if (this._stream && typeof this._stream.end === "function") {
-      this._stream.end(payload);
+      this._stream.end(lastBuf === null ? undefined : lastBuf);
     }
 
     if (typeof cb === "function") {
@@ -540,14 +535,27 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
     return this;
   };
 
-  Http2ServerResponse.prototype.createPushResponse = function createPushResponse(_headers, callback) {
-    const err = new Error("HTTP/2 server push is not supported in lexe");
-    err.code = "ERR_HTTP2_PUSH_DISABLED";
-    if (typeof callback === "function") {
+  Http2ServerResponse.prototype.createPushResponse = function createPushResponse(headers, callback) {
+    if (typeof callback !== "function") {
+      const err = new TypeError('The "callback" argument must be of type function');
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    if (
+      !this._stream ||
+      this._stream.closed ||
+      this._stream.destroyed ||
+      typeof this._stream.pushStream !== "function"
+    ) {
+      const err = new Error("The stream has been destroyed");
+      err.code = "ERR_HTTP2_INVALID_STREAM";
       queueMicrotask(() => callback(err));
       return;
     }
-    throw err;
+    this._stream.pushStream(headers || {}, {}, (err, pushStream) => {
+      if (err) return callback(err);
+      callback(null, new Http2ServerResponse(pushStream));
+    });
   };
 
   Http2ServerResponse.prototype.writeContinue = function writeContinue() {};
@@ -595,20 +603,9 @@ pub fn wrap_request_response<'js>(
 pub fn perform_server_handshake<'js>(
     ctx: Ctx<'js>,
     socket: Value<'js>,
-    _options: Opt<Value<'js>>,
+    options: Opt<Value<'js>>,
+    listener: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
-    if !socket.is_object() || socket.is_null() {
-        let err = Exception::from_message(
-            ctx.clone(),
-            "The \"socket\" argument must be of type object",
-        )?;
-        let _ = err.as_object().set("code", "ERR_INVALID_ARG_TYPE");
-        return Err(ctx.throw(err.into()));
-    }
-    let err = Exception::from_message(
-        ctx.clone(),
-        "http2.performServerHandshake is not implemented in lexe yet",
-    )?;
-    let _ = err.as_object().set("code", "ERR_HTTP2_ERROR");
-    Err(ctx.throw(err.into()))
+    let session = crate::server::perform_server_handshake_impl(ctx, socket, options, listener)?;
+    Ok(session.into_value())
 }

@@ -11,6 +11,7 @@ import http2, {
   performServerHandshake,
   sensitiveHeaders,
 } from "node:http2";
+import net from "node:net";
 import { Readable, Stream } from "node:stream";
 
 describe("node:http2 parity", () => {
@@ -148,5 +149,268 @@ describe("node:http2 parity", () => {
       err = e;
     }
     expect(err?.code).toBe("ERR_INVALID_ARG_TYPE");
+  });
+
+  it("streams server request bodies and responses full-duplex with trailers", async () => {
+    const server = createServer((req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      req.on("data", (chunk: Buffer) => {
+        res.write(`ack:${chunk.toString("utf8")};`);
+      });
+      req.on("end", () => {
+        res.addTrailers({ "x-checksum": "ok-123" });
+        res.end("done");
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as { port: number };
+
+    try {
+      const result = await new Promise<{
+        firstAckBeforeEnd: boolean;
+        body: string;
+        trailer: unknown;
+      }>((resolve, reject) => {
+        const client = connect(`http://127.0.0.1:${addr.port}`);
+        client.on("error", reject);
+        const req = client.request(
+          {
+            [constants.HTTP2_HEADER_METHOD]: constants.HTTP2_METHOD_POST,
+            [constants.HTTP2_HEADER_PATH]: "/echo",
+          },
+          { endStream: false }
+        );
+        const chunks: Buffer[] = [];
+        let firstAckBeforeEnd = false;
+        let endedClientWrite = false;
+        let trailer: unknown;
+
+        req.on("data", (chunk: Buffer) => {
+          chunks.push(chunk);
+          const text = Buffer.concat(chunks).toString("utf8");
+          if (!endedClientWrite && text.includes("ack:part1;")) {
+            firstAckBeforeEnd = true;
+            endedClientWrite = true;
+            req.end("part2");
+          }
+        });
+        req.on("trailers", (headers: Record<string, unknown>) => {
+          trailer = headers["x-checksum"];
+        });
+        req.on("end", () => {
+          client.close(() => {
+            resolve({
+              firstAckBeforeEnd,
+              body: Buffer.concat(chunks).toString("utf8"),
+              trailer,
+            });
+          });
+        });
+        req.on("error", reject);
+        req.write("part1");
+      });
+
+      expect(result.firstAckBeforeEnd).toBe(true);
+      expect(result.body).toBe("ack:part1;ack:part2;done");
+      expect(result.trailer).toBe("ok-123");
+    } finally {
+      server.close();
+    }
+  });
+
+  it("multiplexes concurrent streams without head-of-line JS blocking", async () => {
+    const order: string[] = [];
+    let releaseSlow: (() => void) | null = null;
+
+    const server = createServer((req, res) => {
+      if (req.url === "/slow") {
+        order.push("start-slow");
+        releaseSlow = () => {
+          order.push("end-slow");
+          res.end("slow");
+        };
+        return;
+      }
+      order.push("fast");
+      res.end("fast");
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as { port: number };
+
+    try {
+      const client = connect(`http://127.0.0.1:${addr.port}`);
+      const readStream = (path: string) =>
+        new Promise<string>((resolve, reject) => {
+          const req = client.request({ ":path": path });
+          const out: Buffer[] = [];
+          req.on("data", (c: Buffer) => out.push(c));
+          req.on("end", () => resolve(Buffer.concat(out).toString("utf8")));
+          req.on("error", reject);
+        });
+
+      const slowPromise = readStream("/slow");
+      const fastBody = await readStream("/fast");
+      expect(fastBody).toBe("fast");
+      expect(releaseSlow).not.toBeNull();
+      releaseSlow!();
+      const slowBody = await slowPromise;
+      expect(slowBody).toBe("slow");
+      expect(order).toEqual(["start-slow", "fast", "end-slow"]);
+      await new Promise<void>((resolve) => client.close(resolve));
+    } finally {
+      server.close();
+    }
+  });
+
+  it("supports performServerHandshake over a raw net.Socket", async () => {
+    let serverSession: any = null;
+    const netServer = net.createServer((sock) => {
+      const session = performServerHandshake(sock);
+      serverSession = session;
+      session.on("stream", (stream: any, headers: Record<string, unknown>) => {
+        stream.respond({ ":status": 200, "content-type": "text/plain" });
+        stream.end(`handshake:${headers[":path"]}`);
+      });
+    });
+
+    await new Promise<void>((resolve) => netServer.listen(0, "127.0.0.1", resolve));
+    const addr = netServer.address() as { port: number };
+
+    try {
+      const body = await new Promise<string>((resolve, reject) => {
+        const client = connect(`http://127.0.0.1:${addr.port}`);
+        client.on("error", reject);
+        const req = client.request({ ":path": "/upgraded" });
+        const out: Buffer[] = [];
+        req.on("data", (c: Buffer) => out.push(c));
+        req.on("end", () => {
+          client.close(() => resolve(Buffer.concat(out).toString("utf8")));
+        });
+        req.on("error", reject);
+      });
+      expect(body).toBe("handshake:/upgraded");
+      if (serverSession && !serverSession.destroyed) {
+        serverSession.destroy();
+      }
+    } finally {
+      netServer.close();
+    }
+  });
+
+  it("supports server push via pushStream and createPushResponse, and respects enablePush: false", async () => {
+    const server = createServer((req, res) => {
+      if (req.url === "/push-compat") {
+        res.createPushResponse({ ":path": "/pushed.txt" }, (err, pushRes) => {
+          expect(err).toBeNull();
+          pushRes.writeHead(200, { "content-type": "text/plain" });
+          pushRes.end("pushed-compat-body");
+          res.end("main-compat");
+        });
+        return;
+      }
+
+      if (req.url === "/push-disabled") {
+        req.stream.pushStream({ ":path": "/denied.txt" }, (err) => {
+          res.end(err ? err.code || "ERR" : "unexpected-ok");
+        });
+        return;
+      }
+
+      res.stream.pushStream({ ":path": "/asset.js" }, (err, pushStream) => {
+        expect(err).toBeNull();
+        pushStream.respond({ ":status": 200, "content-type": "application/javascript" });
+        pushStream.end("console.log('pushed')");
+        res.end("main-native");
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as { port: number };
+
+    try {
+      const pushed = await new Promise<{
+        main1: string;
+        main2: string;
+        pushes: Array<{ path: unknown; status: unknown; body: string }>;
+      }>((resolve, reject) => {
+        const client = connect(`http://127.0.0.1:${addr.port}`);
+        client.on("error", reject);
+        const pushes: Array<{ path: unknown; status: unknown; body: string }> = [];
+        const pushPromises: Promise<void>[] = [];
+
+        client.on("stream", (pushedStream, requestHeaders) => {
+          pushPromises.push(
+            new Promise<void>((resPush) => {
+              let status: unknown;
+              const chunks: Buffer[] = [];
+              pushedStream.on("push", (h: Record<string, unknown>) => {
+                status = h[":status"];
+              });
+              pushedStream.on("data", (c: Buffer) => chunks.push(c));
+              pushedStream.on("end", () => {
+                pushes.push({
+                  path: requestHeaders[":path"],
+                  status,
+                  body: Buffer.concat(chunks).toString("utf8"),
+                });
+                resPush();
+              });
+            })
+          );
+        });
+
+        const fetchPath = (path: string) =>
+          new Promise<string>((resReq, rejReq) => {
+            const req = client.request({ ":path": path });
+            const out: Buffer[] = [];
+            req.on("data", (c: Buffer) => out.push(c));
+            req.on("end", () => resReq(Buffer.concat(out).toString("utf8")));
+            req.on("error", rejReq);
+          });
+
+        Promise.all([fetchPath("/push-native"), fetchPath("/push-compat")])
+          .then(async ([main1, main2]) => {
+            await Promise.all(pushPromises);
+            client.close(() => resolve({ main1, main2, pushes }));
+          })
+          .catch(reject);
+      });
+
+      expect(pushed.main1).toBe("main-native");
+      expect(pushed.main2).toBe("main-compat");
+      expect(pushed.pushes.length).toBe(2);
+      const assetPush = pushed.pushes.find((p) => p.path === "/asset.js");
+      const compatPush = pushed.pushes.find((p) => p.path === "/pushed.txt");
+      expect(assetPush).toEqual({
+        path: "/asset.js",
+        status: 200,
+        body: "console.log('pushed')",
+      });
+      expect(compatPush).toEqual({
+        path: "/pushed.txt",
+        status: 200,
+        body: "pushed-compat-body",
+      });
+
+      const disabledCode = await new Promise<string>((resolve, reject) => {
+        const client = connect(`http://127.0.0.1:${addr.port}`, {
+          settings: { enablePush: false },
+        });
+        client.on("error", reject);
+        const req = client.request({ ":path": "/push-disabled" });
+        const out: Buffer[] = [];
+        req.on("data", (c: Buffer) => out.push(c));
+        req.on("end", () => {
+          client.close(() => resolve(Buffer.concat(out).toString("utf8")));
+        });
+        req.on("error", reject);
+      });
+
+      expect(disabledCode).toBe("ERR_HTTP2_PUSH_DISABLED");
+    } finally {
+      server.close();
+    }
   });
 });

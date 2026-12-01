@@ -2,11 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::HashMap,
     future::poll_fn,
     io,
     pin::Pin,
-    sync::{atomic::Ordering, Arc},
+    sync::Arc,
     task::{Context, Poll},
     time::Instant,
 };
@@ -44,7 +43,10 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 
-use crate::stream::{ClientStreamMsg, Http2Stream};
+use crate::stream::{
+    emit_stream_error_and_close, headers_to_js_object, pump_h2_recv_stream, send_h2_bytes,
+    ClientStreamMsg, Http2Stream,
+};
 
 enum SessionCmd {
     Ping(oneshot::Sender<std::result::Result<f64, String>>),
@@ -57,7 +59,7 @@ enum HandoffTarget<'js> {
     Net(Class<'js, NetSocket<'js>>),
 }
 
-struct PrefixedSplitIo<R, W> {
+pub(crate) struct PrefixedSplitIo<R, W> {
     prefix: Vec<u8>,
     prefix_pos: usize,
     reader: R,
@@ -65,7 +67,7 @@ struct PrefixedSplitIo<R, W> {
 }
 
 impl<R, W> PrefixedSplitIo<R, W> {
-    fn new(prefix: Vec<u8>, reader: R, writer: W) -> Self {
+    pub(crate) fn new(prefix: Vec<u8>, reader: R, writer: W) -> Self {
         Self {
             prefix,
             prefix_pos: 0,
@@ -340,6 +342,7 @@ impl<'js> ClientHttp2Session<'js> {
 
         let ctx2 = ctx.clone();
         let stream = req_stream.clone();
+        let session = this.0.clone();
         ctx.spawn_exit_simple(async move {
             let perf_start_ms =
                 perf::has_observers(perf::rt_key_for_ctx(&ctx2), PerfEntryKind::Http2)
@@ -350,13 +353,13 @@ impl<'js> ClientHttp2Session<'js> {
                     match res {
                         Ok(s) => break s,
                         Err(msg) => {
-                            emit_stream_error_and_close(&ctx2, &stream, &msg);
+                            emit_stream_error_and_close(&ctx2, &stream, &msg, false);
                             return Ok(());
                         },
                     }
                 }
                 if handshake_rx.changed().await.is_err() {
-                    emit_stream_error_and_close(&ctx2, &stream, "HTTP/2 session closed");
+                    emit_stream_error_and_close(&ctx2, &stream, "HTTP/2 session closed", false);
                     return Ok(());
                 }
             };
@@ -364,7 +367,7 @@ impl<'js> ClientHttp2Session<'js> {
             let mut sender = match sender.ready().await {
                 Ok(s) => s,
                 Err(e) => {
-                    emit_stream_error_and_close(&ctx2, &stream, &e.to_string());
+                    emit_stream_error_and_close(&ctx2, &stream, &e.to_string(), false);
                     return Ok(());
                 },
             };
@@ -385,15 +388,15 @@ impl<'js> ClientHttp2Session<'js> {
             let req = match builder.body(()) {
                 Ok(r) => r,
                 Err(e) => {
-                    emit_stream_error_and_close(&ctx2, &stream, &e.to_string());
+                    emit_stream_error_and_close(&ctx2, &stream, &e.to_string(), false);
                     return Ok(());
                 },
             };
 
-            let (resp_future, mut send_stream) = match sender.send_request(req, end_stream) {
+            let (mut resp_future, mut send_stream) = match sender.send_request(req, end_stream) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    emit_stream_error_and_close(&ctx2, &stream, &e.to_string());
+                    emit_stream_error_and_close(&ctx2, &stream, &e.to_string(), false);
                     return Ok(());
                 },
             };
@@ -422,10 +425,103 @@ impl<'js> ClientHttp2Session<'js> {
                 });
             }
 
+            let mut push_promises = resp_future.push_promises();
+            let push_ctx = ctx2.clone();
+            let push_session = session.clone();
+            ctx2.spawn_exit_simple(async move {
+                while let Some(Ok(push)) = push_promises.push_promise().await {
+                    let (push_req, push_resp_fut) = push.into_parts();
+                    let p_method = push_req.method().to_string();
+                    let p_path = push_req
+                        .uri()
+                        .path_and_query()
+                        .map(|pq| pq.as_str().to_string())
+                        .unwrap_or_else(|| "/".into());
+                    let p_scheme = push_req.uri().scheme_str().unwrap_or("https").to_string();
+                    let p_authority = push_req
+                        .uri()
+                        .authority()
+                        .map(|a| a.as_str().to_string())
+                        .unwrap_or_default();
+                    let Ok((p_stream, p_paused, p_resume, p_headers)) =
+                        Http2Stream::new_client_push_stream(
+                            &push_ctx,
+                            p_method,
+                            p_path,
+                            p_scheme,
+                            p_authority,
+                            push_req.headers(),
+                        )
+                    else {
+                        continue;
+                    };
+                    let _ = ClientHttp2Session::emit_str(
+                        push_session.clone(),
+                        &push_ctx,
+                        "stream",
+                        vec![
+                            p_stream.clone().into_value(),
+                            p_headers.into_value(),
+                            0i32.into_js(&push_ctx)?,
+                        ],
+                        false,
+                    );
+                    let push_ctx2 = push_ctx.clone();
+                    push_ctx.spawn_exit_simple(async move {
+                        let Ok(push_resp) = push_resp_fut.await else {
+                            emit_stream_error_and_close(
+                                &push_ctx2,
+                                &p_stream,
+                                "pushed stream failed",
+                                false,
+                            );
+                            return Ok(());
+                        };
+                        let (p_parts, mut p_body) = push_resp.into_parts();
+                        let p_status = p_parts.status.as_u16();
+                        p_stream.borrow_mut().status_code = p_status;
+                        let p_resp_hdrs =
+                            headers_to_js_object(&push_ctx2, p_status, &p_parts.headers)?;
+                        p_stream.borrow_mut().headers = p_resp_hdrs.clone();
+                        let _ = Http2Stream::emit_str(
+                            p_stream.clone(),
+                            &push_ctx2,
+                            "push",
+                            vec![p_resp_hdrs.into_value(), 0i32.into_js(&push_ctx2)?],
+                            false,
+                        );
+                        let (_, completed) = pump_h2_recv_stream(
+                            &push_ctx2,
+                            &p_stream,
+                            &mut p_body,
+                            &p_paused,
+                            &p_resume,
+                            false,
+                        )
+                        .await?;
+                        if completed && !p_stream.borrow().closed {
+                            let prev = p_stream.borrow().closed;
+                            p_stream.borrow_mut().closed = true;
+                            if !prev {
+                                let _ = Http2Stream::emit_str(
+                                    p_stream,
+                                    &push_ctx2,
+                                    "close",
+                                    vec![],
+                                    false,
+                                );
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+                Ok(())
+            });
+
             let resp = match resp_future.await {
                 Ok(r) => r,
                 Err(e) => {
-                    emit_stream_error_and_close(&ctx2, &stream, &e.to_string());
+                    emit_stream_error_and_close(&ctx2, &stream, &e.to_string(), false);
                     return Ok(());
                 },
             };
@@ -449,54 +545,10 @@ impl<'js> ClientHttp2Session<'js> {
                 false,
             );
 
-            let mut bytes_read = 0u64;
-            while let Some(chunk_res) = body.data().await {
-                while paused.load(Ordering::Acquire) {
-                    if stream.borrow().destroyed || stream.borrow().closed {
-                        break;
-                    }
-                    resume_notify.notified().await;
-                }
-                if stream.borrow().destroyed || stream.borrow().closed {
-                    break;
-                }
-                match chunk_res {
-                    Ok(chunk) => {
-                        bytes_read += chunk.len() as u64;
-                        let _ = body.flow_control().release_capacity(chunk.len());
-                        if !chunk.is_empty() {
-                            let buf = Buffer(chunk.to_vec())
-                                .into_js(&ctx2)
-                                .unwrap_or_else(|_| Undefined.into_value(ctx2.clone()));
-                            let _ = Http2Stream::emit_str(
-                                stream.clone(),
-                                &ctx2,
-                                "data",
-                                vec![buf],
-                                false,
-                            );
-                        }
-                    },
-                    Err(e) => {
-                        emit_stream_error_and_close(&ctx2, &stream, &e.to_string());
-                        return Ok(());
-                    },
-                }
-            }
-
-            if !stream.borrow().destroyed && !stream.borrow().closed {
-                if let Ok(Some(trailers)) = body.trailers().await {
-                    if let Ok(trailer_obj) = headers_to_js_object_no_status(&ctx2, &trailers) {
-                        let _ = Http2Stream::emit_str(
-                            stream.clone(),
-                            &ctx2,
-                            "trailers",
-                            vec![trailer_obj.into_value()],
-                            false,
-                        );
-                    }
-                }
-                let _ = Http2Stream::emit_str(stream.clone(), &ctx2, "end", vec![], false);
+            let (bytes_read, completed) =
+                pump_h2_recv_stream(&ctx2, &stream, &mut body, &paused, &resume_notify, false)
+                    .await?;
+            if completed && !stream.borrow().destroyed {
                 let already_closed = {
                     let mut borrow = stream.borrow_mut();
                     let prev = borrow.closed;
@@ -585,96 +637,6 @@ impl<'js> ClientHttp2Session<'js> {
     }
 }
 
-async fn send_h2_bytes(
-    send_stream: &mut h2::SendStream<Bytes>,
-    bytes: Bytes,
-    end_stream: bool,
-) -> bool {
-    if bytes.is_empty() {
-        return send_stream.send_data(bytes, end_stream).is_ok();
-    }
-    let mut offset = 0;
-    while offset < bytes.len() {
-        let remaining = bytes.len() - offset;
-        send_stream.reserve_capacity(remaining);
-        match poll_fn(|cx| send_stream.poll_capacity(cx)).await {
-            Some(Ok(cap)) if cap > 0 => {
-                let take = cap.min(remaining);
-                let chunk = bytes.slice(offset..offset + take);
-                offset += take;
-                let is_end = end_stream && offset == bytes.len();
-                if send_stream.send_data(chunk, is_end).is_err() {
-                    return false;
-                }
-            },
-            _ => return false,
-        }
-    }
-    true
-}
-
-fn emit_stream_error_and_close<'js>(
-    ctx: &Ctx<'js>,
-    stream: &Class<'js, Http2Stream<'js>>,
-    message: &str,
-) {
-    let already_closed = stream.borrow().closed || stream.borrow().destroyed;
-    if already_closed {
-        return;
-    }
-    if stream.borrow().has_listener_str("error") {
-        if let Ok(err) = Exception::from_message(ctx.clone(), message) {
-            let _ =
-                Http2Stream::emit_str(stream.clone(), ctx, "error", vec![err.into_value()], false);
-        }
-    }
-    let already = {
-        let mut borrow = stream.borrow_mut();
-        let prev = borrow.closed;
-        borrow.closed = true;
-        prev
-    };
-    if !already {
-        let _ = Http2Stream::emit_str(stream.clone(), ctx, "close", vec![], false);
-    }
-}
-
-fn headers_to_js_object<'js>(
-    ctx: &Ctx<'js>,
-    status: u16,
-    map: &http::HeaderMap,
-) -> Result<Object<'js>> {
-    let obj = headers_to_js_object_no_status(ctx, map)?;
-    obj.set(":status", status)?;
-    Ok(obj)
-}
-
-fn headers_to_js_object_no_status<'js>(
-    ctx: &Ctx<'js>,
-    map: &http::HeaderMap,
-) -> Result<Object<'js>> {
-    let obj = Object::new(ctx.clone())?;
-    let mut grouped: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (name, value) in map.iter() {
-        grouped
-            .entry(name.as_str())
-            .or_default()
-            .push(value.to_str().unwrap_or(""));
-    }
-    for (key, vals) in grouped {
-        if vals.len() == 1 {
-            obj.set(key, vals[0])?;
-        } else {
-            let arr = Array::new(ctx.clone())?;
-            for (i, val) in vals.iter().enumerate() {
-                arr.set(i, *val)?;
-            }
-            obj.set(key, arr)?;
-        }
-    }
-    Ok(obj)
-}
-
 fn parse_authority<'js>(ctx: &Ctx<'js>, authority: Value<'js>) -> Result<(String, u16, bool)> {
     let s: String = if let Some(str) = authority.as_string() {
         str.to_string()?
@@ -719,6 +681,7 @@ fn parse_authority<'js>(ctx: &Ctx<'js>, authority: Value<'js>) -> Result<(String
     Ok((host, port, secure))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_h2_session<'js, IO>(
     io: IO,
     session: Class<'js, ClientHttp2Session<'js>>,
@@ -727,11 +690,12 @@ async fn run_h2_session<'js, IO>(
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCmd>,
     socket_for_connect_event: Option<Value<'js>>,
     max_concurrent_cap: u32,
+    enable_push: bool,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut builder = H2Builder::new();
-    builder.enable_push(false);
+    builder.enable_push(enable_push);
     let (send_request, mut conn) = match builder.handshake::<IO, Bytes>(io).await {
         Ok(pair) => pair,
         Err(err) => {
@@ -771,7 +735,7 @@ async fn run_h2_session<'js, IO>(
 
     if let Ok(settings_obj) = Object::new(ctx.clone()) {
         let _ = settings_obj.set("maxConcurrentStreams", remote_max);
-        let _ = settings_obj.set("enablePush", false);
+        let _ = settings_obj.set("enablePush", enable_push);
         let _ = ClientHttp2Session::emit_str(
             session.clone(),
             ctx,
@@ -927,6 +891,15 @@ pub fn connect<'js>(
                 .flatten()
         })
         .unwrap_or(100);
+    let enable_push = options
+        .as_ref()
+        .and_then(|o| {
+            o.get::<_, Option<Object>>("settings")
+                .ok()
+                .flatten()
+                .and_then(|s| s.get::<_, Option<bool>>("enablePush").ok().flatten())
+        })
+        .unwrap_or(true);
 
     let (handshake_tx, handshake_rx) = watch::channel(None);
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -1067,6 +1040,7 @@ pub fn connect<'js>(
                     cmd_rx,
                     custom_socket_val,
                     max_concurrent_cap,
+                    enable_push,
                 )
                 .await;
             },
@@ -1088,6 +1062,7 @@ pub fn connect<'js>(
                     cmd_rx,
                     custom_socket_val,
                     max_concurrent_cap,
+                    enable_push,
                 )
                 .await;
             },
@@ -1126,6 +1101,7 @@ pub fn connect<'js>(
                         cmd_rx,
                         None,
                         max_concurrent_cap,
+                        enable_push,
                     )
                     .await;
                 } else {
@@ -1137,6 +1113,7 @@ pub fn connect<'js>(
                         cmd_rx,
                         None,
                         max_concurrent_cap,
+                        enable_push,
                     )
                     .await;
                 }

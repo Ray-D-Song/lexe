@@ -21,7 +21,7 @@
 | node:fs | ✔︎ | ✔︎ | `lchmod`/`lchmodSync` return `ENOTSUP` on Linux |
 | node:fs/promises | ✔︎ | ✔︎ | — |
 | node:http | ✔︎ | ✔︎ | — |
-| node:http2 | ✔︎ | ✔︎⚠️ | Native HTTP/2 surface; `performServerHandshake`, server push, and streaming server request bodies are unimplemented ([notes](#nodehttp2)) |
+| node:http2 | ✔︎ | ✔︎ | Native HTTP/2 (`createServer`, `createSecureServer`, `connect`, `performServerHandshake`, streaming request/response bodies & trailers, multiplexed streams, server push) ([notes](#nodehttp2)) |
 | node:https | ✔︎ | — | Requires TLS feature build; follows `node:tls` security policy ([notes](#nodehttps)) |
 | node:inspector | ✔︎ | ✔︎⚠️ | `url()` returns `undefined`; `Session` supports in-process memory profiling; no remote server ([details](#nodeinspector)) |
 | node:inspector/promises | ✔︎ | ✘ | Not implemented |
@@ -217,8 +217,7 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:http2`
 
-- Implemented natively: `createServer`, `createSecureServer`, `connect`, `Http2ServerRequest`, `Http2ServerResponse`, `getDefaultSettings`, 6-byte `getPackedSettings`/`getUnpackedSettings`, `sensitiveHeaders`, and full `constants` (253 entries).
-- `performServerHandshake` throws `ERR_HTTP2_ERROR`, server push (`createPushResponse`) throws `ERR_HTTP2_PUSH_DISABLED`, and server request bodies are not streamed into `Http2ServerRequest` yet.
+- Implemented natively: `createServer`, `createSecureServer`, `connect`, `performServerHandshake`, `ServerHttp2Session`, `ClientHttp2Session`, `Http2ServerRequest`, `Http2ServerResponse`, streaming full-duplex server request/response bodies & trailers, multiplexed concurrent streams, server push (`stream.pushStream`, `res.createPushResponse`, and client `"stream"` / `"push"` reception with `enablePush` setting), `getDefaultSettings`, 6-byte `getPackedSettings`/`getUnpackedSettings`, `sensitiveHeaders`, and full `constants` (253 entries).
 - Browser builds may still use the embedded load-time stub when the native module is unavailable.
 
 ### `node:module`

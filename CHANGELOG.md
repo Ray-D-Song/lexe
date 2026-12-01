@@ -2,6 +2,10 @@
 
 All notable changes to Lexe are documented in this file.
 
+## [Unreleased]
+
+- Implement full-duplex streaming server request/response bodies & trailers, concurrent stream multiplexing, server push (`stream.pushStream`, `res.createPushResponse`, client push stream reception & `enablePush` setting), and `performServerHandshake()` in `node:http2`, graduating `node:http2` in `docs/compatibility.md`.
+
 ## [0.1.13] - 2026-12-01
 
 - Fix Windows callback/stream reads of files opened through `fs.promises.open()` by registering their CRT descriptors and removing entries when handles are released.
