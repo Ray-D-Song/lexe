@@ -24,7 +24,7 @@
 | node:http2 | ✔︎ | ✔︎ | Native HTTP/2 (`createServer`, `createSecureServer`, `connect`, `performServerHandshake`, streaming request/response bodies & trailers, multiplexed streams, server push) ([notes](#nodehttp2)) |
 | node:https | ✔︎ | — | Requires TLS feature build; follows `node:tls` security policy ([notes](#nodehttps)) |
 | node:inspector | ✔︎ | ✔︎⚠️ | `url()` returns `undefined`; `Session` supports in-process memory profiling; no remote server ([details](#nodeinspector)) |
-| node:inspector/promises | ✔︎ | ✘ | Not implemented |
+| node:inspector/promises | ✔︎ | ✔︎⚠️ | `url()` returns `undefined`; promise-only `Session` subclass supporting in-process HeapProfiler; no remote server ([details](#nodeinspector)) |
 | node:module | ✔︎ | ✔︎ | TypeScript stripping, worker `register`, on-disk bytecode compile cache, `Module._load`, and CJS/ESM loader ([notes](#nodemodule)) |
 | node:net | ✔︎ | ✔︎⚠️ | Missing internal `_createServerHandle` |
 | node:os | ✔︎ | ✔︎ | — |

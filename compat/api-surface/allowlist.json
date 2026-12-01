@@ -83,7 +83,13 @@
       ]
     },
     "inspector/promises": {
-      "unimplemented": true
+      "missingExports": [
+        "Network",
+        "close",
+        "console",
+        "open",
+        "waitForDebugger"
+      ]
     },
     "net": {
       "missingExports": [

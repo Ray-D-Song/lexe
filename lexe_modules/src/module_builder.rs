@@ -172,7 +172,9 @@ impl ModuleBuilder {
         }
         #[cfg(feature = "inspector")]
         {
-            builder = builder.with_module(crate::modules::inspector::InspectorModule);
+            builder = builder
+                .with_module(crate::modules::inspector::InspectorModule)
+                .with_module(crate::modules::inspector::InspectorPromisesModule);
         }
         #[cfg(feature = "fetch")]
         {

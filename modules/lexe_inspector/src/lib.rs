@@ -139,6 +139,55 @@ impl From<InspectorModule> for ModuleInfo<InspectorModule> {
     }
 }
 
+const PROMISES_JS: &str = r#"(function () {
+  const inspector = require("node:inspector");
+  class Session extends inspector.Session {
+    async post(method, params) {
+      if (params !== undefined && (typeof params !== "object" || params === null)) {
+        const err = new TypeError(
+          `The "params" argument must be of type object. Received ${params === null ? "null" : typeof params}`
+        );
+        err.code = "ERR_INVALID_ARG_TYPE";
+        throw err;
+      }
+      return super.post(method, params);
+    }
+  }
+  return { Session, url: inspector.url };
+})()"#;
+
+pub struct InspectorPromisesModule;
+
+impl ModuleDef for InspectorPromisesModule {
+    fn declare(declare: &Declarations) -> Result<()> {
+        declare.declare("url")?;
+        declare.declare("Session")?;
+        declare.declare("default")?;
+        Ok(())
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+        let exports_obj: rquickjs::Object<'js> = ctx.eval(PROMISES_JS)?;
+        let url_fn: Value<'js> = exports_obj.get("url")?;
+        let session_ctor: Function<'js> = exports_obj.get("Session")?;
+        export_default(ctx, exports, |default| {
+            default.set("url", url_fn)?;
+            default.set("Session", session_ctor)?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+}
+
+impl From<InspectorPromisesModule> for ModuleInfo<InspectorPromisesModule> {
+    fn from(val: InspectorPromisesModule) -> Self {
+        ModuleInfo {
+            name: "inspector/promises",
+            module: val,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use lexe_test::{call_test, test_async_with, ModuleEvaluator};
