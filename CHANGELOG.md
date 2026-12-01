@@ -4,6 +4,8 @@ All notable changes to Lexe are documented in this file.
 
 ## [Unreleased]
 
+- Implement `node:repl` (`start`, `REPLServer`, `writer`, `Recoverable`, `REPL_MODE_SLOPPY`/`REPL_MODE_STRICT`, multiline evaluation, dot commands, tab completion, and `setupHistory`).
+
 - Implement `node:inspector/promises` (`url()` and promise-based `Session` subclass delegating to in-process `HeapProfiler` diagnostics).
 
 - Implement full-duplex streaming server request/response bodies & trailers, concurrent stream multiplexing, server push (`stream.pushStream`, `res.createPushResponse`, client push stream reception & `enablePush` setting), and `performServerHandshake()` in `node:http2`, graduating `node:http2` in `docs/compatibility.md`.

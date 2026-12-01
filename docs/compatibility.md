@@ -34,7 +34,7 @@
 | node:querystring | ✔︎ | ✔︎ | — |
 | node:readline | ✔︎ | ✔︎ | — |
 | node:readline/promises | ✔︎ | ✔︎ | — |
-| node:repl | ✔︎ | ✘ | Not implemented |
+| node:repl | ✔︎ | ✔︎\* | JS implementation (`REPLServer`, `start()`, `writer`, `Recoverable`, `REPL_MODE_*`, dot commands, completion, and history) |
 | node:sea | ✔︎ | ✔︎ | Asset APIs supported; Lexe uses its own compiled SEA container format ([notes](#nodesea)) |
 | node:sqlite | ✔︎ | ✔︎ | — |
 | node:stream | ✔︎ | ✔︎\* | JS polyfill (not native) |

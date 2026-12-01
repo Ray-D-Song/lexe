@@ -134,9 +134,6 @@
         "removeListener"
       ]
     },
-    "repl": {
-      "unimplemented": true
-    },
     "test": {
       "missingExports": [
         "assert",
