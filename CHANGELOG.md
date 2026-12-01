@@ -4,6 +4,8 @@ All notable changes to Lexe are documented in this file.
 
 ## [0.1.13] - 2026-12-01
 
+- Fix Windows callback/stream reads of files opened through `fs.promises.open()` by registering their CRT descriptors and removing entries when handles are released.
+
 - Fix duplicate HTTP upgrade handshake responses; expose accepted HTTP sockets through the shared net.Socket Duplex and avoid retaining a second copy of upgraded connection data.
 
 - Add experimental QuickJS heap graph export, allocation sampling, in-process memory diagnostics, startup triggers, and Linux native diagnostic build tools. Ownership and weak-graph coverage remain incomplete; see `docs/memory-diagnostics.md`.

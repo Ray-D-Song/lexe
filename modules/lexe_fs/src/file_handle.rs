@@ -65,6 +65,7 @@ struct OwnedCrtFd(i32);
 impl Drop for OwnedCrtFd {
     fn drop(&mut self) {
         if self.0 >= 0 {
+            crate::fd_sync::unregister(self.0);
             unsafe {
                 _close(self.0);
             }
@@ -135,6 +136,15 @@ fn try_clone_sync(file: &File) -> io::Result<std::fs::File> {
     Ok(unsafe { std::fs::File::from_raw_fd(dup) })
 }
 
+#[cfg(windows)]
+fn try_clone_sync(file: &File) -> io::Result<std::fs::File> {
+    use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+    // DuplicateHandle preserves the shared file offset used by callback/sync reads.
+    unsafe { BorrowedHandle::borrow_raw(file.as_raw_handle()) }
+        .try_clone_to_owned()
+        .map(std::fs::File::from)
+}
+
 impl FileHandle {
     /// Create a FileHandle. On Windows, `crt_flags` must match open access
     /// (`crt_flags_for_node_open`); ignored on Unix.
@@ -155,6 +165,8 @@ impl FileHandle {
         #[cfg(windows)]
         {
             let crt_fd = duplicate_as_crt_fd(&file, crt_flags)?;
+            let shared = try_clone_sync(&file)?;
+            crate::fd_sync::register(crt_fd.0, shared, path.clone());
             Ok(Self {
                 file: Some(file),
                 path,
@@ -1344,6 +1356,10 @@ mod tests {
                 .unwrap();
         let fd = handle.fd().unwrap();
         assert!(fd >= 0);
+        assert!(
+            crate::fd_sync::is_open(fd),
+            "callback reads must see the CRT fd"
+        );
         // Must not be the raw HANDLE truncated into i32.
         let truncated = raw_handle as i32;
         assert_ne!(fd, truncated, "fd must not be a truncated RawHandle cast");
@@ -1351,6 +1367,10 @@ mod tests {
         assert_ne!(osf, -1, "_get_osfhandle(filehandle.fd) must succeed");
         // Closing FileHandle drops CRT fd.
         drop(handle);
+        assert!(
+            !crate::fd_sync::is_open(fd),
+            "drop must remove the shared fd entry"
+        );
         let osf_after = unsafe { super::_get_osfhandle(fd) };
         assert_eq!(osf_after, -1, "CRT fd invalid after FileHandle drop");
         tokio::fs::remove_file(&path).await.unwrap();

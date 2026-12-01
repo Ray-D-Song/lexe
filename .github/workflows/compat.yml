@@ -538,6 +538,7 @@ jobs:
             throw "missing compat/node-sqlite/build/sqlite_extension.dll"
           }
       - name: Memory diagnostic integration checks
+        shell: bash
         run: |
           node compat/memory/check.mjs target/debug/lexe.exe --compiled
           node compat/http-upgrade/check.mjs target/debug/lexe.exe
