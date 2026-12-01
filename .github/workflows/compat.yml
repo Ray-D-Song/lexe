@@ -531,8 +531,10 @@ jobs:
       - name: Build lexe and sqlite extension
         run: |
           cargo build -p lexe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:CC = "clang"
           node compat/node-sqlite/build-extension.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item Env:CC
           if (-not (Test-Path compat/node-sqlite/build/sqlite_extension.dll)) {
             throw "missing compat/node-sqlite/build/sqlite_extension.dll"
@@ -570,6 +572,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: windows-tty-napi
       - name: Build and test TTY + N-API + FS (Windows)
+        shell: bash
         run: |
           cargo test -p lexe_tty --lib
           cargo test -p lexe_napi --lib -- --test-threads=1
