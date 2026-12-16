@@ -11,6 +11,8 @@ pub type napi_escapable_handle_scope = *mut c_void;
 pub type napi_callback_info = *mut c_void;
 pub type napi_deferred = *mut c_void;
 pub type napi_async_work = *mut c_void;
+pub type napi_async_context = *mut c_void;
+pub type napi_callback_scope = *mut c_void;
 pub type napi_threadsafe_function = *mut c_void;
 
 pub type napi_callback =

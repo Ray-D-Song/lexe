@@ -176,6 +176,20 @@ impl Hash {
         this.0.borrow_mut().do_update(bytes);
         Ok(this.0)
     }
+
+    #[qjs(rename = "copy")]
+    fn hash_copy<'js>(&self, ctx: Ctx<'js>, _options: Opt<Value<'js>>) -> Result<Self> {
+        let Some(ref digest) = self.digest else {
+            return Err(rquickjs::Exception::throw_message(
+                &ctx,
+                "Digest already called",
+            ));
+        };
+        Ok(Self {
+            digest: Some(digest.clone()),
+            hmac: None,
+        })
+    }
 }
 
 #[derive(Trace, JsLifetime)]

@@ -2716,6 +2716,41 @@ static void js_free_modules(JSContext *ctx, JSFreeModuleEnum flag)
     }
 }
 
+static void js_free_modules_since(JSContext *ctx, struct list_head *prev_tail,
+                                  JSFreeModuleEnum flag)
+{
+    struct list_head *el, *el1;
+    for (el = prev_tail->next, el1 = el->next; el != &ctx->loaded_modules;
+         el = el1, el1 = el->next) {
+        JSModuleDef *m = list_entry(el, JSModuleDef, link);
+        if (flag == JS_FREE_MODULE_ALL ||
+            (flag == JS_FREE_MODULE_NOT_RESOLVED && !m->resolved)) {
+            js_free_module_def(ctx, m);
+        }
+    }
+}
+
+int JS_IsLoadedModuleByName(JSContext *ctx, const char *name)
+{
+    JSAtom atom;
+    struct list_head *el;
+    int found = 0;
+    if (!ctx || !name)
+        return 0;
+    atom = JS_NewAtom(ctx, name);
+    if (atom == JS_ATOM_NULL)
+        return 0;
+    list_for_each(el, &ctx->loaded_modules) {
+        JSModuleDef *m = list_entry(el, JSModuleDef, link);
+        if (m->module_name == atom) {
+            found = 1;
+            break;
+        }
+    }
+    JS_FreeAtom(ctx, atom);
+    return found;
+}
+
 JSContext *JS_DupContext(JSContext *ctx)
 {
     ctx->header.ref_count++;
@@ -31337,12 +31372,16 @@ static void JS_LoadModuleInternal(JSContext *ctx, const char *basename,
     JSValue ret, err, func_obj, evaluate_resolving_funcs[2];
     JSValueConst func_data[3];
 
+    struct list_head *prev_tail = ctx->loaded_modules.prev;
+
     m = js_host_resolve_imported_module(ctx, basename, filename, attributes);
-    if (!m)
+    if (!m) {
+        js_free_modules_since(ctx, prev_tail, JS_FREE_MODULE_NOT_RESOLVED);
         goto fail;
+    }
 
     if (js_resolve_module(ctx, m) < 0) {
-        js_free_modules(ctx, JS_FREE_MODULE_NOT_RESOLVED);
+        js_free_modules_since(ctx, prev_tail, JS_FREE_MODULE_NOT_RESOLVED);
         goto fail;
     }
 

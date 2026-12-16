@@ -123,7 +123,7 @@ pub struct OkpJwkExport {
     pub d: Option<Vec<u8>>,
 }
 
-pub trait SimpleDigest: Send {
+pub trait SimpleDigest: Send + Clone {
     fn update(&mut self, data: &[u8]);
     fn finalize(self) -> Vec<u8>
     where

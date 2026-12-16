@@ -6,8 +6,103 @@ use lexe_json::escape::escape_json_string;
 use lexe_utils::result::ResultExt;
 use rquickjs::{
     loader::{ImportAttributes, Loader},
-    Ctx, Error, Exception, Function, Module, Object, Result, Value,
+    qjs, Ctx, Error, Exception, Function, Module, Object, Result, Value,
 };
+
+extern "C" {
+    fn JS_IsLoadedModuleByName(
+        ctx: *mut qjs::JSContext,
+        name: *const std::os::raw::c_char,
+    ) -> std::os::raw::c_int;
+}
+
+fn is_module_name_loaded(ctx: &Ctx<'_>, name: &str) -> bool {
+    let Ok(c_name) = std::ffi::CString::new(name) else {
+        return false;
+    };
+    unsafe { JS_IsLoadedModuleByName(ctx.as_raw().as_ptr(), c_name.as_ptr()) != 0 }
+}
+
+fn get_live_cached_module<'js>(
+    ctx: &Ctx<'js>,
+    cache_key: &str,
+    declared_name: &str,
+) -> Option<Module<'js>> {
+    let binding = ctx.userdata::<RefCell<ModuleCache>>()?;
+    let cached = binding.borrow().esm.get(cache_key).cloned()?;
+    if is_module_name_loaded(ctx, declared_name) || is_module_name_loaded(ctx, cache_key) {
+        Some(cached)
+    } else {
+        binding.borrow_mut().esm.remove(cache_key);
+        None
+    }
+}
+
+fn is_valid_export_ident(s: &str) -> bool {
+    if s.is_empty() || s == "default" {
+        return false;
+    }
+    if matches!(
+        s,
+        "await"
+            | "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "yield"
+            | "let"
+            | "static"
+            | "implements"
+            | "interface"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "arguments"
+            | "eval"
+    ) {
+        return false;
+    }
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
 use tracing::trace;
 
 use crate::module::{
@@ -47,10 +142,8 @@ impl PackageLoader {
         let resolved: String = resolve.call((name,))?;
         let name = resolved.as_str();
 
-        if let Some(binding) = ctx.userdata::<RefCell<ModuleCache>>() {
-            if let Some(module) = binding.borrow().esm.get(name).cloned() {
-                return Ok(module);
-            }
+        if let Some(module) = get_live_cached_module(&ctx, name, name) {
+            return Ok(module);
         }
 
         // Preload through the normal CJS `_compile` path (CJS-first, ESM-syntax fallback)
@@ -58,42 +151,28 @@ impl PackageLoader {
         let export_object: Value = require.call((name,))?;
 
         // If require already instantiated this path as ESM (syntax fallback), reuse it.
-        if let Some(binding) = ctx.userdata::<RefCell<ModuleCache>>() {
-            if let Some(module) = binding.borrow().esm.get(name).cloned() {
-                return Ok(module);
-            }
+        if let Some(module) = get_live_cached_module(&ctx, name, name) {
+            return Ok(module);
         }
 
         let mut module = String::with_capacity(name.len() + 512);
         module.push_str("const value = require(\"");
-
-        module.push_str(name);
-        module.push_str("\");export default value.default||value;");
+        escape_json_string(&mut module, name.as_bytes());
+        module.push_str("\");export default value?.default ?? value;");
         if let Some(obj) = export_object.as_object() {
             let keys: Result<Vec<String>> = obj.keys().collect();
             let keys = keys?;
+            let valid_keys: Vec<&str> = keys
+                .iter()
+                .map(String::as_str)
+                .filter(|k| is_valid_export_ident(k))
+                .collect();
 
-            if !keys.is_empty() {
+            if !valid_keys.is_empty() {
                 module.push_str("const{");
-
-                for p in keys.iter() {
-                    if p == "default" {
-                        continue;
-                    }
-                    module.push_str(p);
-                    module.push(',');
-                }
-                module.truncate(module.len() - 1);
-                module.push_str("}=value;");
-                module.push_str("export{");
-                for p in keys.iter() {
-                    if p == "default" {
-                        continue;
-                    }
-                    module.push_str(p);
-                    module.push(',');
-                }
-                module.truncate(module.len() - 1);
+                module.push_str(&valid_keys.join(","));
+                module.push_str("}=value;export{");
+                module.push_str(&valid_keys.join(","));
                 module.push_str("};");
             }
         }
@@ -195,10 +274,8 @@ impl PackageLoader {
 
         let binding = ctx.userdata::<RefCell<ModuleCache>>().or_throw(&ctx)?;
 
-        let module = if let Some(module) = {
-            let cache = binding.borrow();
-            cache.esm.get(cache_key).cloned()
-        } {
+        let module = if let Some(module) = get_live_cached_module(&ctx, cache_key, normalized_name)
+        {
             trace!("+- Loading esm module via cache: {}\n", cache_key);
             (module, None)
         } else {

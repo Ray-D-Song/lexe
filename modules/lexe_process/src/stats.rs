@@ -778,3 +778,29 @@ pub fn write_report_file(ctx: &Ctx<'_>, path: &str, json: &str) -> Result<()> {
         Exception::throw_message(ctx, &format!("Failed to write report to '{path}': {err}"))
     })
 }
+
+/// Returns the runtime glibc version string (e.g. `"2.39"`) on Linux GNU targets,
+/// matching `process.report.getReport().header.glibcVersionRuntime` in Node.js.
+pub fn glibc_version_runtime() -> Option<String> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn gnu_get_libc_version() -> *const std::os::raw::c_char;
+        }
+        unsafe {
+            let ptr = gnu_get_libc_version();
+            if !ptr.is_null() {
+                if let Ok(s) = std::ffi::CStr::from_ptr(ptr).to_str() {
+                    if !s.is_empty() {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        None
+    }
+}

@@ -111,6 +111,6 @@ pub const ENV_LEXE_PLATFORM: &str = "LEXE_PLATFORM";
 pub static LEXE_PLATFORM: Lazy<String> = Lazy::new(|| {
     env::var(ENV_LEXE_PLATFORM)
         .ok()
-        .filter(|platform| platform == "node")
-        .unwrap_or_else(|| "browser".to_string())
+        .filter(|platform| platform == "browser" || platform == "node")
+        .unwrap_or_else(|| "node".to_string())
 });

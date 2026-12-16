@@ -17,6 +17,7 @@ use crate::subtle::EllipticCurve;
 
 pub struct GraviolaProvider;
 
+#[derive(Clone)]
 pub enum GraviolaDigest {
     Sha256(<Sha256 as Hash>::Context),
     Sha384(<Sha384 as Hash>::Context),
@@ -494,6 +495,7 @@ impl CryptoProvider for GraviolaProvider {
 
 // Hybrid types for graviola-rust: Graviola for SHA256/384/512, RustCrypto for MD5/SHA1
 #[cfg(feature = "crypto-graviola-rust")]
+#[derive(Clone)]
 pub enum GraviolaRustDigest {
     Graviola(GraviolaDigest),
     Rust(super::rust::RustDigest),

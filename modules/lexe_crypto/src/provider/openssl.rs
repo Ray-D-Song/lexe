@@ -23,6 +23,7 @@ use crate::subtle::EllipticCurve;
 
 pub struct OpenSslProvider;
 
+#[derive(Clone)]
 pub enum OpenSslDigest {
     Md5(Hasher),
     Sha1(Hasher),

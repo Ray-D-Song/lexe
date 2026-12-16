@@ -1784,7 +1784,7 @@ fn lutimes_async<'js>(
 async fn opendir<'js>(ctx: Ctx<'js>, path: String) -> Result<Value<'js>> {
     let opts = Object::new(ctx.clone())?;
     opts.set("withFileTypes", true)?;
-    let entries: Value = read_dir(ctx.clone(), path.clone(), Opt(Some(Some(opts))))
+    let entries: Value = read_dir(ctx.clone(), path.clone(), Opt(Some(opts.into_value())))
         .await?
         .into_js(&ctx)?;
     let ctor: Value = ctx.globals().get("__lexeFsDirClass")?;
@@ -1799,7 +1799,7 @@ fn opendir_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<Value<'js>> {
     let opts = Object::new(ctx.clone())?;
     opts.set("withFileTypes", true)?;
     let entries: Value =
-        read_dir_sync(ctx.clone(), path.clone(), Opt(Some(Some(opts))))?.into_js(&ctx)?;
+        read_dir_sync(ctx.clone(), path.clone(), Opt(Some(opts.into_value())))?.into_js(&ctx)?;
     let ctor: Value = ctx.globals().get("__lexeFsDirClass")?;
     let Some(ctor) = ctor.as_constructor().cloned() else {
         return Err(Exception::throw_message(&ctx, "fs.Dir is not registered"));

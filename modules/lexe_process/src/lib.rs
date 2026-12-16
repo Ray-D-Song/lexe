@@ -729,6 +729,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         stats::source_maps_default(),
         write_report_fn,
         iso_start,
+        stats::glibc_version_runtime(),
     ))?;
 
     process.prop(
@@ -796,7 +797,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
 pub struct ProcessModule;
 
 const PROCESS_EXTRAS_JS: &str = r#"(function () {
-  return function installProcessExtras(proc, initialSourceMapsEnabled, writeReportHost, startMs) {
+  return function installProcessExtras(proc, initialSourceMapsEnabled, writeReportHost, startMs, glibcVersionRuntime) {
     "use strict";
 
     // --- Uncaught exception capture callback ---
@@ -991,6 +992,7 @@ const PROCESS_EXTRAS_JS: &str = r#"(function () {
             platform: proc.platform,
             componentVersions: { ...proc.versions },
             release: { ...proc.release },
+            ...(glibcVersionRuntime ? { glibcVersionRuntime } : {}),
           },
           javascriptStack: jsStack,
           resourceUsage: proc.resourceUsage(),
@@ -1176,6 +1178,25 @@ mod tests {
                 .unwrap();
                 let result = call_test::<Coerced<i64>, _>(&ctx, &module, ()).await;
                 assert!(result.0 > 0);
+            })
+        })
+        .await;
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[tokio::test]
+    async fn test_report_header_glibc_version_runtime() {
+        time::init();
+        test_async_with(|ctx| {
+            Box::pin(async move {
+                init(&ctx).unwrap();
+                let ver: String = ctx
+                    .eval("process.report.getReport().header.glibcVersionRuntime || ''")
+                    .unwrap();
+                assert!(
+                    !ver.is_empty() && ver.contains('.'),
+                    "expected glibc version string, got: {ver:?}"
+                );
             })
         })
         .await;

@@ -1814,7 +1814,117 @@ pub unsafe extern "C" fn napi_get_property_names(
 
 // --- Functions ---
 
-pub(crate) fn clear_function_callbacks() {}
+struct ClassCtorEntry {
+    env_ptr: *mut Env,
+    callback: napi_callback,
+    data: *mut c_void,
+}
+
+thread_local! {
+    static CLASS_CTOR_SLOTS: RefCell<Vec<ClassCtorEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn clear_function_callbacks() {
+    CLASS_CTOR_SLOTS.with(|slots| slots.borrow_mut().clear());
+}
+
+unsafe extern "C" fn napi_class_ctor_trampoline(
+    ctx: *mut qjs::JSContext,
+    this_val: JSValue,
+    argc: c_int,
+    argv: *mut JSValue,
+    magic: c_int,
+) -> JSValue {
+    let entry = CLASS_CTOR_SLOTS.with(|slots| {
+        let slots = slots.borrow();
+        slots.get(magic as usize).map(|e| (e.env_ptr, e.callback, e.data))
+    });
+    let Some((env_ptr, user_callback, user_data)) = entry else {
+        return qjs::JS_UNDEFINED;
+    };
+
+    let env = unsafe { &mut *env_ptr };
+    let env_box = env.as_napi_env();
+    env.scopes.open();
+
+    // QuickJS JS_CFUNC_constructor_or_func_magic passes `new_target` as `this_val`
+    // when invoked with `new` (non-undefined), and `undefined` for ordinary calls.
+    let is_construct = !unsafe { qjs::JS_IsUndefined(this_val) };
+    let (instance_val, this_arg, new_target) = if is_construct {
+        let proto = unsafe { qjs::JS_GetPropertyStr(ctx, this_val, c"prototype".as_ptr()) };
+        let inst = if unsafe { qjs::JS_IsObject(proto) } {
+            unsafe { qjs::JS_NewObjectProto(ctx, proto) }
+        } else {
+            unsafe { qjs::JS_NewObject(ctx) }
+        };
+        unsafe { qjs::JS_FreeValue(ctx, proto) };
+        let this_napi = value_to_napi_borrowed(env, inst);
+        let nt_napi = value_to_napi_borrowed(env, this_val);
+        (Some(inst), this_napi, nt_napi)
+    } else {
+        (None, value_to_napi_borrowed(env, qjs::JS_UNDEFINED), ptr::null_mut())
+    };
+
+    let argc_usize = argc.max(0) as usize;
+    let mut napi_args: Vec<napi_value> = Vec::with_capacity(argc_usize);
+    for i in 0..argc_usize {
+        let arg = unsafe { *argv.add(i) };
+        napi_args.push(value_to_napi_borrowed(env, arg));
+    }
+
+    let info = Box::into_raw(Box::new(NapiCallbackInfo {
+        argc: argc_usize,
+        argv: napi_args.as_mut_ptr(),
+        this_arg,
+        data: user_data,
+        new_target,
+    }));
+
+    let result = if let Some(f) = user_callback {
+        unsafe { f(env_box, info as napi_callback_info) }
+    } else {
+        ptr::null_mut()
+    };
+    let _ = unsafe { Box::from_raw(info) };
+
+    if let Some(driver) = env.driver.clone() {
+        driver.drain_ready_jobs(env);
+    }
+    if crate::async_work::has_pending_tsfn() {
+        crate::async_work::drain_threadsafe_functions(env_box);
+    }
+    if crate::gc_hook::has_pending_finalizers() {
+        crate::gc_hook::drain_pending_finalizers(env);
+    }
+
+    let has_exc = unsafe { qjs::JS_HasException(ctx) };
+    let return_value = if has_exc || result.is_null() {
+        None
+    } else {
+        unsafe { crate::value::napi_to_value_dup(env, result) }
+    };
+    env.scopes.close(env.ctx_ptr());
+
+    if has_exc {
+        if let Some(inst) = instance_val {
+            unsafe { qjs::JS_FreeValue(ctx, inst) };
+        }
+        return qjs::JS_EXCEPTION;
+    }
+
+    if let Some(inst) = instance_val {
+        if let Some(ret) = return_value {
+            if unsafe { qjs::JS_IsObject(ret) || qjs::JS_IsFunction(ctx, ret) } {
+                unsafe { qjs::JS_FreeValue(ctx, inst) };
+                return ret;
+            }
+            unsafe { qjs::JS_FreeValue(ctx, ret) };
+        }
+        inst
+    } else {
+        return_value.unwrap_or(qjs::JS_UNDEFINED)
+    }
+}
 
 #[repr(C)]
 pub struct NapiCallbackInfo {
@@ -1822,6 +1932,7 @@ pub struct NapiCallbackInfo {
     pub argv: *mut napi_value,
     pub this_arg: napi_value,
     pub data: *mut c_void,
+    pub new_target: napi_value,
 }
 
 #[no_mangle]
@@ -1879,6 +1990,7 @@ pub unsafe extern "C" fn napi_create_function(
                         argv: napi_args.as_mut_ptr(),
                         this_arg,
                         data: user_data,
+                        new_target: ptr::null_mut(),
                     }));
 
                     let result = if let Some(f) = user_callback {
@@ -1965,6 +2077,137 @@ pub unsafe extern "C" fn napi_get_cb_info(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn napi_get_new_target(
+    env: napi_env,
+    cbinfo: napi_callback_info,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || cbinfo.is_null() || result.is_null() {
+        return napi_status::napi_invalid_arg;
+    }
+    let info = unsafe { &*(cbinfo as *const NapiCallbackInfo) };
+    unsafe {
+        *result = info.new_target;
+    }
+    napi_status::napi_ok
+}
+
+struct NapiAsyncContext {
+    resource_ref: napi_ref,
+}
+
+struct NapiCallbackScope {
+    env: napi_env,
+}
+
+fn drain_quickjs_jobs(ctx: *mut qjs::JSContext) {
+    let rt = unsafe { qjs::JS_GetRuntime(ctx) };
+    let mut pctx: *mut qjs::JSContext = ptr::null_mut();
+    loop {
+        let rc = unsafe { qjs::JS_ExecutePendingJob(rt, &mut pctx) };
+        if rc <= 0 {
+            break;
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_async_init(
+    env: napi_env,
+    async_resource: napi_value,
+    _async_resource_name: napi_value,
+    result: *mut napi_async_context,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_status::napi_invalid_arg;
+    }
+    let mut resource_ref: napi_ref = ptr::null_mut();
+    if !async_resource.is_null() {
+        let status = crate::refs::napi_create_reference(env, async_resource, 1, &mut resource_ref);
+        if status != napi_status::napi_ok {
+            return status;
+        }
+    }
+    let boxed = Box::new(NapiAsyncContext { resource_ref });
+    unsafe {
+        *result = Box::into_raw(boxed) as napi_async_context;
+    }
+    napi_status::napi_ok
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_async_destroy(
+    env: napi_env,
+    async_context: napi_async_context,
+) -> napi_status {
+    if env.is_null() || async_context.is_null() {
+        return napi_status::napi_invalid_arg;
+    }
+    let ctx_box = unsafe { Box::from_raw(async_context as *mut NapiAsyncContext) };
+    if !ctx_box.resource_ref.is_null() {
+        let _ = crate::refs::napi_delete_reference(env, ctx_box.resource_ref);
+    }
+    napi_status::napi_ok
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_open_callback_scope(
+    env: napi_env,
+    _resource_object: napi_value,
+    _context: napi_async_context,
+    result: *mut napi_callback_scope,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_status::napi_invalid_arg;
+    }
+    let boxed = Box::new(NapiCallbackScope { env });
+    unsafe {
+        *result = Box::into_raw(boxed) as napi_callback_scope;
+    }
+    napi_status::napi_ok
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_close_callback_scope(
+    env: napi_env,
+    scope: napi_callback_scope,
+) -> napi_status {
+    if env.is_null() || scope.is_null() {
+        return napi_status::napi_invalid_arg;
+    }
+    let scope_box = unsafe { Box::from_raw(scope as *mut NapiCallbackScope) };
+    let _ = scope_box.env;
+    with_env(env, |e| {
+        if !unsafe { qjs::JS_HasException(e.ctx_ptr()) } {
+            drain_quickjs_jobs(e.ctx_ptr());
+        }
+        napi_status::napi_ok
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_make_callback(
+    env: napi_env,
+    _async_context: napi_async_context,
+    recv: napi_value,
+    func: napi_value,
+    argc: usize,
+    argv: *const napi_value,
+    result: *mut napi_value,
+) -> napi_status {
+    let status = napi_call_function(env, recv, func, argc, argv, result);
+    if status == napi_status::napi_ok {
+        with_env(env, |e| {
+            if !unsafe { qjs::JS_HasException(e.ctx_ptr()) } {
+                drain_quickjs_jobs(e.ctx_ptr());
+            }
+            napi_status::napi_ok
+        });
+    }
+    status
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn napi_call_function(
     env: napi_env,
     recv: napi_value,
@@ -2025,7 +2268,43 @@ pub unsafe extern "C" fn napi_new_instance(
     argv: *const napi_value,
     result: *mut napi_value,
 ) -> napi_status {
-    napi_call_function(env, ptr::null_mut(), constructor, argc, argv, result)
+    if env.is_null() || constructor.is_null() || result.is_null() {
+        return napi_status::napi_invalid_arg;
+    }
+    with_env(env, |e| {
+        let ctx = e.ctx_ptr();
+        let ctor_val = match crate::value::napi_to_value(e, constructor) {
+            Some(v) => v,
+            None => return napi_status::napi_invalid_arg,
+        };
+        let mut js_argv: Vec<JSValue> = Vec::with_capacity(argc);
+        for i in 0..argc {
+            let arg = unsafe { *argv.add(i) };
+            let v = match crate::value::napi_to_value_dup(e, arg) {
+                Some(v) => v,
+                None => {
+                    for prev in js_argv {
+                        unsafe { qjs::JS_FreeValue(ctx, prev) };
+                    }
+                    return napi_status::napi_invalid_arg;
+                },
+            };
+            js_argv.push(v);
+        }
+        let ret = unsafe {
+            qjs::JS_CallConstructor(ctx, ctor_val, argc as i32, js_argv.as_mut_ptr())
+        };
+        for v in js_argv {
+            unsafe { qjs::JS_FreeValue(ctx, v) };
+        }
+        if unsafe { qjs::JS_IsException(ret) } {
+            return napi_status::napi_pending_exception;
+        }
+        unsafe {
+            *result = value_to_napi_owned(e, ret);
+        }
+        napi_status::napi_ok
+    })
 }
 
 // --- define_properties / define_class ---
@@ -2152,10 +2431,59 @@ pub unsafe extern "C" fn napi_define_class(
     if env.is_null() || utf8name.is_null() || result.is_null() {
         return napi_status::napi_invalid_arg;
     }
-    let mut ctor: napi_value = ptr::null_mut();
-    let status = napi_create_function(env, utf8name, length, constructor, data, &mut ctor);
-    if status != napi_status::napi_ok {
-        return status;
+    let name_c = {
+        let len = if length == NAPI_AUTO_LENGTH {
+            unsafe { libc::strlen(utf8name) }
+        } else {
+            length
+        };
+        let slice = unsafe { std::slice::from_raw_parts(utf8name as *const u8, len) };
+        CString::new(slice).unwrap_or_default()
+    };
+    let slot_idx = CLASS_CTOR_SLOTS.with(|slots| {
+        let mut slots = slots.borrow_mut();
+        let idx = slots.len();
+        slots.push(ClassCtorEntry {
+            env_ptr: env as *mut Env,
+            callback: constructor,
+            data,
+        });
+        idx
+    });
+    let ctor: napi_value = with_env(env, |e| {
+        let ctx = e.ctx_ptr();
+        let ctor_js = unsafe {
+            qjs::JS_NewCFunction2(
+                ctx,
+                Some(std::mem::transmute::<
+                    unsafe extern "C" fn(
+                        *mut qjs::JSContext,
+                        JSValue,
+                        c_int,
+                        *mut JSValue,
+                        c_int,
+                    ) -> JSValue,
+                    unsafe extern "C" fn(
+                        *mut qjs::JSContext,
+                        JSValue,
+                        c_int,
+                        *mut JSValue,
+                    ) -> JSValue,
+                >(napi_class_ctor_trampoline)),
+                name_c.as_ptr(),
+                0,
+                qjs::JSCFunctionEnum_JS_CFUNC_constructor_or_func_magic,
+                slot_idx as c_int,
+            )
+        };
+        if unsafe { qjs::JS_IsException(ctor_js) } {
+            ptr::null_mut()
+        } else {
+            value_to_napi_owned(e, ctor_js)
+        }
+    });
+    if ctor.is_null() {
+        return napi_status::napi_generic_failure;
     }
     with_env(env, |e| {
         let ctx = e.ctx_ptr();

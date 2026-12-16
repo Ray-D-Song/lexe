@@ -238,12 +238,28 @@ impl Vm {
     }
 
     pub async fn run_file(&self, filename: impl AsRef<str>, strict: bool, global: bool) {
+        // Canonicalize symlinked entry scripts (realpath) per Node ESM default
+        // behavior so isolated node_modules layouts (Bun/pnpm) resolve
+        // transitive dependencies from the real store path.
+        let raw = filename.as_ref();
+        let resolved_entry = if !raw.starts_with("file://") && !raw.starts_with("data:") {
+            std::fs::canonicalize(raw)
+                .map(|p| {
+                    let s = p.to_string_lossy().into_owned();
+                    #[cfg(windows)]
+                    let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+                    s
+                })
+                .unwrap_or_else(|_| raw.to_string())
+        } else {
+            raw.to_string()
+        };
         // Await the dynamic import so top-level evaluation errors reject this
         // promise (handled below). Nested async work still relies on the host
         // promise rejection tracker for unhandled rejections.
         let source = [
             r#"await import(""#,
-            &filename.as_ref().replace('\\', "/"),
+            &resolved_entry.replace('\\', "/"),
             r#"").catch((e) => { if (typeof process !== "undefined" && process?.[Symbol.for("lexe.invokeUncaughtCapture")]?.(e)) return; console.error(e); process.exit(1); })"#,
         ]
         .concat();

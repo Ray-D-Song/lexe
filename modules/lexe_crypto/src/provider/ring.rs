@@ -9,6 +9,7 @@ use ring::{digest, hmac};
 
 pub struct RingProvider;
 
+#[derive(Clone)]
 pub enum RingDigestType {
     Sha1(RingDigest),
     Sha256(RingDigest),
@@ -67,6 +68,7 @@ impl HmacProvider for RingHmacType {
 }
 
 // Simple wrapper for Ring digest
+#[derive(Clone)]
 pub struct RingDigest {
     algorithm: &'static digest::Algorithm,
     data: Vec<u8>,
@@ -92,6 +94,7 @@ impl SimpleDigest for RingDigest {
 }
 
 // MD5 wrapper
+#[derive(Clone)]
 pub struct RingMd5(Md5Hasher);
 
 impl SimpleDigest for RingMd5 {

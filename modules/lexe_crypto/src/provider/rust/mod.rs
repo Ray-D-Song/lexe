@@ -75,6 +75,7 @@ impl From<StreamCipherError> for CryptoError {
 }
 
 // Digest implementation using sha2/md5 crates
+#[derive(Clone)]
 pub enum RustDigest {
     Md5(md5::Md5),
     Sha1(Sha1),
