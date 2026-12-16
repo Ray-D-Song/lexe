@@ -1156,7 +1156,13 @@ fn package_imports_resolve<'a>(
     package_json: &'a BorrowedValue<'a>,
     modules_name: &str,
 ) -> Option<&'a str> {
-    let conditions = [LEXE_PLATFORM.as_str(), "require", "import", "module-sync", "default"];
+    let conditions = [
+        LEXE_PLATFORM.as_str(),
+        "require",
+        "import",
+        "module-sync",
+        "default",
+    ];
     if let BorrowedValue::Object(map) = package_json {
         if let Some(BorrowedValue::Object(imports)) = map.get("imports") {
             if let Some(target) = imports.get(modules_name) {

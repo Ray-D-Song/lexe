@@ -67,7 +67,6 @@ pub fn rename_sync<'js>(ctx: Ctx<'js>, old_path: Value<'js>, new_path: Value<'js
     let new_str = new_buf.to_string_lossy().into_owned();
     lexe_utils::permissions::ensure_fs_write(&ctx, &old_str)?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &new_str)?;
-    std::fs::rename(&old_buf, &new_buf)
-        .or_throw_msg(&ctx, &rename_error(&old_str, &new_str))?;
+    std::fs::rename(&old_buf, &new_buf).or_throw_msg(&ctx, &rename_error(&old_str, &new_str))?;
     Ok(())
 }

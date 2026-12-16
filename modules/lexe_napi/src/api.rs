@@ -1837,7 +1837,9 @@ unsafe extern "C" fn napi_class_ctor_trampoline(
 ) -> JSValue {
     let entry = CLASS_CTOR_SLOTS.with(|slots| {
         let slots = slots.borrow();
-        slots.get(magic as usize).map(|e| (e.env_ptr, e.callback, e.data))
+        slots
+            .get(magic as usize)
+            .map(|e| (e.env_ptr, e.callback, e.data))
     });
     let Some((env_ptr, user_callback, user_data)) = entry else {
         return qjs::JS_UNDEFINED;
@@ -1862,7 +1864,11 @@ unsafe extern "C" fn napi_class_ctor_trampoline(
         let nt_napi = value_to_napi_borrowed(env, this_val);
         (Some(inst), this_napi, nt_napi)
     } else {
-        (None, value_to_napi_borrowed(env, qjs::JS_UNDEFINED), ptr::null_mut())
+        (
+            None,
+            value_to_napi_borrowed(env, qjs::JS_UNDEFINED),
+            ptr::null_mut(),
+        )
     };
 
     let argc_usize = argc.max(0) as usize;
@@ -2291,9 +2297,8 @@ pub unsafe extern "C" fn napi_new_instance(
             };
             js_argv.push(v);
         }
-        let ret = unsafe {
-            qjs::JS_CallConstructor(ctx, ctor_val, argc as i32, js_argv.as_mut_ptr())
-        };
+        let ret =
+            unsafe { qjs::JS_CallConstructor(ctx, ctor_val, argc as i32, js_argv.as_mut_ptr()) };
         for v in js_argv {
             unsafe { qjs::JS_FreeValue(ctx, v) };
         }
