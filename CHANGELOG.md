@@ -2,7 +2,15 @@
 
 All notable changes to Lexe are documented in this file.
 
-## [Unreleased]
+## [0.1.14] - 2026-12-16
+
+- Resolve module resolution, concurrency, crypto, fs, process, and N-API runtime compatibility blockers:
+  - Module resolution (`lexe_modules`, `lexe_core`): Default `LEXE_PLATFORM` to `"node"`, implement recursive Node-spec `exports`/`imports` condition matching (preventing `"browser"` mis-matches such as `ws`/`puppeteer`), canonicalize symlinked entry and module paths (`realpath`) for Bun isolated / pnpm `node_modules` layouts (Vite/Vitest), and sanitize CJS-to-ESM wrapper path escaping and identifier filtering.
+  - Concurrent `Promise.all([import(...)])`: Scope QuickJS `js_free_modules_since` on failed resolutions and verify module liveness (`JS_IsLoadedModuleByName`) before returning cached `ModuleCache.esm` entries to eliminate use-after-free segfaults.
+  - `node:crypto`: Implement `Hash.prototype.copy()` across all digest providers (unblocking `@aws-sdk/client-s3` SigV4 signing).
+  - `node:fs`: Support `{ encoding: "buffer", withFileTypes: true }` and string encoding options in `readdir`/`readdirSync`/`promises.readdir` preserving raw OS filename bytes, and accept `Buffer`/`Uint8Array`/`URL` `PathLike` in `rename`/`renameSync`.
+  - `node:process`: Populate `process.report.getReport().header.glibcVersionRuntime` on Linux glibc targets so `detect-libc` detects glibc accurately.
+  - N-API (`lexe_napi`): Export `napi_get_new_target` (with QuickJS constructor `new.target` propagation in `napi_define_class` and `JS_CallConstructor` in `napi_new_instance`), `napi_make_callback`, `napi_async_init`/`napi_async_destroy`, and `napi_open_callback_scope`/`napi_close_callback_scope` (unblocking `better-sqlite3` and `sharp`).
 
 - Implement `node:cluster` (`Worker`, `isPrimary`/`isMaster`/`isWorker`, `setupPrimary`/`setupMaster`, `fork`, `disconnect`, `SCHED_NONE`/`SCHED_RR`/`schedulingPolicy`, worker IPC & lifecycle events, and `SO_REUSEPORT` on Unix `net.Server` cluster workers).
 
