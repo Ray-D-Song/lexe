@@ -1964,7 +1964,6 @@ name = "lexe"
 version = "0.1.14"
 dependencies = [
  "bytes",
- "cc",
  "constcat",
  "crossterm",
  "http-body-util",
@@ -1987,7 +1986,6 @@ dependencies = [
  "sha2 0.11.0",
  "shlex",
  "simd-json",
- "snmalloc-rs",
  "tokio",
  "tracing",
  "tracing-core",
@@ -4360,24 +4358,6 @@ name = "smallvec"
 version = "1.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
-
-[[package]]
-name = "snmalloc-rs"
-version = "0.7.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "530a04ae687609072d0edd38866406fbbcd23d2f716791437e312ec4d64a355a"
-dependencies = [
- "snmalloc-sys",
-]
-
-[[package]]
-name = "snmalloc-sys"
-version = "0.7.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a96cbeb16d6bcc5979f80ec907582a886b7fb3b9a707678b63dd93a10d8ee858"
-dependencies = [
- "cmake",
-]
 
 [[package]]
 name = "socket2"

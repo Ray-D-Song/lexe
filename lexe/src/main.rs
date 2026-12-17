@@ -53,15 +53,6 @@ use crate::base::{
     VERSION,
 };
 
-#[cfg(not(any(
-    target_os = "windows",
-    target_family = "wasm",
-    lexe_asan,
-    lexe_native_heap_profile
-)))]
-#[global_allocator]
-static ALLOC: snmalloc_rs::SnMalloc = snmalloc_rs::SnMalloc;
-
 // snmalloc 0.7 uses C++ thread_local destructors via __cxa_thread_atexit_impl
 // which is unavailable in musl static builds. This fallback uses a pthread TLS
 // key to run registered destructors when a thread exits.
