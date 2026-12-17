@@ -142,6 +142,9 @@ fn main() {
         "quickjs-c-atomics.h",
         "quickjs.h",
         "lexe-heap.h",
+        "qjs_jit_abi.h",
+        "qjs_stencils_x86_64.h",
+        "qjs_jit.h",
     ];
 
     let source_files = ["libregexp.c", "libunicode.c", "quickjs.c", "dtoa.c"];

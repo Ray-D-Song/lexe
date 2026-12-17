@@ -327,6 +327,16 @@ struct JSRuntime {
     uint64_t ic_misses;
     uint64_t ic_funcs;
     uint64_t ic_slots_alloc;
+    struct QjsJitSlab *jit_slabs;
+    void *jit_trampoline;
+    bool jit_enabled;
+    uint64_t jit_compiled_funcs;
+    uint64_t jit_code_bytes;
+    uint64_t jit_compile_ns;
+    uint64_t jit_entries;
+    uint64_t jit_osr_entries;
+    uint64_t jit_bailouts;
+    uint64_t jit_bailout_ops[256];
 
     JSInterruptHandler *interrupt_handler;
     void *interrupt_opaque;
@@ -405,6 +415,9 @@ typedef struct JSStackFrame {
     /* only used in generators. Current stack pointer value. NULL if
        the function is running. */
     JSValue *cur_sp;
+    JSValue jit_ret;
+    JSValue jit_this;
+    struct JSVarRef **jit_var_refs;
 } JSStackFrame;
 
 typedef enum {
@@ -857,6 +870,10 @@ typedef struct JSFunctionBytecode {
     uint16_t *ic_pc_map;
     uint16_t ic_count;
     uint8_t ic_init_done;
+    void *jit_entry;
+    uint32_t *jit_pc_to_off;
+    uint16_t jit_call_count;
+    uint8_t jit_failed;
 } JSFunctionBytecode;
 
 typedef struct JSBoundFunction {
@@ -2053,6 +2070,11 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     {
         const char *cpjit_env = getenv("LEXE_CPJIT");
         rt->ic_enabled = (!cpjit_env || cpjit_env[0] != '0');
+#if defined(__linux__) && defined(__x86_64__)
+        rt->jit_enabled = (!cpjit_env || (cpjit_env[0] != '0' && strcmp(cpjit_env, "ic") != 0));
+#else
+        rt->jit_enabled = false;
+#endif
         const char *metrics_env = getenv("LEXE_CPJIT_METRICS");
         rt->cpjit_metrics = (metrics_env && metrics_env[0] == '1');
     }
@@ -2413,6 +2435,10 @@ void JS_SetRuntimeInfo(JSRuntime *rt, const char *s)
 /* Forward decls used by FreeRuntime last-resort cleanup. */
 static void free_gc_object(JSRuntime *rt, JSGCObjectHeader *gp);
 
+#if defined(__linux__) && defined(__x86_64__)
+static void qjs_jit_free_slabs(JSRuntime *rt);
+#endif
+
 void JS_FreeRuntime(JSRuntime *rt)
 {
     struct list_head *el, *el1;
@@ -2425,16 +2451,30 @@ void JS_FreeRuntime(JSRuntime *rt)
         uint64_t total = rt->ic_hits + rt->ic_misses;
         double rate = total ? (100.0 * (double)rt->ic_hits / (double)total) : 0.0;
         fprintf(stderr,
-                "[lexe-cpjit] ic_enabled=%d ic_funcs=%llu ic_slots=%llu ic_hits=%llu ic_misses=%llu hit_rate=%.2f%% shapes=%llu proto_epochs=%llu\n",
+                "[lexe-cpjit] ic=%d jit=%d compiled=%llu code_bytes=%llu compile_ms=%.3f entries=%llu osr=%llu bailouts=%llu ic_funcs=%llu ic_slots=%llu ic_hits=%llu ic_misses=%llu hit_rate=%.2f%%\n",
                 (int)rt->ic_enabled,
+                (int)rt->jit_enabled,
+                (unsigned long long)rt->jit_compiled_funcs,
+                (unsigned long long)rt->jit_code_bytes,
+                (double)rt->jit_compile_ns / 1e6,
+                (unsigned long long)rt->jit_entries,
+                (unsigned long long)rt->jit_osr_entries,
+                (unsigned long long)rt->jit_bailouts,
                 (unsigned long long)rt->ic_funcs,
                 (unsigned long long)rt->ic_slots_alloc,
                 (unsigned long long)rt->ic_hits,
                 (unsigned long long)rt->ic_misses,
-                rate,
-                (unsigned long long)rt->next_shape_id,
-                (unsigned long long)rt->proto_epoch);
+                rate);
+        for (int op = 0; op < 256; op++) {
+            if (rt->jit_bailout_ops[op] > 0) {
+                fprintf(stderr, "  bailout_op[%d]=%llu\n", op,
+                        (unsigned long long)rt->jit_bailout_ops[op]);
+            }
+        }
     }
+#if defined(__linux__) && defined(__x86_64__)
+    qjs_jit_free_slabs(rt);
+#endif
     JS_FreeValueRT(rt, rt->current_exception);
 
     list_for_each_safe(el, el1, &rt->job_list) {
@@ -17851,6 +17891,12 @@ static bool needs_backtrace(JSValue exc)
 }
 
 static void qjs_init_ic_table(JSRuntime *rt, JSFunctionBytecode *b);
+#if defined(__linux__) && defined(__x86_64__)
+static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b);
+static inline int64_t qjs_jit_enter(JSRuntime *rt, void *entry, JSContext *ctx,
+                                    JSStackFrame *sf, JSValue *sp,
+                                    JSValue *var_buf, JSValue *arg_buf, JSValue *cpool);
+#endif
 
 static inline void qjs_ic_record(QjsInlineCache *ic, uint64_t shape_id,
                                  uint64_t proto_epoch, JSObject *holder,
@@ -17973,6 +18019,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     sf->arg_count = argc;
     sf->cur_func = unsafe_unconst(func_obj);
     var_refs = p->u.func.var_refs;
+    sf->jit_this = unsafe_unconst(this_obj);
+    sf->jit_var_refs = var_refs;
 
     local_buf = alloca(alloca_size);
     if (unlikely(arg_allocated_size)) {
@@ -18007,6 +18055,34 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_STEP
     if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_STEP))
         print_func_name(b);
+#endif
+
+#if defined(__linux__) && defined(__x86_64__)
+    if (likely(rt->jit_enabled && b->func_kind == JS_FUNC_NORMAL)) {
+        if (unlikely(!b->jit_entry && !b->jit_failed && ++b->jit_call_count >= 16)) {
+            qjs_jit_compile_func(rt, b);
+        }
+        if (likely(b->jit_entry != NULL)) {
+            if (unlikely(rt->cpjit_metrics)) rt->jit_entries++;
+            int64_t jit_res = qjs_jit_enter(rt, b->jit_entry, ctx, sf, sp, var_buf, arg_buf, b->cpool);
+            if (likely(jit_res == 0)) {
+                ret_val = sf->jit_ret;
+                sp = sf->cur_sp;
+                goto done;
+            } else if (jit_res > 0) {
+                sp = sf->cur_sp;
+                pc = b->byte_code_buf + (jit_res - 1);
+                if (unlikely(rt->cpjit_metrics)) {
+                    rt->jit_bailouts++;
+                    rt->jit_bailout_ops[*pc]++;
+                }
+                goto restart;
+            } else {
+                sp = sf->cur_sp;
+                goto exception;
+            }
+        }
+    }
 #endif
 
  restart:
@@ -18990,19 +19066,115 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
 
         CASE(OP_goto):
-            pc += (int32_t)get_u32(pc);
-            if (unlikely(js_poll_interrupts(ctx)))
-                goto exception;
+            {
+                int32_t diff = (int32_t)get_u32(pc);
+                pc += diff;
+                if (unlikely(js_poll_interrupts(ctx)))
+                    goto exception;
+#if defined(__linux__) && defined(__x86_64__)
+                if (diff < 0 && rt->jit_enabled && b->func_kind == JS_FUNC_NORMAL) {
+                    if (!b->jit_entry && !b->jit_failed && ++b->jit_call_count >= 16)
+                        qjs_jit_compile_func(rt, b);
+                    if (b->jit_entry && b->jit_pc_to_off) {
+                        uint32_t off = b->jit_pc_to_off[pc - b->byte_code_buf];
+                        if (off != 0xffffffffu) {
+                            if (unlikely(rt->cpjit_metrics)) rt->jit_osr_entries++;
+                            int64_t jit_res = qjs_jit_enter(rt, (uint8_t *)b->jit_entry + off, ctx, sf, sp, var_buf, arg_buf, b->cpool);
+                            if (likely(jit_res == 0)) {
+                                ret_val = sf->jit_ret;
+                                sp = sf->cur_sp;
+                                goto done;
+                            } else if (jit_res > 0) {
+                                sp = sf->cur_sp;
+                                pc = b->byte_code_buf + (jit_res - 1);
+                                if (unlikely(rt->cpjit_metrics)) {
+                                    rt->jit_bailouts++;
+                                    rt->jit_bailout_ops[*pc]++;
+                                }
+                                goto restart;
+                            } else {
+                                sp = sf->cur_sp;
+                                goto exception;
+                            }
+                        }
+                    }
+                }
+#endif
+            }
             BREAK;
         CASE(OP_goto16):
-            pc += (int16_t)get_u16(pc);
-            if (unlikely(js_poll_interrupts(ctx)))
-                goto exception;
+            {
+                int16_t diff = (int16_t)get_u16(pc);
+                pc += diff;
+                if (unlikely(js_poll_interrupts(ctx)))
+                    goto exception;
+#if defined(__linux__) && defined(__x86_64__)
+                if (diff < 0 && rt->jit_enabled && b->func_kind == JS_FUNC_NORMAL) {
+                    if (!b->jit_entry && !b->jit_failed && ++b->jit_call_count >= 16)
+                        qjs_jit_compile_func(rt, b);
+                    if (b->jit_entry && b->jit_pc_to_off) {
+                        uint32_t off = b->jit_pc_to_off[pc - b->byte_code_buf];
+                        if (off != 0xffffffffu) {
+                            if (unlikely(rt->cpjit_metrics)) rt->jit_osr_entries++;
+                            int64_t jit_res = qjs_jit_enter(rt, (uint8_t *)b->jit_entry + off, ctx, sf, sp, var_buf, arg_buf, b->cpool);
+                            if (likely(jit_res == 0)) {
+                                ret_val = sf->jit_ret;
+                                sp = sf->cur_sp;
+                                goto done;
+                            } else if (jit_res > 0) {
+                                sp = sf->cur_sp;
+                                pc = b->byte_code_buf + (jit_res - 1);
+                                if (unlikely(rt->cpjit_metrics)) {
+                                    rt->jit_bailouts++;
+                                    rt->jit_bailout_ops[*pc]++;
+                                }
+                                goto restart;
+                            } else {
+                                sp = sf->cur_sp;
+                                goto exception;
+                            }
+                        }
+                    }
+                }
+#endif
+            }
             BREAK;
         CASE(OP_goto8):
-            pc += (int8_t)pc[0];
-            if (unlikely(js_poll_interrupts(ctx)))
-                goto exception;
+            {
+                int8_t diff = (int8_t)pc[0];
+                pc += diff;
+                if (unlikely(js_poll_interrupts(ctx)))
+                    goto exception;
+#if defined(__linux__) && defined(__x86_64__)
+                if (diff < 0 && rt->jit_enabled && b->func_kind == JS_FUNC_NORMAL) {
+                    if (!b->jit_entry && !b->jit_failed && ++b->jit_call_count >= 16)
+                        qjs_jit_compile_func(rt, b);
+                    if (b->jit_entry && b->jit_pc_to_off) {
+                        uint32_t off = b->jit_pc_to_off[pc - b->byte_code_buf];
+                        if (off != 0xffffffffu) {
+                            if (unlikely(rt->cpjit_metrics)) rt->jit_osr_entries++;
+                            int64_t jit_res = qjs_jit_enter(rt, (uint8_t *)b->jit_entry + off, ctx, sf, sp, var_buf, arg_buf, b->cpool);
+                            if (likely(jit_res == 0)) {
+                                ret_val = sf->jit_ret;
+                                sp = sf->cur_sp;
+                                goto done;
+                            } else if (jit_res > 0) {
+                                sp = sf->cur_sp;
+                                pc = b->byte_code_buf + (jit_res - 1);
+                                if (unlikely(rt->cpjit_metrics)) {
+                                    rt->jit_bailouts++;
+                                    rt->jit_bailout_ops[*pc]++;
+                                }
+                                goto restart;
+                            } else {
+                                sp = sf->cur_sp;
+                                goto exception;
+                            }
+                        }
+                    }
+                }
+#endif
+            }
             BREAK;
         CASE(OP_if_true):
             {
@@ -22357,6 +22529,8 @@ static void qjs_init_ic_table(JSRuntime *rt, JSFunctionBytecode *b)
     rt->ic_funcs++;
     rt->ic_slots_alloc += count;
 }
+
+#include "qjs_jit.h"
 
 static void json_free_token(JSParseState *s, JSToken *token) {
     // Only free actual allocated values
@@ -37018,6 +37192,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     js_free_rt(rt, b->source);
     js_free_rt(rt, b->ic_table);
     js_free_rt(rt, b->ic_pc_map);
+    js_free_rt(rt, b->jit_pc_to_off);
 
     remove_gc_object(&b->header);
     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && b->header.ref_count != 0) {
