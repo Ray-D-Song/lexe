@@ -8,7 +8,8 @@ build = "build.rs"
 [features]
 # Use the system allocator so native allocation tools can observe Rust allocations.
 native-heap-profile = []
-default = ["base", "macro", "tls-ring", "crypto-rust", "napi", "ffi"]
+default = ["base", "macro", "tls-ring", "crypto-rust", "napi", "ffi", "jit"]
+jit = ["lexe_core/jit"]
 base = ["lexe_core/base", "sqlite", "dep:lexe_http"]
 console = ["lexe_core/console"]
 path = ["lexe_core/path"]
@@ -53,7 +54,7 @@ lexe_worker_threads = { path = "../modules/lexe_worker_threads" }
 lexe_child_process = { path = "../modules/lexe_child_process" }
 lexe_process = { path = "../modules/lexe_process" }
 lexe_timers = { path = "../modules/lexe_timers" }
-rquickjs = { version = "=0.12.1", features = ["std"], default-features = false }
+rquickjs = { package = "quickjs-jit", version = "=0.15.0", features = ["std"], default-features = false }
 url = { version = "2", features = ["std"], default-features = false }
 lexe_sqlite = { path = "../modules/lexe_sqlite", optional = true }
 lexe_http = { path = "../modules/lexe_http", default-features = false, optional = true }

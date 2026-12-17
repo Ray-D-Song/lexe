@@ -11,7 +11,7 @@ name = "lexe_test"
 path = "src/lib.rs"
 
 [dependencies]
-rquickjs = { version = "=0.12.1", features = [
+rquickjs = { package = "quickjs-jit", version = "=0.15.0", features = [
   "futures",
   "loader",
   "parallel",

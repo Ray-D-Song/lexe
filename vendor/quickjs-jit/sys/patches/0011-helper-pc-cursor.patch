@@ -1,0 +1,40 @@
+diff --git a/quickjs.c b/quickjs.c
+index 84e48c6..7bd7f52 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -930,6 +930,7 @@ typedef struct JSFunctionBytecode {
+     uint64_t jit_function_id;
+     uint64_t jit_generation;
+     uint8_t jit_feedback_disabled;
++    int jit_validated_pc_offset; /* known instruction boundary, initially zero */
+ #endif
+ } JSFunctionBytecode;
+ 
+@@ -3244,6 +3245,7 @@ int JS_JitInvalidateFunction(JSContext *ctx, JSValueConst function)
+     old_generation = b->jit_generation;
+     b->jit_generation = ++ctx->rt->jit_next_generation;
+     b->jit_feedback_disabled = 0;
++    b->jit_validated_pc_offset = 0;
+     qjsjit_retire_identity(ctx->rt, b->jit_function_id, old_generation);
+     return JS_JIT_BACKEND_OK;
+ }
+@@ -19195,12 +19197,18 @@ static bool qjsjit_valid_pc(JSFunctionBytecode *b, const uint8_t *pc,
+ 
+     if (value < start || (allow_end ? value > end : value >= end))
+         return false;
++    /* Published bytecode instruction lengths are immutable. Reuse only a
++       proven boundary at or before this query; backward branches rescan. */
++    if (value - start >= (uintptr_t)b->jit_validated_pc_offset)
++        offset = b->jit_validated_pc_offset;
+     while (offset < b->byte_code_len) {
+         const JSJitOpcodeInfo *info;
+         uint8_t opcode;
+ 
+-        if (pc == b->byte_code_buf + offset)
++        if (pc == b->byte_code_buf + offset) {
++            b->jit_validated_pc_offset = offset;
+             return true;
++        }
+         opcode = b->byte_code_buf[offset];
+         if (opcode >= countof(qjsjit_opcode_table))
+             return false;

@@ -14,7 +14,7 @@ pub unsafe fn array_buffer_bytes_mut<'a>(
     buffer: &rquickjs::ArrayBuffer<'a>,
 ) -> Option<&'a mut [u8]> {
     let raw = buffer.as_raw()?;
-    Some(unsafe { std::slice::from_raw_parts_mut(raw.ptr.as_ptr(), raw.len) })
+    Some(unsafe { std::slice::from_raw_parts_mut(raw.as_ptr() as *mut u8, raw.len()) })
 }
 
 /// Calls `JS_PreventExtensions` so `Instance.exports` is non-extensible per spec.

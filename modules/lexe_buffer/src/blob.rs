@@ -343,7 +343,7 @@ fn bytes_from_parts<'js>(
                 continue;
             }
             if let Some(ab) = ArrayBuffer::from_object(object.clone()) {
-                data.extend_from_slice(ab.as_bytes().ok_or_else(|| {
+                data.extend_from_slice(unsafe { ab.as_bytes() }.ok_or_else(|| {
                     Exception::throw_type(ctx, "Cannot create a blob with detached buffer")
                 })?);
                 continue;

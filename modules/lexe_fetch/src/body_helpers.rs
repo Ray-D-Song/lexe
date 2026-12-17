@@ -92,7 +92,7 @@ pub(crate) async fn collect_readable_stream<'js>(
 
         let value: Value = read_result.get("value")?;
         if let Ok(typed_array) = TypedArray::<u8>::from_value(value) {
-            if let Some(bytes) = typed_array.as_bytes() {
+            if let Some(bytes) = unsafe { typed_array.as_bytes() } {
                 result.extend_from_slice(bytes);
             }
         }

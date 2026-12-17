@@ -77,18 +77,22 @@ opt-level = "z"
 panic = "abort"
 
 # Keep QuickJS C engine at -O3 for JS execution speed and compact C call frames.
-[profile.dev.package.rquickjs-sys]
+[profile.dev.package.quickjs-jit-sys]
 opt-level = 3
 
-[profile.release.package.rquickjs-sys]
+[profile.release.package.quickjs-jit-sys]
 opt-level = 3
 
-# Proc-macros are dlopen'd by rustc; release strip breaks rquickjs_macro loading.
-[profile.release.package.rquickjs-macro]
+# Proc-macros are dlopen'd by rustc; release strip breaks quickjs-jit-macro loading.
+[profile.release.package.quickjs-jit-macro]
 strip = false
 
 [profile.test]
 opt-level = 3
 
 [patch.crates-io]
-rquickjs-sys = { path = "vendor/rquickjs-sys" }
+quickjs-jit = { path = "vendor/quickjs-jit" }
+quickjs-jit-core = { path = "vendor/quickjs-jit/core" }
+quickjs-jit-sys = { path = "vendor/quickjs-jit/sys" }
+quickjs-jit-macro = { path = "vendor/quickjs-jit/macro" }
+quickjs-jit-runtime = { path = "vendor/quickjs-jit/jit" }

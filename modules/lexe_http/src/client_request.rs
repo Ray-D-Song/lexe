@@ -1390,11 +1390,11 @@ pub(crate) fn chunk_to_bytes<'js>(ctx: &Ctx<'js>, chunk: Value<'js>) -> Result<V
         return Ok(s.to_string()?.into_bytes());
     }
     if let Ok(buf) = rquickjs::TypedArray::<u8>::from_value(chunk.clone()) {
-        return Ok(buf.as_bytes().map(|b| b.to_vec()).unwrap_or_default());
+        return Ok(unsafe { buf.as_bytes() }.map(|b| b.to_vec()).unwrap_or_default());
     }
     if let Some(obj) = chunk.as_object() {
         if let Some(ab) = obj.as_array_buffer() {
-            return Ok(ab.as_bytes().map(|b| b.to_vec()).unwrap_or_default());
+            return Ok(unsafe { ab.as_bytes() }.map(|b| b.to_vec()).unwrap_or_default());
         }
     }
     Err(Exception::throw_type(ctx, "Chunk must be string or Buffer"))

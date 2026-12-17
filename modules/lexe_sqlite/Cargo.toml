@@ -18,7 +18,7 @@ lexe_url = { version = "0.1.14", path = "../lexe_url" }
 lexe_process = { version = "0.1.14", path = "../lexe_process", default-features = false }
 lexe_utils = { version = "0.1.14", path = "../../libs/lexe_utils", default-features = false }
 once_cell = { version = "1", features = ["std"], default-features = false }
-rquickjs = { version = "=0.12.1", features = ["either"], default-features = false }
+rquickjs = { package = "quickjs-jit", version = "=0.15.0", features = ["either"], default-features = false }
 tokio = { version = "1", features = ["rt", "sync"], default-features = false }
 
 [target.'cfg(unix)'.dependencies]

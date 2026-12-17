@@ -124,6 +124,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
+name = "arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
+
+[[package]]
 name = "argon2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -397,6 +403,9 @@ name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
+dependencies = [
+ "allocator-api2",
+]
 
 [[package]]
 name = "bytemuck"
@@ -590,6 +599,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cobs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -612,9 +630,9 @@ checksum = "136d3e02915a2cea4d74caa8681e2d44b1c3254bdbf17d11d41d587ff858832c"
 
 [[package]]
 name = "convert_case"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "affbf0190ed2caf063e3def54ff444b449371d55c58e513a95ab98eca50adb49"
+checksum = "1af709f1f33454bf52eadfc8c78b3b9ef9cb26fb54d16dc9cd9a7299f899fd1b"
 dependencies = [
  "unicode-segmentation",
 ]
@@ -663,6 +681,125 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b2a41393f66f16b0823bb79094d54ac5fbd34ab292ddafb9a0456ac9f87d201"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "cranelift-bforest"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e15d04a0ce86cb36ead88ad68cf693ffd6cda47052b9e0ac114bc47fd9cd23c4"
+dependencies = [
+ "cranelift-entity",
+]
+
+[[package]]
+name = "cranelift-bitset"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c6e3969a7ce267259ce244b7867c5d3bc9e65b0a87e81039588dfdeaede9f34"
+dependencies = [
+ "serde",
+ "serde_derive",
+]
+
+[[package]]
+name = "cranelift-codegen"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c22032c4cb42558371cf516bb47f26cdad1819d3475c133e93c49f50ebf304e"
+dependencies = [
+ "bumpalo",
+ "cranelift-bforest",
+ "cranelift-bitset",
+ "cranelift-codegen-meta",
+ "cranelift-codegen-shared",
+ "cranelift-control",
+ "cranelift-entity",
+ "cranelift-isle",
+ "gimli",
+ "hashbrown 0.14.5",
+ "log",
+ "regalloc2",
+ "rustc-hash",
+ "serde",
+ "serde_derive",
+ "smallvec",
+ "target-lexicon",
+]
+
+[[package]]
+name = "cranelift-codegen-meta"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c904bc71c61b27fc57827f4a1379f29de64fe95653b620a3db77d59655eee0b8"
+dependencies = [
+ "cranelift-codegen-shared",
+]
+
+[[package]]
+name = "cranelift-codegen-shared"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40180f5497572f644ce88c255480981ae2ec1d7bb4d8e0c0136a13b87a2f2ceb"
+
+[[package]]
+name = "cranelift-control"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26d132c6d0bd8a489563472afc171759da0707804a65ece7ceb15a8c6d7dd5ef"
+dependencies = [
+ "arbitrary",
+]
+
+[[package]]
+name = "cranelift-entity"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b2d0d9618275474fbf679dd018ac6e009acbd6ae6850f6a67be33fb3b00b323"
+dependencies = [
+ "cranelift-bitset",
+ "serde",
+ "serde_derive",
+]
+
+[[package]]
+name = "cranelift-frontend"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fac41e16729107393174b0c9e3730fb072866100e1e64e80a1a963b2e484d57"
+dependencies = [
+ "cranelift-codegen",
+ "log",
+ "smallvec",
+ "target-lexicon",
+]
+
+[[package]]
+name = "cranelift-isle"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ca20d576e5070044d0a72a9effc2deacf4d6aa650403189d8ea50126483944d"
+
+[[package]]
+name = "cranelift-module"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d55612bebcf16ff7306c8a6f5bdb6d45662b8aa1ee058ecce8807ad87db719b"
+dependencies = [
+ "anyhow",
+ "cranelift-codegen",
+ "cranelift-control",
+]
+
+[[package]]
+name = "cranelift-native"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8dee82f3f1f2c4cba9177f1cc5e350fe98764379bcd29340caa7b01f85076c7"
+dependencies = [
+ "cranelift-codegen",
+ "libc",
+ "target-lexicon",
 ]
 
 [[package]]
@@ -1082,6 +1219,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "embedded-io"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
+
+[[package]]
+name = "embedded-io"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
+
+[[package]]
 name = "encoding_rs"
 version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1130,6 +1279,12 @@ dependencies = [
  "event-listener",
  "pin-project-lite",
 ]
+
+[[package]]
+name = "fallible-iterator"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
 
 [[package]]
 name = "fastrand"
@@ -1415,6 +1570,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"
 dependencies = [
  "polyval",
+]
+
+[[package]]
+name = "gimli"
+version = "0.31.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07e28edb80900c19c28f1072f2e8aeca7fa06b23cd4169cefe1af5aa3260783f"
+dependencies = [
+ "fallible-iterator",
+ "indexmap",
+ "stable_deref_trait",
 ]
 
 [[package]]
@@ -1808,12 +1974,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d3067d79b975e8844ca9eb072e16b31c3c1c36928edf9c6789548c524d0d954"
 
 [[package]]
-name = "ident_case"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
-
-[[package]]
 name = "idna"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2025,7 +2185,7 @@ dependencies = [
  "lexe_worker_threads",
  "libc",
  "libsui",
- "rquickjs",
+ "quickjs-jit",
  "sha2 0.10.9",
  "shlex",
  "simd-json",
@@ -2047,7 +2207,7 @@ dependencies = [
  "lexe_test",
  "lexe_timers",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
 ]
 
@@ -2057,7 +2217,7 @@ version = "0.1.14"
 dependencies = [
  "lexe_test",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
 ]
 
 [[package]]
@@ -2066,7 +2226,7 @@ version = "0.1.14"
 dependencies = [
  "lexe_hooking",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "tracing",
 ]
 
@@ -2079,7 +2239,7 @@ dependencies = [
  "lexe_exceptions",
  "lexe_test",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
 ]
 
@@ -2102,7 +2262,7 @@ dependencies = [
  "lexe_test",
  "lexe_utils",
  "libc",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
 ]
 
@@ -2123,7 +2283,7 @@ version = "0.1.14"
 dependencies = [
  "lexe_logging",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
 ]
 
 [[package]]
@@ -2134,7 +2294,7 @@ dependencies = [
  "lexe_os",
  "lexe_test",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
 ]
 
@@ -2145,7 +2305,7 @@ dependencies = [
  "lexe_build",
  "lexe_test",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
  "tracing",
 ]
@@ -2176,8 +2336,9 @@ dependencies = [
  "phf",
  "phf_codegen",
  "quick-xml",
+ "quickjs-jit",
+ "quickjs-jit-runtime",
  "rand 0.10.1",
- "rquickjs",
  "rustls",
  "rustls-pemfile",
  "ryu",
@@ -2230,9 +2391,9 @@ dependencies = [
  "p521",
  "pbkdf2",
  "pkcs8",
+ "quickjs-jit",
  "rand 0.10.1",
  "ring",
- "rquickjs",
  "rsa",
  "scrypt",
  "sec1",
@@ -2255,7 +2416,7 @@ dependencies = [
  "lexe_test",
  "lexe_utils",
  "libc",
- "rquickjs",
+ "quickjs-jit",
  "socket2",
  "tokio",
  "tracing",
@@ -2267,7 +2428,7 @@ name = "lexe_diagnostics_channel"
 version = "0.1.14"
 dependencies = [
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
 ]
 
 [[package]]
@@ -2280,7 +2441,7 @@ dependencies = [
  "lexe_test",
  "lexe_utils",
  "libc",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
  "windows-sys 0.61.2",
 ]
@@ -2314,7 +2475,7 @@ name = "lexe_events"
 version = "0.1.14"
 dependencies = [
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "tracing",
 ]
 
@@ -2323,7 +2484,7 @@ name = "lexe_exceptions"
 version = "0.1.14"
 dependencies = [
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
 ]
 
 [[package]]
@@ -2351,8 +2512,8 @@ dependencies = [
  "once_cell",
  "percent-encoding",
  "pin-project-lite",
+ "quickjs-jit",
  "rand 0.10.1",
- "rquickjs",
  "sha2 0.11.0",
  "tokio",
  "tracing",
@@ -2368,7 +2529,7 @@ dependencies = [
  "lexe_utils",
  "libffi",
  "libloading",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
 ]
 
@@ -2388,8 +2549,8 @@ dependencies = [
  "lexe_utils",
  "libc",
  "notify",
+ "quickjs-jit",
  "rand 0.10.1",
- "rquickjs",
  "tokio",
  "windows-sys 0.61.2",
 ]
@@ -2399,7 +2560,7 @@ name = "lexe_hooking"
 version = "0.1.14"
 dependencies = [
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
 ]
 
 [[package]]
@@ -2429,7 +2590,7 @@ dependencies = [
  "lexe_utils",
  "once_cell",
  "openssl",
- "rquickjs",
+ "quickjs-jit",
  "rustls",
  "rustls-pemfile",
  "sha1 0.10.7",
@@ -2459,7 +2620,7 @@ dependencies = [
  "lexe_tls",
  "lexe_utils",
  "once_cell",
- "rquickjs",
+ "quickjs-jit",
  "rustls",
  "rustls-pemfile",
  "tokio",
@@ -2472,7 +2633,7 @@ version = "0.1.14"
 dependencies = [
  "lexe_test",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
 ]
 
@@ -2483,7 +2644,7 @@ dependencies = [
  "itoa",
  "jiff",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "unicode-segmentation",
 ]
 
@@ -2496,7 +2657,7 @@ dependencies = [
  "lexe_build",
  "lexe_test",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "ryu",
  "simd-json",
  "tokio",
@@ -2512,7 +2673,7 @@ dependencies = [
  "lexe_json",
  "lexe_numbers",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "ryu",
 ]
 
@@ -2570,7 +2731,7 @@ dependencies = [
  "lexe_zlib",
  "once_cell",
  "openssl",
- "rquickjs",
+ "quickjs-jit",
  "simd-json",
  "tokio",
  "tracing",
@@ -2589,7 +2750,7 @@ dependencies = [
  "libloading",
  "once_cell",
  "parking_lot",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
  "tracing",
  "v8_compat",
@@ -2599,7 +2760,7 @@ dependencies = [
 name = "lexe_navigator"
 version = "0.1.14"
 dependencies = [
- "rquickjs",
+ "quickjs-jit",
 ]
 
 [[package]]
@@ -2613,8 +2774,8 @@ dependencies = [
  "lexe_stream",
  "lexe_test",
  "lexe_utils",
+ "quickjs-jit",
  "rand 0.10.1",
- "rquickjs",
  "socket2",
  "tokio",
  "tracing",
@@ -2628,8 +2789,8 @@ dependencies = [
  "itoa",
  "lexe_test",
  "lexe_utils",
+ "quickjs-jit",
  "rand 0.10.1",
- "rquickjs",
  "ryu",
 ]
 
@@ -2643,7 +2804,7 @@ dependencies = [
  "libc",
  "num_cpus",
  "once_cell",
- "rquickjs",
+ "quickjs-jit",
  "sysinfo",
  "tokio",
  "users",
@@ -2661,8 +2822,8 @@ dependencies = [
  "lexe_utils",
  "memchr",
  "once_cell",
+ "quickjs-jit",
  "rand 0.10.1",
- "rquickjs",
 ]
 
 [[package]]
@@ -2672,7 +2833,7 @@ dependencies = [
  "lexe_events",
  "lexe_test",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
 ]
 
 [[package]]
@@ -2687,7 +2848,7 @@ dependencies = [
  "lexe_utils",
  "libc",
  "once_cell",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
 ]
 
@@ -2696,7 +2857,7 @@ name = "lexe_querystring"
 version = "0.1.14"
 dependencies = [
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
 ]
 
 [[package]]
@@ -2707,7 +2868,7 @@ dependencies = [
  "lexe_encoding",
  "lexe_test",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
  "zstd",
 ]
@@ -2725,7 +2886,7 @@ dependencies = [
  "lexe_utils",
  "libc",
  "once_cell",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
 ]
 
@@ -2737,7 +2898,7 @@ dependencies = [
  "lexe_context",
  "lexe_events",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
 ]
 
@@ -2749,7 +2910,7 @@ dependencies = [
  "lexe_test",
  "lexe_util",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
 ]
 
@@ -2761,7 +2922,7 @@ dependencies = [
  "lexe_encoding",
  "lexe_test",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
 ]
 
@@ -2771,14 +2932,14 @@ version = "0.1.14"
 dependencies = [
  "jiff",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
 ]
 
 [[package]]
 name = "lexe_test"
 version = "0.1.14"
 dependencies = [
- "rquickjs",
+ "quickjs-jit",
  "uuid",
 ]
 
@@ -2807,7 +2968,7 @@ dependencies = [
  "lexe_test",
  "lexe_utils",
  "once_cell",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
 ]
 
@@ -2829,7 +2990,7 @@ dependencies = [
  "openssl",
  "p12-keystore",
  "pkcs8",
- "rquickjs",
+ "quickjs-jit",
  "rustls",
  "rustls-graviola",
  "rustls-native-certs",
@@ -2855,7 +3016,7 @@ dependencies = [
  "lexe_test",
  "lexe_utils",
  "libc",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
  "tracing",
 ]
@@ -2867,7 +3028,7 @@ dependencies = [
  "idna",
  "lexe_test",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
  "url",
 ]
@@ -2881,7 +3042,7 @@ dependencies = [
  "lexe_logging",
  "lexe_test",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
 ]
 
@@ -2892,7 +3053,7 @@ dependencies = [
  "lexe_build",
  "lexe_test",
  "libc",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
  "tracing",
  "windows-sys 0.61.2",
@@ -2904,7 +3065,7 @@ version = "0.1.14"
 dependencies = [
  "lexe_test",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "serde_json",
  "tokio",
 ]
@@ -2917,7 +3078,7 @@ dependencies = [
  "lexe_test",
  "lexe_utils",
  "libc",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
 ]
 
@@ -2927,7 +3088,7 @@ version = "0.1.14"
 dependencies = [
  "lexe_test",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
  "wasmparser 0.239.0",
  "wasmz",
@@ -2942,7 +3103,7 @@ dependencies = [
  "lexe_events",
  "lexe_exceptions",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
  "tokio",
  "tracing",
 ]
@@ -2957,7 +3118,7 @@ dependencies = [
  "lexe_context",
  "lexe_test",
  "lexe_utils",
- "rquickjs",
+ "quickjs-jit",
 ]
 
 [[package]]
@@ -3674,6 +3835,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "postcard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
+dependencies = [
+ "cobs",
+ "embedded-io 0.4.0",
+ "embedded-io 0.6.1",
+ "serde",
+]
+
+[[package]]
 name = "potential_utf"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3773,6 +3946,68 @@ checksum = "5a70b1b8b47e31d0498ecbc3c5470bb931399a8bfed1fd79d1717a61ce7f96e3"
 dependencies = [
  "equivalent",
  "hashbrown 0.16.1",
+]
+
+[[package]]
+name = "quickjs-jit"
+version = "0.15.0"
+dependencies = [
+ "either",
+ "quickjs-jit-core",
+ "quickjs-jit-macro",
+]
+
+[[package]]
+name = "quickjs-jit-core"
+version = "0.15.0"
+dependencies = [
+ "async-lock",
+ "either",
+ "hashbrown 0.17.0",
+ "quickjs-jit-sys",
+ "relative-path",
+]
+
+[[package]]
+name = "quickjs-jit-macro"
+version = "0.15.0"
+dependencies = [
+ "convert_case",
+ "indexmap",
+ "proc-macro-crate",
+ "proc-macro2",
+ "quickjs-jit-core",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "quickjs-jit-runtime"
+version = "0.15.0"
+dependencies = [
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-module",
+ "cranelift-native",
+ "gimli",
+ "libc",
+ "postcard",
+ "quickjs-jit-core",
+ "quickjs-jit-sys",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "target-lexicon",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "quickjs-jit-sys"
+version = "0.15.0"
+dependencies = [
+ "bindgen",
+ "cc",
 ]
 
 [[package]]
@@ -3882,6 +4117,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "regalloc2"
+version = "0.11.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc06e6b318142614e4a48bc725abbf08ff166694835c43c9dae5a9009704639a"
+dependencies = [
+ "allocator-api2",
+ "bumpalo",
+ "hashbrown 0.15.5",
+ "log",
+ "rustc-hash",
+ "serde",
+ "smallvec",
+]
+
+[[package]]
 name = "regex"
 version = "1.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3941,55 +4191,6 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "rquickjs"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ce6b626d30ecbedaaf8097a04982bc3b081f958f5bdf9b8796be4ac00ee48bb"
-dependencies = [
- "either",
- "rquickjs-core",
- "rquickjs-macro",
-]
-
-[[package]]
-name = "rquickjs-core"
-version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16e4f499ac5b943d97ee6dbc44f23c2c10426f420f7d2f1793d6318911b6608c"
-dependencies = [
- "async-lock",
- "either",
- "hashbrown 0.17.0",
- "relative-path",
- "rquickjs-sys",
-]
-
-[[package]]
-name = "rquickjs-macro"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7204086521740ca03f33036579801871aa5b714a0e7f68b4c2e98d68b0380bfb"
-dependencies = [
- "convert_case",
- "fnv",
- "ident_case",
- "indexmap",
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "rquickjs-core",
- "syn 2.0.117",
-]
-
-[[package]]
-name = "rquickjs-sys"
-version = "0.12.2"
-dependencies = [
- "bindgen",
- "cc",
 ]
 
 [[package]]
@@ -4271,6 +4472,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_yaml"
+version = "0.9.34+deprecated"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
+dependencies = [
+ "indexmap",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml",
+]
+
+[[package]]
 name = "serdect"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4423,6 +4637,9 @@ name = "smallvec"
 version = "1.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "snmalloc-rs"
@@ -4526,6 +4743,12 @@ dependencies = [
  "objc2-io-kit",
  "windows 0.62.2",
 ]
+
+[[package]]
+name = "target-lexicon"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "terminal_size"
@@ -4831,6 +5054,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
+
+[[package]]
 name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4886,7 +5115,7 @@ dependencies = [
  "libc",
  "once_cell",
  "parking_lot",
- "rquickjs",
+ "quickjs-jit",
  "tracing",
 ]
 

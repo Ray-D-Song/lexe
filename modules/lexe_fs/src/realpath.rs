@@ -134,8 +134,7 @@ pub(crate) fn path_from_value_create_read_stream<'js>(
                 ObjectBytes::U8Array(typed_array) => {
                     // Never use TypedArray::as_ref() — it panics when detached.
                     // as_bytes() returns None for detached buffers; map to TypeError.
-                    let raw = typed_array
-                        .as_bytes()
+                    let raw = unsafe { typed_array.as_bytes() }
                         .ok_or_else(|| Exception::throw_type(ctx, "ArrayBuffer is detached"))?;
                     return String::from_utf8(raw.to_vec()).map_err(|_| {
                         Exception::throw_type(

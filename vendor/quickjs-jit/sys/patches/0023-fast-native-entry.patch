@@ -1,0 +1,318 @@
+diff --git a/quickjs-jit.h b/quickjs-jit.h
+index 2004887..6f717b1 100644
+--- a/quickjs-jit.h
++++ b/quickjs-jit.h
+@@ -17,7 +17,7 @@ extern "C" {
+ #endif
+ 
+ #define QJSJIT_ABI_MAJOR 1u
+-#define QJSJIT_ABI_MINOR 24u
++#define QJSJIT_ABI_MINOR 25u
+ 
+ /* Frame flags are append-only. Stress collection is a test/debug contract:
+  * every helper performs an allocating cycle-GC point before and after its
+@@ -25,6 +25,9 @@ extern "C" {
+ #define JS_JIT_FUNCTION_STRICT (1U << 0)
+ #define JS_JIT_FRAME_STRESS_GC (1U << 1)
+ #define JS_JIT_FRAME_SIDE_PATH_HIT (1U << 2)
++/* ABI 1.25: set on an execution granted by entry_fast_grant. No
++ * native_enter preceded it, and a DONE exit reports no native_exit. */
++#define JS_JIT_FRAME_FAST_ENTRY (1U << 3)
+ 
+ /* Helper slot numbers flatten arguments, locals, and the operand stack, in
+  * that order. JS_JIT_SLOT_NONE is accepted only as argv for argc == 0. */
+@@ -472,6 +475,36 @@ typedef struct JSJitHelperCounters {
+     uint64_t free_count;
+ } JSJitHelperCounters;
+ 
++/* ABI 1.25 callback-free native entry. The backend owns the state, which must
++ * stay at a fixed address until runtime_detach returns. QuickJS reads epoch
++ * and updates the counters only on the runtime thread. */
++typedef struct JSJitFastEntryState {
++    uint32_t struct_size;
++    uint32_t reserved;
++    /* Backend-written. Zero disables fast entry. A nonzero value follows the
++     * entry_cache_epoch rules: it never repeats and changes before any
++     * granted handle becomes inadmissible for another call. */
++    uint64_t epoch;
++    uint64_t entries;           /* executions without native_enter */
++    uint64_t exits;             /* DONE exits without native_exit */
++    uint64_t optimized_entries; /* entries granted JS_JIT_FAST_ENTRY_OPTIMIZED */
++} JSJitFastEntryState;
++
++#define JS_JIT_FAST_ENTRY_OPTIMIZED (1U << 0)
++/* OR-ed into native_exit's exit_kind for a non-DONE exit of a fast
++ * execution: that exit has no matching native_enter. */
++#define JS_JIT_EXIT_FAST_UNPAIRED 0x80000000u
++/* Upper bound on one grant; QuickJS rejects larger budgets. */
++#define JS_JIT_FAST_ENTRY_MAX_BUDGET 65536u
++
++typedef struct JSJitFastEntryGrant {
++    uint32_t struct_size;
++    uint32_t budget; /* following executions that may skip the callbacks */
++    uint32_t flags;
++    uint32_t reserved;
++    JSJitFastEntryState *state;
++} JSJitFastEntryGrant;
++
+ typedef struct JSJitBackendVTable {
+     uint32_t struct_size;
+     uint32_t (*record_hot)(void *opaque, const JSJitHotEvent *event);
+@@ -499,6 +532,16 @@ typedef struct JSJitBackendVTable {
+      * recursion. native_enter/native_exit still run once per execution.
+      * The handle and pin must be immutable between executions. */
+     uint64_t (*entry_cache_epoch)(void *opaque);
++    /* Optional, requires entry_cache_epoch. Called after a DONE exit whose
++     * pc=0 handle QuickJS caches. A nonzero budget lets that many following
++     * calls of the cached handle (same id, generation and cache epoch) skip
++     * call feedback, record_hot, entry_cache_epoch, native_enter and
++     * native_exit while grant->state->epoch equals the cached epoch. Such
++     * executions carry JS_JIT_FRAME_FAST_ENTRY and are counted in the state;
++     * a non-DONE exit still calls native_exit, with JS_JIT_EXIT_FAST_UNPAIRED.
++     * Afterwards the next call takes the full callback path again. */
++    void (*entry_fast_grant)(void *opaque, uint64_t id, uint64_t generation,
++                             JSJitFastEntryGrant *grant);
+ } JSJitBackendVTable;
+ 
+ enum {
+diff --git a/quickjs.c b/quickjs.c
+index af86450..faca991 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -435,6 +435,10 @@ struct JSRuntime {
+     uint64_t jit_cached_entry_generation;
+     uint64_t jit_cached_entry_epoch;
+     bool jit_entry_cache_suppressed;
++    /* Callback-free executions left for the cached handle (ABI 1.25). */
++    uint32_t jit_cached_entry_budget;
++    uint32_t jit_cached_entry_fast_flags;
++    JSJitFastEntryState *jit_fast_state;
+     uint32_t jit_backend_active_depth;
+     uint8_t jit_suspended;
+     uint32_t jit_active_stack_map_count;
+@@ -2668,7 +2672,8 @@ static uint64_t qjsjit_backend_vtable_layout(void)
+     hash = QJSJIT_LAYOUT_FIELD(hash, JSJitBackendVTable, native_enter);
+     hash = QJSJIT_LAYOUT_FIELD(hash, JSJitBackendVTable, native_exit);
+     hash = QJSJIT_LAYOUT_FIELD(hash, JSJitBackendVTable, record_feedback);
+-    return QJSJIT_LAYOUT_FIELD(hash, JSJitBackendVTable, entry_cache_epoch);
++    hash = QJSJIT_LAYOUT_FIELD(hash, JSJitBackendVTable, entry_cache_epoch);
++    return QJSJIT_LAYOUT_FIELD(hash, JSJitBackendVTable, entry_fast_grant);
+ }
+ 
+ static uint64_t qjsjit_abi_info_layout(void)
+@@ -3553,6 +3558,8 @@ static void qjsjit_discard_cached_entry(JSRuntime *rt)
+ {
+     JSJitEntryHandle entry = rt->jit_cached_entry;
+     memset(&rt->jit_cached_entry, 0, sizeof(rt->jit_cached_entry));
++    rt->jit_cached_entry_budget = 0;
++    rt->jit_cached_entry_fast_flags = 0;
+     if (entry.pin) {
+         bool was_suppressed = rt->jit_entry_cache_suppressed;
+         rt->jit_entry_cache_suppressed = true;
+@@ -3581,6 +3588,7 @@ int JS_SetJitBackend(JSRuntime *rt, const JSJitBackendVTable *vtable,
+         old_vtable = rt->jit_backend_vtable;
+         old_opaque = rt->jit_backend_opaque;
+         qjsjit_discard_cached_entry(rt);
++        rt->jit_fast_state = NULL;
+         rt->jit_backend_vtable = NULL;
+         rt->jit_backend_opaque = NULL;
+         {
+@@ -3604,6 +3612,7 @@ int JS_SetJitBackend(JSRuntime *rt, const JSJitBackendVTable *vtable,
+ 
+     rt->jit_backend_vtable = vtable;
+     rt->jit_backend_opaque = opaque;
++    rt->jit_fast_state = NULL;
+     return JS_JIT_BACKEND_OK;
+ }
+ 
+@@ -19630,7 +19639,8 @@ static JSJitHelperStatus qjsjit_validate_helper_frame_state(
+     JSObject *function;
+     JSFunctionBytecode *b;
+     uint32_t allowed_flags = JS_JIT_FUNCTION_STRICT |
+-        JS_JIT_FRAME_STRESS_GC | JS_JIT_FRAME_SIDE_PATH_HIT;
++        JS_JIT_FRAME_STRESS_GC | JS_JIT_FRAME_SIDE_PATH_HIT |
++        JS_JIT_FRAME_FAST_ENTRY;
+ 
+     if (!frame || !frame->rt || !frame->ctx)
+         return qjsjit_reject_helper(frame, "invalid JIT helper frame");
+@@ -20706,6 +20716,54 @@ static JSValue JS_CallInternalResume(JSContext *caller_ctx, JSValueConst func_ob
+     JSValueConst this_obj, JSValueConst new_target, int argc,
+     JSValueConst *argv, int flags, JSJitInlineState *resume);
+ 
++/* ABI 1.25: an idle cached pc=0 handle with a remaining backend grant runs
++ * without call feedback, hot, epoch, enter or exit callbacks. The shared
++ * epoch replaces the entry_cache_epoch query; any backend state change that
++ * could make the handle inadmissible advances it first. */
++static inline bool qjsjit_fast_entry_ready(JSRuntime *rt,
++                                           const JSFunctionBytecode *b)
++{
++    const JSJitFastEntryState *state = rt->jit_fast_state;
++    return rt->jit_cached_entry_budget != 0 && state &&
++        rt->jit_cached_entry.pin && b->jit_function_id != 0 &&
++        rt->jit_cached_entry_id == b->jit_function_id &&
++        rt->jit_cached_entry_generation == b->jit_generation &&
++        !rt->jit_suspended && !b->jit_feedback_disabled &&
++        !rt->jit_entry_cache_suppressed && state->epoch != 0 &&
++        state->epoch == rt->jit_cached_entry_epoch;
++}
++
++/* Called with the backend active and the handle already cached. Any malformed
++ * grant leaves the handle on the full callback path. */
++static void qjsjit_grant_fast_entry(JSRuntime *rt,
++                                    const JSJitBackendVTable *vtable,
++                                    void *opaque, uint64_t id,
++                                    uint64_t generation)
++{
++    JSJitFastEntryGrant grant;
++    const JSJitFastEntryState *state;
++
++    rt->jit_cached_entry_budget = 0;
++    rt->jit_cached_entry_fast_flags = 0;
++    if (!vtable->entry_fast_grant || rt->jit_suspended)
++        return;
++    memset(&grant, 0, sizeof(grant));
++    grant.struct_size = sizeof(grant);
++    vtable->entry_fast_grant(opaque, id, generation, &grant);
++    state = grant.state;
++    if (grant.struct_size != sizeof(grant) || grant.reserved != 0 ||
++        grant.budget == 0 || grant.budget > JS_JIT_FAST_ENTRY_MAX_BUDGET ||
++        (grant.flags & ~JS_JIT_FAST_ENTRY_OPTIMIZED) != 0 || !state ||
++        state->struct_size != sizeof(*state) || state->reserved != 0 ||
++        (rt->jit_fast_state && rt->jit_fast_state != state) ||
++        !rt->jit_cached_entry.pin || rt->jit_cached_entry_id != id ||
++        rt->jit_cached_entry_generation != generation)
++        return;
++    rt->jit_fast_state = grant.state;
++    rt->jit_cached_entry_budget = grant.budget;
++    rt->jit_cached_entry_fast_flags = grant.flags;
++}
++
+ static void qjsjit_inline_activate(JSRuntime *rt, JSJitExecFrame *view)
+ {
+     rt->jit_active_frame = view;
+@@ -21128,6 +21186,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+     size_t alloca_size;
+ #ifdef CONFIG_JIT_ABI
+     int jit_call_recorded = 0;
++    bool jit_fast_entry = false;
+     uint32_t jit_hot_kind = JS_JIT_HOT_CALL, jit_probe_budget = 1;
+ #endif
+ 
+@@ -21295,7 +21354,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+ #endif
+ 
+ #ifdef CONFIG_JIT_ABI
+-    if (argc >= 0 && argc <= 8 && qjsjit_feedback_enabled(rt, b)) {
++    /* The grant covers this invocation's call feedback and hot event. */
++    jit_fast_entry = qjsjit_fast_entry_ready(rt, b);
++    if (jit_fast_entry) {
++        jit_call_recorded = 1;
++    } else if (argc >= 0 && argc <= 8 && qjsjit_feedback_enabled(rt, b)) {
+         uint32_t call_types[8];
+         for (i = 0; i < argc; i++) {
+             qjsjit_unpoison_slot(&arg_buf[i]);
+@@ -21384,11 +21447,32 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+         const uint8_t *entry_pc = pc;
+         JSValue *entry_sp = sp;
+         uint32_t entry_pc_offset = (uint32_t)(pc - b->byte_code_buf);
++        JSJitFastEntryState *fast_state = NULL;
++        uint32_t fast_budget = 0, fast_flags = 0;
+ 
+         /* acquire_entry is an external callback and may inspect the frame. */
+         sf->cur_pc = pc;
+         rt->jit_backend_active_depth++;
+-        if (rt->jit_cached_entry.pin) {
++        if (jit_fast_entry && entry_pc_offset == 0 &&
++            qjsjit_fast_entry_ready(rt, b)) {
++            /* The active call owns the handle exclusively, as below. */
++            entry = rt->jit_cached_entry;
++            entry_epoch = rt->jit_cached_entry_epoch;
++            fast_state = rt->jit_fast_state;
++            fast_budget = rt->jit_cached_entry_budget - 1;
++            fast_flags = rt->jit_cached_entry_fast_flags;
++            memset(&rt->jit_cached_entry, 0, sizeof(rt->jit_cached_entry));
++            rt->jit_cached_entry_budget = 0;
++            rt->jit_cached_entry_fast_flags = 0;
++        } else if (rt->jit_cached_entry.pin &&
++                   (rt->jit_cached_entry_id != entry_function_id ||
++                    rt->jit_cached_entry_generation != entry_generation) &&
++                   rt->jit_fast_state &&
++                   rt->jit_fast_state->epoch == rt->jit_cached_entry_epoch) {
++            /* Keep another function's still-admissible idle handle: calls
++             * that never reach native code must not evict it. A native call
++             * of this function replaces it after returning. */
++        } else if (rt->jit_cached_entry.pin) {
+             entry_epoch = jit_vtable->entry_cache_epoch ?
+                 jit_vtable->entry_cache_epoch(jit_opaque) : 0;
+             if (entry_pc_offset == 0 && entry_epoch != 0 &&
+@@ -21397,10 +21481,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                 rt->jit_cached_entry_generation == entry_generation) {
+                 entry = rt->jit_cached_entry;
+                 memset(&rt->jit_cached_entry, 0, sizeof(rt->jit_cached_entry));
++                rt->jit_cached_entry_budget = 0;
++                rt->jit_cached_entry_fast_flags = 0;
+             } else {
+                 qjsjit_discard_cached_entry(rt);
+             }
+         }
++        jit_fast_entry = fast_state != NULL;
+         if (!entry.pin) {
+             entry = jit_vtable->acquire_entry(jit_opaque, entry_function_id,
+                                               entry_generation, entry_pc_offset);
+@@ -21465,9 +21552,15 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+             rt->jit_active_frame_cookie = frame.frame_cookie;
+             rt->jit_active_stack_map_count = entry.stack_map_count;
+             rt->jit_active_helper_abi_version = entry.helper_abi_version;
+-            if (jit_vtable->native_enter)
++            if (fast_state) {
++                frame.flags |= JS_JIT_FRAME_FAST_ENTRY;
++                fast_state->entries++;
++                if (fast_flags & JS_JIT_FAST_ENTRY_OPTIMIZED)
++                    fast_state->optimized_entries++;
++            } else if (jit_vtable->native_enter) {
+                 jit_vtable->native_enter(jit_opaque, entry_function_id,
+                                          entry_generation, entry_pc_offset);
++            }
+             jit_exit = entry.entry(&frame);
+             if (qjsjit_inline_abort_root(&frame)) {
+                 qjsjit_reject_exit(ctx, &frame.result,
+@@ -21477,10 +21570,15 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                 jit_exit.resume_pc = frame.pc;
+                 jit_exit.resume_stack_top = frame.stack_top;
+             }
+-            if (jit_vtable->native_exit)
++            if (fast_state && jit_exit.kind == JS_JIT_EXIT_DONE) {
++                fast_state->exits++;
++            } else if (jit_vtable->native_exit) {
+                 jit_vtable->native_exit(jit_opaque, entry_function_id,
+                                         entry_generation, entry_pc_offset,
++                                        fast_state ? jit_exit.kind |
++                                        JS_JIT_EXIT_FAST_UNPAIRED :
+                                         jit_exit.kind);
++            }
+             rt->jit_active_frame = previous_active_frame;
+             rt->jit_active_frame_cookie = previous_frame_cookie;
+             rt->jit_active_stack_map_count = previous_stack_map_count;
+@@ -21490,12 +21588,21 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                 b->jit_function_id == entry_function_id &&
+                 b->jit_generation == entry_generation &&
+                 jit_exit.kind == JS_JIT_EXIT_DONE &&
+-                jit_vtable->entry_cache_epoch(jit_opaque) == entry_epoch) {
++                (fast_state ? fast_state->epoch :
++                 jit_vtable->entry_cache_epoch(jit_opaque)) == entry_epoch) {
+                 qjsjit_discard_cached_entry(rt);
+                 rt->jit_cached_entry = entry;
+                 rt->jit_cached_entry_id = entry_function_id;
+                 rt->jit_cached_entry_generation = entry_generation;
+                 rt->jit_cached_entry_epoch = entry_epoch;
++                if (fast_state) {
++                    rt->jit_cached_entry_budget = fast_budget;
++                    rt->jit_cached_entry_fast_flags = fast_flags;
++                } else {
++                    qjsjit_grant_fast_entry(rt, jit_vtable, jit_opaque,
++                                            entry_function_id,
++                                            entry_generation);
++                }
+             } else {
+                 jit_vtable->release_entry(jit_opaque, entry);
+             }

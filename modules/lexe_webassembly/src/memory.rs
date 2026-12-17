@@ -300,7 +300,7 @@ fn copy_js_to_wasm_one(
     let value = persistent.restore(ctx)?;
     let buffer = ArrayBuffer::from_value(value)
         .ok_or_else(|| host.throw_runtime_error(ctx, "Memory mirror was not an ArrayBuffer"))?;
-    if let Some(bytes) = buffer.as_bytes() {
+    if let Some(bytes) = unsafe { buffer.as_bytes() } {
         let dst = unsafe { memory.as_slice_mut() };
         if bytes.len() <= dst.len() {
             dst[..bytes.len()].copy_from_slice(bytes);

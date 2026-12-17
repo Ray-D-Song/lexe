@@ -57,8 +57,7 @@ pub fn extract_buffer_source<'js>(
         .ok_or_else(|| host.throw_type_error(ctx, "expected an ArrayBuffer or ArrayBufferView"))?;
 
     if let Some(array_buffer) = ArrayBuffer::from_object(obj.clone()) {
-        let bytes = array_buffer
-            .as_bytes()
+        let bytes = unsafe { array_buffer.as_bytes() }
             .ok_or_else(|| host.throw_type_error(ctx, "ArrayBuffer is detached"))?;
         return Ok(bytes.to_vec());
     }
@@ -74,8 +73,7 @@ pub fn extract_buffer_source<'js>(
         let buffer: ArrayBuffer = obj.get("buffer")?;
         let byte_offset: usize = obj.get("byteOffset")?;
         let byte_length: usize = obj.get("byteLength")?;
-        let bytes = buffer
-            .as_bytes()
+        let bytes = unsafe { buffer.as_bytes() }
             .ok_or_else(|| host.throw_type_error(ctx, "underlying ArrayBuffer is detached"))?;
         let end = byte_offset
             .checked_add(byte_length)

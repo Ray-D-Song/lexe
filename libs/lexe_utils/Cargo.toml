@@ -14,7 +14,7 @@ fs = ["tokio/fs"]
 bytearray-buffer = ["tokio/sync"]
 
 [dependencies]
-rquickjs = { version = "=0.12.1", features = ["macro"], default-features = false }
+rquickjs = { package = "quickjs-jit", version = "=0.15.0", features = ["macro"], default-features = false }
 tokio = { version = "1", features = ["sync", "io-util"], default-features = false }
 tracing = { version = "0.1", default-features = false }
 

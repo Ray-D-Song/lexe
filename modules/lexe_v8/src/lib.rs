@@ -162,8 +162,7 @@ fn encode_value_wire<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<TypedArray
 }
 
 fn decode_value_wire<'js>(ctx: Ctx<'js>, data: TypedArray<'js, u8>) -> Result<Value<'js>> {
-    let bytes = data
-        .as_bytes()
+    let bytes = unsafe { data.as_bytes() }
         .ok_or_else(|| Exception::throw_type(&ctx, "Serialized payload buffer is detached"))?;
     let wire = CloneWirePayload::from_wire(bytes.to_vec(), Vec::new());
     deserialize(&ctx, &wire)

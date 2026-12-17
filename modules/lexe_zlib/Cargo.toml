@@ -32,7 +32,7 @@ lexe_buffer = { version = "0.1.14", path = "../lexe_buffer" }
 lexe_compression = { version = "0.1.14", path = "../../libs/lexe_compression", default-features = false }
 lexe_context = { version = "0.1.14", path = "../../libs/lexe_context" }
 lexe_utils = { version = "0.1.14", path = "../../libs/lexe_utils", default-features = false }
-rquickjs = { version = "=0.12.1", features = ["std"], default-features = false }
+rquickjs = { package = "quickjs-jit", version = "=0.15.0", features = ["std"], default-features = false }
 
 [dev-dependencies]
 lexe_test = { path = "../../libs/lexe_test" }

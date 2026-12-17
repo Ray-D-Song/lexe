@@ -95,7 +95,7 @@ fn pop_sigint_handler() {
     }
 }
 
-unsafe extern "C" fn vm_interrupt_handler(_rt: *mut qjs::JSRuntime, opaque: *mut c_void) -> i32 {
+unsafe extern "C" fn vm_interrupt_handler(_ctx: *mut qjs::JSContext, opaque: *mut c_void) -> i32 {
     let rt_key = opaque as usize;
     let Ok(mut map) = interrupt_states().lock() else {
         return 0;

@@ -556,7 +556,7 @@ fn decode_at<'js>(
 }
 
 fn read_array_buffer_bytes<'js>(_ctx: &Ctx<'js>, ab: &ArrayBuffer<'js>) -> Result<Vec<u8>> {
-    Ok(ab.as_bytes().map(|s| s.to_vec()).unwrap_or_default())
+    Ok(unsafe { ab.as_bytes() }.map(|s| s.to_vec()).unwrap_or_default())
 }
 
 fn sab_id_from_array_buffer<'js>(ctx: &Ctx<'js>, ab: &ArrayBuffer<'js>) -> Result<u64> {

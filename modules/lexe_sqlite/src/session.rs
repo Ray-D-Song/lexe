@@ -305,8 +305,7 @@ pub fn apply_changeset<'js>(
 ) -> Result<Value<'js>> {
     let typed = TypedArray::<u8>::from_value(changeset)
         .map_err(|_| throw_invalid_arg_type(ctx, "changeset", "Uint8Array", "invalid"))?;
-    let data = typed
-        .as_bytes()
+    let data = unsafe { typed.as_bytes() }
         .ok_or_else(|| throw_invalid_arg_type(ctx, "changeset", "Uint8Array", "detached"))?;
 
     let mut filter_fn: Option<Function<'js>> = None;

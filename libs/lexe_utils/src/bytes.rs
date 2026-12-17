@@ -63,11 +63,13 @@ fn typed_array_view_bounds<'js, T>(
     let ab_raw = ab
         .as_raw()
         .ok_or_else(|| Rc::<str>::from(ERROR_MSG_ARRAY_BUFFER_DETACHED))?;
-    let offset = unsafe { view_raw.ptr.as_ptr().offset_from(ab_raw.ptr.as_ptr()) };
+    let offset = unsafe {
+        (view_raw.as_ptr() as *const u8).offset_from(ab_raw.as_ptr() as *const u8)
+    };
     if offset < 0 {
         return Err(ERROR_MSG_ARRAY_BUFFER_DETACHED.into());
     }
-    Ok((ab, view_raw.len, offset as usize))
+    Ok((ab, view_raw.len(), offset as usize))
 }
 
 // Requires manual implementation because rquickjs hasn't implemented JsLifetime for f32 or f64
@@ -181,29 +183,31 @@ impl<'js> ObjectBytes<'js> {
     }
 
     fn as_bytes_inner(&self) -> std::result::Result<&[u8], Rc<str>> {
-        match self {
-            ObjectBytes::U8Array(array) => array.as_bytes(),
-            ObjectBytes::I8Array(array) => array.as_bytes(),
-            ObjectBytes::U16Array(array) => array.as_bytes(),
-            ObjectBytes::I16Array(array) => array.as_bytes(),
-            ObjectBytes::U32Array(array) => array.as_bytes(),
-            ObjectBytes::I32Array(array) => array.as_bytes(),
-            ObjectBytes::U64Array(array) => array.as_bytes(),
-            ObjectBytes::I64Array(array) => array.as_bytes(),
-            ObjectBytes::F32Array(array) => array.as_bytes(),
-            ObjectBytes::F64Array(array) => array.as_bytes(),
-            ObjectBytes::ArrayBuffer(array_buffer) => array_buffer.as_bytes(),
-            ObjectBytes::U8ClampedArray(dv) | ObjectBytes::DataView(dv) => {
-                dv.buffer.as_bytes().and_then(|full| {
-                    let end = dv.byte_offset.checked_add(dv.byte_length)?;
-                    if end > full.len() {
-                        None
-                    } else {
-                        Some(&full[dv.byte_offset..end])
-                    }
-                })
-            },
-            ObjectBytes::Vec(bytes) => Some(bytes.as_ref()),
+        unsafe {
+            match self {
+                ObjectBytes::U8Array(array) => array.as_bytes(),
+                ObjectBytes::I8Array(array) => array.as_bytes(),
+                ObjectBytes::U16Array(array) => array.as_bytes(),
+                ObjectBytes::I16Array(array) => array.as_bytes(),
+                ObjectBytes::U32Array(array) => array.as_bytes(),
+                ObjectBytes::I32Array(array) => array.as_bytes(),
+                ObjectBytes::U64Array(array) => array.as_bytes(),
+                ObjectBytes::I64Array(array) => array.as_bytes(),
+                ObjectBytes::F32Array(array) => array.as_bytes(),
+                ObjectBytes::F64Array(array) => array.as_bytes(),
+                ObjectBytes::ArrayBuffer(array_buffer) => array_buffer.as_bytes(),
+                ObjectBytes::U8ClampedArray(dv) | ObjectBytes::DataView(dv) => {
+                    dv.buffer.as_bytes().and_then(|full| {
+                        let end = dv.byte_offset.checked_add(dv.byte_length)?;
+                        if end > full.len() {
+                            None
+                        } else {
+                            Some(&full[dv.byte_offset..end])
+                        }
+                    })
+                },
+                ObjectBytes::Vec(bytes) => Some(bytes.as_ref()),
+            }
         }
         .ok_or(ERROR_MSG_ARRAY_BUFFER_DETACHED.into())
     }

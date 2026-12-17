@@ -22,7 +22,7 @@ once_cell = { version = "1", features = ["std"], default-features = false }
 parking_lot = { version = "0.12", default-features = false }
 lexe_context = { path = "../../libs/lexe_context", default-features = false }
 lexe_utils = { path = "../../libs/lexe_utils", default-features = false }
-rquickjs = { version = "=0.12.1", features = ["std", "futures", "parallel"], default-features = false }
+rquickjs = { package = "quickjs-jit", version = "=0.15.0", features = ["std", "futures", "parallel"], default-features = false }
 tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread"], default-features = false }
 tracing = { version = "0.1", default-features = false }
 

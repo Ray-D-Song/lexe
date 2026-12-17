@@ -49,7 +49,7 @@ lexe_events = { version = "0.1.14", path = "../lexe_events" }
 lexe_net = { version = "0.1.14", path = "../lexe_net" }
 lexe_stream = { version = "0.1.14", path = "../lexe_stream" }
 lexe_utils = { version = "0.1.14", path = "../../libs/lexe_utils", default-features = false }
-rquickjs = { version = "=0.12.1", default-features = false }
+rquickjs = { package = "quickjs-jit", version = "=0.15.0", default-features = false }
 rustls = { version = "0.23", features = [
   "std",
   "tls12",

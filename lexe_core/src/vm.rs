@@ -29,6 +29,8 @@ use crate::modules::{
 use crate::{environment, http, security};
 
 pub struct Vm {
+    #[cfg(feature = "jit")]
+    pub jit: Option<rquickjs_jit::Jit>,
     pub runtime: AsyncRuntime,
     pub ctx: AsyncContext,
     rt_key: usize,
@@ -116,6 +118,18 @@ impl Vm {
 
         let v8_start_ns = time::monotonic_elapsed_nanos();
         let runtime = AsyncRuntime::new()?;
+        #[cfg(feature = "jit")]
+        let jit = if env::var("LEXE_JIT").as_deref() != Ok("0") {
+            match rquickjs_jit::Jit::attach_async(&runtime, rquickjs_jit::JitConfig::default()) {
+                Ok(jit) => Some(jit),
+                Err(err) => {
+                    tracing::warn!("quickjs-jit attach failed, falling back to interpreter: {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         runtime.set_max_stack_size(vm_options.max_stack_size).await;
         runtime.set_gc_threshold(vm_options.gc_threshold_mb).await;
         runtime.set_loader(resolver, loader).await;
@@ -176,6 +190,8 @@ impl Vm {
             .await?;
 
         Ok(Vm {
+            #[cfg(feature = "jit")]
+            jit,
             runtime,
             ctx,
             rt_key,
@@ -355,7 +371,19 @@ impl Vm {
             })
             .await;
 
+        #[cfg(feature = "jit")]
+        let Vm {
+            jit, ctx, runtime, ..
+        } = self;
+        #[cfg(not(feature = "jit"))]
         let Vm { ctx, runtime, .. } = self;
+        #[cfg(feature = "jit")]
+        if let Some(jit) = jit {
+            if env::var("LEXE_JIT_METRICS").as_deref() == Ok("1") {
+                eprintln!("[lexe-jit] {:?}", jit.metrics());
+            }
+            drop(jit);
+        }
         drop(ctx);
         let res = before_runtime_free();
         drop(runtime);

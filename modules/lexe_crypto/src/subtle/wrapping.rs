@@ -63,8 +63,7 @@ pub async fn subtle_unwrap_key<'js>(
     let ctx = wrapped_key.ctx().clone();
     unwrapping_key.check_validity("unwrapKey").or_throw(&ctx)?;
 
-    let bytes = wrapped_key
-        .as_bytes()
+    let bytes = unsafe { wrapped_key.as_bytes() }
         .ok_or_else(|| Exception::throw_message(&ctx, "ArrayBuffer is detached"))?;
 
     let padding = match format {

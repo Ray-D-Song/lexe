@@ -93,6 +93,7 @@ fn to_array_buffer<'js>(
                 qctx,
                 addr as usize as *mut u8,
                 len as qjs::size_t,
+                qjs::size_t::MAX,
                 None,
                 ptr::null_mut(),
                 false,

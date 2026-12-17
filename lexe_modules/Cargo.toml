@@ -157,7 +157,7 @@ lexe_hooking = { path = "../libs/lexe_hooking" }
 lexe_json = { path = "../libs/lexe_json" }
 lexe_utils = { version = "0.1.14", path = "../libs/lexe_utils", default-features = false }
 once_cell = { version = "1", features = ["std"], default-features = false }
-rquickjs = { version = "=0.12.1", features = ["loader", "std"], default-features = false }
+rquickjs = { package = "quickjs-jit", version = "=0.15.0", features = ["loader", "std"], default-features = false }
 simd-json = { version = "0.17", default-features = false }
 tokio = { version = "1", default-features = false }
 tracing = { version = "0.1", default-features = false }

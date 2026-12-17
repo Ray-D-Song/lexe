@@ -84,7 +84,7 @@ lexe_events = { version = "0.1.14", path = "../lexe_events" }
 lexe_buffer = { version = "0.1.14", path = "../lexe_buffer" }
 lexe_net = { version = "0.1.14", path = "../lexe_net" }
 once_cell = { version = "1", features = ["std"], default-features = false }
-rquickjs = { version = "=0.12.1", features = [
+rquickjs = { package = "quickjs-jit", version = "=0.15.0", features = [
   "either",
   "std",
 ], default-features = false }

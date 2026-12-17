@@ -389,11 +389,11 @@ async fn send_stream<'js>(
                     let bytes: Option<Vec<u8>> = if let Ok(typed_array) =
                         rquickjs::TypedArray::<u8>::from_value(value.clone())
                     {
-                        typed_array.as_bytes().map(|b| b.to_vec())
+                        unsafe { typed_array.as_bytes() }.map(|b| b.to_vec())
                     } else if let Some(array_buffer) =
                         value.as_object().and_then(|o| o.as_array_buffer())
                     {
-                        array_buffer.as_bytes().map(|b| b.to_vec())
+                        unsafe { array_buffer.as_bytes() }.map(|b| b.to_vec())
                     } else {
                         let msg = "Failed to read body: chunk is not a BufferSource".to_string();
                         let _ = err_tx.send(msg.clone());

@@ -152,7 +152,7 @@ fn alloc_pooled<'js>(
             .or_throw(ctx)?;
         // SAFETY: `start_offset + size <= existing.len()` is checked above and `data.len() == size`.
         unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), raw.ptr.as_ptr().add(start_offset), size);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), raw.cast::<u8>().as_ptr().add(start_offset), size);
         }
     }
 
@@ -306,7 +306,7 @@ fn concat<'js>(ctx: Ctx<'js>, list: Array<'js>, max_length: Opt<usize>) -> Resul
     let mut length;
     for value in list.iter::<Object>() {
         let typed_array = TypedArray::<u8>::from_object(value?)?;
-        let bytes_ref: &[u8] = typed_array.as_ref();
+        let bytes_ref: &[u8] = unsafe { typed_array.as_bytes() }.unwrap_or(&[]);
 
         length = bytes_ref.len();
 
@@ -499,7 +499,7 @@ fn copy<'js>(
     // 2) sourceStart — convert then check against *current* source length.
     let source_start = normalize_copy_index(&ctx, source_start.0, 0)?;
     // Length only (no retained raw pointer across further JS).
-    let source_length_for_check = source_view.as_raw().map(|r| r.len).unwrap_or(0);
+    let source_length_for_check = source_view.as_raw().map(|r| r.len()).unwrap_or(0);
     if source_start < 0 || source_start > source_length_for_check as i64 {
         return Err(Exception::throw_range(
             &ctx,
@@ -533,8 +533,8 @@ fn copy<'js>(
         return Ok(0);
     };
 
-    let source_length = source_raw.len;
-    let target_length = target_raw.len;
+    let source_length = source_raw.len();
+    let target_length = target_raw.len();
 
     // Safe to cast: negatives already rejected.
     let target_start_u = target_start as u64;
@@ -570,11 +570,11 @@ fn copy<'js>(
 
     if source_start
         .checked_add(copyable)
-        .map(|end| end > source_raw.len)
+        .map(|end| end > source_raw.len())
         .unwrap_or(true)
         || target_start
             .checked_add(copyable)
-            .map(|end| end > target_raw.len)
+            .map(|end| end > target_raw.len())
             .unwrap_or(true)
     {
         return Ok(0);
@@ -582,8 +582,8 @@ fn copy<'js>(
 
     // View-local pointers from post-coercion as_raw(); ptr::copy is memmove-safe for overlap.
     unsafe {
-        let src = source_raw.ptr.as_ptr().add(source_start);
-        let dst = target_raw.ptr.as_ptr().add(target_start);
+        let src = source_raw.cast::<u8>().as_ptr().add(source_start);
+        let dst = target_raw.cast::<u8>().as_ptr().add(target_start);
         std::ptr::copy(src, dst, copyable);
     }
 
@@ -618,8 +618,8 @@ fn equals<'js>(this: This<Object<'js>>, ctx: Ctx<'js>, other: Value<'js>) -> Res
         )
     })?;
 
-    let this_bytes: &[u8] = this_view.as_ref();
-    let other_bytes: &[u8] = other_view.as_ref();
+    let this_bytes: &[u8] = unsafe { this_view.as_bytes() }.unwrap_or(&[]);
+    let other_bytes: &[u8] = unsafe { other_view.as_bytes() }.unwrap_or(&[]);
     if this_bytes.len() != other_bytes.len() {
         return Ok(false);
     }
@@ -647,7 +647,7 @@ fn subarray<'js>(
         .as_raw()
         .ok_or(ERROR_MSG_ARRAY_BUFFER_DETACHED)
         .or_throw(&ctx)?;
-    let view_offset = unsafe { view_raw.ptr.as_ptr().offset_from(ab_raw.ptr.as_ptr()) };
+    let view_offset = unsafe { view_raw.cast::<u8>().as_ptr().offset_from(ab_raw.cast::<u8>().as_ptr()) };
     if view_offset < 0 {
         return Err(Exception::throw_message(
             &ctx,
@@ -656,7 +656,7 @@ fn subarray<'js>(
     }
     let view_offset = view_offset as isize;
     // Prefer as_raw().len (internal) over JS "length" which can be shadowed.
-    let view_length = view_raw.len as isize;
+    let view_length = view_raw.len() as isize;
 
     let start_index = start.map_or(0, |s| {
         if s < 0 {
@@ -737,7 +737,7 @@ fn to_string<'js>(
     };
 
     let typed_array = TypedArray::<u8>::from_object(this.0)?;
-    let bytes: &[u8] = typed_array.as_ref();
+    let bytes: &[u8] = unsafe { typed_array.as_bytes() }.unwrap_or(&[]);
     let end = (end as usize).min(bytes.len());
     let start = (start as usize).min(end);
     decoded_to_js(&ctx, node.decode_bytes(&bytes[start..end]))
@@ -816,7 +816,7 @@ fn write<'js>(this: This<Object<'js>>, ctx: Ctx<'js>, args: Rest<Value<'js>>) ->
         .as_raw()
         .ok_or(ERROR_MSG_ARRAY_BUFFER_DETACHED)
         .or_throw(&ctx)?;
-    let target_bytes = unsafe { slice::from_raw_parts_mut(raw.ptr.as_ptr(), raw.len) };
+    let target_bytes = unsafe { slice::from_raw_parts_mut(raw.cast::<u8>().as_ptr(), raw.len()) };
     let start = view_offset + offset as usize;
     target_bytes[start..start + written].copy_from_slice(&encoded[..written]);
 
@@ -1014,7 +1014,7 @@ fn write_buf<'js>(
 
     if view_offset
         .checked_add(view_length)
-        .map(|end| end > raw.len)
+        .map(|end| end > raw.len())
         .unwrap_or(true)
     {
         return Err(Exception::throw_range(
@@ -1025,7 +1025,7 @@ fn write_buf<'js>(
 
     let abs_start = view_offset + offset;
     let abs_end = abs_start + byte_count;
-    let target_bytes = unsafe { slice::from_raw_parts_mut(raw.ptr.as_ptr(), raw.len) };
+    let target_bytes = unsafe { slice::from_raw_parts_mut(raw.cast::<u8>().as_ptr(), raw.len()) };
     target_bytes[abs_start..abs_end].copy_from_slice(&bytes);
 
     // Return the next offset relative to the view, not the backing buffer.
@@ -1048,11 +1048,11 @@ fn read_buf<'js>(
         .as_raw()
         .ok_or(ERROR_MSG_ARRAY_BUFFER_DETACHED)
         .or_throw(ctx)?;
-    let target_bytes = unsafe { slice::from_raw_parts_mut(raw.ptr.as_ptr(), raw.len) };
+    let target_bytes = unsafe { slice::from_raw_parts_mut(raw.cast::<u8>().as_ptr(), raw.len()) };
 
     if view_offset
         .checked_add(view_length)
-        .map(|end| end > raw.len)
+        .map(|end| end > raw.len())
         .unwrap_or(true)
     {
         return Err(Exception::throw_range(

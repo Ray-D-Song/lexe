@@ -2757,8 +2757,9 @@ pub unsafe extern "C" fn napi_create_arraybuffer(
             qjs::JS_NewArrayBuffer(
                 ctx,
                 ptr,
-                byte_length as u64,
-                Some(arraybuffer_free),
+                byte_length as qjs::size_t,
+                qjs::size_t::MAX,
+                Some(arraybuffer_realloc),
                 layout.size() as *mut c_void,
                 false,
             )
@@ -2768,6 +2769,20 @@ pub unsafe extern "C" fn napi_create_arraybuffer(
         }
         napi_status::napi_ok
     })
+}
+
+unsafe extern "C" fn arraybuffer_realloc(
+    rt: *mut qjs::JSRuntime,
+    opaque: *mut c_void,
+    ptr: *mut c_void,
+    new_size: qjs::size_t,
+) -> *mut c_void {
+    if new_size == 0 {
+        unsafe {
+            arraybuffer_free(rt, opaque, ptr);
+        }
+    }
+    ptr::null_mut()
 }
 
 unsafe extern "C" fn arraybuffer_free(
@@ -2847,7 +2862,8 @@ fn create_owned_buffer(
             ctx,
             ptr,
             length as qjs::size_t,
-            Some(arraybuffer_free),
+            qjs::size_t::MAX,
+            Some(arraybuffer_realloc),
             layout.size() as *mut c_void,
             false,
         )
@@ -2925,6 +2941,7 @@ pub unsafe extern "C" fn napi_create_external_buffer(
                 ctx,
                 data as *mut u8,
                 length as qjs::size_t,
+                qjs::size_t::MAX,
                 None,
                 ptr::null_mut(),
                 false,

@@ -19,7 +19,7 @@ fn view<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<(*mut u8, usize)> {
     let raw = array_buffer
         .as_raw()
         .ok_or_else(|| Exception::throw_type(ctx, "ArrayBuffer is detached"))?;
-    Ok((unsafe { raw.ptr.as_ptr().add(offset) }, len))
+    Ok((unsafe { raw.cast::<u8>().as_ptr().add(offset) }, len))
 }
 
 fn bytes<'a, 'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<&'a [u8]> {

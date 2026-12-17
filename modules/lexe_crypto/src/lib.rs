@@ -176,7 +176,8 @@ fn random_fill_sync<'js>(
 
         let (start, end) = get_start_end_indexes(source_length, size.0, offset);
 
-        let bytes = unsafe { slice::from_raw_parts_mut(raw.ptr.as_ptr(), source_length) };
+        let bytes =
+            unsafe { slice::from_raw_parts_mut(raw.cast::<u8>().as_ptr(), source_length) };
 
         rand::rng().fill(&mut bytes[start + source_offset..end - source_offset]);
     }
@@ -209,7 +210,10 @@ fn get_random_values<'js>(ctx: Ctx<'js>, obj: Object<'js>) -> Result<Object<'js>
         }
 
         let bytes = unsafe {
-            std::slice::from_raw_parts_mut(raw.ptr.as_ptr().add(source_offset), source_length)
+            std::slice::from_raw_parts_mut(
+                raw.cast::<u8>().as_ptr().add(source_offset),
+                source_length,
+            )
         };
 
         rand::rng().fill(bytes)

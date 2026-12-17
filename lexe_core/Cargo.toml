@@ -9,6 +9,7 @@ default = ["macro", "tls-ring", "crypto-rust"]
 uncompressed = []
 macro = ["rquickjs/macro"]
 bindgen = ["rquickjs/bindgen"]
+jit = ["rquickjs/jit-abi", "dep:rquickjs-jit"]
 
 # Node.js-compatible module feature forwards
 base = [
@@ -134,10 +135,14 @@ rand = { version = "0.10.1", features = [
   "alloc",
   "thread_rng",
 ], default-features = false }
-rquickjs = { version = "=0.12.1", features = [
+rquickjs = { package = "quickjs-jit", version = "=0.15.0", features = [
   "futures",
   "rust-alloc",
 ], default-features = false }
+rquickjs-jit = { package = "quickjs-jit-runtime", version = "=0.15.0", features = [
+  "compiler",
+  "futures",
+], optional = true }
 rustls = { version = "0.23", features = ["tls12"], default-features = false }
 rustls-pemfile = { version = "2", features = ["std"], default-features = false }
 ryu = { version = "1", default-features = false }
@@ -150,7 +155,7 @@ zstd = { version = "0.13", default-features = false }
 openssl = { version = "0.10", optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-rquickjs = { version = "=0.12.1", features = ["parallel"], default-features = false }
+rquickjs = { package = "quickjs-jit", version = "=0.15.0", features = ["parallel"], default-features = false }
 lexe_utils = { path = "../libs/lexe_utils", features = ["fs"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -159,7 +164,7 @@ md-5 = { version = "0.11.0", default-features = false }
 md-5 = { version = "0.11.0", default-features = false }
 
 [build-dependencies]
-rquickjs = { version = "=0.12.1", default-features = false }
+rquickjs = { package = "quickjs-jit", version = "=0.15.0", default-features = false }
 phf_codegen = { version = "0.13", default-features = false }
 lexe_build = { path = "../libs/lexe_build" }
 uuid = { version = "1", features = ["v4"], default-features = false }

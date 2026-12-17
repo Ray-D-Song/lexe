@@ -1,0 +1,266 @@
+diff --git a/quickjs.c b/quickjs.c
+index b2ba613..48274e0 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -20603,8 +20603,6 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+         var_buf[i] = JS_UNDEFINED;
+ 
+     stack_buf = var_buf + b->var_count;
+-    for(i = b->stack_size; i < stack_allocated_size; i++)
+-        stack_buf[i] = JS_UNDEFINED;
+     sf->var_refs = (JSVarRef **)(stack_buf + stack_allocated_size);
+     sf->var_ref_count = b->var_ref_count;
+     for(i = 0; i < b->var_ref_count; i++)
+@@ -20625,8 +20623,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+ #endif
+ 
+ #ifdef CONFIG_JIT_ABI
+-    if (argc >= 0 && argc <= 8 && !rt->jit_suspended && rt->jit_backend_vtable &&
+-        rt->jit_backend_vtable->record_feedback) {
++    if (argc >= 0 && argc <= 8 && qjsjit_feedback_enabled(rt, b)) {
+         uint32_t call_types[8];
+         for (i = 0; i < argc; i++) {
+             qjsjit_unpoison_slot(&arg_buf[i]);
+@@ -20762,6 +20759,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                 goto restart;
+             }
+ 
++            /* Reserved helper owners are invisible to the interpreter. Only
++               initialize them when a native entry will receive the frame. */
++            for(i = b->stack_size; i < stack_allocated_size; i++)
++                stack_buf[i] = JS_UNDEFINED;
+             memset(&frame, 0, sizeof(frame));
+             frame.struct_size = sizeof(frame);
+             frame.flags = b->is_strict_mode ? JS_JIT_FUNCTION_STRICT : 0;
+@@ -21406,10 +21407,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+             ret_val = *--sp;
+ #ifdef CONFIG_JIT_ABI
+             {
+-                uint32_t return_type = qjsjit_feedback_type(ret_val);
+-                qjsjit_record_feedback(rt, b, JS_JIT_FEEDBACK_RETURN,
+-                    (uint32_t)(pc - b->byte_code_buf - 1), 0,
+-                    &return_type, 1, 0);
++                if (qjsjit_feedback_enabled(rt, b)) {
++                    uint32_t return_type = qjsjit_feedback_type(ret_val);
++                    qjsjit_record_feedback(rt, b, JS_JIT_FEEDBACK_RETURN,
++                        (uint32_t)(pc - b->byte_code_buf - 1), 0,
++                        &return_type, 1, 0);
++                }
+             }
+ #endif
+             goto done;
+@@ -21417,10 +21420,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+             ret_val = JS_UNDEFINED;
+ #ifdef CONFIG_JIT_ABI
+             {
+-                uint32_t return_type = JS_JIT_VALUE_UNDEFINED;
+-                qjsjit_record_feedback(rt, b, JS_JIT_FEEDBACK_RETURN,
+-                    (uint32_t)(pc - b->byte_code_buf - 1), 0,
+-                    &return_type, 1, 0);
++                if (qjsjit_feedback_enabled(rt, b)) {
++                    uint32_t return_type = JS_JIT_VALUE_UNDEFINED;
++                    qjsjit_record_feedback(rt, b, JS_JIT_FEEDBACK_RETURN,
++                        (uint32_t)(pc - b->byte_code_buf - 1), 0,
++                        &return_type, 1, 0);
++                }
+             }
+ #endif
+             goto done;
+@@ -22007,13 +22012,15 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+ #ifdef CONFIG_JIT_ABI
+                 uint8_t *next_pc;
+                 uint32_t condition_type;
++                bool feedback_active;
+ #endif
+ 
+                 op1 = sp[-1];
+                 pc += 4;
+ #ifdef CONFIG_JIT_ABI
+                 next_pc = pc;
+-                condition_type = qjsjit_feedback_type(op1);
++                feedback_active = qjsjit_feedback_enabled(rt, b);
++                condition_type = feedback_active ? qjsjit_feedback_type(op1) : 0;
+ #endif
+                 if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
+                     res = JS_VALUE_GET_INT(op1);
+@@ -22021,10 +22028,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                     res = JS_ToBoolFree(ctx, op1);
+                 }
+ #ifdef CONFIG_JIT_ABI
+-                qjsjit_record_feedback(rt, b, JS_JIT_FEEDBACK_BRANCH,
+-                    (uint32_t)(pc - b->byte_code_buf - 5), 0,
+-                    &condition_type, 1,
+-                    res ? JS_JIT_FEEDBACK_BRANCH_TAKEN : 0);
++                if (feedback_active) {
++                    qjsjit_record_feedback(rt, b, JS_JIT_FEEDBACK_BRANCH,
++                        (uint32_t)(pc - b->byte_code_buf - 5), 0,
++                        &condition_type, 1,
++                        res ? JS_JIT_FEEDBACK_BRANCH_TAKEN : 0);
++                }
+ #endif
+                 sp--;
+                 if (res) {
+@@ -22048,13 +22057,15 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+ #ifdef CONFIG_JIT_ABI
+                 uint8_t *next_pc;
+                 uint32_t condition_type;
++                bool feedback_active;
+ #endif
+ 
+                 op1 = sp[-1];
+                 pc += 4;
+ #ifdef CONFIG_JIT_ABI
+                 next_pc = pc;
+-                condition_type = qjsjit_feedback_type(op1);
++                feedback_active = qjsjit_feedback_enabled(rt, b);
++                condition_type = feedback_active ? qjsjit_feedback_type(op1) : 0;
+ #endif
+                 if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
+                     res = JS_VALUE_GET_INT(op1);
+@@ -22062,10 +22073,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                     res = JS_ToBoolFree(ctx, op1);
+                 }
+ #ifdef CONFIG_JIT_ABI
+-                qjsjit_record_feedback(rt, b, JS_JIT_FEEDBACK_BRANCH,
+-                    (uint32_t)(pc - b->byte_code_buf - 5), 0,
+-                    &condition_type, 1,
+-                    !res ? JS_JIT_FEEDBACK_BRANCH_TAKEN : 0);
++                if (feedback_active) {
++                    qjsjit_record_feedback(rt, b, JS_JIT_FEEDBACK_BRANCH,
++                        (uint32_t)(pc - b->byte_code_buf - 5), 0,
++                        &condition_type, 1,
++                        !res ? JS_JIT_FEEDBACK_BRANCH_TAKEN : 0);
++                }
+ #endif
+                 sp--;
+                 if (!res) {
+@@ -22089,13 +22102,15 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+ #ifdef CONFIG_JIT_ABI
+                 uint8_t *next_pc;
+                 uint32_t condition_type;
++                bool feedback_active;
+ #endif
+ 
+                 op1 = sp[-1];
+                 pc += 1;
+ #ifdef CONFIG_JIT_ABI
+                 next_pc = pc;
+-                condition_type = qjsjit_feedback_type(op1);
++                feedback_active = qjsjit_feedback_enabled(rt, b);
++                condition_type = feedback_active ? qjsjit_feedback_type(op1) : 0;
+ #endif
+                 if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
+                     res = JS_VALUE_GET_INT(op1);
+@@ -22103,10 +22118,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                     res = JS_ToBoolFree(ctx, op1);
+                 }
+ #ifdef CONFIG_JIT_ABI
+-                qjsjit_record_feedback(rt, b, JS_JIT_FEEDBACK_BRANCH,
+-                    (uint32_t)(pc - b->byte_code_buf - 2), 0,
+-                    &condition_type, 1,
+-                    res ? JS_JIT_FEEDBACK_BRANCH_TAKEN : 0);
++                if (feedback_active) {
++                    qjsjit_record_feedback(rt, b, JS_JIT_FEEDBACK_BRANCH,
++                        (uint32_t)(pc - b->byte_code_buf - 2), 0,
++                        &condition_type, 1,
++                        res ? JS_JIT_FEEDBACK_BRANCH_TAKEN : 0);
++                }
+ #endif
+                 sp--;
+                 if (res) {
+@@ -22130,13 +22147,15 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+ #ifdef CONFIG_JIT_ABI
+                 uint8_t *next_pc;
+                 uint32_t condition_type;
++                bool feedback_active;
+ #endif
+ 
+                 op1 = sp[-1];
+                 pc += 1;
+ #ifdef CONFIG_JIT_ABI
+                 next_pc = pc;
+-                condition_type = qjsjit_feedback_type(op1);
++                feedback_active = qjsjit_feedback_enabled(rt, b);
++                condition_type = feedback_active ? qjsjit_feedback_type(op1) : 0;
+ #endif
+                 if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
+                     res = JS_VALUE_GET_INT(op1);
+@@ -22144,10 +22163,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                     res = JS_ToBoolFree(ctx, op1);
+                 }
+ #ifdef CONFIG_JIT_ABI
+-                qjsjit_record_feedback(rt, b, JS_JIT_FEEDBACK_BRANCH,
+-                    (uint32_t)(pc - b->byte_code_buf - 2), 0,
+-                    &condition_type, 1,
+-                    !res ? JS_JIT_FEEDBACK_BRANCH_TAKEN : 0);
++                if (feedback_active) {
++                    qjsjit_record_feedback(rt, b, JS_JIT_FEEDBACK_BRANCH,
++                        (uint32_t)(pc - b->byte_code_buf - 2), 0,
++                        &condition_type, 1,
++                        !res ? JS_JIT_FEEDBACK_BRANCH_TAKEN : 0);
++                }
+ #endif
+                 sp--;
+                 if (!res) {
+@@ -23342,10 +23363,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                 uint32_t tag;
+ #ifdef CONFIG_JIT_ABI
+                 uint32_t conversion_types[2];
++                bool feedback_active;
+ #endif
+                 op1 = sp[-1];
+ #ifdef CONFIG_JIT_ABI
+-                conversion_types[0] = qjsjit_feedback_type(op1);
++                feedback_active = qjsjit_feedback_enabled(rt, b);
++                conversion_types[0] = feedback_active ? qjsjit_feedback_type(op1) : 0;
+ #endif
+                 tag = JS_VALUE_GET_TAG(op1);
+                 if (tag == JS_TAG_INT || JS_TAG_IS_FLOAT64(tag)) {
+@@ -23355,10 +23378,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                         goto exception;
+                 }
+ #ifdef CONFIG_JIT_ABI
+-                conversion_types[1] = qjsjit_feedback_type(sp[-1]);
+-                qjsjit_record_feedback(rt, b, JS_JIT_FEEDBACK_CONVERSION,
+-                    (uint32_t)(pc - b->byte_code_buf - 1), 0,
+-                    conversion_types, 2, 0);
++                if (feedback_active && qjsjit_feedback_enabled(rt, b)) {
++                    conversion_types[1] = qjsjit_feedback_type(sp[-1]);
++                    qjsjit_record_feedback(rt, b, JS_JIT_FEEDBACK_CONVERSION,
++                        (uint32_t)(pc - b->byte_code_buf - 1), 0,
++                        conversion_types, 2, 0);
++                }
+ #endif
+             }
+             BREAK;
+@@ -23370,10 +23395,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                 double d;
+ #ifdef CONFIG_JIT_ABI
+                 uint32_t conversion_types[2];
++                bool feedback_active;
+ #endif
+                 op1 = sp[-1];
+ #ifdef CONFIG_JIT_ABI
+-                conversion_types[0] = qjsjit_feedback_type(op1);
++                feedback_active = qjsjit_feedback_enabled(rt, b);
++                conversion_types[0] = feedback_active ? qjsjit_feedback_type(op1) : 0;
+ #endif
+                 tag = JS_VALUE_GET_TAG(op1);
+                 if (tag == JS_TAG_INT) {
+@@ -23398,10 +23425,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+                         goto exception;
+                 }
+ #ifdef CONFIG_JIT_ABI
+-                conversion_types[1] = qjsjit_feedback_type(sp[-1]);
+-                qjsjit_record_feedback(rt, b, JS_JIT_FEEDBACK_CONVERSION,
+-                    (uint32_t)(pc - b->byte_code_buf - 1), 0,
+-                    conversion_types, 2, 0);
++                if (feedback_active && qjsjit_feedback_enabled(rt, b)) {
++                    conversion_types[1] = qjsjit_feedback_type(sp[-1]);
++                    qjsjit_record_feedback(rt, b, JS_JIT_FEEDBACK_CONVERSION,
++                        (uint32_t)(pc - b->byte_code_buf - 1), 0,
++                        conversion_types, 2, 0);
++                }
+ #endif
+             }
+             BREAK;

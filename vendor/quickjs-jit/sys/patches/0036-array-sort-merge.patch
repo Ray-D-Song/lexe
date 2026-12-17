@@ -1,0 +1,74 @@
+diff --git a/quickjs.c b/quickjs.c
+index 10d6b3b..f00e432 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -49788,6 +49788,54 @@ exception:
+     return 0;
+ }
+ 
++/* Stable merge sort for Array.prototype.sort: a user comparator is a JS call,
++   so the number of comparisons dominates.  Merge sort needs about
++   n*log2(n) - n of them (fewer than the 3-way quicksort), and checking the
++   boundary before each merge makes already ordered runs nearly free. */
++#define ARRAY_SORT_RUN 8
++
++static void js_array_merge_sort(ValueSlot *a, ValueSlot *tmp, size_t n,
++                                struct array_sort_context *psc)
++{
++    size_t i, j, k, lo, mid, hi, width;
++    ValueSlot v;
++
++    for (lo = 0; lo < n; lo += ARRAY_SORT_RUN) {
++        hi = lo + ARRAY_SORT_RUN < n ? lo + ARRAY_SORT_RUN : n;
++        for (i = lo + 1; i < hi; i++) {
++            if (js_array_cmp_generic(&a[i - 1], &a[i], psc) <= 0)
++                continue;
++            v = a[i];
++            j = i;
++            do {
++                a[j] = a[j - 1];
++                j--;
++            } while (j > lo && js_array_cmp_generic(&a[j - 1], &v, psc) > 0);
++            a[j] = v;
++        }
++    }
++    for (width = ARRAY_SORT_RUN; width < n; width *= 2) {
++        for (lo = 0; lo + width < n; lo += 2 * width) {
++            mid = lo + width;
++            hi = mid + width < n ? mid + width : n;
++            if (js_array_cmp_generic(&a[mid - 1], &a[mid], psc) <= 0)
++                continue;
++            memcpy(tmp, a + lo, (mid - lo) * sizeof(*a));
++            i = 0;
++            j = mid;
++            k = lo;
++            while (i < mid - lo && j < hi) {
++                if (js_array_cmp_generic(&a[j], &tmp[i], psc) < 0)
++                    a[k++] = a[j++];
++                else
++                    a[k++] = tmp[i++];
++            }
++            while (i < mid - lo)
++                a[k++] = tmp[i++];
++        }
++    }
++}
++
+ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv)
+ {
+@@ -49832,7 +49880,13 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
+         array[pos].pos = i;
+         pos++;
+     }
+-    rqsort(array, pos, sizeof(*array), js_array_cmp_generic, &asc);
++    if (pos > 1) {
++        ValueSlot *tmp = js_malloc(ctx, pos * sizeof(*array));
++        if (tmp == NULL)
++            goto exception;
++        js_array_merge_sort(array, tmp, pos, &asc);
++        js_free(ctx, tmp);
++    }
+     if (asc.exception)
+         goto exception;
+ 

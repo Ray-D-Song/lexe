@@ -54,7 +54,7 @@ rand = { version = "0.10.1", features = [
   "std",
   "thread_rng",
 ], default-features = false }
-rquickjs = { version = "=0.12.1", default-features = false }
+rquickjs = { package = "quickjs-jit", version = "=0.15.0", default-features = false }
 sha2 = { version = "0.11", default-features = false }
 tokio = { version = "1", features = [
   "fs",

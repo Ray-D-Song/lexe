@@ -15,7 +15,7 @@ lexe_context = { version = "0.1.14", path = "../../libs/lexe_context" }
 lexe_hooking = { version = "0.1.14", path = "../../libs/lexe_hooking" }
 lexe_utils = { version = "0.1.14", path = "../../libs/lexe_utils", default-features = false }
 once_cell = { version = "1", features = ["std"], default-features = false }
-rquickjs = { version = "=0.12.1", default-features = false }
+rquickjs = { package = "quickjs-jit", version = "=0.15.0", default-features = false }
 tokio = { version = "1", features = [
   "macros",
   "sync",
