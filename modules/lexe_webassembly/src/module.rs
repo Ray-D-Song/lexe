@@ -95,160 +95,403 @@ pub struct ModuleMetadata {
     global_types: Vec<(ModuleValType, bool)>,
 }
 
-fn map_val_type(ty: wasmparser::ValType) -> ModuleValType {
-    match ty {
-        wasmparser::ValType::I32 => ModuleValType::I32,
-        wasmparser::ValType::I64 => ModuleValType::I64,
-        wasmparser::ValType::F32 => ModuleValType::F32,
-        wasmparser::ValType::F64 => ModuleValType::F64,
-        wasmparser::ValType::V128 => ModuleValType::V128,
-        wasmparser::ValType::Ref(rt) => {
-            if rt.is_extern_ref() {
-                ModuleValType::ExternRef
-            } else {
-                ModuleValType::FuncRef
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn remaining(&self) -> &'a [u8] {
+        &self.bytes[self.pos..]
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn read_byte(&mut self) -> std::result::Result<u8, String> {
+        let b = *self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| "unexpected end of wasm binary".to_string())?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_slice(&mut self, len: usize) -> std::result::Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| "wasm binary offset overflow".to_string())?;
+        if end > self.bytes.len() {
+            return Err("unexpected end of wasm binary".to_string());
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u32(&mut self) -> std::result::Result<u32, String> {
+        let mut result = 0u32;
+        let mut shift = 0u32;
+        loop {
+            let b = self.read_byte()?;
+            result |= ((b & 0x7f) as u32) << shift;
+            if b & 0x80 == 0 {
+                return Ok(result);
             }
-        },
+            shift += 7;
+            if shift >= 35 {
+                return Err("invalid leb128 u32".to_string());
+            }
+        }
+    }
+
+    fn skip_leb(&mut self) -> std::result::Result<(), String> {
+        for _ in 0..10 {
+            if self.read_byte()? & 0x80 == 0 {
+                return Ok(());
+            }
+        }
+        Err("invalid leb128".to_string())
+    }
+
+    fn read_name(&mut self) -> std::result::Result<String, String> {
+        let len = self.read_u32()? as usize;
+        let slice = self.read_slice(len)?;
+        std::str::from_utf8(slice)
+            .map(|s| s.to_string())
+            .map_err(|_| "invalid utf-8 name in wasm binary".to_string())
+    }
+
+    fn read_val_type(&mut self) -> std::result::Result<ModuleValType, String> {
+        match self.read_byte()? {
+            0x7f => Ok(ModuleValType::I32),
+            0x7e => Ok(ModuleValType::I64),
+            0x7d => Ok(ModuleValType::F32),
+            0x7c => Ok(ModuleValType::F64),
+            0x7b => Ok(ModuleValType::V128),
+            0x70 => Ok(ModuleValType::FuncRef),
+            0x6f => Ok(ModuleValType::ExternRef),
+            0x63 | 0x64 => {
+                // Typed ref (ref null? heaptype): heaptype is s33 (negative = abstract, >=0 = type idx).
+                let first = self.read_byte()?;
+                if first & 0x80 != 0 {
+                    // Multi-byte heaptype (type index) -> treat as FuncRef
+                    while self.read_byte()? & 0x80 != 0 {}
+                    Ok(ModuleValType::FuncRef)
+                } else if first == 0x6f || first == 0x72 {
+                    Ok(ModuleValType::ExternRef)
+                } else {
+                    Ok(ModuleValType::FuncRef)
+                }
+            },
+            // Abstract heap types used directly as reftype/valtype (GC / function-references)
+            0x72 => Ok(ModuleValType::ExternRef),
+            _ => Ok(ModuleValType::FuncRef),
+        }
+    }
+
+    fn skip_limits(&mut self) -> std::result::Result<(), String> {
+        let flags = self.read_byte()?;
+        // min (u32 or u64 for memory64/table64)
+        self.skip_leb()?;
+        if flags & 0x01 != 0 {
+            // max
+            self.skip_leb()?;
+        }
+        Ok(())
+    }
+
+    fn skip_const_expr(&mut self) -> std::result::Result<(), String> {
+        loop {
+            match self.read_byte()? {
+                0x0b => return Ok(()),
+                0x41 | 0x42 | 0x23 | 0xd2 => self.skip_leb()?,
+                0x43 => {
+                    self.read_slice(4)?;
+                },
+                0x44 => {
+                    self.read_slice(8)?;
+                },
+                0xd0 => {
+                    // ref.null heaptype
+                    self.skip_leb()?;
+                },
+                0xfd => {
+                    // v128.const (0x0c) + 16 bytes
+                    let sub = self.read_u32()?;
+                    if sub == 0x0c {
+                        self.read_slice(16)?;
+                    }
+                },
+                0xfb => {
+                    // GC const instructions (struct.new, array.new, etc.)
+                    let sub = self.read_u32()?;
+                    match sub {
+                        0..=1 | 6..=7 => self.skip_leb()?,
+                        8 => {
+                            self.skip_leb()?;
+                            self.skip_leb()?;
+                        },
+                        _ => {},
+                    }
+                },
+                // Extended const ops (i32/i64 add/sub/mul) take no immediates
+                0x6a..=0x6c | 0x7c..=0x7e => {},
+                _ => {},
+            }
+        }
+    }
+
+    fn read_func_type(&mut self) -> std::result::Result<FuncSigMeta, String> {
+        let param_count = self.read_u32()? as usize;
+        let mut params = Vec::with_capacity(param_count);
+        for _ in 0..param_count {
+            params.push(self.read_val_type()?);
+        }
+        let result_count = self.read_u32()? as usize;
+        let mut results = Vec::with_capacity(result_count);
+        for _ in 0..result_count {
+            results.push(self.read_val_type()?);
+        }
+        Ok(FuncSigMeta { params, results })
+    }
+
+    fn skip_storage_type(&mut self) -> std::result::Result<(), String> {
+        let b = self.read_byte()?;
+        match b {
+            0x78 | 0x77 => Ok(()), // i8, i16 packed types
+            0x63 | 0x64 => self.skip_leb(),
+            _ => Ok(()),
+        }
+    }
+
+    fn parse_composite_type(
+        &mut self,
+        tag: u8,
+    ) -> std::result::Result<Option<FuncSigMeta>, String> {
+        match tag {
+            0x60 => Ok(Some(self.read_func_type()?)),
+            0x5f => {
+                // struct
+                let count = self.read_u32()?;
+                for _ in 0..count {
+                    self.skip_storage_type()?;
+                    self.read_byte()?; // mutability
+                }
+                Ok(None)
+            },
+            0x5e => {
+                // array
+                self.skip_storage_type()?;
+                self.read_byte()?; // mutability
+                Ok(None)
+            },
+            _ => Err(format!("unsupported composite type tag: 0x{tag:02x}")),
+        }
+    }
+
+    fn parse_sub_type(&mut self) -> std::result::Result<Option<FuncSigMeta>, String> {
+        let tag = self.read_byte()?;
+        match tag {
+            0x4f | 0x50 => {
+                let super_count = self.read_u32()?;
+                for _ in 0..super_count {
+                    self.skip_leb()?;
+                }
+                let comp = self.read_byte()?;
+                self.parse_composite_type(comp)
+            },
+            _ => self.parse_composite_type(tag),
+        }
     }
 }
 
-fn map_func_type(ft: &wasmparser::FuncType) -> FuncSigMeta {
-    FuncSigMeta {
-        params: ft.params().iter().copied().map(map_val_type).collect(),
-        results: ft.results().iter().copied().map(map_val_type).collect(),
-    }
-}
-
-/// Validates raw bytes via `wasmparser` feature gating + `wasmz::Engine`.
+/// Validates raw bytes via `wasmz::validate`.
 pub fn precheck(bytes: &[u8]) -> std::result::Result<(), String> {
-    let mut validator = wasmparser::Validator::new_with_features(crate::engine::wasm_features());
-    validator
-        .validate_all(bytes)
-        .map(|_| ())
-        .map_err(|err| err.to_string())
+    wasmz::validate(bytes).map_err(|err| err.to_string())
 }
 
 fn extract_module_metadata(bytes: &[u8]) -> std::result::Result<ModuleMetadata, String> {
+    let mut reader = Reader::new(bytes);
+    if reader.read_slice(4)? != b"\0asm" {
+        return Err("invalid wasm magic header".to_string());
+    }
+    if reader.read_slice(4)? != [1, 0, 0, 0] {
+        return Err("unsupported wasm binary version".to_string());
+    }
+
     let mut metadata = ModuleMetadata::default();
     let mut type_sigs: HashMap<usize, FuncSigMeta> = HashMap::new();
     let mut next_type_idx = 0usize;
 
-    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
-        let payload = payload.map_err(|err| err.to_string())?;
-        match payload {
-            wasmparser::Payload::TypeSection(reader) => {
-                for rec_group in reader {
-                    let rec_group = rec_group.map_err(|err| err.to_string())?;
-                    for sub_type in rec_group.into_types() {
-                        if let wasmparser::CompositeInnerType::Func(ft) =
-                            &sub_type.composite_type.inner
-                        {
-                            type_sigs.insert(next_type_idx, map_func_type(ft));
+    while !reader.is_empty() {
+        let section_id = reader.read_byte()?;
+        let section_len = reader.read_u32()? as usize;
+        let payload = reader.read_slice(section_len)?;
+        let mut sec = Reader::new(payload);
+
+        match section_id {
+            0 => {
+                // CustomSection
+                let name = sec.read_name()?;
+                metadata
+                    .custom_sections
+                    .push((name, sec.remaining().to_vec()));
+            },
+            1 => {
+                // TypeSection
+                let count = sec.read_u32()?;
+                for _ in 0..count {
+                    let peek = *sec
+                        .remaining()
+                        .first()
+                        .ok_or_else(|| "unexpected end of type section".to_string())?;
+                    if peek == 0x4e {
+                        sec.read_byte()?;
+                        let rec_count = sec.read_u32()?;
+                        for _ in 0..rec_count {
+                            if let Some(sig) = sec.parse_sub_type()? {
+                                type_sigs.insert(next_type_idx, sig);
+                            }
+                            next_type_idx += 1;
+                        }
+                    } else {
+                        if let Some(sig) = sec.parse_sub_type()? {
+                            type_sigs.insert(next_type_idx, sig);
                         }
                         next_type_idx += 1;
                     }
                 }
             },
-            wasmparser::Payload::ImportSection(reader) => {
-                for import in reader {
-                    let import = import.map_err(|err| err.to_string())?;
+            2 => {
+                // ImportSection
+                let count = sec.read_u32()?;
+                for _ in 0..count {
+                    let module = sec.read_name()?;
+                    let name = sec.read_name()?;
                     let mut func_sig = None;
-                    let kind = match import.ty {
-                        wasmparser::TypeRef::Func(type_idx) => {
-                            let sig = type_sigs
-                                .get(&(type_idx as usize))
-                                .cloned()
-                                .unwrap_or_default();
+                    let kind = match sec.read_byte()? {
+                        0x00 => {
+                            let type_idx = sec.read_u32()? as usize;
+                            let sig = type_sigs.get(&type_idx).cloned().unwrap_or_default();
                             metadata.func_sigs.push(sig.clone());
                             metadata.imported_func_count += 1;
                             func_sig = Some(sig);
                             ExternKind::Function
                         },
-                        wasmparser::TypeRef::Table(tt) => {
-                            let elem = map_val_type(wasmparser::ValType::Ref(tt.element_type));
+                        0x01 => {
+                            let elem = sec.read_val_type()?;
+                            sec.skip_limits()?;
                             metadata.table_elems.push(elem);
                             ExternKind::Table
                         },
-                        wasmparser::TypeRef::Memory(_) => ExternKind::Memory,
-                        wasmparser::TypeRef::Global(gt) => {
-                            let pair = (map_val_type(gt.content_type), gt.mutable);
-                            metadata.global_types.push(pair);
+                        0x02 => {
+                            sec.skip_limits()?;
+                            ExternKind::Memory
+                        },
+                        0x03 => {
+                            let val_ty = sec.read_val_type()?;
+                            let mutable = sec.read_byte()? != 0;
+                            metadata.global_types.push((val_ty, mutable));
                             ExternKind::Global
                         },
-                        wasmparser::TypeRef::Tag(_) => ExternKind::Function,
+                        0x04 => {
+                            sec.read_byte()?; // attribute
+                            sec.skip_leb()?; // type idx
+                            ExternKind::Function
+                        },
+                        other => return Err(format!("unknown import kind: 0x{other:02x}")),
                     };
                     metadata.imports.push(ImportDescriptor {
-                        module: import.module.to_string(),
-                        name: import.name.to_string(),
+                        module,
+                        name,
                         kind,
                         func_sig,
                     });
                 }
             },
-            wasmparser::Payload::FunctionSection(reader) => {
-                for type_idx in reader {
-                    let type_idx = type_idx.map_err(|err| err.to_string())?;
-                    let sig = type_sigs
-                        .get(&(type_idx as usize))
-                        .cloned()
-                        .unwrap_or_default();
+            3 => {
+                // FunctionSection
+                let count = sec.read_u32()?;
+                for _ in 0..count {
+                    let type_idx = sec.read_u32()? as usize;
+                    let sig = type_sigs.get(&type_idx).cloned().unwrap_or_default();
                     metadata.func_sigs.push(sig);
                 }
             },
-            wasmparser::Payload::TableSection(reader) => {
-                for table in reader {
-                    let table = table.map_err(|err| err.to_string())?;
-                    let elem = map_val_type(wasmparser::ValType::Ref(table.ty.element_type));
+            4 => {
+                // TableSection
+                let count = sec.read_u32()?;
+                for _ in 0..count {
+                    let has_expr = if sec.remaining().starts_with(&[0x40, 0x00]) {
+                        sec.read_slice(2)?;
+                        true
+                    } else {
+                        false
+                    };
+                    let elem = sec.read_val_type()?;
+                    sec.skip_limits()?;
+                    if has_expr {
+                        sec.skip_const_expr()?;
+                    }
                     metadata.table_elems.push(elem);
                 }
             },
-            wasmparser::Payload::GlobalSection(reader) => {
-                for global in reader {
-                    let global = global.map_err(|err| err.to_string())?;
-                    metadata
-                        .global_types
-                        .push((map_val_type(global.ty.content_type), global.ty.mutable));
+            6 => {
+                // GlobalSection
+                let count = sec.read_u32()?;
+                for _ in 0..count {
+                    let val_ty = sec.read_val_type()?;
+                    let mutable = sec.read_byte()? != 0;
+                    sec.skip_const_expr()?;
+                    metadata.global_types.push((val_ty, mutable));
                 }
             },
-            wasmparser::Payload::ExportSection(reader) => {
-                for export in reader {
-                    let export = export.map_err(|err| err.to_string())?;
-                    let (kind, func_sig, table_elem, global_type) = match export.kind {
-                        wasmparser::ExternalKind::Func => (
+            7 => {
+                // ExportSection
+                let count = sec.read_u32()?;
+                for _ in 0..count {
+                    let name = sec.read_name()?;
+                    let kind_byte = sec.read_byte()?;
+                    let index = sec.read_u32()?;
+                    let (kind, func_sig, table_elem, global_type) = match kind_byte {
+                        0x00 => (
                             ExternKind::Function,
-                            metadata.func_sigs.get(export.index as usize).cloned(),
+                            metadata.func_sigs.get(index as usize).cloned(),
                             None,
                             None,
                         ),
-                        wasmparser::ExternalKind::Table => (
+                        0x01 => (
                             ExternKind::Table,
                             None,
-                            metadata.table_elems.get(export.index as usize).copied(),
+                            metadata.table_elems.get(index as usize).copied(),
                             None,
                         ),
-                        wasmparser::ExternalKind::Memory => (ExternKind::Memory, None, None, None),
-                        wasmparser::ExternalKind::Global => (
+                        0x02 => (ExternKind::Memory, None, None, None),
+                        0x03 => (
                             ExternKind::Global,
                             None,
                             None,
-                            metadata.global_types.get(export.index as usize).copied(),
+                            metadata.global_types.get(index as usize).copied(),
                         ),
-                        wasmparser::ExternalKind::Tag => (ExternKind::Function, None, None, None),
+                        0x04 => (ExternKind::Function, None, None, None),
+                        other => return Err(format!("unknown export kind: 0x{other:02x}")),
                     };
                     metadata.exports.push(ExportDescriptor {
-                        name: export.name.to_string(),
+                        name,
                         kind,
-                        index: export.index,
+                        index,
                         func_sig,
                         table_elem,
                         global_type,
                     });
                 }
-            },
-            wasmparser::Payload::CustomSection(reader) => {
-                metadata
-                    .custom_sections
-                    .push((reader.name().to_string(), reader.data().to_vec()));
             },
             _ => {},
         }
