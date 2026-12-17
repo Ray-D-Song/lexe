@@ -11,8 +11,10 @@ on:
         type: string
 
 env:
-  RUST_TOOLCHAIN: "1.100.0"
+  RUST_TOOLCHAIN: "nightly"
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  BUILD_STD_FLAGS: "-Z build-std=std,panic_abort -Z build-std-features=optimize_for_size"
+  SIZE_RUSTFLAGS: "-Zunstable-options -Cpanic=immediate-abort"
 
 permissions:
   contents: write
@@ -47,7 +49,7 @@ jobs:
             arch: x64
             libc: gnu
             zig: true
-            rustflags: "-Ctarget-cpu=haswell -Cpanic=abort"
+            rustflags: "-Ctarget-cpu=haswell"
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset: lexe-linux-arm64-gnu
@@ -55,7 +57,7 @@ jobs:
             arch: arm64
             libc: gnu
             zig: true
-            rustflags: "-Ctarget-cpu=neoverse-n1 -Cpanic=abort"
+            rustflags: "-Ctarget-cpu=neoverse-n1"
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             asset: lexe-linux-x64-musl
@@ -109,6 +111,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
+          components: rust-src
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-build
@@ -135,14 +138,21 @@ jobs:
       - name: Build release binary (glibc 2.28 baseline)
         if: matrix.libc == 'gnu'
         env:
-          RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo zigbuild --locked --release -p lexe --target ${{ matrix.target }}.2.28
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
+          RUSTFLAGS: "${{ matrix.rustflags }} ${{ env.SIZE_RUSTFLAGS }}"
+        run: cargo zigbuild --release -p lexe ${{ env.BUILD_STD_FLAGS }} --target ${{ matrix.target }}.2.28
       - name: Build release binary (static musl)
         if: matrix.libc == 'musl'
-        run: cargo build --locked --release -p lexe --target ${{ matrix.target }}
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
+          RUSTFLAGS: ${{ env.SIZE_RUSTFLAGS }}
+        run: cargo build --release -p lexe ${{ env.BUILD_STD_FLAGS }} --target ${{ matrix.target }}
       - name: Build release binary (macOS and Windows)
         if: matrix.libc == ''
-        run: cargo build --locked --release -p lexe --target ${{ matrix.target }}
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
+          RUSTFLAGS: ${{ env.SIZE_RUSTFLAGS }}
+        run: cargo build --release -p lexe ${{ env.BUILD_STD_FLAGS }} --target ${{ matrix.target }}
       - name: Verify libc linkage and glibc baseline
         if: matrix.libc == 'gnu'
         shell: bash
