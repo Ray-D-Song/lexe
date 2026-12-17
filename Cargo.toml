@@ -1,3 +1,5 @@
+cargo-features = ["codegen-backend"]
+
 [workspace]
 resolver = "2"
 
@@ -58,6 +60,16 @@ members = [
   "lexe_core",
   "lexe",
 ]
+
+[profile.dev]
+codegen-backend = "cranelift"
+
+[profile.release-cranelift]
+inherits = "release"
+codegen-backend = "cranelift"
+lto = false
+codegen-units = 16
+opt-level = 3
 
 [profile.diagnostics]
 inherits = "release"
