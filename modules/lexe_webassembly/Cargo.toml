@@ -14,7 +14,7 @@ path = "src/lib.rs"
 [dependencies]
 lexe_utils = { version = "0.1.14", path = "../../libs/lexe_utils", default-features = false }
 rquickjs = { version = "=0.12.1", features = ["loader", "std"], default-features = false }
-wasmz = { git = "https://github.com/Ray-D-Song/wasmz.git", tag = "v0.1.7" }
+wasmz = { git = "https://github.com/Ray-D-Song/wasmz.git", tag = "v0.1.10" }
 
 [dev-dependencies]
 lexe_test = { path = "../../libs/lexe_test" }
