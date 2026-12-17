@@ -15,6 +15,8 @@ typedef struct QjsJitVal {
     int64_t tag;
 } QjsJitVal;
 
+#define QJS_TAG_SYMBOL      (-8)
+#define QJS_TAG_STRING      (-7)
 #define QJS_TAG_OBJECT      (-1)
 #define QJS_TAG_INT         0
 #define QJS_TAG_BOOL        1
@@ -58,6 +60,8 @@ typedef struct QjsJitIcEntry {
 
 typedef struct QjsJitIc {
     QjsJitIcEntry entries[QJS_IC_SLOTS_JIT];
+    uint32_t atom;
+    uint32_t next_pc_off;
     uint8_t next_evict;
 } QjsJitIc;
 

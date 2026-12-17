@@ -55,9 +55,10 @@ typedef void (*FreeValFn)(void *ctx, QjsJitVal v);
 typedef int (*BinarySlowFn)(void *ctx, void *sf, QjsJitVal *sp, uint32_t pc_off);
 typedef int (*UnarySlowFn)(void *ctx, void *sf, QjsJitVal *sp, uint32_t pc_off);
 typedef int (*ToBoolSlowFn)(void *ctx, QjsJitVal v);
-typedef int (*FieldSlowFn)(void *ctx, void *sf, QjsJitVal *sp, uint32_t atom, QjsJitIc *ic, uint32_t pc_off);
+typedef int (*FieldSlowFn)(void *ctx, void *sf, QjsJitVal *sp, QjsJitIc *ic);
 typedef int (*CallHelperFn)(void *ctx, void *sf, QjsJitVal *sp, uint32_t argc, uint32_t pc_off);
 typedef int (*GetVarFn)(void *ctx, void *sf, QjsJitVal *sp, uint32_t atom, uint32_t pc_off);
+typedef int (*NewObjFn)(void *ctx, QjsJitVal *sp);
 typedef int (*PollIntFn)(void *ctx);
 
 ALWAYS_INLINE void dup_val_inline(QjsJitVal v) {
@@ -256,6 +257,131 @@ int64_t STENCIL_CC stencil_nip(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *va
     sp[-2] = sp[-1];
     sp--;
     free_val_inline(ctx, old, HELPER_0(FreeValFn));
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_insert2(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    QjsJitVal top = sp[-1];
+    sp[0] = top;
+    sp[-1] = sp[-2];
+    dup_val_inline(top);
+    sp[-2] = top;
+    sp++;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_insert3(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    QjsJitVal top = sp[-1];
+    sp[0] = top;
+    sp[-1] = sp[-2];
+    sp[-2] = sp[-3];
+    dup_val_inline(top);
+    sp[-3] = top;
+    sp++;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_perm3(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    QjsJitVal tmp = sp[-2];
+    sp[-2] = sp[-3];
+    sp[-3] = tmp;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_rot3l(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    QjsJitVal tmp = sp[-3];
+    sp[-3] = sp[-2];
+    sp[-2] = sp[-1];
+    sp[-1] = tmp;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_dup1(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    QjsJitVal v = sp[-2];
+    sp[0] = sp[-1];
+    dup_val_inline(v);
+    sp[-1] = v;
+    sp++;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_dup2(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    QjsJitVal v0 = sp[-2];
+    QjsJitVal v1 = sp[-1];
+    dup_val_inline(v0);
+    dup_val_inline(v1);
+    sp[0] = v0;
+    sp[1] = v1;
+    sp += 2;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_set_var_ref(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    void *vr = SF_JIT_VREFS(sf)[(uint32_t)imm32_0()];
+    QjsJitVal *slot = VR_PVALUE(vr);
+    QjsJitVal v = sp[-1];
+    QjsJitVal old = *slot;
+    dup_val_inline(v);
+    *slot = v;
+    free_val_inline(ctx, old, HELPER_0(FreeValFn));
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_put_var(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    if (UNLIKELY(HELPER_0(GetVarFn)(ctx, sf, sp, (uint32_t)imm32_0(), (uint32_t)imm32_1()) < 0)) {
+        SF_CUR_SP(sf) = sp - 1;
+        return -1;
+    }
+    sp--;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_object(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    if (UNLIKELY(HELPER_0(NewObjFn)(ctx, sp) < 0)) {
+        SF_CUR_SP(sf) = sp;
+        return -1;
+    }
+    sp++;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_to_propkey(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    int64_t t = sp[-1].tag;
+    if (LIKELY(t == QJS_TAG_INT || t == QJS_TAG_STRING || t == QJS_TAG_SYMBOL)) {
+        NEXT();
+    }
+    if (UNLIKELY(HELPER_0(UnarySlowFn)(ctx, sf, sp, (uint32_t)imm32_0()) < 0)) {
+        SF_CUR_SP(sf) = sp;
+        return -1;
+    }
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_to_propkey2(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    int64_t t_obj = sp[-2].tag;
+    int64_t t_key = sp[-1].tag;
+    if (LIKELY(t_obj != QJS_TAG_UNDEFINED && t_obj != QJS_TAG_NULL &&
+               (t_key == QJS_TAG_INT || t_key == QJS_TAG_STRING || t_key == QJS_TAG_SYMBOL))) {
+        NEXT();
+    }
+    if (UNLIKELY(HELPER_0(UnarySlowFn)(ctx, sf, sp, (uint32_t)imm32_0()) < 0)) {
+        SF_CUR_SP(sf) = sp;
+        return -1;
+    }
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_instanceof(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    if (UNLIKELY(HELPER_0(BinarySlowFn)(ctx, sf, sp, (uint32_t)imm32_0()) < 0)) {
+        SF_CUR_SP(sf) = sp - 2;
+        return -1;
+    }
+    sp--;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_typeof(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    HELPER_0(UnarySlowFn)(ctx, sf, sp, (uint32_t)imm32_0());
     NEXT();
 }
 
@@ -891,7 +1017,26 @@ int64_t STENCIL_CC stencil_get_field(void *ctx, void *sf, QjsJitVal *sp, QjsJitV
             }
         }
     }
-    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, (uint32_t)imm32_0(), ic, (uint32_t)imm32_1()) < 0)) {
+    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, ic) < 0)) {
+        SF_CUR_SP(sf) = sp - 1;
+        return -1;
+    }
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_get_field_mono(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    QjsJitVal obj = sp[-1];
+    if (LIKELY(obj.tag == QJS_TAG_OBJECT)) {
+        void *p = obj.u.ptr;
+        if (LIKELY(SHAPE_ID(OBJ_SHAPE(p)) == IMM64_0())) {
+            QjsJitVal val = OBJ_PROP(p)[(uint32_t)imm32_0()];
+            dup_val_inline(val);
+            free_val_inline(ctx, obj, HELPER_1(FreeValFn));
+            sp[-1] = val;
+            NEXT();
+        }
+    }
+    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, (QjsJitIc *)IMM64_1()) < 0)) {
         SF_CUR_SP(sf) = sp - 1;
         return -1;
     }
@@ -942,7 +1087,7 @@ int64_t STENCIL_CC stencil_get_field2(void *ctx, void *sf, QjsJitVal *sp, QjsJit
             }
         }
     }
-    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, (uint32_t)imm32_0(), ic, (uint32_t)imm32_1()) < 0)) {
+    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, ic) < 0)) {
         SF_CUR_SP(sf) = sp;
         return -1;
     }
@@ -981,7 +1126,30 @@ int64_t STENCIL_CC stencil_put_field(void *ctx, void *sf, QjsJitVal *sp, QjsJitV
             }
         }
     }
-    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, (uint32_t)imm32_0(), ic, (uint32_t)imm32_1()) < 0)) {
+    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, ic) < 0)) {
+        SF_CUR_SP(sf) = sp - 2;
+        return -1;
+    }
+    sp -= 2;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_put_field_mono(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    QjsJitVal obj = sp[-2];
+    if (LIKELY(obj.tag == QJS_TAG_OBJECT)) {
+        void *p = obj.u.ptr;
+        if (LIKELY(SHAPE_ID(OBJ_SHAPE(p)) == IMM64_0())) {
+            QjsJitVal *slot = &OBJ_PROP(p)[(uint32_t)imm32_0()];
+            QjsJitVal old = *slot;
+            *slot = sp[-1];
+            FreeValFn f = HELPER_1(FreeValFn);
+            free_val_inline(ctx, old, f);
+            free_val_inline(ctx, obj, f);
+            sp -= 2;
+            NEXT();
+        }
+    }
+    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, (QjsJitIc *)IMM64_1()) < 0)) {
         SF_CUR_SP(sf) = sp - 2;
         return -1;
     }
@@ -1112,6 +1280,40 @@ int64_t STENCIL_CC stencil_call(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *v
 }
 
 int64_t STENCIL_CC stencil_call_method(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    uint32_t argc = (uint32_t)imm32_0();
+    if (UNLIKELY(HELPER_0(CallHelperFn)(ctx, sf, sp, argc, (uint32_t)imm32_1()) < 0)) {
+        SF_CUR_SP(sf) = sp - argc - 2;
+        return -1;
+    }
+    sp -= (argc + 1);
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_tail_call(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    uint32_t argc = (uint32_t)imm32_0();
+    if (UNLIKELY(HELPER_0(CallHelperFn)(ctx, sf, sp, argc, (uint32_t)imm32_1()) < 0)) {
+        SF_CUR_SP(sf) = sp - argc - 1;
+        return -1;
+    }
+    sp -= argc;
+    SF_JIT_RET(sf) = sp[-1];
+    SF_CUR_SP(sf) = sp - 1;
+    return 0;
+}
+
+int64_t STENCIL_CC stencil_tail_call_method(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
+    uint32_t argc = (uint32_t)imm32_0();
+    if (UNLIKELY(HELPER_0(CallHelperFn)(ctx, sf, sp, argc, (uint32_t)imm32_1()) < 0)) {
+        SF_CUR_SP(sf) = sp - argc - 2;
+        return -1;
+    }
+    sp -= (argc + 1);
+    SF_JIT_RET(sf) = sp[-1];
+    SF_CUR_SP(sf) = sp - 1;
+    return 0;
+}
+
+int64_t STENCIL_CC stencil_call_constructor(void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool) {
     uint32_t argc = (uint32_t)imm32_0();
     if (UNLIKELY(HELPER_0(CallHelperFn)(ctx, sf, sp, argc, (uint32_t)imm32_1()) < 0)) {
         SF_CUR_SP(sf) = sp - argc - 2;

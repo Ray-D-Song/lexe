@@ -827,6 +827,8 @@ typedef struct QjsIcEntry {
 
 typedef struct QjsInlineCache {
     QjsIcEntry entries[QJS_IC_SLOTS];
+    uint32_t atom;
+    uint32_t next_pc_off;
     uint8_t next_evict;
 } QjsInlineCache;
 
@@ -22518,6 +22520,8 @@ static void qjs_init_ic_table(JSRuntime *rt, JSFunctionBytecode *b)
         uint8_t op = buf[pos];
         int sz = short_opcode_info(op).size;
         if (op == OP_get_field || op == OP_get_field2 || op == OP_put_field) {
+            table[idx - 1].atom = get_u32(buf + pos + 1);
+            table[idx - 1].next_pc_off = (uint32_t)(pos + sz);
             pc_map[pos] = idx++;
         }
         pos += sz;

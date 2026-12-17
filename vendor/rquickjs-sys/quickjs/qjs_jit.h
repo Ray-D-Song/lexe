@@ -245,6 +245,80 @@ static int qjs_jit_h_get_var(JSContext *ctx, JSStackFrame *sf, JSValue *sp,
     return 0;
 }
 
+static int qjs_jit_h_put_var(JSContext *ctx, JSStackFrame *sf, JSValue *sp,
+                             uint32_t atom, uint32_t pc_off)
+{
+    sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
+    int ret = JS_SetGlobalVar(ctx, (JSAtom)atom, sp[-1], 0);
+    return (ret < 0) ? -1 : 0;
+}
+
+static int qjs_jit_h_object(JSContext *ctx, JSValue *sp)
+{
+    JSValue v = JS_NewObject(ctx);
+    if (unlikely(JS_IsException(v)))
+        return -1;
+    sp[0] = v;
+    return 0;
+}
+
+static int qjs_jit_h_to_propkey_slow(JSContext *ctx, JSStackFrame *sf, JSValue *sp, uint32_t pc_off)
+{
+    sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
+    JSValue v = JS_ToPropertyKey(ctx, sp[-1]);
+    if (unlikely(JS_IsException(v)))
+        return -1;
+    JS_FreeValue(ctx, sp[-1]);
+    sp[-1] = v;
+    return 0;
+}
+
+static int qjs_jit_h_to_propkey2_slow(JSContext *ctx, JSStackFrame *sf, JSValue *sp, uint32_t pc_off)
+{
+    sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
+    if (unlikely(JS_IsUndefined(sp[-2]) || JS_IsNull(sp[-2]))) {
+        JS_ThrowTypeError(ctx, "value has no property");
+        return -1;
+    }
+    JSValue v = JS_ToPropertyKey(ctx, sp[-1]);
+    if (unlikely(JS_IsException(v)))
+        return -1;
+    JS_FreeValue(ctx, sp[-1]);
+    sp[-1] = v;
+    return 0;
+}
+
+static int qjs_jit_h_instanceof(JSContext *ctx, JSStackFrame *sf, JSValue *sp, uint32_t pc_off)
+{
+    sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
+    return js_operator_instanceof(ctx, sp);
+}
+
+static int qjs_jit_h_typeof(JSContext *ctx, JSStackFrame *sf, JSValue *sp, uint32_t pc_off)
+{
+    (void)sf; (void)pc_off;
+    JSValue op1 = sp[-1];
+    JSAtom atom = js_operator_typeof(ctx, op1);
+    JS_FreeValue(ctx, op1);
+    sp[-1] = JS_AtomToString(ctx, atom);
+    return 0;
+}
+
+static int qjs_jit_h_call_constructor(JSContext *ctx, JSStackFrame *sf, JSValue *sp,
+                                      uint32_t argc, uint32_t pc_off)
+{
+    JSValue *call_argv = sp - argc;
+    sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
+    JSValue ret_val = JS_CallConstructorInternal(ctx, call_argv[-2], call_argv[-1],
+                                                 (int)argc, vc(call_argv), 0);
+    if (unlikely(JS_IsException(ret_val)))
+        return -1;
+    for (int i = -2; i < (int)argc; i++)
+        JS_FreeValue(ctx, call_argv[i]);
+    call_argv[-2] = ret_val;
+    return 0;
+}
+
 static int qjs_jit_h_to_bool_slow(JSContext *ctx, JSValue v)
 {
     int b = JS_ToBool(ctx, v);
@@ -253,9 +327,11 @@ static int qjs_jit_h_to_bool_slow(JSContext *ctx, JSValue v)
 }
 
 static int qjs_jit_h_get_field_slow(JSContext *ctx, JSStackFrame *sf, JSValue *sp,
-                                    uint32_t atom, QjsInlineCache *ic, uint32_t pc_off)
+                                    QjsInlineCache *ic)
 {
     JSRuntime *rt = ctx->rt;
+    JSAtom atom = (JSAtom)ic->atom;
+    uint32_t pc_off = ic->next_pc_off;
     JSValue obj = sp[-1], val;
     if (unlikely(rt->cpjit_metrics)) rt->ic_misses++;
     if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
@@ -264,19 +340,17 @@ static int qjs_jit_h_get_field_slow(JSContext *ctx, JSStackFrame *sf, JSValue *s
         JSProperty *pr;
         JSShapeProperty *prs;
         for (;;) {
-            prs = find_own_property(&pr, p, (JSAtom)atom);
+            prs = find_own_property(&pr, p, atom);
             if (prs) {
                 if (unlikely(prs->flags & JS_PROP_TMASK))
                     goto slow;
                 val = js_dup(pr->u.value);
-                if (ic) {
-                    if (p == orig_p) {
-                        qjs_ic_record(ic, orig_p->shape->shape_id, 0, NULL,
-                                      (uint32_t)(pr - p->prop));
-                    } else {
-                        qjs_ic_record(ic, orig_p->shape->shape_id, rt->proto_epoch,
-                                      p, (uint32_t)(pr - p->prop));
-                    }
+                if (p == orig_p) {
+                    qjs_ic_record(ic, orig_p->shape->shape_id, 0, NULL,
+                                  (uint32_t)(pr - p->prop));
+                } else {
+                    qjs_ic_record(ic, orig_p->shape->shape_id, rt->proto_epoch,
+                                  p, (uint32_t)(pr - p->prop));
                 }
                 JS_FreeValue(ctx, obj);
                 sp[-1] = val;
@@ -296,7 +370,7 @@ static int qjs_jit_h_get_field_slow(JSContext *ctx, JSStackFrame *sf, JSValue *s
     }
  slow:
     sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
-    val = JS_GetPropertyInternal(ctx, obj, (JSAtom)atom, sp[-1], false);
+    val = JS_GetPropertyInternal(ctx, obj, atom, sp[-1], false);
     JS_FreeValue(ctx, sp[-1]);
     if (unlikely(JS_IsException(val)))
         return -1;
@@ -305,9 +379,11 @@ static int qjs_jit_h_get_field_slow(JSContext *ctx, JSStackFrame *sf, JSValue *s
 }
 
 static int qjs_jit_h_get_field2_slow(JSContext *ctx, JSStackFrame *sf, JSValue *sp,
-                                     uint32_t atom, QjsInlineCache *ic, uint32_t pc_off)
+                                     QjsInlineCache *ic)
 {
     JSRuntime *rt = ctx->rt;
+    JSAtom atom = (JSAtom)ic->atom;
+    uint32_t pc_off = ic->next_pc_off;
     JSValue obj = sp[-1], val;
     if (unlikely(rt->cpjit_metrics)) rt->ic_misses++;
     if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
@@ -316,19 +392,17 @@ static int qjs_jit_h_get_field2_slow(JSContext *ctx, JSStackFrame *sf, JSValue *
         JSProperty *pr;
         JSShapeProperty *prs;
         for (;;) {
-            prs = find_own_property(&pr, p, (JSAtom)atom);
+            prs = find_own_property(&pr, p, atom);
             if (prs) {
                 if (unlikely(prs->flags & JS_PROP_TMASK))
                     goto slow;
                 val = js_dup(pr->u.value);
-                if (ic) {
-                    if (p == orig_p) {
-                        qjs_ic_record(ic, orig_p->shape->shape_id, 0, NULL,
-                                      (uint32_t)(pr - p->prop));
-                    } else {
-                        qjs_ic_record(ic, orig_p->shape->shape_id, rt->proto_epoch,
-                                      p, (uint32_t)(pr - p->prop));
-                    }
+                if (p == orig_p) {
+                    qjs_ic_record(ic, orig_p->shape->shape_id, 0, NULL,
+                                  (uint32_t)(pr - p->prop));
+                } else {
+                    qjs_ic_record(ic, orig_p->shape->shape_id, rt->proto_epoch,
+                                  p, (uint32_t)(pr - p->prop));
                 }
                 sp[0] = val;
                 return 0;
@@ -346,7 +420,7 @@ static int qjs_jit_h_get_field2_slow(JSContext *ctx, JSStackFrame *sf, JSValue *
     }
  slow:
     sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
-    val = JS_GetPropertyInternal(ctx, obj, (JSAtom)atom, sp[-1], false);
+    val = JS_GetPropertyInternal(ctx, obj, atom, sp[-1], false);
     if (unlikely(JS_IsException(val)))
         return -1;
     sp[0] = val;
@@ -354,26 +428,26 @@ static int qjs_jit_h_get_field2_slow(JSContext *ctx, JSStackFrame *sf, JSValue *
 }
 
 static int qjs_jit_h_put_field_slow(JSContext *ctx, JSStackFrame *sf, JSValue *sp,
-                                    uint32_t atom, QjsInlineCache *ic, uint32_t pc_off)
+                                    QjsInlineCache *ic)
 {
     JSRuntime *rt = ctx->rt;
+    JSAtom atom = (JSAtom)ic->atom;
+    uint32_t pc_off = ic->next_pc_off;
     JSValue obj = sp[-2];
     if (unlikely(rt->cpjit_metrics)) rt->ic_misses++;
     if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
         JSObject *p = JS_VALUE_GET_OBJ(obj);
         JSProperty *pr;
-        JSShapeProperty *prs = find_own_property(&pr, p, (JSAtom)atom);
+        JSShapeProperty *prs = find_own_property(&pr, p, atom);
         if (prs && likely((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) == JS_PROP_WRITABLE)) {
-            if (ic) {
-                qjs_ic_record(ic, p->shape->shape_id, 0, NULL, (uint32_t)(pr - p->prop));
-            }
+            qjs_ic_record(ic, p->shape->shape_id, 0, NULL, (uint32_t)(pr - p->prop));
             set_value(ctx, &pr->u.value, sp[-1]);
             JS_FreeValue(ctx, obj);
             return 0;
         }
     }
     sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
-    int ret = JS_SetPropertyInternal2(ctx, obj, (JSAtom)atom, sp[-1], obj, JS_PROP_THROW_STRICT);
+    int ret = JS_SetPropertyInternal2(ctx, obj, atom, sp[-1], obj, JS_PROP_THROW_STRICT);
     JS_FreeValue(ctx, obj);
     return (ret < 0) ? -1 : 0;
 }
@@ -568,6 +642,41 @@ static void qjs_jit_select_stencil(JSRuntime *rt, JSFunctionBytecode *b,
         p->desc = &desc_stencil_swap; return;
     case OP_nip:
         p->desc = &desc_stencil_nip; p->helper_0 = (void *)qjs_jit_h_free_value; return;
+    case OP_insert2:
+        p->desc = &desc_stencil_insert2; return;
+    case OP_insert3:
+        p->desc = &desc_stencil_insert3; return;
+    case OP_perm3:
+        p->desc = &desc_stencil_perm3; return;
+    case OP_rot3l:
+        p->desc = &desc_stencil_rot3l; return;
+    case OP_dup1:
+        p->desc = &desc_stencil_dup1; return;
+    case OP_dup2:
+        p->desc = &desc_stencil_dup2; return;
+    case OP_set_var_ref0: case OP_set_var_ref1: case OP_set_var_ref2: case OP_set_var_ref3:
+        p->desc = &desc_stencil_set_var_ref; p->imm32_0 = (int32_t)(op - OP_set_var_ref0);
+        p->helper_0 = (void *)qjs_jit_h_free_value; return;
+    case OP_set_var_ref:
+        p->desc = &desc_stencil_set_var_ref; p->imm32_0 = get_u16(buf + pos + 1);
+        p->helper_0 = (void *)qjs_jit_h_free_value; return;
+    case OP_put_var:
+        p->desc = &desc_stencil_put_var; p->imm32_0 = (int32_t)get_u32(buf + pos + 1);
+        p->imm32_1 = (int32_t)p->next_pc_off; p->helper_0 = (void *)qjs_jit_h_put_var; return;
+    case OP_object:
+        p->desc = &desc_stencil_object; p->helper_0 = (void *)qjs_jit_h_object; return;
+    case OP_to_propkey:
+        p->desc = &desc_stencil_to_propkey; p->imm32_0 = (int32_t)p->next_pc_off;
+        p->helper_0 = (void *)qjs_jit_h_to_propkey_slow; return;
+    case OP_to_propkey2:
+        p->desc = &desc_stencil_to_propkey2; p->imm32_0 = (int32_t)p->next_pc_off;
+        p->helper_0 = (void *)qjs_jit_h_to_propkey2_slow; return;
+    case OP_instanceof:
+        p->desc = &desc_stencil_instanceof; p->imm32_0 = (int32_t)p->next_pc_off;
+        p->helper_0 = (void *)qjs_jit_h_instanceof; return;
+    case OP_typeof:
+        p->desc = &desc_stencil_typeof; p->imm32_0 = (int32_t)p->next_pc_off;
+        p->helper_0 = (void *)qjs_jit_h_typeof; return;
 
     case OP_add:
         p->desc = &desc_stencil_add; p->imm32_0 = (int32_t)p->next_pc_off;
@@ -730,11 +839,9 @@ static void qjs_jit_select_stencil(JSRuntime *rt, JSFunctionBytecode *b,
     case OP_put_field: {
         if (b->ic_table && b->ic_pc_map && b->ic_pc_map[pos] != 0) {
             QjsInlineCache *ic = &b->ic_table[b->ic_pc_map[pos] - 1];
-            p->imm32_0 = (int32_t)get_u32(buf + pos + 1);
-            p->imm32_1 = (int32_t)p->next_pc_off;
+            p->helper_1 = (void *)qjs_jit_h_free_value;
             p->imm64_0 = (uint64_t)(uintptr_t)ic;
             p->imm64_1 = (uint64_t)(uintptr_t)&rt->proto_epoch;
-            p->helper_1 = (void *)qjs_jit_h_free_value;
             if (op == OP_get_field) {
                 p->desc = &desc_stencil_get_field;
                 p->helper_0 = (void *)qjs_jit_h_get_field_slow;
@@ -786,6 +893,24 @@ static void qjs_jit_select_stencil(JSRuntime *rt, JSFunctionBytecode *b,
         p->imm32_0 = (int32_t)get_u16(buf + pos + 1);
         p->imm32_1 = (int32_t)p->next_pc_off;
         p->helper_0 = (void *)qjs_jit_h_call_method;
+        return;
+    case OP_tail_call:
+        p->desc = &desc_stencil_tail_call;
+        p->imm32_0 = (int32_t)get_u16(buf + pos + 1);
+        p->imm32_1 = (int32_t)p->next_pc_off;
+        p->helper_0 = (void *)qjs_jit_h_call;
+        return;
+    case OP_tail_call_method:
+        p->desc = &desc_stencil_tail_call_method;
+        p->imm32_0 = (int32_t)get_u16(buf + pos + 1);
+        p->imm32_1 = (int32_t)p->next_pc_off;
+        p->helper_0 = (void *)qjs_jit_h_call_method;
+        return;
+    case OP_call_constructor:
+        p->desc = &desc_stencil_call_constructor;
+        p->imm32_0 = (int32_t)get_u16(buf + pos + 1);
+        p->imm32_1 = (int32_t)p->next_pc_off;
+        p->helper_0 = (void *)qjs_jit_h_call_constructor;
         return;
 
     default:
