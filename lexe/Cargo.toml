@@ -8,7 +8,7 @@ build = "build.rs"
 [features]
 # Use the system allocator so native allocation tools can observe Rust allocations.
 native-heap-profile = []
-default = ["base", "macro", "tls-ring", "crypto-rust", "napi", "ffi"]
+default = ["base", "macro", "tls-ring", "crypto-ring-rust", "napi", "ffi"]
 base = ["lexe_core/base", "sqlite", "dep:lexe_http"]
 console = ["lexe_core/console"]
 path = ["lexe_core/path"]

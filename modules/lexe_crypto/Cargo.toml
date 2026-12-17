@@ -12,7 +12,7 @@ name = "lexe_crypto"
 path = "src/lib.rs"
 
 [features]
-default = ["crypto-rust"]
+default = ["crypto-ring-rust"]
 
 # Internal feature: enables DER parsing for SubtleCrypto key import/export
 _subtle-full = ["lexe_json", "const-oid", "der", "pkcs8", "sec1", "spki", "x509-cert"]

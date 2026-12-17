@@ -8,7 +8,7 @@ repository = "https://github.com/Ray-D-Song/lexe"
 readme = "README.md"
 
 [features]
-default = ["base", "console", "tls-ring", "crypto-rust"]
+default = ["base", "console", "tls-ring", "crypto-ring-rust"]
 
 # TLS crypto backend features
 tls-ring = [
