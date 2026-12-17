@@ -2,6 +2,17 @@
 
 All notable changes to Lexe are documented in this file.
 
+## [Unreleased]
+
+- Further reduced release binary size on `v0.1.14+` (`darwin-arm64`: 13.58 MiB -> 11.93 MiB, -12.1%):
+  - Enabled nightly `-Z build-std=std,panic_abort -Z build-std-features=optimize_for_size` with `-Zunstable-options -Cpanic=immediate-abort` in `.github/workflows/release.yml`.
+  - Updated `wasmz` to `v0.1.10` so `wasmz-sys` compiles Zig static libraries with `-Doptimize=small` under Cargo `opt-level = "s" | "z"` (cutting `libwasmz.a` `.text` from 983 KB to 555 KB).
+  - Removed `wasmparser` from `lexe_webassembly` in favor of `wasmz::validate` and a lightweight built-in Wasm binary section reader.
+  - Deduplicated crate versions across `lexe`, `lexe_tls`, and `lexe_http` (`x509-parser` 0.18, `rustls-webpki` 0.103, `sha1`/`sha2` 0.11, `getrandom` 0.4, and reused `lexe_encoding` for Base64).
+  - Switched default crypto provider from `crypto-rust` to `crypto-ring-rust` to reuse `ring` already linked by `tls-ring`.
+  - Replaced `snmalloc-rs` with the system allocator in `lexe`.
+  - Erased future types in `lexe_context::CtxExtension::spawn_exit` / `spawn_exit_simple` to collapse duplicated `rquickjs` `VTable::drive` monomorphizations.
+
 ## [0.1.14] - 2026-12-16
 
 - Resolve module resolution, concurrency, crypto, fs, process, and N-API runtime compatibility blockers:

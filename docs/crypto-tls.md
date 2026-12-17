@@ -6,9 +6,9 @@ Lexe supports multiple cryptographic backends for both the crypto module and TLS
 
 | Feature                 | Description                                                       |
 | ----------------------- | ----------------------------------------------------------------- |
-| `crypto-rust` (default) | Pure Rust crypto using RustCrypto crates                          |
-| `crypto-ring`           | Ring-only crypto (limited algorithm support)                      |
-| `crypto-ring-rust`      | Ring for hashing/HMAC, RustCrypto for everything else             |
+| `crypto-rust`                | Pure Rust crypto using RustCrypto crates                          |
+| `crypto-ring`                | Ring-only crypto (limited algorithm support)                      |
+| `crypto-ring-rust` (default) | Ring for hashing/HMAC, RustCrypto for everything else             |
 | `crypto-graviola`       | Graviola-only crypto (limited algorithm support)                  |
 | `crypto-graviola-rust`  | Graviola for hashing/HMAC/AES-GCM, RustCrypto for everything else |
 | `crypto-openssl`        | OpenSSL-based crypto                                              |
@@ -33,7 +33,7 @@ Lexe supports multiple cryptographic backends for both the crypto module and TLS
 ### Building with Different Backends
 
 ```bash
-# Default (crypto-rust + tls-ring)
+# Default (crypto-ring-rust + tls-ring)
 cargo build --release
 
 # Using OpenSSL for both crypto and TLS
