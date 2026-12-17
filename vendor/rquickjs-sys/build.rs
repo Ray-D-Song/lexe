@@ -246,6 +246,13 @@ fn main() {
         builder.file(out_dir.join(src));
     }
 
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        && env::var("CARGO_CFG_TARGET_FAMILY").as_deref() != Ok("wasm")
+    {
+        builder.flag_if_supported("-fno-unwind-tables");
+        builder.flag_if_supported("-fno-asynchronous-unwind-tables");
+    }
+
     builder.compile("libquickjs.a");
 }
 

@@ -4,6 +4,11 @@ All notable changes to Lexe are documented in this file.
 
 ## [Unreleased]
 
+- Additional release binary size reductions (`darwin-arm64`: 11.93 MiB -> 11.72 MiB, -219 KB):
+  - Enabled `tracing/release_max_level_warn` in `lexe` and `lexe_core` to strip `trace`/`debug`/`info` callsites and format strings from `h2`/`hyper`/`rustls`/`tokio` in release builds.
+  - Disabled C unwind tables (`-fno-unwind-tables -fno-asynchronous-unwind-tables`) in `lexe_sqlite`, `rquickjs-sys`, and Unix release CI builds.
+  - Switched default `flate2` backend in `lexe_compression` and `lexe_zlib` from `libz-ng-sys` to `rust_backend` (`miniz_oxide`).
+
 ## [0.1.15] - 2026-12-17
 
 - Further reduced release binary size (`darwin-arm64`: 13.58 MiB -> 11.93 MiB, -12.1%):

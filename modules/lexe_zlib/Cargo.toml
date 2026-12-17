@@ -16,7 +16,7 @@ default = ["compression-c"]
 
 compression-c = [
   "lexe_compression/brotli-c",
-  "lexe_compression/flate2-c",
+  "lexe_compression/flate2-rust",
   "lexe_compression/zstd-c",
 ]
 

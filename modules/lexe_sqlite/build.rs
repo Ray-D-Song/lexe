@@ -14,6 +14,8 @@ fn main() {
 
     if !cfg!(target_os = "windows") {
         build.flag("-fvisibility=hidden");
+        build.flag_if_supported("-fno-unwind-tables");
+        build.flag_if_supported("-fno-asynchronous-unwind-tables");
     }
 
     // Package-scoped C sanitizer: does not use global CFLAGS, so host

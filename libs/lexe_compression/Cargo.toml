@@ -13,7 +13,7 @@ path = "src/lib.rs"
 [features]
 default = ["all-c"]
 
-all-c = ["brotli-c", "flate2-c", "zstd-c"]
+all-c = ["brotli-c", "flate2-rust", "zstd-c"]
 all-rust = ["brotli-rust", "flate2-rust", "zstd-rust"]
 
 brotli-c = ["brotlic"]

@@ -15,6 +15,7 @@ env:
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
   BUILD_STD_FLAGS: "-Z build-std=std,panic_abort -Z build-std-features=optimize_for_size"
   SIZE_RUSTFLAGS: "-Zunstable-options -Cpanic=immediate-abort"
+  SIZE_CFLAGS: "-fno-unwind-tables -fno-asynchronous-unwind-tables"
 
 permissions:
   contents: write
@@ -140,15 +141,24 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
           RUSTFLAGS: "${{ matrix.rustflags }} ${{ env.SIZE_RUSTFLAGS }}"
+          CFLAGS: ${{ env.SIZE_CFLAGS }}
         run: cargo zigbuild --release -p lexe ${{ env.BUILD_STD_FLAGS }} --target ${{ matrix.target }}.2.28
       - name: Build release binary (static musl)
         if: matrix.libc == 'musl'
         env:
           RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
           RUSTFLAGS: ${{ env.SIZE_RUSTFLAGS }}
+          CFLAGS: ${{ env.SIZE_CFLAGS }}
         run: cargo build --release -p lexe ${{ env.BUILD_STD_FLAGS }} --target ${{ matrix.target }}
-      - name: Build release binary (macOS and Windows)
-        if: matrix.libc == ''
+      - name: Build release binary (macOS)
+        if: matrix.platform == 'darwin'
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
+          RUSTFLAGS: ${{ env.SIZE_RUSTFLAGS }}
+          CFLAGS: ${{ env.SIZE_CFLAGS }}
+        run: cargo build --release -p lexe ${{ env.BUILD_STD_FLAGS }} --target ${{ matrix.target }}
+      - name: Build release binary (Windows)
+        if: matrix.platform == 'win32'
         env:
           RUSTUP_TOOLCHAIN: ${{ env.RUST_TOOLCHAIN }}
           RUSTFLAGS: ${{ env.SIZE_RUSTFLAGS }}
