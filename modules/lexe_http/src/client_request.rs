@@ -8,7 +8,6 @@ use std::{
     time::Duration,
 };
 
-use base64::Engine as _;
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
 use hyper::{
@@ -316,7 +315,7 @@ fn parse_request_args<'js>(
         .or(url_auth);
     if let Some(auth) = auth {
         if !auth.is_empty() && !headers.has("authorization") {
-            let token = base64::engine::general_purpose::STANDARD.encode(auth.as_bytes());
+            let token = lexe_encoding::bytes_to_b64_string(auth.as_bytes());
             headers.set("authorization", vec![format!("Basic {token}")], false);
         }
     }

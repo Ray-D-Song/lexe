@@ -58,9 +58,8 @@ fastwebsockets = { version = "0.10", default-features = false, features = [
   "base64",
   "sha1",
 ] }
-base64 = { version = "0.22", default-features = false, features = ["alloc"] }
-sha1 = { version = "0.10", default-features = false }
-getrandom = { version = "0.3", default-features = false }
+sha1 = { version = "0.11.0", default-features = false }
+getrandom = { version = "0.4", default-features = false }
 http-body-util = { version = "0.1", default-features = false }
 hyper = { version = "1", features = ["client", "server", "http1"], default-features = false }
 hyper-util = { version = "0.1", features = [

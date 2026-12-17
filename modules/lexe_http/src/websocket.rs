@@ -593,17 +593,15 @@ fn header_contains(headers: &header::HeaderMap, name: header::HeaderName, value:
 
 /// `Sec-WebSocket-Accept` = base64(SHA-1(key + GUID)).
 fn accept_for_key(key: &str) -> String {
-    use base64::Engine;
     use sha1::{Digest, Sha1};
     let mut hasher = Sha1::new();
     hasher.update(key.as_bytes());
     hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-    base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+    lexe_encoding::bytes_to_b64_string(&hasher.finalize())
 }
 
 /// A fresh 16-byte key, base64-encoded, as the handshake requires.
 fn generate_key() -> String {
-    use base64::Engine;
     let mut bytes = [0u8; 16];
     if getrandom::fill(&mut bytes).is_err() {
         let nanos = std::time::SystemTime::now()
@@ -614,7 +612,7 @@ fn generate_key() -> String {
             *byte = ((nanos >> ((index % 16) * 8)) & 0xff) as u8 ^ (index as u8);
         }
     }
-    base64::engine::general_purpose::STANDARD.encode(bytes)
+    lexe_encoding::bytes_to_b64_string(&bytes)
 }
 
 /// Decode a close frame payload into `(code, reason)`.

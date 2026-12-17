@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use lexe_encoding::{bytes_from_b64, bytes_to_b64_string};
 use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12ImportPolicy};
 use pkcs8::EncryptedPrivateKeyInfoRef;
 
@@ -65,11 +65,11 @@ pub fn pem_block_to_der(block: &[u8]) -> Result<Vec<u8>, String> {
         .lines()
         .filter(|line| !line.starts_with("-----"))
         .collect();
-    STANDARD.decode(body).map_err(|e| e.to_string())
+    bytes_from_b64(body.as_bytes())
 }
 
 pub fn der_to_pem(label: &str, der: &[u8]) -> Vec<u8> {
-    let encoded = STANDARD.encode(der);
+    let encoded = bytes_to_b64_string(der);
     let mut pem = format!("-----BEGIN {label}-----\n");
     for chunk in encoded.as_bytes().chunks(64) {
         pem.push_str(&String::from_utf8_lossy(chunk));
