@@ -1,6 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::OnceLock;
 
 use lexe_utils::primordials::{BasePrimordials, Primordial};
@@ -31,23 +32,15 @@ impl<'js> CtxExtension<'js> for Ctx<'js> {
         F: Future<Output = Result<R>> + 'js,
         R: 'js,
     {
-        let ctx = self.clone();
-
-        let primordials = BasePrimordials::get(self)?;
-        let type_error: Object = primordials.constructor_type_error.construct(())?;
-        let stack: Option<String> = type_error.get(PredefinedAtom::Stack).ok();
-
+        let stack = capture_spawn_stack(self)?;
         let (join_channel_tx, join_channel_rx) = oneshot::channel();
-
-        self.spawn(async move {
-            match future.await.catch(&ctx) {
-                Ok(res) => {
-                    //result here doesn't matter if receiver has dropped
-                    let _ = join_channel_tx.send(res);
-                },
-                Err(err) => handle_spawn_error(&ctx, err, stack),
-            }
+        let boxed: Pin<Box<dyn Future<Output = Result<()>> + 'js>> = Box::pin(async move {
+            let res = future.await?;
+            // result here doesn't matter if receiver has dropped
+            let _ = join_channel_tx.send(res);
+            Ok(())
         });
+        spawn_exit_boxed(self, boxed, stack);
         Ok(join_channel_rx)
     }
 
@@ -56,13 +49,29 @@ impl<'js> CtxExtension<'js> for Ctx<'js> {
     where
         F: Future<Output = Result<()>> + 'js,
     {
-        let ctx = self.clone();
-        self.spawn(async move {
-            if let Err(err) = future.await.catch(&ctx) {
-                handle_spawn_error(&ctx, err, None)
-            }
-        });
+        spawn_exit_boxed(self, Box::pin(future), None);
     }
+}
+
+#[inline(never)]
+fn capture_spawn_stack(ctx: &Ctx<'_>) -> Result<Option<String>> {
+    let primordials = BasePrimordials::get(ctx)?;
+    let type_error: Object = primordials.constructor_type_error.construct(())?;
+    Ok(type_error.get(PredefinedAtom::Stack).ok())
+}
+
+#[inline(never)]
+fn spawn_exit_boxed<'js>(
+    ctx: &Ctx<'js>,
+    future: Pin<Box<dyn Future<Output = Result<()>> + 'js>>,
+    stack: Option<String>,
+) {
+    let ctx_clone = ctx.clone();
+    ctx.spawn(async move {
+        if let Err(err) = future.await.catch(&ctx_clone) {
+            handle_spawn_error(&ctx_clone, err, stack);
+        }
+    });
 }
 
 fn handle_spawn_error<'js>(ctx: &Ctx<'js>, err: CaughtError<'js>, stack: Option<String>) {
