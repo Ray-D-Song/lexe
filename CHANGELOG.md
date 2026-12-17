@@ -4,7 +4,9 @@ All notable changes to Lexe are documented in this file.
 
 ## [Unreleased]
 
-- Further reduced release binary size on `v0.1.14+` (`darwin-arm64`: 13.58 MiB -> 11.93 MiB, -12.1%):
+## [0.1.15] - 2026-12-17
+
+- Further reduced release binary size (`darwin-arm64`: 13.58 MiB -> 11.93 MiB, -12.1%):
   - Enabled nightly `-Z build-std=std,panic_abort -Z build-std-features=optimize_for_size` with `-Zunstable-options -Cpanic=immediate-abort` in `.github/workflows/release.yml`.
   - Updated `wasmz` to `v0.1.10` so `wasmz-sys` compiles Zig static libraries with `-Doptimize=small` under Cargo `opt-level = "s" | "z"` (cutting `libwasmz.a` `.text` from 983 KB to 555 KB).
   - Removed `wasmparser` from `lexe_webassembly` in favor of `wasmz::validate` and a lightweight built-in Wasm binary section reader.
