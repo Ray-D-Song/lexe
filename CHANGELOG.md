@@ -4,6 +4,8 @@ All notable changes to Lexe are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-23
+
 - Open HTTP/2 streams in request order while allowing independent responses to finish concurrently.
 - Resolve CommonJS dependencies relative to the calling module even after its initialization has finished.
 - Deliver TLS handshake errors to the public socket before close and normalize TCP keep-alive delays.
