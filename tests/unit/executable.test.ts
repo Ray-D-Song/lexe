@@ -1,11 +1,4 @@
-import {
-  access,
-  constants,
-  mkdtemp,
-  rm,
-  stat,
-  writeFile,
-} from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { arch, platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnCapture } from "./test-utils";
@@ -22,23 +15,6 @@ const currentLexePlatform = (): string => {
   throw new Error(`Unsupported test platform: ${os}-${cpu}`);
 };
 
-const compile = async (
-  filename: string,
-  outputFilename: string,
-  extraArgs: string[] = []
-): Promise<void> => {
-  const args = ["compile", filename, outputFilename, "--executable", ...extraArgs];
-  const { code: compileResult, stdout, stderr } = await spawnCapture(
-    process.argv0,
-    args
-  );
-  if (compileResult !== 0) {
-    throw new Error(
-      `Compilation failed with exit code ${compileResult}: ${stdout}${stderr}`
-    );
-  }
-};
-
 const run = async (
   filename: string,
   args: string[] = []
@@ -49,7 +25,6 @@ const run = async (
 
 describe("executable compilation", () => {
   let tmpDir: string;
-  let exePath: string;
 
   const createTestScript = async (content: string): Promise<string> => {
     const scriptPath = join(tmpDir, "exe_test.js");
@@ -59,7 +34,6 @@ describe("executable compilation", () => {
 
   beforeEach(async () => {
     tmpDir = await mkdtemp(join(tmpdir(), "lexe-test-compile"));
-    exePath = join(tmpDir, "exe_test");
   });
 
   afterEach(async () => {
@@ -67,93 +41,38 @@ describe("executable compilation", () => {
   });
 
   it(
-    "should compile JavaScript to a self-contained executable",
+    "runs the standalone entry with its own arguments, stdout and exit code",
     async () => {
-      const scriptPath = await createTestScript(
-        "console.log('test'); process.exit(0);"
-      );
-
-      await compile(scriptPath, exePath);
-
-      const stats = await stat(exePath);
-
-      if (!stats.isFile()) {
-        throw new Error("Created file is not a regular file");
-      }
-      if (stats.size <= 0) {
-        throw new Error("Created file is empty");
-      }
-
-      if (!IS_WINDOWS) {
-        await access(exePath, constants.X_OK);
-      }
-      const { code: execResult, output } = await run(exePath);
-      if (output.trim() !== "test") {
-        throw new Error(`Expected output 'test', got '${output}'`);
-      }
-      if (execResult !== 0) {
-        throw new Error(`Expected exit code 0, got ${execResult}`);
-      }
-    },
-    TIMEOUT
-  );
-
-  it(
-    "should result in the correct exit code",
-    async () => {
-      const scriptPath = await createTestScript(
-        "console.log('exiting'); process.exit(42);"
-      );
-      await compile(scriptPath, exePath);
-
-      const { code: execResult, output } = await run(exePath);
-      if (output.trim() !== "exiting") {
-        throw new Error(`Expected output 'exiting', got '${output}'`);
-      }
-      if (execResult !== 42) {
-        throw new Error(`Expected exit code 42, got ${execResult}`);
-      }
-    },
-    TIMEOUT
-  );
-
-  it(
-    "should result in the correct exit code passed via argument",
-    async () => {
-      const scriptPath = await createTestScript(
-        "console.log('arg:', process.argv[1]); process.exit(process.argv[1]);"
-      );
-      await compile(scriptPath, exePath);
-
-      const { code: execResult, output } = await run(exePath, ["1"]);
-      if (output.trim() !== "arg: 1") {
-        throw new Error(`Expected output 'arg: 1', got '${output}'`);
-      }
-      if (execResult !== 1) {
-        throw new Error(`Expected exit code 1, got ${execResult}`);
-      }
-    },
-    TIMEOUT
-  );
-
-  it(
-    "should forward --version and --help to user script instead of lexe CLI",
-    async () => {
-      const scriptPath = await createTestScript(
-        "console.log(JSON.stringify(process.argv.slice(1)));"
-      );
-      await compile(scriptPath, exePath);
-
-      const { code: execResult, output } = await run(exePath, [
-        "--version",
-        "--help",
-        "arg3",
+      const entry = await createTestScript(`
+        const args = process.argv.slice(1);
+        console.log(JSON.stringify(args));
+        if (args[0] === "exit") process.exit(42);
+        if (args[0] === "1") process.exit(args[0]);
+        process.exit(0);
+      `);
+      const exePath = join(tmpDir, "exe_test");
+      const result = await spawnCapture(process.argv0, [
+        "compile",
+        entry,
+        exePath,
+        "--executable",
       ]);
-      if (execResult !== 0) {
-        throw new Error(`Expected exit code 0, got ${execResult}: ${output}`);
+      if (result.code !== 0) {
+        throw new Error(`Compilation failed: ${result.stdout}${result.stderr}`);
       }
-      if (output.trim() !== '["--version","--help","arg3"]') {
-        throw new Error(`Unexpected argv output: '${output}'`);
+
+      // Run the same artifact for each invocation, including flags that the
+      // runtime would normally consume before evaluating an entry point.
+      const invocations: [string[], number][] = [
+        [[], 0],
+        [["exit"], 42],
+        [["1"], 1],
+        [["--version", "--help", "arg3"], 0],
+      ];
+      for (const [args, expectedCode] of invocations) {
+        const { code, output } = await run(exePath, args);
+        expect(output.trim()).toBe(JSON.stringify(args));
+        expect(code).toBe(expectedCode);
       }
     },
     TIMEOUT
@@ -164,20 +83,21 @@ describe("executable compilation", () => {
     async () => {
       const targetPlatform = currentLexePlatform();
       const scriptPath = await createTestScript("console.log('platform-ok');");
-      const { code: compileResult, stdout, stderr } = await spawnCapture(
-        process.argv0,
-        [
-          "compile",
-          scriptPath,
-          "--executable",
-          "-o",
-          "custom",
-          "-d",
-          tmpDir,
-          "-p",
-          targetPlatform,
-        ]
-      );
+      const {
+        code: compileResult,
+        stdout,
+        stderr,
+      } = await spawnCapture(process.argv0, [
+        "compile",
+        scriptPath,
+        "--executable",
+        "-o",
+        "custom",
+        "-d",
+        tmpDir,
+        "-p",
+        targetPlatform,
+      ]);
       if (compileResult !== 0) {
         throw new Error(
           `Compilation failed (${compileResult}): ${stdout}${stderr}`
@@ -214,30 +134,8 @@ describe("executable compilation", () => {
       }
       const combined = stdout + stderr;
       if (!combined.includes("Unknown platform")) {
-        throw new Error(`Expected 'Unknown platform' in error, got: ${combined}`);
-      }
-    },
-    TIMEOUT
-  );
-
-  it(
-    "should log output from the executable",
-    async () => {
-      const testOutput = "test content";
-      const scriptPath = await createTestScript(`
-        console.log('${testOutput}');
-      `);
-
-      await compile(scriptPath, exePath);
-
-      const { code: execResult, output } = await run(exePath);
-      if (execResult !== 0) {
-        throw new Error(`Expected exit code 0, got ${execResult}`);
-      }
-
-      if (output.trim() !== testOutput) {
         throw new Error(
-          `Expected output to be '${testOutput}', but got '${output}'`
+          `Expected 'Unknown platform' in error, got: ${combined}`
         );
       }
     },

@@ -168,12 +168,14 @@ it("https.get reports verification failures through the error event", async () =
   // uncaught throw (which is how it used to escape).
   const { port, close } = await startTlsServer();
   try {
-    const result = await new Promise<string>((resolve) => {
-      const req = https.get({ port, host: "127.0.0.1", path: "/" });
-      req.on("response", () => resolve("UNEXPECTED_RESPONSE"));
-      req.on("error", (e: any) => resolve("ERROR_EVENT|" + typeof e.message));
-    });
-    expect(result).toBe("ERROR_EVENT|string");
+    for (const agent of [undefined, https.globalAgent]) {
+      const result = await new Promise<string>((resolve) => {
+        const req = https.get({ port, host: "127.0.0.1", path: "/", agent });
+        req.on("response", () => resolve("UNEXPECTED_RESPONSE"));
+        req.on("error", (e: any) => resolve("ERROR_EVENT|" + typeof e.message));
+      });
+      expect(result).toBe("ERROR_EVENT|string");
+    }
   } finally {
     await close();
   }

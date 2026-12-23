@@ -11,71 +11,60 @@ use crate::compiler_common::{human_file_size, DummyLoader, DummyResolver};
 use crate::libs::{logging::print_error_and_exit, utils::result::ResultExt};
 use crate::modules::embedded::COMPRESSION_DICT;
 
-fn compress_module(bytes: &[u8]) -> io::Result<Vec<u8>> {
-    let mut compressor = if COMPRESSION_DICT.is_empty() {
-        Compressor::new(22)?
-    } else {
-        Compressor::with_dictionary(22, COMPRESSION_DICT)?
-    };
-    let compressed_bytes = compressor.compress(bytes)?;
-    let uncompressed_len = bytes.len() as u32;
+// On large bundles the highest zstd levels spend most of the build time
+// looking for marginally smaller matches. Keep small programs byte-identical.
+const LARGE_BYTECODE: usize = 8 * 1024 * 1024;
 
-    let compressed = add_bytecode_header(compressed_bytes, Some(uncompressed_len));
-    Ok(compressed)
+fn compress_module(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let uncompressed_len = u32::try_from(bytes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Bytecode exceeds 4 GiB"))?;
+    let level = if bytes.len() >= LARGE_BYTECODE {
+        17
+    } else {
+        22
+    };
+    let mut compressor = Compressor::with_dictionary(level, COMPRESSION_DICT)?;
+    let compressed = compressor.compress(bytes)?;
+    Ok(add_bytecode_header(compressed, Some(uncompressed_len)))
 }
 
-pub async fn compile_file_to_bytes(
-    input_filename: &Path,
-) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-    let resolver = (DummyResolver,);
-    let loader = (DummyLoader,);
-
+fn compile_bytecode(input_filename: &Path) -> rquickjs::Result<Vec<u8>> {
     let rt = Runtime::new()?;
-    rt.set_loader(resolver, loader);
+    rt.set_loader((DummyResolver,), (DummyLoader,));
     let ctx = Context::full(&rt)?;
-
-    let mut total_bytes: usize = 0;
-    let mut compressed_bytes: usize = 0;
-    let mut js_bytes: usize = 0;
-    let mut compressed_output = Vec::new();
-
-    ctx.with(|ctx| {
+    let bytes = ctx.with(|ctx| {
         (|| {
             let source = fs::read_to_string(input_filename).or_throw_msg(
                 &ctx,
                 &["Unable to load: ", &input_filename.to_string_lossy()].concat(),
             )?;
-            js_bytes = source.len();
-
+            trace!("JS size: {}", human_file_size(source.len()));
             let module_name = input_filename
                 .with_extension("")
                 .to_string_lossy()
-                .to_string();
-
+                .into_owned();
             trace!("Compiling module: {}", module_name);
-
             let module = Module::declare(ctx.clone(), module_name, source)?;
-            let bytes = module.write(WriteOptions::default())?;
-            let compressed = compress_module(&bytes)?;
-
-            total_bytes += bytes.len();
-            compressed_bytes += compressed.len();
-            compressed_output = compressed;
-
-            Ok(())
+            module.write(WriteOptions::default())
         })()
         .catch(&ctx)
         .unwrap_or_else(|err| print_error_and_exit(&ctx, err))
     });
+    Ok(bytes)
+}
 
-    trace!("JS size: {}", human_file_size(js_bytes));
-    trace!("Bytecode size: {}", human_file_size(total_bytes));
+pub async fn compile_file_to_bytes(
+    input_filename: &Path,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    // Drop QuickJS and its module graph before allocating the zstd workspace.
+    let bytes = compile_bytecode(input_filename)?;
+    trace!("Bytecode size: {}", human_file_size(bytes.len()));
+    let compressed = compress_module(&bytes)?;
     trace!(
         "Compressed bytecode size: {}",
-        human_file_size(compressed_bytes)
+        human_file_size(compressed.len())
     );
-
-    Ok(compressed_output)
+    Ok(compressed)
 }
 
 pub async fn compile_file(

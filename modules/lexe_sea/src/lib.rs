@@ -5,8 +5,8 @@
 
 pub mod container;
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::{borrow::Cow, collections::HashMap};
 
 use container::StoredAsset;
 use lexe_encoding::{
@@ -27,13 +27,13 @@ use rquickjs::{
 pub const NODE_SEA_MODULE_NAME: &str = "node:sea";
 
 struct SeaState {
-    keys: Vec<String>,
-    assets: HashMap<String, StoredAsset>,
+    keys: Vec<&'static str>,
+    assets: HashMap<&'static str, StoredAsset<'static>>,
 }
 
 static SEA_STATE: OnceLock<SeaState> = OnceLock::new();
 
-pub fn init_sea(keys: Vec<String>, assets: HashMap<String, StoredAsset>) {
+pub fn init_sea(keys: Vec<&'static str>, assets: HashMap<&'static str, StoredAsset<'static>>) {
     let _ = SEA_STATE.set(SeaState { keys, assets });
 }
 
@@ -44,7 +44,7 @@ fn throw_sea_error<T>(ctx: &Ctx<'_>, code: &str, msg: &str) -> Result<T> {
     Err(ctx.throw(err.into_value()))
 }
 
-fn get_sea_state<'a>(ctx: &Ctx<'_>) -> Result<&'a SeaState> {
+fn get_sea_state(ctx: &Ctx<'_>) -> Result<&'static SeaState> {
     SEA_STATE.get().ok_or_else(|| {
         throw_sea_error::<()>(
             ctx,
@@ -59,12 +59,12 @@ pub fn is_sea() -> bool {
     SEA_STATE.get().is_some()
 }
 
-fn get_asset_keys(ctx: Ctx<'_>) -> Result<Vec<String>> {
+fn get_asset_keys(ctx: Ctx<'_>) -> Result<Vec<&'static str>> {
     let state = get_sea_state(&ctx)?;
     Ok(state.keys.clone())
 }
 
-fn load_asset_bytes(ctx: &Ctx<'_>, key: &str) -> Result<Vec<u8>> {
+fn load_asset_bytes(ctx: &Ctx<'_>, key: &str) -> Result<Cow<'static, [u8]>> {
     let state = get_sea_state(ctx)?;
     let Some(asset) = state.assets.get(key) else {
         return throw_sea_error(
@@ -78,17 +78,15 @@ fn load_asset_bytes(ctx: &Ctx<'_>, key: &str) -> Result<Vec<u8>> {
 
 fn get_raw_asset<'js>(ctx: Ctx<'js>, key: String) -> Result<ArrayBuffer<'js>> {
     let bytes = load_asset_bytes(&ctx, &key)?;
-    ArrayBuffer::new(ctx, bytes)
+    // JavaScript may mutate the returned buffer. Never expose the mapped image.
+    ArrayBuffer::new(ctx, bytes.into_owned())
 }
 
 fn get_asset<'js>(ctx: Ctx<'js>, key: String, encoding: Opt<Value<'js>>) -> Result<Value<'js>> {
     let bytes = load_asset_bytes(&ctx, &key)?;
-    let Some(enc_val) = encoding.0 else {
-        return Ok(ArrayBuffer::new(ctx, bytes)?.into_value());
+    let Some(enc_val) = encoding.0.filter(|v| !v.is_undefined() && !v.is_null()) else {
+        return Ok(ArrayBuffer::new(ctx, bytes.into_owned())?.into_value());
     };
-    if enc_val.is_undefined() || enc_val.is_null() {
-        return Ok(ArrayBuffer::new(ctx, bytes)?.into_value());
-    }
     let Some(enc_str) = enc_val.as_string() else {
         return Err(Exception::throw_type(&ctx, "encoding must be a string"));
     };
@@ -115,8 +113,7 @@ fn get_asset_as_blob<'js>(
     key: String,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
-    let bytes = load_asset_bytes(&ctx, &key)?;
-    let ab = ArrayBuffer::new(ctx.clone(), bytes)?;
+    let ab = get_raw_asset(ctx.clone(), key)?;
     let parts = Array::new(ctx.clone())?;
     parts.set(0, ab)?;
 

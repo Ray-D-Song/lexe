@@ -7,7 +7,7 @@ use lexe_abort::AbortSignal;
 use lexe_buffer::{Blob, File};
 use lexe_context::CtxExtension;
 use lexe_encoding::bytes_from_b64;
-use lexe_http::{Agent, HyperBodyError, HyperClient};
+use lexe_http::{Agent, HyperBodyError, HyperClient, FETCH_HTTP_CLIENT};
 use lexe_stream_web::ReadableStream;
 use lexe_utils::{
     bytes::{bytes_to_typed_array, ObjectBytes},
@@ -100,7 +100,8 @@ fn build_fetch_timing(
     })
 }
 
-pub fn init(global_client: HyperClient, globals: &Object) -> Result<()> {
+pub fn init(global_client: impl Into<Option<HyperClient>>, globals: &Object) -> Result<()> {
+    let global_client = global_client.into();
     let connections = Arc::new(Semaphore::new(500));
 
     globals.set(
@@ -116,68 +117,52 @@ pub fn init(global_client: HyperClient, globals: &Object) -> Result<()> {
                 let _lock = connections.acquire().await;
                 let options = options?;
 
-                let client = options
-                    .agent
-                    .map(|agent| agent.borrow().client())
-                    .unwrap_or(global_client);
-
-                // https://fetch.spec.whatwg.org/#scheme-fetch
+                // Resolve the pool only for network requests. Registering fetch
+                // and loading data:, blob: or file: URLs need no TLS root store.
                 let integrity = options.integrity;
-                let response = if let Some((scheme, fragment)) = options.url.split_once(':') {
-                    match scheme.to_ascii_lowercase().as_str() {
-                        "http" | "https" => {
-                            fetch_http(
-                                &ctx,
-                                &client,
-                                options.url,
-                                options.method,
-                                options.headers,
-                                options.body,
-                                options.abort_receiver,
-                                options.redirect,
-                                start,
-                                fetch_start_ms,
-                            )
-                            .await?
-                        },
-                        "data" => parse_data_url(&ctx, fragment, &options.method, fetch_start_ms)?,
-                        "blob" => fetch_blob_url(
+                let (scheme, fragment) = options.url.split_once(':').unwrap_or(("http", ""));
+                let response = match scheme.to_ascii_lowercase().as_str() {
+                    "http" | "https" => {
+                        let client = match (options.agent, global_client) {
+                            (Some(agent), _) => agent.borrow().client(&ctx)?,
+                            (None, Some(client)) => client,
+                            (None, None) => FETCH_HTTP_CLIENT.as_ref().or_throw(&ctx)?.clone(),
+                        };
+                        fetch_http(
+                            &ctx,
+                            &client,
+                            options.url,
+                            options.method,
+                            options.headers,
+                            options.body,
+                            options.abort_receiver,
+                            options.redirect,
+                            start,
+                            fetch_start_ms,
+                        )
+                        .await?
+                    },
+                    "data" => parse_data_url(&ctx, fragment, &options.method, fetch_start_ms)?,
+                    "blob" => fetch_blob_url(
+                        &ctx,
+                        &options.url,
+                        fragment,
+                        &options.method,
+                        fetch_start_ms,
+                    )?,
+                    "file" => {
+                        fetch_file_url(
                             &ctx,
                             &options.url,
                             fragment,
                             &options.method,
+                            options.abort_receiver.as_ref(),
                             fetch_start_ms,
-                        )?,
-                        "file" => {
-                            fetch_file_url(
-                                &ctx,
-                                &options.url,
-                                fragment,
-                                &options.method,
-                                options.abort_receiver.as_ref(),
-                                fetch_start_ms,
-                            )
-                            .await?
-                        },
-                        "about" => {
-                            return Err(Exception::throw_type(&ctx, "Unsupported scheme"));
-                        },
-                        _ => return Err(Exception::throw_type(&ctx, "Invalid scheme")),
-                    }
-                } else {
-                    fetch_http(
-                        &ctx,
-                        &client,
-                        options.url,
-                        options.method,
-                        options.headers,
-                        options.body,
-                        options.abort_receiver,
-                        options.redirect,
-                        start,
-                        fetch_start_ms,
-                    )
-                    .await?
+                        )
+                        .await?
+                    },
+                    "about" => return Err(Exception::throw_type(&ctx, "Unsupported scheme")),
+                    _ => return Err(Exception::throw_type(&ctx, "Invalid scheme")),
                 };
 
                 if !integrity.is_empty() {

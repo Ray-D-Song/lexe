@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -122,9 +124,7 @@ pub struct CompileArgs {
     pub platforms: Vec<Platform>,
     pub create_executable: bool,
     pub runtime_dir: Option<PathBuf>,
-    pub sea_config: Option<PathBuf>,
     pub assets: Vec<(String, PathBuf)>,
-    pub assets_dir: Option<PathBuf>,
     pub sea_mode: bool,
 }
 
@@ -251,25 +251,27 @@ pub fn parse_compile_args(args: &[String]) -> Result<CompileArgs, String> {
         i += 1;
     }
 
-    if !create_executable
-        && (!platforms.is_empty() || runtime_dir.is_some() || sea_mode || sea_config.is_some())
-    {
+    if !create_executable && (!platforms.is_empty() || runtime_dir.is_some() || sea_mode) {
         return Err(
             "compile: --platform, --runtime-dir, --sea, --sea-config, --asset, and --assets-dir require --executable".to_string(),
         );
     }
 
-    if let Some(ref cfg_path) = sea_config {
-        let cfg = load_sea_config(cfg_path)?;
-        if input.is_none() {
-            input = cfg.main;
-        }
-        if output.is_none() {
-            output = cfg.output;
-        }
+    let mut paths = Vec::new();
+    if let Some(cfg_path) = sea_config {
+        let cfg = load_sea_config(&cfg_path)?;
+        input = input.or(cfg.main);
+        output = output.or(cfg.output);
+        paths = cfg.assets;
     }
 
     let input = input.ok_or_else(|| "compile: input filename is required.".to_string())?;
+    if let Some(dir) = assets_dir {
+        let start = paths.len();
+        collect_dir_assets_recursive(&dir, &dir, &mut paths)?;
+        paths[start..].sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    paths.extend(assets);
 
     Ok(CompileArgs {
         input,
@@ -278,9 +280,7 @@ pub fn parse_compile_args(args: &[String]) -> Result<CompileArgs, String> {
         platforms,
         create_executable,
         runtime_dir,
-        sea_config,
-        assets,
-        assets_dir,
+        assets: merge_asset_paths(paths),
         sea_mode,
     })
 }
@@ -400,43 +400,20 @@ fn collect_dir_assets_recursive(
     Ok(())
 }
 
-fn collect_sea_asset_bytes(args: &CompileArgs) -> Result<Vec<(String, Vec<u8>)>, ExecError> {
-    let mut entries: Vec<(String, PathBuf)> = Vec::new();
-    let mut upsert = |key: String, path: PathBuf| {
-        if let Some(existing) = entries.iter_mut().find(|(k, _)| *k == key) {
-            existing.1 = path;
+// The first occurrence fixes the key order. Later paths override earlier
+// ones (config, then directory, then explicit --asset) before any file is read.
+fn merge_asset_paths(paths: Vec<(String, PathBuf)>) -> Vec<(String, PathBuf)> {
+    let mut positions = HashMap::<String, usize>::with_capacity(paths.len());
+    let mut entries: Vec<(String, PathBuf)> = Vec::with_capacity(paths.len());
+    for (key, path) in paths {
+        if let Some(&index) = positions.get(&key) {
+            entries[index].1 = path;
         } else {
+            positions.insert(key.clone(), entries.len());
             entries.push((key, path));
         }
-    };
-
-    if let Some(ref cfg_path) = args.sea_config {
-        let cfg = load_sea_config(cfg_path)?;
-        for (k, p) in cfg.assets {
-            upsert(k, p);
-        }
     }
-
-    if let Some(ref dir) = args.assets_dir {
-        let mut dir_entries = Vec::new();
-        collect_dir_assets_recursive(dir, dir, &mut dir_entries)?;
-        dir_entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for (k, p) in dir_entries {
-            upsert(k, p);
-        }
-    }
-
-    for (k, p) in &args.assets {
-        upsert(k.clone(), p.clone());
-    }
-
-    let mut out = Vec::with_capacity(entries.len());
-    for (k, p) in entries {
-        let bytes = fs::read(&p)
-            .map_err(|e| format!("Failed to read SEA asset '{k}' from '{}': {e}", p.display()))?;
-        out.push((k, bytes));
-    }
-    Ok(out)
+    entries
 }
 
 fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
@@ -546,17 +523,15 @@ pub fn resolve_executable_targets(args: &CompileArgs) -> Vec<(Platform, PathBuf)
         .collect()
 }
 
-pub fn extract_embedded_bytecode() -> Option<Vec<u8>> {
-    match libsui::find_section(SECTION_NAME) {
-        Ok(Some(data)) => Some(data.to_vec()),
-        _ => None,
-    }
+pub fn extract_embedded_bytecode() -> Option<&'static [u8]> {
+    // libsui returns a view of the executable image, valid for the process lifetime.
+    libsui::find_section(SECTION_NAME).ok().flatten()
 }
 
 pub fn inject_bytecode(
     platform: Platform,
-    runtime_binary: &[u8],
-    bytecode: &[u8],
+    runtime_binary: Vec<u8>,
+    bytecode: Cow<'_, [u8]>,
     output_path: &Path,
 ) -> Result<(), ExecError> {
     if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -572,16 +547,16 @@ pub fn inject_bytecode(
         | Platform::LinuxArm64Gnu
         | Platform::LinuxX64Musl
         | Platform::LinuxArm64Musl => {
-            libsui::Elf::new(runtime_binary).append(SECTION_NAME, bytecode, &mut output)?;
+            libsui::Elf::new(&runtime_binary).append(SECTION_NAME, &bytecode, &mut output)?;
         },
         Platform::DarwinX64 | Platform::DarwinArm64 => {
-            libsui::Macho::from(runtime_binary.to_vec())?
-                .write_section(SECTION_NAME, bytecode.to_vec())?
+            libsui::Macho::from(runtime_binary)?
+                .write_section(SECTION_NAME, bytecode.into_owned())?
                 .build_and_sign(&mut output)?;
         },
         Platform::WindowsX64 | Platform::WindowsArm64 => {
-            libsui::PortableExecutable::from(runtime_binary)?
-                .write_resource(SECTION_NAME, bytecode.to_vec())?
+            libsui::PortableExecutable::from(&runtime_binary)?
+                .write_resource(SECTION_NAME, bytecode.into_owned())?
                 .build(&mut output)?;
         },
     }
@@ -1013,22 +988,35 @@ async fn resolve_runtime_binary(
 }
 
 pub async fn run_compile_executable(args: &CompileArgs) -> Result<(), ExecError> {
-    let compiled = compile_file_to_bytes(&args.input).await?;
-    let payload = if args.sea_mode {
-        let assets = collect_sea_asset_bytes(args)?;
-        lexe_sea::container::encode_sea_payload(&compiled, &assets, true)?
-    } else {
-        compiled
-    };
-    let targets = resolve_executable_targets(args);
+    let mut payload = compile_file_to_bytes(&args.input).await?;
+    if args.sea_mode {
+        let assets = args.assets.iter().map(|(key, path)| {
+            fs::read(path)
+                .map(|bytes| (key.as_str(), bytes))
+                .map_err(|e| {
+                    format!(
+                        "Failed to read SEA asset '{key}' from '{}': {e}",
+                        path.display()
+                    )
+                })
+        });
+        payload = lexe_sea::container::encode_sea_payload_from_iter(&payload, assets, true)?;
+    }
+    let mut targets = resolve_executable_targets(args).into_iter();
     let mut sha256sums_cache: Option<String> = None;
 
-    for (platform, output_path) in targets {
+    while let Some((platform, output_path)) = targets.next() {
         let runtime_binary =
             resolve_runtime_binary(platform, args.runtime_dir.as_deref(), &mut sha256sums_cache)
                 .await?;
 
-        inject_bytecode(platform, &runtime_binary, &payload, &output_path)?;
+        // Mach-O and PE take ownership. Only copy when another target still needs the payload.
+        let bytecode = if targets.len() == 0 {
+            Cow::Owned(std::mem::take(&mut payload))
+        } else {
+            Cow::Borrowed(payload.as_slice())
+        };
+        inject_bytecode(platform, runtime_binary, bytecode, &output_path)?;
         println!(
             "Created executable ({}) -> {}",
             platform.as_str(),
@@ -1220,6 +1208,8 @@ mod tests {
             cfg_path.to_string_lossy().into_owned(),
             "--asset".into(),
             format!("extra={}", asset_path.display()),
+            "--asset".into(),
+            format!("greeting.txt={}", entry_path.display()),
         ])
         .unwrap();
         assert!(parsed.sea_mode);
@@ -1229,12 +1219,11 @@ mod tests {
             Some(root.join("out/my-sea").to_string_lossy().as_ref())
         );
 
-        let collected = collect_sea_asset_bytes(&parsed).unwrap();
         assert_eq!(
-            collected,
+            parsed.assets,
             vec![
-                ("greeting.txt".to_string(), b"hello asset".to_vec()),
-                ("extra".to_string(), b"hello asset".to_vec()),
+                ("greeting.txt".to_string(), entry_path),
+                ("extra".to_string(), asset_path),
             ]
         );
         let _ = fs::remove_dir_all(&root);

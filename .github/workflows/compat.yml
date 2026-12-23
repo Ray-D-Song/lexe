@@ -434,19 +434,19 @@ jobs:
           else
             cargo build -p lexe --features napi
           fi
-      - name: Memory diagnostic unit and integration checks
+      - name: Memory diagnostic and network checks
         run: |
-          cargo test -p lexe_v8 -p lexe_inspector --lib
+          cargo test --lib -p lexe_v8 -p lexe_inspector -p lexe_sea \
+            -p lexe_net -p lexe_tls -p lexe_http -p lexe_http2 -p lexe_dns
           node compat/memory/check.mjs target/debug/lexe --compiled
-          cargo test -p lexe_net -p lexe_tls -p lexe_http -p lexe_http2 -p lexe_dns --lib
           node compat/http-upgrade/check.mjs target/debug/lexe
       - name: JS unit gates
         run: |
           node compat/process-lifecycle/check.mjs target/debug/lexe
-          for filter in clone json v8 vm zlib events readline util module require dns net tls http2 fs sqlite worker_threads child_process executable webassembly wasi; do
-            ./target/debug/lexe test -d bundle/js/__tests__/unit --filter "$filter"
-          done
-          LEXE_PLATFORM=browser ./target/debug/lexe test -d bundle/js/__tests__/unit --filter require.test
+          ./target/debug/lexe test -d bundle/js/__tests__/unit \
+            clone json v8 vm zlib events readline util module require dns net tls \
+            http2 https-client http-parity fs sqlite worker_threads child_process executable sea.test webassembly wasi
+          LEXE_PLATFORM=browser ./target/debug/lexe test -d bundle/js/__tests__/unit require-platform.test
       - uses: actions/upload-artifact@v4
         if: needs.changes.outputs.has_linux_compat == 'true'
         with:

@@ -59,7 +59,7 @@ struct ParsedRequest<'js> {
     signal: Option<Value<'js>>,
 }
 
-fn hyper_client(ctx: &Ctx<'_>) -> Result<HyperClient> {
+pub(crate) fn hyper_client(ctx: &Ctx<'_>) -> Result<HyperClient> {
     match crate::HTTP_CLIENT.as_ref() {
         Ok(client) => Ok(client.clone()),
         Err(err) => Err(Exception::throw_message(ctx, &err.to_string())),
@@ -342,8 +342,8 @@ fn parse_request_args<'js>(
     let tls = parse_request_tls_options(ctx, options.as_ref())?;
     let client = if let Some(tls) = tls {
         crate::build_client_for_request(ctx, tls)?
-    } else if let Some(agent_client) = extract_agent_client(options.as_ref()) {
-        agent_client
+    } else if let Some(agent) = extract_agent(options.as_ref()) {
+        agent.borrow().client(ctx)?
     } else {
         hyper_client(ctx)?
     };
@@ -365,11 +365,11 @@ fn parse_request_args<'js>(
     })
 }
 
-fn extract_agent_client(options: Option<&Object<'_>>) -> Option<HyperClient> {
+fn extract_agent<'js>(options: Option<&Object<'js>>) -> Option<Class<'js, Agent>> {
     let opts = options?;
     let agent_val: Value = opts.get_optional("agent").ok().flatten()?;
     let obj = agent_val.as_object()?;
-    Class::<Agent>::from_object(obj).map(|agent| agent.borrow().client())
+    Class::<Agent>::from_object(obj)
 }
 
 pub struct RequestTlsOptions {

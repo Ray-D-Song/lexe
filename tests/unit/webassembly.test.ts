@@ -103,6 +103,15 @@ describe("WebAssembly.validate", () => {
 
   it("returns false for malformed bytes without throwing", () => {
     expect(WebAssembly.validate(new Uint8Array([0, 1, 2, 3]).buffer)).toBe(false);
+    // The sections are well-formed, but the function promises an i32 and returns nothing.
+    const missingResult = new Uint8Array([
+      0, 97, 115, 109, 1, 0, 0, 0,
+      1, 5, 1, 96, 0, 1, 127,
+      3, 2, 1, 0,
+      10, 4, 1, 2, 0, 11,
+    ]);
+    expect(WebAssembly.validate(missingResult)).toBe(false);
+    expect(() => new WebAssembly.Module(missingResult)).toThrow(WebAssembly.CompileError);
   });
 
   it("accepts wasmz-supported proposals (shared memory, memory64, GC, tags, function references)", () => {

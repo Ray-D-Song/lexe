@@ -69,6 +69,7 @@ describe("node:sea", () => {
           `import { isSea, getAssetKeys, getRawAsset, getAsset, getAssetAsBlob } from "node:sea";
 const keys = getAssetKeys();
 const rawAb = getRawAsset("cfg.txt");
+new Uint8Array(rawAb)[0] = 0;
 const utf8Text = getAsset("cfg.txt", "utf8");
 const rawBin = Array.from(new Uint8Array(getRawAsset("extra/bin")));
 const blob = getAssetAsBlob("sub/nested.json", { type: "application/json" });

@@ -4,6 +4,10 @@ All notable changes to Lexe are documented in this file.
 
 ## [Unreleased]
 
+- Load single-executable bytecode, asset names and stored assets directly from the executable image. Writable asset buffers still get independent copies.
+- Package assets one at a time and use faster compression for bytecode of 8 MiB or more.
+- Compile WebAssembly modules once and defer the default HTTPS and fetch clients until the first network request.
+
 ## [0.1.16] - 2026-12-23
 
 - Open HTTP/2 streams in request order while allowing independent responses to finish concurrently.

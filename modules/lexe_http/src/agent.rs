@@ -13,7 +13,7 @@ use crate::HyperClient;
 #[derive(rquickjs::JsLifetime, rquickjs::class::Trace)]
 pub struct Agent {
     #[qjs(skip_trace)]
-    client: HyperClient,
+    client: Option<HyperClient>,
     #[qjs(skip_trace)]
     keep_alive: bool,
     #[qjs(skip_trace)]
@@ -27,77 +27,44 @@ pub struct Agent {
 }
 
 impl Agent {
-    pub fn client(&self) -> HyperClient {
-        self.client.clone()
+    pub fn client(&self, ctx: &Ctx<'_>) -> Result<HyperClient> {
+        match &self.client {
+            Some(client) => Ok(client.clone()),
+            None => crate::client_request::hyper_client(ctx),
+        }
     }
 
     pub(crate) fn new_global<'js>(ctx: &Ctx<'js>) -> Result<Class<'js, Self>> {
         let opts = Object::new(ctx.clone())?;
         opts.set("keepAlive", true)?;
-        Self::new(ctx.clone(), Opt(Some(opts.into_value())))
-    }
-}
-
-#[rquickjs::methods(rename_all = "camelCase")]
-impl Agent {
-    #[qjs(constructor)]
-    pub fn new<'js>(ctx: Ctx<'js>, options_val: Opt<Value<'js>>) -> Result<Class<'js, Self>> {
-        let mut reject_unauthorized = true;
-        let mut ca = None;
-        let mut keep_alive = false;
-        let mut keep_alive_msecs = 1000u64;
-        let mut max_sockets = f64::INFINITY;
-        let mut max_free_sockets = 256usize;
-        let mut max_total_sockets = f64::INFINITY;
-
-        let raw_options = match options_val.0 {
-            Some(v) if !v.is_undefined() && !v.is_null() => {
-                let parsed = AgentOptions::from_js(&ctx, v.clone())?;
-                if let Some(opt_reject) = parsed.reject_unauthorized {
-                    reject_unauthorized = opt_reject;
-                }
-                if let Some(opt_ca) = parsed.ca {
-                    ca = Some(opt_ca);
-                }
-                if let Some(opt_ka) = parsed.keep_alive {
-                    keep_alive = opt_ka;
-                }
-                if let Some(opt_ms) = parsed.keep_alive_msecs {
-                    keep_alive_msecs = opt_ms;
-                }
-                if let Some(opt_max) = parsed.max_sockets {
-                    max_sockets = opt_max;
-                }
-                if let Some(opt_mfs) = parsed.max_free_sockets {
-                    max_free_sockets = opt_mfs;
-                }
-                if let Some(opt_mts) = parsed.max_total_sockets {
-                    max_total_sockets = opt_mts;
-                }
-                v.as_object()
-                    .cloned()
-                    .unwrap_or_else(|| Object::new(ctx.clone()).expect("object"))
+        // Requests with globalAgent use the same lazy pool as requests
+        // without an explicit agent. Importing https needs no TLS client.
+        Self::create(
+            ctx.clone(),
+            opts,
+            AgentOptions {
+                keep_alive: Some(true),
+                ..Default::default()
             },
-            _ => Object::new(ctx.clone())?,
-        };
+            None,
+        )
+    }
 
-        let config = lexe_tls::build_client_config(lexe_tls::BuildClientConfigOptions {
-            reject_unauthorized,
-            ca,
-        })
-        .or_throw_msg(&ctx, "Failed to build TLS config")?;
-        let client =
-            crate::build_client(Some(config)).or_throw_msg(&ctx, "Failed to build HTTP client")?;
-
+    fn create<'js>(
+        ctx: Ctx<'js>,
+        raw_options: Object<'js>,
+        options: AgentOptions,
+        client: Option<HyperClient>,
+    ) -> Result<Class<'js, Self>> {
         let instance = Class::instance(
             ctx.clone(),
             Self {
                 client,
-                keep_alive,
-                keep_alive_msecs,
-                max_sockets,
-                max_free_sockets,
-                max_total_sockets,
+                keep_alive: options.keep_alive.unwrap_or(false),
+                keep_alive_msecs: options.keep_alive_msecs.unwrap_or(1000),
+                max_sockets: options.max_sockets.unwrap_or(f64::INFINITY),
+                max_free_sockets: options.max_free_sockets.unwrap_or(256),
+                max_total_sockets: options.max_total_sockets.unwrap_or(f64::INFINITY),
             },
         )?;
         instance.set("options", raw_options)?;
@@ -105,6 +72,28 @@ impl Agent {
         instance.set("freeSockets", Object::new(ctx.clone())?)?;
         instance.set("requests", Object::new(ctx)?)?;
         Ok(instance)
+    }
+}
+
+#[rquickjs::methods(rename_all = "camelCase")]
+impl Agent {
+    #[qjs(constructor)]
+    pub fn new<'js>(ctx: Ctx<'js>, options_val: Opt<Value<'js>>) -> Result<Class<'js, Self>> {
+        let (raw, mut options) = match options_val.0 {
+            Some(v) if !v.is_undefined() && !v.is_null() => {
+                let parsed = AgentOptions::from_js(&ctx, v.clone())?;
+                (Object::from_js(&ctx, v)?, parsed)
+            },
+            _ => (Object::new(ctx.clone())?, AgentOptions::default()),
+        };
+        let config = lexe_tls::build_client_config(lexe_tls::BuildClientConfigOptions {
+            reject_unauthorized: options.reject_unauthorized.unwrap_or(true),
+            ca: options.ca.take(),
+        })
+        .or_throw_msg(&ctx, "Failed to build TLS config")?;
+        let client =
+            crate::build_client(Some(config)).or_throw_msg(&ctx, "Failed to build HTTP client")?;
+        Self::create(ctx, raw, options, Some(client))
     }
 
     #[qjs(get, enumerable)]
@@ -195,6 +184,7 @@ impl Agent {
     }
 }
 
+#[derive(Default)]
 pub struct AgentOptions {
     reject_unauthorized: Option<bool>,
     ca: Option<Vec<Vec<u8>>>,

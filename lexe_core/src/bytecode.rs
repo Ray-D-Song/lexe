@@ -19,7 +19,8 @@ pub const SIGNATURE_LENGTH: usize = BYTECODE_VERSION.len() + 1;
 
 #[allow(dead_code)]
 pub fn add_bytecode_header(bytes: Vec<u8>, file_size: Option<u32>) -> Vec<u8> {
-    let mut compressed_bytes = Vec::with_capacity(bytes.len());
+    let header_len = SIGNATURE_LENGTH + if file_size.is_some() { 4 } else { 0 };
+    let mut compressed_bytes = Vec::with_capacity(header_len + bytes.len());
     compressed_bytes.extend_from_slice(BYTECODE_VERSION.as_bytes());
     if let Some(file_size) = file_size {
         compressed_bytes.push(BYTECODE_COMPRESSED);

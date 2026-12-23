@@ -1,6 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::{io, result::Result as StdResult};
+use std::{borrow::Cow, io, result::Result as StdResult};
 
 use once_cell::sync::Lazy;
 use rquickjs::{
@@ -43,7 +43,7 @@ impl EmbeddedLoader {
         Ok((uncompressed_size, rest))
     }
 
-    fn get_module_bytecode(input: &[u8]) -> Result<Vec<u8>> {
+    fn get_module_bytecode(input: &[u8]) -> Result<Cow<'_, [u8]>> {
         let (_, compressed, input) = Self::get_bytecode_signature(input)?;
 
         if compressed {
@@ -54,10 +54,10 @@ impl EmbeddedLoader {
                 None => Decompressor::new()?,
             };
             decompressor.decompress_to_buffer(input, &mut buf)?;
-            return Ok(buf);
+            return Ok(Cow::Owned(buf));
         }
 
-        Ok(input.to_vec())
+        Ok(Cow::Borrowed(input))
     }
 
     fn get_bytecode_signature(input: &[u8]) -> StdResult<(&[u8], bool, &[u8]), io::Error> {

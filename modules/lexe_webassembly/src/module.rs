@@ -312,11 +312,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Validates raw bytes via `wasmz::validate`.
-pub fn precheck(bytes: &[u8]) -> std::result::Result<(), String> {
-    wasmz::validate(bytes).map_err(|err| err.to_string())
-}
-
 fn extract_module_metadata(bytes: &[u8]) -> std::result::Result<ModuleMetadata, String> {
     let mut reader = Reader::new(bytes);
     if reader.read_slice(4)? != b"\0asm" {
@@ -517,12 +512,13 @@ pub fn compile_module<'js>(
     source: &Value<'js>,
 ) -> Result<WasmModule> {
     let bytes = crate::buffer_source::extract_buffer_source(ctx, host, source)?;
-    precheck(&bytes).map_err(|message| host.throw_compile_error(ctx, message))?;
-    let metadata = extract_module_metadata(&bytes)
-        .map_err(|message| host.throw_compile_error(ctx, message))?;
     let realm = crate::realm::realm(ctx)?;
+    // wasmz validates in Module::compile. A separate validate call would
+    // compile and discard an identical module before this one.
     let inner = wasmz::Module::compile(&realm.engine, &bytes)
         .map_err(|err| host.throw_compile_error(ctx, err.to_string()))?;
+    let metadata = extract_module_metadata(&bytes)
+        .map_err(|message| host.throw_compile_error(ctx, message))?;
     Ok(WasmModule {
         inner: Rc::new(inner),
         bytes: Arc::new(bytes),
@@ -532,9 +528,6 @@ pub fn compile_module<'js>(
 
 pub fn validate_bytes<'js>(ctx: &Ctx<'js>, host: &HostState, source: &Value<'js>) -> Result<bool> {
     let bytes = crate::buffer_source::extract_buffer_source(ctx, host, source)?;
-    if precheck(&bytes).is_err() {
-        return Ok(false);
-    }
     let Ok(realm) = crate::realm::realm(ctx) else {
         return Ok(wasmz::validate(&bytes).is_ok());
     };
@@ -648,14 +641,6 @@ mod tests {
             (export "unused" (func $log))
         )
     "#;
-
-    #[tokio::test]
-    async fn precheck_accepts_wasmz_proposals_and_rejects_malformed() {
-        let shared = wat::parse_str(r#"(module (memory 1 1 shared))"#).unwrap();
-        assert!(precheck(&shared).is_ok());
-        let bytes = vec![0x00, 0x01, 0x02, 0x03];
-        assert!(precheck(&bytes).is_err());
-    }
 
     #[tokio::test]
     async fn imports_and_exports_preserve_binary_order() {

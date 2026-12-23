@@ -139,7 +139,7 @@ async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
 
     #[cfg(not(target_family = "wasm"))]
     let embedded_bytecode = if let Some(raw_payload) = executable::extract_embedded_bytecode() {
-        let payload = lexe_sea::container::decode_embedded_payload(&raw_payload)?;
+        let payload = lexe_sea::container::decode_embedded_payload(raw_payload)?;
         if payload.is_sea {
             lexe_sea::init_sea(payload.keys, payload.assets);
         }
@@ -167,7 +167,7 @@ async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     };
 
     #[cfg(target_family = "wasm")]
-    let embedded_bytecode: Option<Vec<u8>> = None;
+    let embedded_bytecode: Option<&[u8]> = None;
 
     let sqlite_enabled = if embedded_bytecode.is_none() {
         #[cfg(feature = "base")]
@@ -517,10 +517,10 @@ Options:
     );
 }
 
-async fn start_cli(vm: &Vm, embedded_bytecode: Option<Vec<u8>>) {
+async fn start_cli(vm: &Vm, embedded_bytecode: Option<&[u8]>) {
     if let Some(module) = embedded_bytecode {
         let exe = std::env::current_exe().ok();
-        return vm.run_bytecode(&module, exe.as_deref()).await;
+        return vm.run_bytecode(module, exe.as_deref()).await;
     }
 
     let args: Vec<String> = argv();

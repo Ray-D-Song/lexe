@@ -268,7 +268,6 @@ impl Vm {
     }
 
     pub async fn run_bytecode(&self, bytecode: &[u8], entry_path: Option<&std::path::Path>) {
-        let bytecode = bytecode.to_vec();
         let entry_path = entry_path.map(std::path::Path::to_path_buf);
         let rt_key = self.rt_key;
         self.ctx
@@ -276,11 +275,11 @@ impl Vm {
                 let result = async {
                     let promise = {
                         let _active = lexe_utils::perf::ActiveTurnGuard::enter(rt_key);
-                        let module = EmbeddedLoader::load_bytecode_module(ctx.clone(), &bytecode)
+                        let module = EmbeddedLoader::load_bytecode_module(ctx.clone(), bytecode)
                             .map_err(|err| {
-                            eprintln!("Failed to evaluate module: {err:?}");
-                            err
-                        })?;
+                                eprintln!("Failed to evaluate module: {err:?}");
+                                err
+                            })?;
                         let resolved_path = entry_path
                             .or_else(|| std::env::current_exe().ok())
                             .unwrap_or_else(|| std::path::PathBuf::from("index.js"));
