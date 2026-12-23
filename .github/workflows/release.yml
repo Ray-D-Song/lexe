@@ -9,6 +9,10 @@ on:
         description: Existing release tag to build and publish
         required: true
         type: string
+      build_only:
+        description: Build and test without publishing to GitHub or npm
+        type: boolean
+        default: false
 
 env:
   RUST_TOOLCHAIN: "nightly"
@@ -39,6 +43,8 @@ jobs:
 
   build:
     needs: verify-tag
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -98,7 +104,11 @@ jobs:
             platform: win32
             arch: arm64
             zig: false
-    runs-on: ${{ matrix.runner }}
+    runs-on: >-
+      ${{ matrix.target == 'aarch64-apple-darwin' && vars.LEXE_TART == 'true' &&
+          github.repository == 'Ray-D-Song/lexe' &&
+          (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main') &&
+          format('lexe-tart-{0}-{1}', github.run_id, github.run_attempt) || matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -230,6 +240,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: ${{ !inputs.build_only }}
     needs: build
     runs-on: ubuntu-24.04
     steps:

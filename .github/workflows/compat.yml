@@ -645,8 +645,13 @@ jobs:
   macos-compat-node22:
     needs: changes
     if: needs.changes.outputs.full == 'true' && (github.event_name != 'workflow_dispatch' || inputs.case_filter == '' || contains('macos-compat-node22 napi-hello vite-plus', inputs.case_filter))
-    name: macos-compat-node22 (macos-latest)
-    runs-on: macos-latest
+    name: macos-compat-node22 (macOS arm64)
+    permissions:
+      contents: read
+    runs-on: >-
+      ${{ vars.LEXE_TART == 'true' && github.repository == 'Ray-D-Song/lexe' &&
+          github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+          format('lexe-tart-{0}-{1}', github.run_id, github.run_attempt) || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -695,8 +700,13 @@ jobs:
   macos-compat-node24:
     needs: changes
     if: needs.changes.outputs.full == 'true' && (github.event_name != 'workflow_dispatch' || inputs.case_filter == '' || contains('macos-compat-node24 node-sqlite v8-hello better-sqlite3', inputs.case_filter))
-    name: macos-compat-node24 (macos-latest)
-    runs-on: macos-latest
+    name: macos-compat-node24 (macOS arm64)
+    permissions:
+      contents: read
+    runs-on: >-
+      ${{ vars.LEXE_TART == 'true' && github.repository == 'Ray-D-Song/lexe' &&
+          github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+          format('lexe-tart-{0}-{1}', github.run_id, github.run_attempt) || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Fetch Node 24.3 source
