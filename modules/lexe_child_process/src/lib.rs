@@ -878,6 +878,15 @@ fn spawn<'js>(
         true,
     )?;
 
+    spawn_with_options(ctx, raw_cmd, raw_args, opts)
+}
+
+fn spawn_with_options<'js>(
+    ctx: Ctx<'js>,
+    raw_cmd: String,
+    raw_args: Option<Vec<String>>,
+    opts: options::ParsedOptions<'js>,
+) -> Result<Class<'js, ChildProcess<'js>>> {
     let (mut std_cmd, spawnfile, spawnargs) =
         build_command(raw_cmd.clone(), raw_args.clone(), &opts);
 

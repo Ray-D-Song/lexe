@@ -247,6 +247,9 @@ mod server_sni {
                                         servername: 'wrong.example.com',
                                         rejectUnauthorized: true,
                                     });
+                                    // The intentional client rejection must be handled
+                                    // while we inspect the server's tlsClientError.
+                                    client.on('error', () => {});
                                     client.on('secureConnect', () => resolve([false, false]));
                                 });
                             });

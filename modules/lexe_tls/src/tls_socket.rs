@@ -25,7 +25,8 @@ use lexe_utils::{
 use rquickjs::{
     class::{Trace, Tracer},
     prelude::{Opt, Rest, This},
-    Class, Ctx, Exception, Function, IntoJs, JsLifetime, Null, Object, Result, Value,
+    CatchResultExt, Class, Ctx, Exception, Function, IntoJs, JsLifetime, Null, Object, Result,
+    Value,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot::Receiver;
@@ -747,14 +748,12 @@ impl<'js> TlsSocket<'js> {
             borrow.destroyed = true;
             borrow.tcp_control = None;
         }
-        if this.borrow().has_listener_str("error") {
-            Self::emit_str(this.clone(), ctx, "error", vec![error], false)?;
-            Self::emit_close(this, ctx, true)?;
-            Ok(())
-        } else {
-            Self::emit_close(this.clone(), ctx, true)?;
-            Err(Exception::from_value(error)?.throw())
-        }
+        // Listeners live on the JS TLSSocket. Let its EventEmitter decide if
+        // the error is unhandled, and release the handle even if emit throws.
+        let emitted = Self::emit_str(this.clone(), ctx, "error", vec![error], false).catch(ctx);
+        let closed = Self::emit_close(this, ctx, true);
+        emitted.map_err(|err| err.throw(ctx))?;
+        closed
     }
 
     pub async fn finish_client_handshake<IO>(

@@ -161,6 +161,48 @@ it("exposes rootCertificates and getCACertificates", () => {
   expect(() => (legacyImport as any).getCACertificates("bogus")).toThrow();
 });
 
+it("delivers a failed handshake to the TLSSocket before close", async () => {
+  const server = legacyImport.createServer({
+    key: SERVER_KEY,
+    cert: SERVER_CERT,
+  });
+  // The client can reject the hostname after the server accepts the socket.
+  server.on("secureConnection", (peer) => {
+    peer.on("error", () => peer.destroy());
+  });
+  await new Promise<void>((resolve) =>
+    server.listen(0, "127.0.0.1", resolve)
+  );
+  const { port } = server.address() as { port: number };
+  const events: string[] = [];
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const socket = legacyImport.connect({
+        host: "127.0.0.1",
+        port,
+        ca: ROOT_CA,
+        servername: "wrong.invalid",
+        rejectUnauthorized: true,
+      });
+      socket.once("secureConnect", () => {
+        socket.destroy();
+        reject(new Error("unexpected successful handshake"));
+      });
+      socket.on("error", (err) => {
+        if (!(err instanceof Error)) reject(err);
+        events.push("error");
+      });
+      socket.once("close", (hadError) => {
+        events.push(`close:${hadError}`);
+        resolve();
+      });
+    });
+    expect(events).toEqual(["error", "close:true"]);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 it("supports pfx and encrypted private key with passphrase", async () => {
   const s1 = legacyImport.createServer(
     { pfx: Buffer.from(SERVER_PFX_B64, "base64"), passphrase: "pfx-secret" },

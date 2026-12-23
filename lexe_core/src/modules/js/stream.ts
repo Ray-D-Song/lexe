@@ -43,6 +43,25 @@ Stream._isUint8Array = _isUint8Array;
 Stream._uint8ArrayToBuffer = _uint8ArrayToBuffer;
 Stream.Stream = Stream;
 
+// Lexe's native once() registers directly without going through Readable.on().
+// Start a non-consuming read or notify for data that is already buffered.
+const readableOnce = Readable.prototype.once;
+Readable.prototype.once = function (event: string | symbol, listener: Function) {
+  const result = readableOnce.call(this, event, listener);
+  if (event === "readable" && this.listenerCount(event) === 1) {
+    process.nextTick(() => {
+      const state = this._readableState;
+      if (this.destroyed || state.endEmitted || !this.listenerCount(event)) return;
+      if (state.length || state.ended) {
+        if (!state.emittedReadable) this.emit(event);
+      } else {
+        this.read(0);
+      }
+    });
+  }
+  return result;
+};
+
 // Web stream adapters — bridge bundled Node.js streams to native web streams
 const enc = new TextEncoder();
 

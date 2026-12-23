@@ -672,10 +672,9 @@ const NET_SOCKET_GLUE_JS: &str = r#"(function () {
 
       setKeepAlive(enable, initialDelay) {
         if (this._handle && typeof this._handle.setKeepAlive === "function") {
-          this._handle.setKeepAlive(
-            enable === undefined ? false : !!enable,
-            initialDelay || 0
-          );
+          // The public API coerces to whole seconds. The handle takes ms.
+          const seconds = (initialDelay / 1000) | 0;
+          this._handle.setKeepAlive(!!enable, Math.max(0, seconds) * 1000);
         }
         return this;
       }
@@ -779,6 +778,15 @@ const NET_SOCKET_GLUE_JS: &str = r#"(function () {
 })()"#;
 
 pub struct NetModule;
+
+#[cfg(test)]
+async fn test_net<F>(func: F)
+where
+    F: for<'js> FnOnce(Ctx<'js>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'js>>
+        + Send,
+{
+    lexe_test_net::test_with_net(|m| m.with_module(NetModule), func).await;
+}
 
 impl ModuleDef for NetModule {
     fn declare(declare: &Declarations) -> Result<()> {

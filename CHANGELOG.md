@@ -4,10 +4,18 @@ All notable changes to Lexe are documented in this file.
 
 ## [Unreleased]
 
-- Additional release binary size reductions (`darwin-arm64`: 11.93 MiB -> 11.72 MiB, -219 KB):
+- Open HTTP/2 streams in request order while allowing independent responses to finish concurrently.
+- Resolve CommonJS dependencies relative to the calling module even after its initialization has finished.
+- Deliver TLS handshake errors to the public socket before close and normalize TCP keep-alive delays.
+- Discard pending microtasks in an interrupted VM context without cancelling jobs in the caller.
+- Fixed structured cloning and message serialization for nested collections, cycles, repeated references and views over the same backing buffer. JSON replacers now receive the empty key at the root.
+- Made piped and redirected stdin readable through async iteration and stream consumers, and supported synchronous operations on standard file descriptors.
+- Fixed named process signal delivery, natural Worker shutdown, and Unix `fork` argument, environment, stdio, IPC and exit-code handling.
+- Restored zlib-ng for the default build to support dictionaries, streaming flushes and compression parameter changes. Fixed repeated flushes in the optional Rust backend.
+- On Unix, N-API-only builds now report `ERR_DLOPEN_FAILED` for unresolved V8 addon symbols before addon initialization.
+- Additional release binary size reductions:
   - Enabled `tracing/release_max_level_warn` in `lexe` and `lexe_core` to strip `trace`/`debug`/`info` callsites and format strings from `h2`/`hyper`/`rustls`/`tokio` in release builds.
   - Disabled C unwind tables (`-fno-unwind-tables -fno-asynchronous-unwind-tables`) in `lexe_sqlite`, `rquickjs-sys`, and Unix release CI builds.
-  - Switched default `flate2` backend in `lexe_compression` and `lexe_zlib` from `libz-ng-sys` to `rust_backend` (`miniz_oxide`).
 
 ## [0.1.15] - 2026-12-17
 

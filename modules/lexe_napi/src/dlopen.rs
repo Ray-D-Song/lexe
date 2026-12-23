@@ -19,6 +19,16 @@ use crate::env::{DisposeState, Env};
 use crate::types::{napi_addon_register_func, napi_env, napi_value};
 use crate::value::value_to_napi_borrowed;
 
+pub fn throw_dlopen_error(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
+    match rquickjs::Exception::from_message(ctx.clone(), message) {
+        Ok(error) => {
+            let _ = error.as_object().set("code", "ERR_DLOPEN_FAILED");
+            error.throw()
+        },
+        Err(error) => error,
+    }
+}
+
 struct EnvPtr(*mut Env);
 unsafe impl Send for EnvPtr {}
 unsafe impl Sync for EnvPtr {}
@@ -337,6 +347,23 @@ fn dlopen_impl(
         return Err(format!("Cannot load addon '{}': file not found", filename));
     }
 
+    // V8 addons call node_module_register from a static initializer. With
+    // lazy binding a missing symbol can terminate the process before dlopen
+    // returns. Resolve imports before running initializers on N-API-only hosts.
+    #[cfg(not(feature = "v8-compat"))]
+    let library = {
+        #[cfg(unix)]
+        let result = unsafe {
+            use libloading::os::unix::{Library as UnixLibrary, RTLD_LOCAL, RTLD_NOW};
+            UnixLibrary::open(Some(filename), RTLD_NOW | RTLD_LOCAL).map(Library::from)
+        };
+        #[cfg(not(unix))]
+        let result = unsafe { Library::new(filename) };
+        result.map_err(|e| format!(
+            "dlopen failed for '{filename}': {e}. This build supports N-API. V8 addons require --features v8-compat."
+        ))?
+    };
+
     let env_ptr = if let Some(existing) = env_for_ctx(ctx_ptr.as_ptr()) {
         existing
     } else {
@@ -365,9 +392,7 @@ fn dlopen_impl(
         ))
     };
 
-    #[cfg(not(feature = "v8-compat"))]
-    let _v8_guard: Option<()> = None;
-
+    #[cfg(feature = "v8-compat")]
     let library = unsafe { Library::new(filename) }
         .map_err(|e| format!("dlopen failed for '{}': {}", filename, e))?;
 

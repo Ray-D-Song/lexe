@@ -611,14 +611,13 @@ impl<'js> Server<'js> {
 mod tests {
     use std::time::Duration;
 
-    use lexe_buffer as buffer;
-    use lexe_test::{call_test, test_async_with, ModuleEvaluator};
+    use lexe_test::{call_test, ModuleEvaluator};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
     };
 
-    use crate::NetModule;
+    use crate::test_net;
 
     async fn call_tcp(port: u16) {
         // Connect to server
@@ -642,13 +641,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_server_echo() {
-        test_async_with(|ctx| {
+        test_net(|ctx| {
             Box::pin(async move {
-                buffer::init(&ctx).unwrap();
-                ModuleEvaluator::eval_rust::<NetModule>(ctx.clone(), "net")
-                    .await
-                    .unwrap();
-
                 let module = ModuleEvaluator::eval_js(
                     ctx.clone(),
                     "test",

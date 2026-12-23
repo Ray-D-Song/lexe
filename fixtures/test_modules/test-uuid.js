@@ -7,3 +7,4 @@ function _interopRequireDefault(e) {
 var greeting = (0, fn.default)("hello");
 
 assert.ok(greeting("world") == "hello, world");
+module.exports = require.resolve("elem-uuid");

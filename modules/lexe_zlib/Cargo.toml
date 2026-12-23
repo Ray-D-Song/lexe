@@ -14,17 +14,8 @@ path = "src/lib.rs"
 [features]
 default = ["compression-c"]
 
-compression-c = [
-  "lexe_compression/brotli-c",
-  "lexe_compression/flate2-rust",
-  "lexe_compression/zstd-c",
-]
-
-compression-rust = [
-  "lexe_compression/brotli-rust",
-  "lexe_compression/flate2-rust",
-  "lexe_compression/zstd-rust",
-]
+compression-c = ["lexe_compression/all-c"]
+compression-rust = ["lexe_compression/all-rust"]
 
 [dependencies]
 crc32fast = { version = "1", default-features = false }

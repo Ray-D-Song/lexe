@@ -378,7 +378,8 @@ pub fn get_unpacked_settings<'js>(ctx: Ctx<'js>, buf: Value<'js>) -> Result<Obje
         return Object::new(ctx);
     }
     let bytes = ObjectBytes::from(&ctx, &buf)?.into_bytes(&ctx)?;
-    if bytes.len() % 6 != 0 {
+    let (chunks, remainder) = bytes.as_chunks::<6>();
+    if !remainder.is_empty() {
         let err = Exception::from_message(
             ctx.clone(),
             "Packed settings length must be a multiple of six",
@@ -389,7 +390,7 @@ pub fn get_unpacked_settings<'js>(ctx: Ctx<'js>, buf: Value<'js>) -> Result<Obje
         return Err(ctx.throw(err.into()));
     }
     let settings = Object::new(ctx.clone())?;
-    for chunk in bytes.chunks_exact(6) {
+    for chunk in chunks {
         let id = u16::from_be_bytes([chunk[0], chunk[1]]);
         let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
         match id {

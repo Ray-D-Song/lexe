@@ -133,7 +133,7 @@ async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     if env::var("LEXE_FORK_CHILD").ok().as_deref() == Some("1") {
         return fork_child::run()
             .await
-            .map(|_| ExitCode::from(0))
+            .map(|_| ExitCode::from(EXIT_CODE.load(Ordering::Relaxed)))
             .map_err(|e| e.to_string().into());
     }
 
@@ -215,10 +215,14 @@ async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     #[cfg(feature = "base")]
     vm.ctx.with(|ctx| diagnostics_cli::initialize(&ctx)).await?;
 
-    start_cli(&vm, embedded_bytecode).await;
-
+    // An eval or embedded entry can send a signal during its first turn.
+    // The interactive REPL handles Ctrl+C itself.
     #[cfg(not(target_family = "wasm"))]
-    signal_bridge::install(&vm).await?;
+    if embedded_bytecode.is_some() || argv().len() > 1 {
+        signal_bridge::install(&vm).await?;
+    }
+
+    start_cli(&vm, embedded_bytecode).await;
 
     drain::run_until_process_exit(&vm).await?;
 

@@ -2378,6 +2378,7 @@ dependencies = [
  "lexe_events",
  "lexe_net",
  "lexe_test",
+ "lexe_test_net",
  "lexe_test_tls",
  "lexe_timers",
  "lexe_tls",
@@ -2567,6 +2568,7 @@ dependencies = [
  "lexe_events",
  "lexe_stream",
  "lexe_test",
+ "lexe_test_net",
  "lexe_utils",
  "rand 0.10.1",
  "rquickjs",
@@ -2738,6 +2740,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lexe_test_net"
+version = "0.1.15"
+dependencies = [
+ "futures-util",
+ "lexe_core",
+]
+
+[[package]]
 name = "lexe_test_tls"
 version = "0.1.15"
 dependencies = [
@@ -2778,6 +2788,7 @@ dependencies = [
  "lexe_net",
  "lexe_stream",
  "lexe_test",
+ "lexe_test_net",
  "lexe_test_tls",
  "lexe_utils",
  "once_cell",

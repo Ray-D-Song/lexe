@@ -40,7 +40,7 @@ use rquickjs::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, oneshot},
 };
 
 use crate::stream::{
@@ -112,10 +112,12 @@ impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for PrefixedSplitIo<R, W> {
     }
 }
 
+type RequestSender = std::result::Result<SendRequest<Bytes>, String>;
+
 #[rquickjs::class]
 pub struct ClientHttp2Session<'js> {
     emitter: EventEmitter<'js>,
-    handshake_rx: watch::Receiver<Option<std::result::Result<SendRequest<Bytes>, String>>>,
+    sender_rx: oneshot::Receiver<RequestSender>,
     cmd_tx: Option<mpsc::UnboundedSender<SessionCmd>>,
     closed: bool,
     destroyed: bool,
@@ -145,7 +147,7 @@ impl<'js> ClientHttp2Session<'js> {
     fn new_pending(
         ctx: Ctx<'js>,
         encrypted: bool,
-        handshake_rx: watch::Receiver<Option<std::result::Result<SendRequest<Bytes>, String>>>,
+        sender_rx: oneshot::Receiver<RequestSender>,
         cmd_tx: mpsc::UnboundedSender<SessionCmd>,
     ) -> Result<Class<'js, Self>> {
         let rt_ptr = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
@@ -154,7 +156,7 @@ impl<'js> ClientHttp2Session<'js> {
             ctx,
             Self {
                 emitter: EventEmitter::new(),
-                handshake_rx,
+                sender_rx,
                 cmd_tx: Some(cmd_tx),
                 closed: false,
                 destroyed: false,
@@ -281,13 +283,9 @@ impl<'js> ClientHttp2Session<'js> {
         headers: Object<'js>,
         options: Opt<Object<'js>>,
     ) -> Result<Class<'js, Http2Stream<'js>>> {
-        let (mut handshake_rx, is_encrypted, session_closed) = {
-            let borrow = this.borrow();
-            (
-                borrow.handshake_rx.clone(),
-                borrow.encrypted,
-                borrow.closed || borrow.destroyed,
-            )
+        let (is_encrypted, session_closed) = {
+            let session = this.borrow();
+            (session.encrypted, session.closed || session.destroyed)
         };
         if session_closed {
             let err = Exception::from_message(ctx.clone(), "The session has been destroyed")?;
@@ -340,6 +338,11 @@ impl<'js> ClientHttp2Session<'js> {
             write_tx,
         )?;
 
+        // Chain senders here, in JS call order. Tasks waiting for the handshake
+        // can be polled in any order, but h2 assigns stream IDs in send_request.
+        let (next_tx, next_rx) = oneshot::channel();
+        let sender_rx = std::mem::replace(&mut this.borrow_mut().sender_rx, next_rx);
+
         let ctx2 = ctx.clone();
         let stream = req_stream.clone();
         let session = this.0.clone();
@@ -348,28 +351,10 @@ impl<'js> ClientHttp2Session<'js> {
                 perf::has_observers(perf::rt_key_for_ctx(&ctx2), PerfEntryKind::Http2)
                     .then(time::monotonic_elapsed_ms);
 
-            let sender = loop {
-                if let Some(res) = handshake_rx.borrow().clone() {
-                    match res {
-                        Ok(s) => break s,
-                        Err(msg) => {
-                            emit_stream_error_and_close(&ctx2, &stream, &msg, false);
-                            return Ok(());
-                        },
-                    }
-                }
-                if handshake_rx.changed().await.is_err() {
-                    emit_stream_error_and_close(&ctx2, &stream, "HTTP/2 session closed", false);
-                    return Ok(());
-                }
-            };
-
-            let mut sender = match sender.ready().await {
-                Ok(s) => s,
-                Err(e) => {
-                    emit_stream_error_and_close(&ctx2, &stream, &e.to_string(), false);
-                    return Ok(());
-                },
+            let mut sender = match sender_rx.await {
+                Ok(Ok(s)) => s.ready().await.map_err(|e| e.to_string()),
+                Ok(Err(msg)) => Err(msg),
+                Err(_) => Err("HTTP/2 session closed".to_string()),
             };
 
             let uri: Uri = format!("{scheme}://{authority}{path}")
@@ -385,18 +370,20 @@ impl<'js> ClientHttp2Session<'js> {
                     }
                 }
             }
-            let req = match builder.body(()) {
-                Ok(r) => r,
-                Err(e) => {
-                    emit_stream_error_and_close(&ctx2, &stream, &e.to_string(), false);
-                    return Ok(());
-                },
+            let opened = match &mut sender {
+                Ok(s) => builder
+                    .body(())
+                    .map_err(|e| e.to_string())
+                    .and_then(|req| s.send_request(req, end_stream).map_err(|e| e.to_string())),
+                Err(msg) => Err(msg.clone()),
             };
-
-            let (mut resp_future, mut send_stream) = match sender.send_request(req, end_stream) {
+            // Release the next opener even on a request-local error. Bodies
+            // and responses must proceed independently of stream creation.
+            let _ = next_tx.send(sender);
+            let (mut resp_future, mut send_stream) = match opened {
                 Ok(pair) => pair,
-                Err(e) => {
-                    emit_stream_error_and_close(&ctx2, &stream, &e.to_string(), false);
+                Err(msg) => {
+                    emit_stream_error_and_close(&ctx2, &stream, &msg, false);
                     return Ok(());
                 },
             };
@@ -696,7 +683,7 @@ async fn run_h2_session<'js, IO>(
     io: IO,
     session: Class<'js, ClientHttp2Session<'js>>,
     ctx: &Ctx<'js>,
-    handshake_tx: watch::Sender<Option<std::result::Result<SendRequest<Bytes>, String>>>,
+    handshake_tx: oneshot::Sender<RequestSender>,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCmd>,
     socket_for_connect_event: Option<Value<'js>>,
     max_concurrent_cap: u32,
@@ -710,7 +697,7 @@ async fn run_h2_session<'js, IO>(
         Ok(pair) => pair,
         Err(err) => {
             let msg = err.to_string();
-            let _ = handshake_tx.send(Some(Err(msg.clone())));
+            let _ = handshake_tx.send(Err(msg.clone()));
             if session.borrow().has_listener_str("error") {
                 if let Ok(err_val) = Exception::from_message(ctx.clone(), &msg) {
                     let _ = ClientHttp2Session::emit_str(
@@ -741,7 +728,7 @@ async fn run_h2_session<'js, IO>(
     let remote_max = conn
         .max_concurrent_send_streams()
         .min(max_concurrent_cap as usize) as u32;
-    let _ = handshake_tx.send(Some(Ok(send_request)));
+    let _ = handshake_tx.send(Ok(send_request));
 
     if let Ok(settings_obj) = Object::new(ctx.clone()) {
         let _ = settings_obj.set("maxConcurrentStreams", remote_max);
@@ -911,7 +898,7 @@ pub fn connect<'js>(
         })
         .unwrap_or(true);
 
-    let (handshake_tx, handshake_rx) = watch::channel(None);
+    let (handshake_tx, sender_rx) = oneshot::channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
     let mut handoff_target: Option<HandoffTarget<'js>> = None;
@@ -984,7 +971,7 @@ pub fn connect<'js>(
     }
 
     let session =
-        ClientHttp2Session::new_pending(ctx.clone(), session_encrypted, handshake_rx, cmd_tx)?;
+        ClientHttp2Session::new_pending(ctx.clone(), session_encrypted, sender_rx, cmd_tx)?;
     if let Some(listener) = listener {
         ClientHttp2Session::add_event_listener_str(
             session.clone(),
@@ -1022,11 +1009,11 @@ pub fn connect<'js>(
             match rx.await {
                 Ok(Ok(())) => {},
                 Ok(Err(msg)) => {
-                    let _ = handshake_tx.send(Some(Err(msg.clone())));
+                    let _ = handshake_tx.send(Err(msg.clone()));
                     return Err(Exception::throw_message(&ctx2, &msg));
                 },
                 Err(_) => {
-                    let _ = handshake_tx.send(Some(Err("createConnection aborted".into())));
+                    let _ = handshake_tx.send(Err("createConnection aborted".into()));
                     return Err(Exception::throw_message(&ctx2, "createConnection aborted"));
                 },
             }
@@ -1037,7 +1024,7 @@ pub fn connect<'js>(
                     match TlsSocket::begin_http2_handoff(&ctx2, tls_cls).await {
                         Ok(res) => res,
                         Err(e) => {
-                            let _ = handshake_tx.send(Some(Err(e.to_string())));
+                            let _ = handshake_tx.send(Err(e.to_string()));
                             return Err(e);
                         },
                     };
@@ -1059,7 +1046,7 @@ pub fn connect<'js>(
                     match NetSocket::begin_tls_handoff(&ctx2, net_cls).await {
                         Ok(res) => res,
                         Err(e) => {
-                            let _ = handshake_tx.send(Some(Err(e.to_string())));
+                            let _ = handshake_tx.send(Err(e.to_string()));
                             return Err(e);
                         },
                     };

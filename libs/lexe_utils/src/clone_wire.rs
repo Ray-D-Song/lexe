@@ -4,13 +4,13 @@
 // Structured-clone wire encoding for cross-isolate worker IPC (binary, not JSON).
 
 use std::any::Any;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rquickjs::{
     atom::PredefinedAtom,
     function::{Opt, This},
+    object::Property,
     qjs::JS_VALUE_GET_PTR,
     Array, ArrayBuffer, Ctx, Exception, Function, IntoJs, Null, Object, Result, Type, Undefined,
     Value,
@@ -40,8 +40,17 @@ enum WireNode {
     },
     Error(String),
     ArrayBufferCopy(Vec<u8>),
+    // Older payloads store only the visible bytes (tag 19).
     ArrayBufferView {
         bytes: Vec<u8>,
+        view_name: String,
+    },
+    // New views reference the buffer node, preserving aliases, offsets and
+    // the length in elements (bytes for DataView).
+    BufferView {
+        buffer: u32,
+        offset: u32,
+        length: u32,
         view_name: String,
     },
     SharedArrayBuffer {
@@ -113,6 +122,15 @@ pub(crate) fn throw_data_clone_error<'js>(ctx: &Ctx<'js>, msg: &str) -> rquickjs
     Exception::throw_type(ctx, msg)
 }
 
+pub(crate) fn is_native_transferable<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<bool> {
+    for codec in clone_codecs_snapshot() {
+        if codec.transfer_only && (codec.try_extract)(ctx, value, false)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn try_clone_native<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
@@ -172,19 +190,10 @@ pub fn serialize<'js>(
     transfer: Opt<Object<'js>>,
 ) -> Result<CloneWirePayload> {
     let cloned = structured_clone(ctx, value, transfer)?;
-    let nodes: RefCell<Vec<WireNode>> = RefCell::new(Vec::new());
+    let mut nodes = Vec::new();
     let mut memo: HashMap<usize, u32> = HashMap::new();
-    let mut transfers = Vec::new();
     let mut handles = Vec::new();
-    let root = encode_index(
-        ctx,
-        &cloned,
-        &nodes,
-        &mut memo,
-        &mut transfers,
-        &mut handles,
-    )?;
-    let nodes = nodes.into_inner();
+    let root = encode_index(ctx, &cloned, &mut nodes, &mut memo, &mut handles)?;
     let mut body = Vec::new();
     body.extend_from_slice(MAGIC);
     write_u32(&mut body, root);
@@ -194,7 +203,9 @@ pub fn serialize<'js>(
     }
     Ok(CloneWirePayload {
         body,
-        transfers,
+        // RSC1 tag 13 already contains the bytes. Preserve the legacy frame
+        // field without sending a second copy of every backing buffer.
+        transfers: Vec::new(),
         handles,
     })
 }
@@ -213,11 +224,14 @@ pub fn deserialize<'js>(ctx: &Ctx<'js>, payload: &CloneWirePayload) -> Result<Va
     for _ in 0..count {
         nodes.push(read_node(&payload.body, &mut pos)?);
     }
-    decode_index(ctx, &nodes, &payload.transfers, &payload.handles, root)
+    decode_index(ctx, &nodes, &payload.handles, root)
 }
 
 fn object_ptr(value: &Value<'_>) -> Option<usize> {
-    if !matches!(value.type_of(), Type::Object | Type::Array) {
+    if !matches!(
+        value.type_of(),
+        Type::Object | Type::Array | Type::Exception
+    ) {
         return None;
     }
     Some(unsafe { JS_VALUE_GET_PTR(value.as_raw()) as usize })
@@ -226,35 +240,28 @@ fn object_ptr(value: &Value<'_>) -> Option<usize> {
 fn encode_index<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
-    nodes: &RefCell<Vec<WireNode>>,
+    nodes: &mut Vec<WireNode>,
     memo: &mut HashMap<usize, u32>,
-    transfers: &mut Vec<Vec<u8>>,
     handles: &mut Vec<Arc<dyn Any + Send + Sync>>,
 ) -> Result<u32> {
+    let idx = nodes.len() as u32;
     if let Some(ptr) = object_ptr(value) {
         if let Some(id) = memo.get(&ptr) {
             return Ok(*id);
         }
-        let idx = nodes.borrow().len() as u32;
         memo.insert(ptr, idx);
-        nodes.borrow_mut().push(WireNode::Null); // placeholder for cycles
-        let node = encode_node_inner(ctx, value, nodes, memo, transfers, handles)?;
-        nodes.borrow_mut()[idx as usize] = node;
-        return Ok(idx);
     }
-    let idx = nodes.borrow().len() as u32;
-    nodes.borrow_mut().push(encode_node_inner(
-        ctx, value, nodes, memo, transfers, handles,
-    )?);
+    nodes.push(WireNode::Null); // reserve the index before visiting children
+    let node = encode_node_inner(ctx, value, nodes, memo, handles)?;
+    nodes[idx as usize] = node;
     Ok(idx)
 }
 
 fn encode_node_inner<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
-    nodes: &RefCell<Vec<WireNode>>,
+    nodes: &mut Vec<WireNode>,
     memo: &mut HashMap<usize, u32>,
-    transfers: &mut Vec<Vec<u8>>,
     handles: &mut Vec<Arc<dyn Any + Send + Sync>>,
 ) -> Result<WireNode> {
     let primordials = BasePrimordials::get(ctx)?;
@@ -276,13 +283,15 @@ fn encode_node_inner<'js>(
             let mut items = Vec::with_capacity(array.len());
             for i in 0..array.len() {
                 let child = array.get(i)?;
-                let id = encode_index(ctx, &child, nodes, memo, transfers, handles)?;
+                let id = encode_index(ctx, &child, nodes, memo, handles)?;
                 items.push(id);
             }
             Ok(WireNode::Array(items))
         },
-        Type::Object => {
-            let object = unsafe { value.as_object().unwrap_unchecked() };
+        Type::Object | Type::Exception => {
+            let object = value
+                .as_object()
+                .ok_or_else(|| throw_data_clone_error(ctx, "Invalid object"))?;
             if object.is_instance_of(&primordials.constructor_date) {
                 let get_time: Function = object.get("getTime")?;
                 let time: f64 = get_time.call::<_, f64>((This(object.clone()),))?;
@@ -307,20 +316,13 @@ fn encode_node_inner<'js>(
                     .unwrap_or_else(|_| String::new());
                 return Ok(WireNode::Error(message));
             }
-            if let Some(ab) = ArrayBuffer::from_value(value.clone()) {
-                if is_shared_array_buffer(ctx, &ab)? {
-                    let id = sab_id_from_array_buffer(ctx, &ab)?;
-                    return Ok(WireNode::SharedArrayBuffer { id });
-                }
-                let slice: Function = ab.get("slice")?;
-                let sliced: Value = slice.call::<_, Value>((This(ab.clone()),))?;
-                let bytes_obj = sliced
-                    .as_object()
-                    .ok_or_else(|| Exception::throw_type(ctx, "Invalid ArrayBuffer"))?;
-                let bytes_obj = ArrayBuffer::from_object(bytes_obj.clone())
-                    .ok_or_else(|| Exception::throw_type(ctx, "Invalid ArrayBuffer"))?;
-                let bytes = read_array_buffer_bytes(ctx, &bytes_obj)?;
-                transfers.push(bytes.clone());
+            if unsafe { rquickjs::qjs::JS_IsArrayBuffer(value.as_raw()) } {
+                let ab = ArrayBuffer::from_value(value.clone())
+                    .ok_or_else(|| throw_data_clone_error(ctx, "Detached ArrayBuffer"))?;
+                let bytes = ab
+                    .as_bytes()
+                    .ok_or_else(|| throw_data_clone_error(ctx, "Detached ArrayBuffer"))?
+                    .to_vec();
                 return Ok(WireNode::ArrayBufferCopy(bytes));
             }
             if object.is_instance_of(&primordials.constructor_map) {
@@ -328,8 +330,8 @@ fn encode_node_inner<'js>(
                 let mut pairs = Vec::new();
                 for entry in entries.iter::<Array>() {
                     let entry = entry?;
-                    let k = encode_index(ctx, &entry.get(0)?, nodes, memo, transfers, handles)?;
-                    let v = encode_index(ctx, &entry.get(1)?, nodes, memo, transfers, handles)?;
+                    let k = encode_index(ctx, &entry.get(0)?, nodes, memo, handles)?;
+                    let v = encode_index(ctx, &entry.get(1)?, nodes, memo, handles)?;
                     pairs.push((k, v));
                 }
                 return Ok(WireNode::Map(pairs));
@@ -338,7 +340,7 @@ fn encode_node_inner<'js>(
                 let entries: Array = primordials.function_array_from.call((object.clone(),))?;
                 let mut items = Vec::new();
                 for item in entries.iter::<Value>() {
-                    items.push(encode_index(ctx, &item?, nodes, memo, transfers, handles)?);
+                    items.push(encode_index(ctx, &item?, nodes, memo, handles)?);
                 }
                 return Ok(WireNode::Set(items));
             }
@@ -346,36 +348,17 @@ fn encode_node_inner<'js>(
                 .function_array_buffer_is_view
                 .call::<_, bool>((value.clone(),))?
             {
-                let bytes: Object = object.get("buffer")?;
-                let ab = ArrayBuffer::from_object(bytes)
-                    .ok_or_else(|| Exception::throw_type(ctx, "Invalid typed array"))?;
-                if is_shared_array_buffer(ctx, &ab)? {
-                    let id = sab_id_from_array_buffer(ctx, &ab)?;
-                    let byte_offset: u32 = object.get("byteOffset")?;
-                    let byte_length: u32 = object.get("byteLength")?;
-                    let ctor: Object = object.get(PredefinedAtom::Constructor)?;
-                    let view_name: String = ctor.get(PredefinedAtom::Name)?;
-                    return Ok(WireNode::SharedView {
-                        id,
-                        byte_offset,
-                        byte_length,
-                        view_name,
-                    });
-                }
-                let ab_bytes = read_array_buffer_bytes(ctx, &ab)?;
-                let byte_offset = object.get::<_, u32>("byteOffset").unwrap_or(0) as usize;
-                let byte_length = object
-                    .get::<_, u32>("byteLength")
-                    .unwrap_or(ab_bytes.len() as u32) as usize;
-                let end = byte_offset.saturating_add(byte_length).min(ab_bytes.len());
-                let slice = ab_bytes.get(byte_offset..end).unwrap_or(&[]).to_vec();
-                let view_name = object
-                    .get::<_, Object>(PredefinedAtom::Constructor)
-                    .and_then(|c| c.get::<_, String>(PredefinedAtom::Name))
-                    .unwrap_or_else(|_| String::from("Uint8Array"));
-                transfers.push(slice.clone());
-                return Ok(WireNode::ArrayBufferView {
-                    bytes: slice,
+                let buffer: Value = object.get("buffer")?;
+                let ctor: Object = object.get(PredefinedAtom::Constructor)?;
+                let view_name: String = ctor.get(PredefinedAtom::Name)?;
+                return Ok(WireNode::BufferView {
+                    buffer: encode_index(ctx, &buffer, nodes, memo, handles)?,
+                    offset: object.get("byteOffset")?,
+                    length: object.get(if view_name == "DataView" {
+                        "byteLength"
+                    } else {
+                        "length"
+                    })?,
                     view_name,
                 });
             }
@@ -383,7 +366,7 @@ fn encode_node_inner<'js>(
             let mut props = Vec::with_capacity(keys.len());
             for key in keys {
                 let v: Value = object.get(&key)?;
-                props.push((key, encode_index(ctx, &v, nodes, memo, transfers, handles)?));
+                props.push((key, encode_index(ctx, &v, nodes, memo, handles)?));
             }
             Ok(WireNode::Object(props))
         },
@@ -398,27 +381,28 @@ fn encode_node_inner<'js>(
 fn decode_index<'js>(
     ctx: &Ctx<'js>,
     nodes: &[WireNode],
-    transfers: &[Vec<u8>],
     handles: &[Arc<dyn Any + Send + Sync>],
     idx: u32,
 ) -> Result<Value<'js>> {
     let mut cache: Vec<Option<Value<'js>>> = vec![None; nodes.len()];
-    decode_at(ctx, nodes, transfers, handles, idx as usize, &mut cache)
+    decode_at(ctx, nodes, handles, idx as usize, &mut cache)
 }
 
 fn decode_at<'js>(
     ctx: &Ctx<'js>,
     nodes: &[WireNode],
-    transfers: &[Vec<u8>],
     handles: &[Arc<dyn Any + Send + Sync>],
     idx: usize,
     cache: &mut [Option<Value<'js>>],
 ) -> Result<Value<'js>> {
+    if idx >= nodes.len() {
+        return Err(throw_data_clone_error(ctx, "Invalid object index on wire"));
+    }
     if let Some(v) = &cache[idx] {
         return Ok(v.clone());
     }
     let value = match &nodes[idx] {
-        WireNode::Ref(id) => return decode_at(ctx, nodes, transfers, handles, *id as usize, cache),
+        WireNode::Ref(id) => return decode_at(ctx, nodes, handles, *id as usize, cache),
         WireNode::Undefined => Undefined.into_value(ctx.clone()),
         WireNode::Null => Null.into_value(ctx.clone()),
         WireNode::Bool(b) => b.into_js(ctx)?,
@@ -456,7 +440,7 @@ fn decode_at<'js>(
             if view_name == "Buffer" {
                 if let Ok(buf_fn) = ctx.globals().get::<_, Object>("Buffer") {
                     if let Ok(from_fn) = buf_fn.get::<_, Function>("from") {
-                        return Ok(from_fn.call::<_, Value>((ab,))?);
+                        return from_fn.call::<_, Value>((ab,));
                     }
                 }
             }
@@ -468,6 +452,42 @@ fn decode_at<'js>(
                 obj.into_js(ctx)?
             } else {
                 ab.into_js(ctx)?
+            }
+        },
+        WireNode::BufferView {
+            buffer,
+            offset,
+            length,
+            view_name,
+        } => {
+            let id = *buffer as usize;
+            let is_buffer = match nodes.get(id) {
+                Some(WireNode::ArrayBufferCopy(_) | WireNode::SharedArrayBuffer { .. }) => true,
+                Some(WireNode::SharedHandle(index)) => handles
+                    .get(*index as usize)
+                    .is_some_and(|h| h.is::<shared_array_buffer::WireSabHandle>()),
+                _ => false,
+            };
+            if !is_buffer {
+                return Err(throw_data_clone_error(
+                    ctx,
+                    "Invalid backing buffer on wire",
+                ));
+            }
+            let ab = decode_at(ctx, nodes, handles, id, cache)?;
+            if view_name == "Buffer" {
+                let buffer: Object = ctx.globals().get("Buffer")?;
+                let from: Function = buffer.get("from")?;
+                from.call((This(buffer), ab, *offset, *length))?
+            } else {
+                if view_name != "DataView"
+                    && !shared_array_buffer::is_valid_typed_array_name(view_name)
+                {
+                    return Err(throw_data_clone_error(ctx, "Invalid view type on wire"));
+                }
+                let ctor: rquickjs::function::Constructor =
+                    ctx.globals().get(view_name.as_str())?;
+                ctor.construct((ab, *offset, *length))?
             }
         },
         WireNode::SharedArrayBuffer { id } => {
@@ -489,7 +509,7 @@ fn decode_at<'js>(
             let array = Array::new(ctx.clone())?;
             cache[idx] = Some(array.clone().into_js(ctx)?);
             for (i, child) in indices.iter().enumerate() {
-                let v = decode_at(ctx, nodes, transfers, handles, *child as usize, cache)?;
+                let v = decode_at(ctx, nodes, handles, *child as usize, cache)?;
                 array.set(i, v)?;
             }
             array.into_js(ctx)?
@@ -498,40 +518,37 @@ fn decode_at<'js>(
             let object = Object::new(ctx.clone())?;
             cache[idx] = Some(object.clone().into_js(ctx)?);
             for (key, child) in props {
-                let v = decode_at(ctx, nodes, transfers, handles, *child as usize, cache)?;
-                object.set(key.clone(), v)?;
+                let v = decode_at(ctx, nodes, handles, *child as usize, cache)?;
+                object.prop(
+                    key.clone(),
+                    Property::from(v).writable().enumerable().configurable(),
+                )?;
             }
             object.into_js(ctx)?
         },
         WireNode::Map(pairs) => {
             let primordials = BasePrimordials::get(ctx)?;
-            let entries = Array::new(ctx.clone())?;
+            let object: Object = primordials.constructor_map.construct(())?;
+            // Publish the shell first. A key or value may refer back to this Map.
+            cache[idx] = Some(object.clone().into_value());
+            let set: Function = primordials.prototype_map.get("set")?;
             for (k, v) in pairs {
-                let pair = Array::new(ctx.clone())?;
-                pair.set(
-                    0,
-                    decode_at(ctx, nodes, transfers, handles, *k as usize, cache)?,
-                )?;
-                pair.set(
-                    1,
-                    decode_at(ctx, nodes, transfers, handles, *v as usize, cache)?,
-                )?;
-                entries.set(entries.len(), pair)?;
+                let key = decode_at(ctx, nodes, handles, *k as usize, cache)?;
+                let value = decode_at(ctx, nodes, handles, *v as usize, cache)?;
+                set.call::<_, ()>((This(object.clone()), key, value))?;
             }
-            let obj: Object = primordials.constructor_map.construct((entries,))?;
-            obj.into_js(ctx)?
+            object.into_value()
         },
         WireNode::Set(items) => {
             let primordials = BasePrimordials::get(ctx)?;
-            let entries = Array::new(ctx.clone())?;
+            let object: Object = primordials.constructor_set.construct(())?;
+            cache[idx] = Some(object.clone().into_value());
+            let add: Function = primordials.prototype_set.get("add")?;
             for child in items {
-                entries.set(
-                    entries.len(),
-                    decode_at(ctx, nodes, transfers, handles, *child as usize, cache)?,
-                )?;
+                let value = decode_at(ctx, nodes, handles, *child as usize, cache)?;
+                add.call::<_, ()>((This(object.clone()), value))?;
             }
-            let obj: Object = primordials.constructor_set.construct((entries,))?;
-            obj.into_js(ctx)?
+            object.into_value()
         },
         WireNode::SharedHandle(handle_idx) => {
             let handle = handles.get(*handle_idx as usize).ok_or_else(|| {
@@ -553,41 +570,6 @@ fn decode_at<'js>(
         cache[idx] = Some(value.clone());
     }
     Ok(value)
-}
-
-fn read_array_buffer_bytes<'js>(_ctx: &Ctx<'js>, ab: &ArrayBuffer<'js>) -> Result<Vec<u8>> {
-    Ok(ab.as_bytes().map(|s| s.to_vec()).unwrap_or_default())
-}
-
-fn sab_id_from_array_buffer<'js>(ctx: &Ctx<'js>, ab: &ArrayBuffer<'js>) -> Result<u64> {
-    let ptr = array_buffer_data_ptr(ctx, ab)?;
-    shared_array_buffer::id_for_data_ptr(ptr as *const u8).ok_or_else(|| {
-        Exception::throw_type(
-            ctx,
-            "SharedArrayBuffer is not registered for cross-thread clone",
-        )
-    })
-}
-
-fn array_buffer_data_ptr<'js>(ctx: &Ctx<'js>, ab: &ArrayBuffer<'js>) -> Result<*mut u8> {
-    unsafe {
-        let mut len = 0u64;
-        let ptr = rquickjs::qjs::JS_GetArrayBuffer(
-            ctx.as_raw().as_ptr(),
-            &mut len,
-            ab.as_value().as_raw(),
-        );
-        if ptr.is_null() {
-            return Err(Exception::throw_type(ctx, "Invalid ArrayBuffer"));
-        }
-        Ok(ptr)
-    }
-}
-
-fn is_shared_array_buffer<'js>(_ctx: &Ctx<'js>, ab: &ArrayBuffer<'js>) -> Result<bool> {
-    let ctor: Object = ab.get(PredefinedAtom::Constructor)?;
-    let name: String = ctor.get(PredefinedAtom::Name)?;
-    Ok(name == "SharedArrayBuffer")
 }
 
 fn write_node(out: &mut Vec<u8>, node: &WireNode) {
@@ -686,6 +668,18 @@ fn write_node(out: &mut Vec<u8>, node: &WireNode) {
             write_bytes(out, bytes);
             write_bytes(out, view_name.as_bytes());
         },
+        WireNode::BufferView {
+            buffer,
+            offset,
+            length,
+            view_name,
+        } => {
+            out.push(20);
+            write_u32(out, *buffer);
+            write_u32(out, *offset);
+            write_u32(out, *length);
+            write_bytes(out, view_name.as_bytes());
+        },
     }
 }
 
@@ -750,6 +744,12 @@ fn read_node(data: &[u8], pos: &mut usize) -> Result<WireNode> {
         18 => WireNode::SharedHandle(read_u32(data, pos)?),
         19 => WireNode::ArrayBufferView {
             bytes: read_vec(data, pos)?,
+            view_name: read_string(data, pos)?,
+        },
+        20 => WireNode::BufferView {
+            buffer: read_u32(data, pos)?,
+            offset: read_u32(data, pos)?,
+            length: read_u32(data, pos)?,
             view_name: read_string(data, pos)?,
         },
         _ => {
@@ -880,6 +880,47 @@ mod tests {
                 ctx.eval("(a,b) => { new Uint8Array(a)[0] = 7; return new Uint8Array(b)[0]; }")?;
             let shared: i32 = check.call((sab, back))?;
             assert_eq!(shared, 7);
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn queued_shared_buffer_owns_one_reference_until_delivery() {
+        test_sync_with(|ctx| {
+            install_sab(&ctx);
+            BasePrimordials::init(&ctx)?;
+            let source: Value = ctx.eval("new SharedArrayBuffer(32)")?;
+            let raw = rquickjs::ArrayBuffer::from_value(source.clone())
+                .unwrap()
+                .as_raw()
+                .unwrap();
+            let id = shared_array_buffer::id_for_data_ptr(raw.ptr.as_ptr()).unwrap();
+            let wire = serialize(&ctx, source, Opt(None))?;
+            assert_eq!(shared_array_buffer::block_len(id), Some(32));
+            let received = deserialize(&ctx, &wire)?;
+            drop(wire);
+            assert_eq!(shared_array_buffer::block_len(id), Some(32));
+            drop(received);
+            assert_eq!(shared_array_buffer::block_len(id), None);
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn multiple_views_encode_their_backing_store_once() {
+        test_sync_with(|ctx| {
+            BasePrimordials::init(&ctx)?;
+            let source: Value = ctx.eval(
+                "(() => { const b = new ArrayBuffer(8192); return [new DataView(b, 1), new Int32Array(b), b] })()",
+            )?;
+            let wire = serialize(&ctx, source, Opt(None))?;
+            assert!(wire.transfers.is_empty());
+            assert!(wire.body.len() < 8192 + 256);
+            let back = deserialize(&ctx, &wire)?;
+            let check: Function = ctx.eval("a => a[0].byteOffset === 1 && a[0].buffer === a[2] && a[1].buffer === a[2]")?;
+            assert!(check.call::<_, bool>((back,))?);
             Ok(())
         })
         .await;

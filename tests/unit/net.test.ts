@@ -8,6 +8,17 @@ it("node:net should be the same as net", () => {
   expect(defaultImport).toStrictEqual(legacyImport);
 });
 
+it("normalizes the initial keep-alive delay on the public Socket", () => {
+  const socket = new defaultImport.Socket();
+  try {
+    for (const delay of [-1, NaN, Infinity, -Infinity, 999, 1000]) {
+      expect(socket.setKeepAlive(true, delay)).toBe(socket);
+    }
+  } finally {
+    socket.destroy();
+  }
+});
+
 describe("net.isIP", () => {
   const { isIP } = defaultImport;
 

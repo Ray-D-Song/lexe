@@ -1,45 +1,37 @@
-use std::collections::HashSet;
-
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
+
+use std::collections::{HashMap, HashSet};
+
 use rquickjs::{
     atom::PredefinedAtom,
     function::{Constructor, Opt, This},
-    Array, ArrayBuffer, Ctx, Function, IntoJs, Null, Object, Result, Type, Value,
+    object::Property,
+    qjs, Array, ArrayBuffer, Ctx, Function, Object, Result, Type, Value,
 };
 
 use super::{
-    hash,
+    clone_wire::{
+        is_native_transferable, throw_data_clone_error, try_clone_native, try_transfer_native,
+    },
     object::ObjectExt,
     primordials::{BasePrimordials, Primordial},
 };
 
-#[derive(Debug)]
-enum StackItem<'js> {
-    Value(usize, Value<'js>, Option<String>, Option<usize>),
-    ObjectEnd,
+enum Pending<'js> {
+    Properties(Object<'js>, Object<'js>),
+    Map(Object<'js>, Object<'js>),
+    Set(Object<'js>, Object<'js>),
 }
 
-#[derive(Debug)]
-enum ObjectType {
-    Set,
-    Map,
-}
-
-#[derive(Debug)]
-enum TapeValue<'js> {
-    Array(Array<'js>),
-    Object(Object<'js>),
-    Value(Value<'js>),
-    Collection(Option<Value<'js>>, ObjectType),
-}
-
-#[derive(Debug)]
-struct TapeItem<'js> {
-    parent: usize,
-    object_key: Option<String>,
-    array_index: Option<usize>,
-    value: TapeValue<'js>,
+struct CloneGraph<'a, 'js> {
+    ctx: &'a Ctx<'js>,
+    primordials: &'a BasePrimordials<'js>,
+    transfer: HashSet<Value<'js>>,
+    // Keep both ends alive for the entire graph. A hash alone is not an identity,
+    // and an address can be reused as soon as a temporary JS object is dropped.
+    copies: HashMap<Value<'js>, Value<'js>>,
+    pending: Vec<Pending<'js>>,
 }
 
 pub fn structured_clone<'js>(
@@ -48,428 +40,207 @@ pub fn structured_clone<'js>(
     options: Opt<Object<'js>>,
 ) -> Result<Value<'js>> {
     let primordials = BasePrimordials::get(ctx)?;
-    let mut transfer_set = None;
-
+    let mut transfer = HashSet::new();
     if let Some(options) = options.0 {
-        if let Some(transfer_array) = options.get_optional::<_, Array>("transfer")? {
-            let mut set = HashSet::with_capacity(transfer_array.len());
-
-            for item in transfer_array.iter::<Value>() {
-                set.insert(item?);
-            }
-            transfer_set = Some(set);
-        }
-    }
-
-    let mut tape = Vec::<TapeItem>::with_capacity(10);
-    let mut stack = Vec::with_capacity(10);
-    let mut visited = Vec::<(usize, usize)>::with_capacity(10);
-    let mut index = 0usize;
-
-    stack.push(StackItem::Value(0, value, None, None));
-
-    while let Some(item) = stack.pop() {
-        match item {
-            StackItem::Value(parent, value, mut object_key, array_index) => {
-                if let Some(set) = &transfer_set {
-                    if let Some(value) = set.get(&value) {
-                        append_transfer_value(
-                            ctx,
-                            &mut tape,
-                            value,
-                            parent,
-                            object_key,
-                            array_index,
-                        )?;
-                        index += 1;
-                        continue;
+        if let Some(items) = options.get_optional::<_, Array>("transfer")? {
+            for item in items.iter::<Value>() {
+                let item = item?;
+                if unsafe { qjs::JS_IsArrayBuffer(item.as_raw()) } {
+                    if ArrayBuffer::from_value(item.clone()).is_none() {
+                        return Err(throw_data_clone_error(ctx, "Detached ArrayBuffer"));
                     }
+                } else if !is_native_transferable(ctx, &item)? {
+                    return Err(throw_data_clone_error(
+                        ctx,
+                        "Invalid value in transfer list",
+                    ));
                 }
-                match value.type_of() {
-                    Type::Proxy => {
-                        return Err(crate::clone_wire::throw_data_clone_error(
-                            ctx,
-                            "A Proxy value could not be cloned",
-                        ));
-                    },
-                    // Structured clone cannot transfer callable objects by reference.
-                    Type::Function | Type::Constructor => {
-                        return Err(crate::clone_wire::throw_data_clone_error(
-                            ctx,
-                            "The object could not be cloned.",
-                        ));
-                    },
-                    Type::Object => {
-                        if check_circular(
-                            &mut tape,
-                            &mut visited,
-                            &value,
-                            parent,
-                            &mut object_key,
-                            array_index,
-                            index,
-                        ) {
-                            index += 1;
-                            continue;
-                        }
-
-                        //unsafe OK since we're guaranteed to be object by the match
-                        let object = unsafe { value.as_object().unwrap_unchecked() };
-
-                        if object.is_instance_of(&primordials.constructor_date) {
-                            append_ctor_value(
-                                &mut tape,
-                                object,
-                                &primordials.constructor_date,
-                                parent,
-                                object_key,
-                                array_index,
-                            )?;
-                            index += 1;
-                            continue;
-                        }
-
-                        if object.is_instance_of(&primordials.constructor_regexp) {
-                            append_ctor_value(
-                                &mut tape,
-                                object,
-                                &primordials.constructor_regexp,
-                                parent,
-                                object_key,
-                                array_index,
-                            )?;
-                            index += 1;
-                            continue;
-                        }
-
-                        let is_collection = if object.is_instance_of(&primordials.constructor_set) {
-                            Some(ObjectType::Set)
-                        } else if object.is_instance_of(&primordials.constructor_map) {
-                            Some(ObjectType::Map)
-                        } else {
-                            None
-                        };
-
-                        if let Some(collection_type) = is_collection {
-                            append_collection(
-                                &mut tape,
-                                &primordials.function_array_from,
-                                object,
-                                parent,
-                                object_key,
-                                array_index,
-                                collection_type,
-                                &mut stack,
-                                index,
-                            )?;
-
-                            index += 1;
-                            continue;
-                        }
-
-                        if primordials
-                            .function_array_buffer_is_view
-                            .call::<_, bool>((value.clone(),))?
-                        {
-                            let buffer: Object = object.get("buffer")?;
-                            if let Some(ab) = ArrayBuffer::from_object(buffer) {
-                                if is_shared_array_buffer(ab.as_value())? {
-                                    tape.push(TapeItem {
-                                        parent,
-                                        object_key,
-                                        array_index,
-                                        value: TapeValue::Value(value),
-                                    });
-                                    index += 1;
-                                    continue;
-                                }
-                            }
-                            append_buffer(&mut tape, object, parent, object_key, array_index)?;
-                            index += 1;
-                            continue;
-                        }
-
-                        if let Some(ab) = ArrayBuffer::from_value(value.clone()) {
-                            if is_shared_array_buffer(ab.as_value())? {
-                                tape.push(TapeItem {
-                                    parent,
-                                    object_key,
-                                    array_index,
-                                    value: TapeValue::Value(value),
-                                });
-                                index += 1;
-                                continue;
-                            }
-                        }
-
-                        if let Some(cloned) = crate::clone_wire::try_clone_native(ctx, &value)? {
-                            tape.push(TapeItem {
-                                parent,
-                                object_key,
-                                array_index,
-                                value: TapeValue::Value(cloned),
-                            });
-                            index += 1;
-                            continue;
-                        }
-
-                        let new: Object<'_> =
-                            if object.is_instance_of(&primordials.constructor_error) {
-                                primordials.constructor_error.construct(("",))
-                            } else {
-                                Object::new(ctx.clone())
-                            }?;
-
-                        tape.push(TapeItem {
-                            parent,
-                            object_key,
-                            array_index,
-                            value: TapeValue::Object(new),
-                        });
-                        stack.push(StackItem::ObjectEnd);
-
-                        for key in object.keys::<String>() {
-                            let key = key?;
-                            let value = object.get(&key)?;
-                            stack.push(StackItem::Value(index, value, Some(key), None));
-                        }
-                    },
-                    Type::Array => {
-                        if check_circular(
-                            &mut tape,
-                            &mut visited,
-                            &value,
-                            parent,
-                            &mut object_key,
-                            array_index,
-                            index,
-                        ) {
-                            index += 1;
-                            continue;
-                        }
-                        let new = Array::new(ctx.clone())?;
-                        tape.push(TapeItem {
-                            parent,
-                            object_key,
-                            array_index,
-                            value: TapeValue::Array(new),
-                        });
-                        stack.push(StackItem::ObjectEnd);
-                        //unsafe OK since we're guaranteed to be object by the match
-                        let array = unsafe { value.as_array().unwrap_unchecked() };
-
-                        //reverse for loop of items in array
-                        for array_index in (0usize..array.len()).rev() {
-                            stack.push(StackItem::Value(
-                                index,
-                                array.get(array_index)?,
-                                None,
-                                Some(array_index),
-                            ));
-                        }
-                    },
-                    _ => {
-                        tape.push(TapeItem {
-                            parent,
-                            object_key,
-                            array_index,
-                            value: TapeValue::Value(value),
-                        });
-                    },
+                if !transfer.insert(item) {
+                    return Err(throw_data_clone_error(ctx, "Duplicate transferable"));
                 }
-                index += 1;
-            },
-            StackItem::ObjectEnd => {
-                visited.pop();
-            },
+            }
         }
     }
 
-    while let Some(item) = tape.pop() {
-        let value = match item.value {
-            TapeValue::Array(array) => array.into_value(),
-            TapeValue::Object(object) => object.into_value(),
-            TapeValue::Value(value) => value,
-            TapeValue::Collection(mut value, _) => value.take().unwrap(),
-        };
-        if tape.is_empty() {
-            return Ok(value);
+    let mut graph = CloneGraph {
+        ctx,
+        primordials: &primordials,
+        transfer,
+        copies: HashMap::new(),
+        pending: Vec::new(),
+    };
+    let result = graph.copy(value)?;
+    graph.populate()?;
+
+    // A view can occur before or after its backing buffer. Don't detach the
+    // source until all offsets, lengths and contents have been read.
+    for item in graph.transfer {
+        if unsafe { qjs::JS_IsArrayBuffer(item.as_raw()) } {
+            if let Some(mut ab) = ArrayBuffer::from_value(item) {
+                ab.detach();
+            }
+        } else if !graph.copies.contains_key(&item) {
+            try_transfer_native(ctx, &item)?;
         }
-        let parent = &mut tape[item.parent];
-        let array_index = item.array_index;
-        let object_key = item.object_key;
-        match &mut parent.value {
-            TapeValue::Array(array) => {
-                array.set(array_index.unwrap(), value)?;
+    }
+    Ok(result)
+}
+
+impl<'js> CloneGraph<'_, 'js> {
+    /// Allocate a shell before following any outgoing edges, including Map keys.
+    fn copy(&mut self, value: Value<'js>) -> Result<Value<'js>> {
+        match value.type_of() {
+            Type::Proxy => {
+                return Err(throw_data_clone_error(
+                    self.ctx,
+                    "A Proxy value could not be cloned",
+                ))
             },
-            TapeValue::Object(object) => {
-                let string = object_key.unwrap();
-                object.set(string, value)?;
+            Type::Function | Type::Constructor | Type::Promise | Type::Symbol => {
+                return Err(throw_data_clone_error(
+                    self.ctx,
+                    "The value could not be cloned.",
+                ))
             },
-            TapeValue::Collection(collection_value, collection_type) => {
-                match collection_type {
-                    ObjectType::Set => {
-                        collection_value.replace(primordials.constructor_set.construct((value,))?);
-                    },
-                    ObjectType::Map => {
-                        collection_value.replace(primordials.constructor_map.construct((value,))?);
-                    },
+            Type::Object | Type::Array | Type::Exception => {},
+            _ => return Ok(value),
+        }
+        if let Some(existing) = self.copies.get(&value) {
+            return Ok(existing.clone());
+        }
+        let source = Object::from_value(value.clone())?;
+        let result = if self.transfer.contains(&value) {
+            if let Some(transferred) = try_transfer_native(self.ctx, &value)? {
+                transferred
+            } else {
+                self.allocate(&source)?
+            }
+        } else {
+            self.allocate(&source)?
+        };
+        self.copies.insert(value, result.clone());
+        Ok(result)
+    }
+
+    fn allocate(&mut self, source: &Object<'js>) -> Result<Value<'js>> {
+        let ctx = self.ctx;
+        let p = self.primordials;
+        let raw = source.as_value().as_raw();
+        if unsafe { qjs::JS_IsWeakMap(raw) || qjs::JS_IsWeakSet(raw) } {
+            return Err(throw_data_clone_error(
+                ctx,
+                "Weak collections cannot be cloned",
+            ));
+        }
+        if let Some(array) = source.as_array() {
+            let target = Array::new(ctx.clone())?.into_object();
+            target.set("length", array.len())?;
+            self.pending
+                .push(Pending::Properties(source.clone(), target.clone()));
+            return Ok(target.into_value());
+        }
+        if source.is_instance_of(&p.constructor_date) {
+            return p.constructor_date.construct((source.clone(),));
+        }
+        if source.is_instance_of(&p.constructor_regexp) {
+            return p.constructor_regexp.construct((source.clone(),));
+        }
+        if source.is_instance_of(&p.constructor_map) {
+            let target: Object = p.constructor_map.construct(())?;
+            self.pending
+                .push(Pending::Map(source.clone(), target.clone()));
+            return Ok(target.into_value());
+        }
+        if source.is_instance_of(&p.constructor_set) {
+            let target: Object = p.constructor_set.construct(())?;
+            self.pending
+                .push(Pending::Set(source.clone(), target.clone()));
+            return Ok(target.into_value());
+        }
+
+        if p.function_array_buffer_is_view
+            .call::<_, bool>((source.clone(),))?
+        {
+            let ctor: Constructor = source.get(PredefinedAtom::Constructor)?;
+            let (buffer, offset, length): (Value, u32, u32) =
+                if source.is_instance_of(&p.constructor_data_view) {
+                    (
+                        p.data_view_get_buffer.call((This(source.clone()),))?,
+                        p.data_view_get_byte_offset.call((This(source.clone()),))?,
+                        p.data_view_get_byte_length.call((This(source.clone()),))?,
+                    )
+                } else {
+                    (
+                        p.typed_array_get_buffer.call((This(source.clone()),))?,
+                        p.typed_array_get_byte_offset
+                            .call((This(source.clone()),))?,
+                        source.get("length")?,
+                    )
                 };
-            },
-            _ => {},
+            return ctor.construct((self.copy(buffer)?, offset, length));
+        }
+        if unsafe { qjs::JS_IsArrayBuffer(raw) } {
+            let ab = ArrayBuffer::from_object(source.clone())
+                .ok_or_else(|| throw_data_clone_error(ctx, "Detached ArrayBuffer"))?;
+            let bytes = ab
+                .as_bytes()
+                .ok_or_else(|| throw_data_clone_error(ctx, "Detached ArrayBuffer"))?;
+            return Ok(ArrayBuffer::new_copy(ctx.clone(), bytes)?.into_value());
+        }
+        if let Some(cloned) = try_clone_native(ctx, source.as_value())? {
+            return Ok(cloned);
+        }
+        let target = if source.is_instance_of(&p.constructor_error) {
+            let message: String = source.get(PredefinedAtom::Message)?;
+            p.constructor_error.construct((message,))?
+        } else {
+            Object::new(ctx.clone())?
         };
+        self.pending
+            .push(Pending::Properties(source.clone(), target.clone()));
+        Ok(target.into_value())
     }
 
-    Null.into_js(ctx)
-}
-
-#[inline(always)]
-#[cold]
-fn append_buffer<'js>(
-    tape: &mut Vec<TapeItem<'js>>,
-    object: &Object<'js>,
-    parent: usize,
-    object_key: Option<String>,
-    array_index: Option<usize>,
-) -> Result<()> {
-    let ctor: Constructor = object.get(PredefinedAtom::Constructor)?;
-    let slice: Function = object.get("slice")?;
-    let clone: Value = slice.call((This(object.clone()),))?;
-    let new = ctor.construct((clone,))?;
-    tape.push(TapeItem {
-        parent,
-        object_key,
-        array_index,
-        value: TapeValue::Value(new),
-    });
-    Ok(())
-}
-
-#[inline(always)]
-#[cold]
-#[allow(clippy::too_many_arguments)]
-fn append_collection<'js>(
-    tape: &mut Vec<TapeItem<'js>>,
-    array_from: &Function<'js>,
-    object: &Object<'js>,
-    parent: usize,
-    object_key: Option<String>,
-    array_index: Option<usize>,
-    collection_type: ObjectType,
-    stack: &mut Vec<StackItem<'js>>,
-    index: usize,
-) -> Result<()> {
-    let array: Array = array_from.call((object.clone(),))?;
-    tape.push(TapeItem {
-        parent,
-        object_key,
-        array_index,
-        value: TapeValue::Collection(None, collection_type),
-    });
-    stack.push(StackItem::ObjectEnd);
-    stack.push(StackItem::Value(index, array.into(), None, None));
-    Ok(())
-}
-
-#[inline(always)]
-fn check_circular(
-    tape: &mut Vec<TapeItem>,
-    visited: &mut Vec<(usize, usize)>,
-    value: &Value<'_>,
-    parent: usize,
-    object_key: &mut Option<String>,
-    array_index: Option<usize>,
-    index: usize,
-) -> bool {
-    let hash = hash::default_hash(value);
-    if let Some(visited) = visited.iter().find(|v| v.0 == hash) {
-        append_circular(tape, visited, object_key, parent, array_index);
-        return true;
+    fn populate(&mut self) -> Result<()> {
+        let p = self.primordials;
+        while let Some(item) = self.pending.pop() {
+            match item {
+                Pending::Properties(source, target) => {
+                    for key in source.keys::<String>() {
+                        let key = key?;
+                        let cloned = self.copy(source.get(&key)?)?;
+                        // Create an own data property even for "__proto__".
+                        target.prop(
+                            key,
+                            Property::from(cloned)
+                                .writable()
+                                .enumerable()
+                                .configurable(),
+                        )?;
+                    }
+                },
+                Pending::Map(source, target) => {
+                    let entries: Array = p.function_array_from.call((source,))?;
+                    let set: Function = p.prototype_map.get("set")?;
+                    for entry in entries.iter::<Array>() {
+                        let entry = entry?;
+                        let key = self.copy(entry.get(0)?)?;
+                        let value = self.copy(entry.get(1)?)?;
+                        set.call::<_, ()>((This(target.clone()), key, value))?;
+                    }
+                },
+                Pending::Set(source, target) => {
+                    let entries: Array = p.function_array_from.call((source,))?;
+                    let add: Function = p.prototype_set.get("add")?;
+                    for entry in entries.iter::<Value>() {
+                        let value = self.copy(entry?)?;
+                        add.call::<_, ()>((This(target.clone()), value))?;
+                    }
+                },
+            }
+        }
+        Ok(())
     }
-    visited.push((hash, index));
-    false
-}
-
-#[inline(always)]
-#[cold]
-fn append_transfer_value<'js>(
-    ctx: &Ctx<'js>,
-    tape: &mut Vec<TapeItem<'js>>,
-    value: &Value<'js>,
-    parent: usize,
-    object_key: Option<String>,
-    array_index: Option<usize>,
-) -> Result<()> {
-    let value = if let Some(ab) = ArrayBuffer::from_value(value.clone()) {
-        ab.get::<_, Function>("transfer")?.call((This(ab),))?
-    } else if let Some(transferred) = crate::clone_wire::try_transfer_native(ctx, value)? {
-        transferred
-    } else {
-        value.clone()
-    };
-
-    tape.push(TapeItem {
-        parent,
-        object_key,
-        array_index,
-        value: TapeValue::Value(value),
-    });
-    Ok(())
-}
-
-#[inline(always)]
-#[cold]
-fn append_circular(
-    tape: &mut Vec<TapeItem<'_>>,
-    visited: &(usize, usize),
-    object_key: &mut Option<String>,
-    parent: usize,
-    array_index: Option<usize>,
-) {
-    let value = match &tape[visited.1].value {
-        TapeValue::Array(array) => array.clone().into_value(),
-        TapeValue::Object(object) => object.clone().into_value(),
-        TapeValue::Value(value) => value.clone(),
-        TapeValue::Collection(value, _) => value.clone().unwrap(),
-    };
-
-    let object_key = object_key.take();
-
-    tape.push(TapeItem {
-        parent,
-        object_key,
-        array_index,
-        value: TapeValue::Value(value),
-    });
-}
-
-#[inline(always)]
-#[cold]
-fn append_ctor_value<'js>(
-    tape: &mut Vec<TapeItem<'js>>,
-    object: &Object<'js>,
-    ctor: &Constructor<'js>,
-    parent: usize,
-    object_key: Option<String>,
-    array_index: Option<usize>,
-) -> Result<()> {
-    let clone: Value = ctor.construct((object.clone(),))?;
-    tape.push(TapeItem {
-        parent,
-        object_key,
-        array_index,
-        value: TapeValue::Value(clone),
-    });
-    Ok(())
-}
-
-fn is_shared_array_buffer(value: &Value<'_>) -> Result<bool> {
-    let ab = ArrayBuffer::from_value(value.clone()).ok_or_else(|| {
-        rquickjs::Error::new_from_js_message("clone", "structured_clone", "Not ArrayBuffer")
-    })?;
-    let ctor: Object = ab.get(PredefinedAtom::Constructor)?;
-    let name: String = ctor.get(PredefinedAtom::Name)?;
-    Ok(name == "SharedArrayBuffer")
 }
 
 #[cfg(test)]
@@ -533,15 +304,25 @@ a
     async fn clone_circular() {
         test_sync_with(|ctx| {
             BasePrimordials::init(&ctx)?;
-            let _value: Object = ctx.eval(
+            let value: Object = ctx.eval(
                 r#"
 const originalObject = { foo: { bar: "baz",arr: [1,2,3] }  };
 originalObject.foo.circularRef = originalObject;
 originalObject.foo.circularRef2 = originalObject;
 originalObject.foo.circularRef3 = originalObject.foo;
 originalObject.ref2 = originalObject;
+originalObject
 "#,
             )?;
+            let copy = structured_clone(&ctx, value.clone().into_value(), Opt(None))?
+                .into_object()
+                .unwrap();
+            let foo: Object = copy.get("foo")?;
+            assert_ne!(value, copy);
+            assert_eq!(copy.get::<_, Object>("ref2")?, copy);
+            assert_eq!(foo.get::<_, Object>("circularRef")?, copy);
+            assert_eq!(foo.get::<_, Object>("circularRef2")?, copy);
+            assert_eq!(foo.get::<_, Object>("circularRef3")?, foo);
 
             Ok(())
         })

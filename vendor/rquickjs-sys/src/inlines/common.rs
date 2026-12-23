@@ -117,10 +117,10 @@ pub fn JS_NewFloat64(d: f64) -> JSValue {
 }
 
 #[cfg(not(feature = "bindgen"))]
-pub const JS_EVAL_FLAG_NO_RESOLVE: c_int = 1 << 8;
+pub const JS_EVAL_FLAG_NO_RESOLVE: u32 = 1 << 8;
 
 #[cfg(not(feature = "bindgen"))]
-pub const JS_READ_OBJ_NO_RESOLVE: c_int = 1 << 4;
+pub const JS_READ_OBJ_NO_RESOLVE: u32 = 1 << 4;
 
 #[cfg(not(feature = "bindgen"))]
 pub type JSGCHook = ::core::option::Option<
@@ -149,6 +149,7 @@ extern "C" {
     pub fn JS_SetCodegenFromStrings(ctx: *mut JSContext, allow: bool);
     pub fn JS_SetGlobalObject(ctx: *mut JSContext, global_obj: JSValue);
     pub fn JS_ExecutePendingJobForContext(rt: *mut JSRuntime, target_ctx: *mut JSContext) -> c_int;
+    pub fn JS_DiscardPendingJobsForContext(target_ctx: *mut JSContext);
     pub fn JS_ValueToModule(val: JSValueConst) -> *mut JSModuleDef;
     pub fn JS_ModuleToValue(ctx: *mut JSContext, m: *mut JSModuleDef) -> JSValue;
     pub fn JS_GetModuleReqCount(m: *mut JSModuleDef) -> c_int;

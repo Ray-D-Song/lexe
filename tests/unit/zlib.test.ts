@@ -307,6 +307,28 @@ describe("unzip, crc32, streaming controls, and zlib options", () => {
     expect(Buffer.concat(out).toString()).toBe(plain);
   });
 
+  it("changes the active compressor when params switches away from level zero", async () => {
+    const zlib = defaultImport as unknown as typeof import("node:zlib");
+    const enc = zlib.createDeflate({ level: 0 });
+    const chunks: Buffer[] = [];
+    enc.on("data", (chunk: Buffer) => chunks.push(chunk));
+    enc.write("header");
+    await new Promise<void>((resolve, reject) => {
+      enc.params(9, zlib.constants.Z_DEFAULT_STRATEGY, (err?: Error | null) =>
+        err ? reject(err) : resolve()
+      );
+    });
+    const body = "a".repeat(32 * 1024);
+    await new Promise<void>((resolve, reject) => {
+      enc.on("end", resolve);
+      enc.on("error", reject);
+      enc.end(body);
+    });
+    const compressed = Buffer.concat(chunks);
+    expect(compressed.length).toBeLessThan(1024);
+    expect(zlib.inflateSync(compressed).toString()).toBe("header" + body);
+  });
+
   it("supports real flush(kind), params(), bytesWritten, reset(), and close()", async () => {
     const zlib = defaultImport as unknown as typeof import("node:zlib");
 

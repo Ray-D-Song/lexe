@@ -14,6 +14,23 @@ import http2, {
 import net from "node:net";
 import { Readable, Stream } from "node:stream";
 
+function requestText(
+  client: ReturnType<typeof connect>,
+  path: string,
+  method = "GET"
+) {
+  return new Promise<string>((resolve, reject) => {
+    const req = client.request(
+      { ":method": method, ":path": path },
+      { endStream: true }
+    );
+    const out: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => out.push(chunk));
+    req.on("end", () => resolve(Buffer.concat(out).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
 describe("node:http2 parity", () => {
   it("exports all Node.js http2 top-level members in both ESM and CJS", () => {
     const cjs = require("node:http2");
@@ -260,6 +277,55 @@ describe("node:http2 parity", () => {
       expect(order).toEqual(["start-slow", "fast", "end-slow"]);
       await new Promise<void>((resolve) => client.close(resolve));
     } finally {
+      server.close();
+    }
+  });
+
+  it("opens streams in request order across the connect event", async () => {
+    const received: string[] = [];
+    const server = createServer((req, res) => {
+      received.push(req.url);
+      res.end(req.url);
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve)
+    );
+    const { port } = server.address() as { port: number };
+    const client = connect(`http://127.0.0.1:${port}`);
+    const read = (path: string) => requestText(client, path);
+
+    try {
+      const connected = new Promise<void>((resolve, reject) => {
+        client.once("connect", () => resolve());
+        client.once("error", reject);
+      });
+      const paths = Array.from({ length: 12 }, (_, i) => `/stream/${i}`);
+      const pending = paths.slice(0, 8).map(read);
+      await connected;
+      pending.push(...paths.slice(8).map(read));
+      expect(await Promise.all(pending)).toEqual(paths);
+      expect(received).toEqual(paths);
+    } finally {
+      client.destroy();
+      server.close();
+    }
+  });
+
+  it("keeps opening queued streams after an invalid request", async () => {
+    const server = createServer((req, res) => res.end(req.url));
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve)
+    );
+    const { port } = server.address() as { port: number };
+    const client = connect(`http://127.0.0.1:${port}`);
+    try {
+      const first = requestText(client, "/first");
+      const invalid = requestText(client, "/invalid", "bad method");
+      const last = requestText(client, "/last");
+      await expect(invalid).rejects.toThrow();
+      expect(await Promise.all([first, last])).toEqual(["/first", "/last"]);
+    } finally {
+      client.destroy();
       server.close();
     }
   });

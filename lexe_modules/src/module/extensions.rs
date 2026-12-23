@@ -23,14 +23,14 @@ use crate::package::resolver::detect_file_format;
 fn make_module_require<'js>(
     ctx: &Ctx<'js>,
     module: &Object<'js>,
-    _filename: &str,
+    filename: &str,
 ) -> Result<Function<'js>> {
     // module.require.bind(module) — same shape as Node's makeRequireFunction.
     ctx.eval::<Function, _>(
-        r#"(function (mod) {
+        r#"(function (mod, filename) {
             function req(request) { return mod.require(request); }
             req.resolve = function (request, options) {
-                return require.resolve(request, options);
+                return __lexeResolveFrom(filename, request, options ?? {});
             };
             Object.defineProperty(req, "cache", {
                 get() { return require.cache; },
@@ -45,7 +45,7 @@ fn make_module_require<'js>(
             return req;
         })"#,
     )?
-    .call((module.clone(),))
+    .call((module.clone(), filename))
 }
 
 pub fn extensions_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
@@ -219,7 +219,7 @@ fn default_node_handler<'js>(ctx: Ctx<'js>, module: Object<'js>, filename: Strin
     let exports_val = exports.clone().into_value().as_raw();
 
     let new_exports = lexe_napi::dlopen::process_dlopen(ctx_ptr, exports_val, &filename, 0)
-        .map_err(|e| Exception::throw_message(&ctx, &e))?;
+        .map_err(|e| lexe_napi::dlopen::throw_dlopen_error(&ctx, &e))?;
     unsafe {
         let module_val = module.clone().into_value().as_raw();
         rquickjs::qjs::JS_SetPropertyStr(
@@ -260,7 +260,7 @@ pub fn init_extensions_table<'js>(
     {
         let node_handler = Function::new(ctx.clone(), default_node_handler)?;
         extensions.set(".node", node_handler.clone())?;
-        return Ok((extensions, js_handler, json_handler, node_handler));
+        Ok((extensions, js_handler, json_handler, node_handler))
     }
     #[cfg(not(feature = "napi"))]
     {

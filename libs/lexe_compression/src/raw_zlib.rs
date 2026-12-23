@@ -694,7 +694,16 @@ mod imp {
                         match status {
                             flate2::Status::StreamEnd => break,
                             flate2::Status::Ok | flate2::Status::BufError => {
-                                if consumed >= input.len() && written == 0 {
+                                // Repeating Sync/Full after a completed flush can emit
+                                // another empty block indefinitely. Spare output space
+                                // means the backend already drained this flush.
+                                if consumed >= input.len()
+                                    && (written == 0
+                                        || (matches!(
+                                            flush,
+                                            FlushCompress::Sync | FlushCompress::Full
+                                        ) && written < scratch.len()))
+                                {
                                     break;
                                 }
                             },
@@ -879,3 +888,25 @@ mod imp {
 
 #[cfg(any(feature = "flate2-c", feature = "flate2-rust"))]
 pub use imp::{RawZlibDecoder, RawZlibEncoder};
+
+#[cfg(all(test, any(feature = "flate2-c", feature = "flate2-rust")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_flushes_make_data_available_before_finish() -> io::Result<()> {
+        for kind in [2, 3] {
+            let mut encoder = RawZlibEncoder::new(ZlibMode::Deflate, ZlibOptions::default())?;
+            let mut decoder = RawZlibDecoder::new(ZlibMode::Inflate, ZlibOptions::default())?;
+            for input in [b"first ".as_slice(), b"", b"second"] {
+                let mut chunk = encoder.compress_chunk(input)?;
+                chunk.extend(encoder.flush_kind(kind)?);
+                assert!(chunk.len() < 128);
+                assert_eq!(decoder.decompress_chunk(&chunk)?, input);
+            }
+            assert!(decoder.decompress_chunk(&encoder.finish()?)?.is_empty());
+            assert!(decoder.finish()?.is_empty());
+        }
+        Ok(())
+    }
+}

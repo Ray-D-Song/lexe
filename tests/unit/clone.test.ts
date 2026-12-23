@@ -1,4 +1,100 @@
 describe("structuredClone", () => {
+  it("preserves nested collections, graph identity and cycles across clone boundaries", async () => {
+    const { serialize, deserialize } = await import("node:v8");
+    const { MessageChannel } = await import("node:worker_threads");
+    const key = { id: 1 };
+    const map = new Map<unknown, unknown>();
+    const set = new Set<unknown>([1, 2, 3]);
+    map.set(key, set);
+    map.set("self", map);
+    map.set("child", new Map([[key, key]]));
+    set.add(map);
+    set.add(set);
+    const input = { map, set, key, refs: [key, key, map] };
+
+    function check(copy: typeof input) {
+      expect(copy.map === map).toBe(false);
+      expect(copy.key).not.toBe(key);
+      expect(copy.refs[0] === copy.key && copy.refs[1] === copy.key).toBe(true);
+      expect(copy.refs[2] === copy.map).toBe(true);
+      expect(copy.map.get(copy.key) === copy.set).toBe(true);
+      expect(copy.map.get("self") === copy.map).toBe(true);
+      const child = copy.map.get("child") as Map<object, object>;
+      expect(child.get(copy.key) === copy.key).toBe(true);
+      expect([...copy.set].slice(0, 3)).toEqual([1, 2, 3]);
+      expect(copy.set.has(copy.map)).toBe(true);
+      expect(copy.set.has(copy.set)).toBe(true);
+    }
+    check(structuredClone(input));
+    check(deserialize(serialize(input)));
+    const { port1, port2 } = new MessageChannel();
+    try {
+      const result = new Promise<typeof input>((resolve) => {
+        port2.once("message", resolve);
+      });
+      port1.postMessage(input);
+      check(await result);
+    } finally {
+      port1.close();
+      port2.close();
+    }
+  });
+
+  it("reuses a buffer across views and transfers it only once", async () => {
+    const { serialize, deserialize } = await import("node:v8");
+    const buffer = new ArrayBuffer(16);
+    const words = new Uint16Array(buffer, 4, 2);
+    const view = new DataView(buffer, 2, 6);
+    words[0] = 123;
+    const input = { buffer, words, view, alias: buffer };
+    const copy = structuredClone(input);
+    const roundTrip = deserialize(serialize(input));
+    const moved = structuredClone(input, { transfer: [buffer] });
+    expect(buffer.byteLength).toBe(0);
+    for (const result of [copy, roundTrip, moved]) {
+      expect(result.buffer).not.toBe(buffer);
+      expect(result.alias).toBe(result.buffer);
+      expect(result.words.buffer).toBe(result.buffer);
+      expect(result.view.buffer).toBe(result.buffer);
+      expect(result.words.byteOffset).toBe(4);
+      expect(result.words.length).toBe(2);
+      expect(result.words[0]).toBe(123);
+      expect(result.view.byteOffset).toBe(2);
+      expect(result.view.byteLength).toBe(6);
+    }
+  });
+
+  it("shares memory through distinct wrappers and retains views in queued messages", async () => {
+    const { serialize } = await import("node:v8");
+    const { MessageChannel } = await import("node:worker_threads");
+    const memory = new SharedArrayBuffer(16);
+    const words = new Int32Array(memory, 4, 2);
+    const input = { memory, words, alias: memory, empty: new SharedArrayBuffer(0) };
+    function check(copy: typeof input) {
+      expect(copy.memory).not.toBe(memory);
+      expect(copy.alias).toBe(copy.memory);
+      expect(copy.words.buffer).toBe(copy.memory);
+      expect(copy.words.byteOffset).toBe(4);
+      expect(copy.words.length).toBe(2);
+      expect(copy.empty.byteLength).toBe(0);
+      Atomics.add(copy.words, 1, 3);
+    }
+    check(structuredClone(input));
+    expect(Atomics.load(words, 1)).toBe(3);
+    expect(() => structuredClone(memory, { transfer: [memory as any] })).toThrow();
+    expect(() => serialize(memory)).toThrow();
+    const { port1, port2 } = new MessageChannel();
+    try {
+      const received = new Promise<typeof input>((resolve) => port2.once("message", resolve));
+      port1.postMessage(input);
+      check(await received);
+      expect(Atomics.load(words, 1)).toBe(6);
+    } finally {
+      port1.close();
+      port2.close();
+    }
+  });
+
   it("Clones a simple object", () => {
     const originalObject = { foo: "bar", num: 42 };
     const clonedObject = structuredClone(originalObject);
@@ -68,16 +164,33 @@ describe("structuredClone", () => {
     expect(clonedBuffer).not.toStrictEqual(buffer);
   });
 
-  it("Handles transfer list", () => {
-    const originalObject: any = { foo: { bar: "baz", arr: [1, 2, 3] } };
-    const clonedObject1 = structuredClone(originalObject);
+  it("rejects invalid transfers and uncloneable values before detaching buffers", () => {
+    const buffer = new ArrayBuffer(8);
+    const invalid: any[] = [[buffer, buffer], [buffer, []], [new Uint8Array(2)]];
+    for (const transfer of invalid) {
+      expect(() => structuredClone({ buffer }, { transfer })).toThrow();
+      expect(buffer.byteLength).toBe(8);
+    }
+    for (const bad of [new WeakMap(), new WeakSet(), () => {}, Symbol("not transferable")]) {
+      expect(() => structuredClone({ buffer, bad }, { transfer: [buffer] })).toThrow();
+      expect(buffer.byteLength).toBe(8);
+    }
+    structuredClone(null, { transfer: [buffer] });
+    expect(buffer.byteLength).toBe(0);
+    expect(() => structuredClone(buffer)).toThrow();
+    expect(() => structuredClone(null, { transfer: [buffer] })).toThrow();
+  });
 
-    expect(clonedObject1.foo.arr).not.toBe(originalObject.foo.arr);
-
-    const clonedObject2 = structuredClone(originalObject, {
-      transfer: [originalObject.foo.arr],
-    });
-    expect(clonedObject2.foo.arr).toEqual(originalObject.foo.arr);
+  it("keeps own __proto__ keys and repeated errors on the wire", async () => {
+    const { serialize, deserialize } = await import("node:v8");
+    const error = new Error("failure");
+    const input = { ["__proto__"]: { key: 1 }, error, alias: error };
+    const result = deserialize(serialize(input));
+    expect(Object.hasOwn(result, "__proto__")).toBe(true);
+    expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
+    expect(result.error).toBeInstanceOf(Error);
+    expect(result.error.message).toBe("failure");
+    expect(result.alias).toBe(result.error);
   });
 
   it("Clones DOMException, Blob, and File", async () => {

@@ -21,6 +21,12 @@ Run `make compat-next`, `make compat-vite-plus`, `make compat-better-sqlite3`, `
 
 ABI constants for the V8 shim are pinned to **Node 24.3.0 / NODE_MODULE_VERSION 137** (not `refs/node`, which tracks a newer Node). Run `make check-v8-abi` locally after header changes; CI runs the same check on pull requests.
 
+## Process and OpenCode checks
+
+Run `node compat/process-lifecycle/check.mjs target/release/lexe` from the repository root. Pass `node` as the last argument for the host Node baseline. The harness owns the timeouts, signal assertions and exit-code checks for each child process.
+
+On macOS or Linux with Node 24+ and Python 3, run `node compat/opencode/check.mjs /path/to/opencode-lexe /path/to/opencode-node`. The second executable is optional. Use executables built from the same OpenCode bundle with support for `run --standalone --format json`. The harness creates a disposable home and workspace, serves a local streaming model, and verifies four invocations. These cover empty stdin, a pipe with a prompt argument, a pipe alone, and a pseudo-terminal with a file read and tool response. It prints JSON and exits nonzero on any mismatch.
+
 ## Next (standalone runtime)
 
 1. Delete any previous `compat/next/.next`.
@@ -77,6 +83,8 @@ See [`node-sqlite/README.md`](node-sqlite/README.md) for manual usage.
 - `Persistent::SetWeak` + `ClearWeak` (weak callback must not run after clear)
 
 Diagnostics land in `compat/v8-hello/compat.log`.
+
+To check the failure path after building the fixtures, use a default N-API-only Lexe binary. Run `target/release/lexe compat/v8-hello/unsupported.cjs compat/v8-hello/build/Release/v8_hello.node compat/better-sqlite3/node_modules/better-sqlite3/build/Release/better_sqlite3.node` from the repository root. This exercises both `process.dlopen` and repeated `require` calls in one process.
 
 ## napi-hello (N-API addon)
 

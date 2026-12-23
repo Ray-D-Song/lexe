@@ -5,25 +5,18 @@
 //! drain again, then emit `exit` — the process only leaves through an explicit
 //! `process.exit()`/signal default, never through `std::process::exit` here.
 
-use std::sync::atomic::Ordering;
-
 use lexe_core::vm::Vm;
-use lexe_process::lifecycle::{
-    default_exit_code_for_signal, emit_before_exit, emit_os_signal, emit_process_exit,
-    signal_listener_count,
-};
-use lexe_process::EXIT_CODE;
+#[cfg(not(target_family = "wasm"))]
+use lexe_process::lifecycle::emit_os_signal;
+use lexe_process::lifecycle::{emit_before_exit, emit_process_exit};
 use lexe_utils::{driver_poll, event_loop::quiescence_watch};
-use rquickjs::{qjs, Ctx};
+use rquickjs::qjs;
+#[cfg(not(target_family = "wasm"))]
+use rquickjs::Ctx;
 use tokio::time::{sleep, Duration};
 
 #[cfg(not(target_family = "wasm"))]
 use crate::signal_bridge;
-
-/// Set when a signal arrived without a JS listener: Node terminates with
-/// `128 + signum` after emitting `exit`.
-static SIGNAL_EXIT_REQUESTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 pub async fn run_until_process_exit(
     vm: &Vm,
@@ -42,11 +35,7 @@ pub async fn run_until_process_exit(
             continue;
         }
 
-        if SIGNAL_EXIT_REQUESTED.load(Ordering::SeqCst) {
-            break;
-        }
-
-        if stay_alive(vm, rt_key).await? {
+        if stay_alive(vm, rt_key).await {
             continue;
         }
 
@@ -61,11 +50,7 @@ pub async fn run_until_process_exit(
             continue;
         }
 
-        if SIGNAL_EXIT_REQUESTED.load(Ordering::SeqCst) {
-            break;
-        }
-
-        if stay_alive(vm, rt_key).await? {
+        if stay_alive(vm, rt_key).await {
             continue;
         }
 
@@ -112,7 +97,7 @@ async fn run_event_loop(
         }
 
         poll_drivers(vm).await;
-        if !stay_alive(vm, rt_key).await? {
+        if !stay_alive(vm, rt_key).await {
             // Nothing owns pending work any more: take one last bounded turn so
             // already-runnable JS callbacks still execute, then stop.
             idle_bounded(vm).await?;
@@ -195,11 +180,7 @@ async fn idle_until_wake(
     }
 }
 
-/// Queue JS tasks for signals that arrived since the last turn.
-///
-/// The tasks are spawned into the runtime so they run inside `idle`, on the JS
-/// thread and with the module's context — signal streams themselves must not
-/// touch QuickJS.
+/// Only inspect listeners on the JS thread, after idle releases the lock.
 async fn schedule_signals(vm: &Vm) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(target_family = "wasm")]
     {
@@ -213,53 +194,30 @@ async fn schedule_signals(vm: &Vm) -> Result<bool, Box<dyn std::error::Error + S
             return Ok(false);
         }
 
-        // Dispatch on this task: `idle_turn` has returned, so the runtime lock is
-        // released. A listener owns shutdown and may keep the process running;
-        // without one the signal default terminates the process.
         for name in signal_bridge::take_pending_signals() {
-            let _ = vm
+            let handled = vm
                 .ctx
-                .with(|js_ctx| -> rquickjs::Result<()> {
-                    if let Err(err) = dispatch_signal(&js_ctx, &name) {
-                        report_signal_error(&js_ctx, err);
+                .with(|ctx| {
+                    #[cfg(feature = "base")]
+                    if name == "SIGUSR2" && crate::diagnostics_cli::snapshot_signal() {
+                        crate::diagnostics_cli::snapshot(&ctx);
+                        return true;
                     }
-                    Ok(())
+                    emit_os_signal(&ctx, &name).unwrap_or_else(|err| {
+                        report_signal_error(&ctx, err);
+                        true
+                    })
                 })
                 .await;
+            if !handled && name != "SIGWINCH" {
+                lexe_process::lifecycle::terminate_by_default(&name);
+            }
         }
-
         Ok(true)
     }
 }
 
-/// Emit `process` `"signal"`; without a listener request the default
-/// termination (`128 + signum`) instead of exiting from inside the runtime.
-fn dispatch_signal(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<()> {
-    #[cfg(feature = "base")]
-    if name == "SIGUSR2" && crate::diagnostics_cli::snapshot_signal() {
-        crate::diagnostics_cli::snapshot(ctx);
-        return Ok(());
-    }
-    if emit_os_signal(ctx, name)? {
-        return Ok(());
-    }
-    if name == "SIGWINCH" {
-        return Ok(());
-    }
-
-    let code = default_exit_code_for_signal(name);
-    EXIT_CODE.store(code, Ordering::Relaxed);
-    let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
-    lexe_utils::perf::mark_loop_exit(rt as usize);
-    emit_process_exit(ctx)?;
-    // Pending timer callbacks would outlive runtime teardown; the process is
-    // terminating by signal default, so drop them like Node's exit does.
-    let _ = lexe_timers::discard_all_timers_on_process_exit(ctx, rt);
-    // The runtime lock is held here, so unwinding is the drain loop's job.
-    SIGNAL_EXIT_REQUESTED.store(true, Ordering::SeqCst);
-    Ok(())
-}
-
+#[cfg(not(target_family = "wasm"))]
 fn report_signal_error(ctx: &Ctx<'_>, err: rquickjs::Error) {
     let caught = ctx.catch();
     if let Some(exception) = caught.as_exception() {
@@ -289,31 +247,14 @@ async fn poll_drivers(vm: &Vm) {
         .await;
 }
 
-async fn stay_alive(vm: &Vm, rt_key: usize) -> Result<bool, String> {
+async fn stay_alive(vm: &Vm, rt_key: usize) -> bool {
     vm.ctx
         .with(|ctx| {
             let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
-            let listeners = signal_listener_total(&ctx)?;
-            // Publish for the signal watcher, which cannot touch JS.
-            lexe_process::lifecycle::publish_signal_listener_count(listeners);
-
-            if event_loop_alive(rt_key, rt) {
-                return Ok(true);
-            }
-            // Node keeps the loop alive while a signal listener is installed
-            // (the signal watcher is a referenced handle).
-            Ok(listeners > 0)
+            // Signal watchers alone do not keep a Node process alive.
+            event_loop_alive(rt_key, rt)
         })
         .await
-        .map_err(|e: rquickjs::Error| e.to_string())
-}
-
-fn signal_listener_total<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<usize> {
-    let process: rquickjs::Value = ctx.globals().get("process")?;
-    let Some(process) = process.as_object() else {
-        return Ok(0);
-    };
-    signal_listener_count(ctx, process)
 }
 
 /// Whether the JS loop still has work that must finish before `exit`:

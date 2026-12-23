@@ -264,7 +264,7 @@ fn compile_source_text_module<'js>(
                     target_ctx,
                     payload.as_ptr(),
                     payload.len() as qjs::size_t,
-                    (qjs::JS_READ_OBJ_BYTECODE as std::ffi::c_int) | qjs::JS_READ_OBJ_NO_RESOLVE,
+                    (qjs::JS_READ_OBJ_BYTECODE | qjs::JS_READ_OBJ_NO_RESOLVE) as std::ffi::c_int,
                     std::ptr::null_mut(),
                 )
             };
@@ -293,9 +293,9 @@ fn compile_source_text_module<'js>(
             let (ptr, len) = code_cstr.as_ptr_len();
             let mut eval_opts = qjs::JSEvalOptions {
                 version: qjs::JS_EVAL_OPTIONS_VERSION as std::ffi::c_int,
-                eval_flags: (qjs::JS_EVAL_TYPE_MODULE as std::ffi::c_int)
-                    | (qjs::JS_EVAL_FLAG_COMPILE_ONLY as std::ffi::c_int)
-                    | qjs::JS_EVAL_FLAG_NO_RESOLVE,
+                eval_flags: (qjs::JS_EVAL_TYPE_MODULE
+                    | qjs::JS_EVAL_FLAG_COMPILE_ONLY
+                    | qjs::JS_EVAL_FLAG_NO_RESOLVE) as std::ffi::c_int,
                 filename: id_cstr.as_ptr(),
                 line_num: line_num as std::ffi::c_int,
             };

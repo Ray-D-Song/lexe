@@ -97,19 +97,19 @@ pub fn json_stringify_replacer_space<'js>(
         ryu_buffer: &mut ryu_buffer,
     };
 
-    match write_primitive(&mut context, false)? {
+    let replacement = match write_primitive(&mut context, false)? {
         PrimitiveStatus::Written => {
             return Ok(Some(result));
         },
         PrimitiveStatus::Ignored => {
             return Ok(None);
         },
-        _ => {},
-    }
+        PrimitiveStatus::Iterate(value) => value,
+    };
 
     context.depth += 1;
     context.indentation = indentation;
-    iterate(&mut context, None)?;
+    iterate(&mut context, replacement)?;
     Ok(Some(result))
 }
 
@@ -211,7 +211,6 @@ fn write_primitive2<'js>(
     new_value: Option<Value<'js>>,
 ) -> Result<PrimitiveStatus<'js>> {
     let key = context.key;
-    let index = context.index;
     let include_keys_replacer = context.include_keys_replacer;
     let indentation = context.indentation;
     let depth = context.depth;
@@ -236,8 +235,7 @@ fn write_primitive2<'js>(
         ));
     }
 
-    if let Some(include_keys_replacer) = include_keys_replacer {
-        let key = get_key_or_index(context.itoa_buffer, key, index);
+    if let (Some(include_keys_replacer), Some(key)) = (include_keys_replacer, key) {
         if !include_keys_replacer.contains(key) {
             return Ok(PrimitiveStatus::Ignored);
         }
@@ -428,7 +426,11 @@ fn get_key_or_index<'a>(
     key: Option<&'a str>,
     index: Option<usize>,
 ) -> &'a str {
-    key.unwrap_or_else(|| itoa_buffer.format(index.unwrap_or_default()))
+    match (key, index) {
+        (Some(key), _) => key,
+        (None, Some(index)) => itoa_buffer.format(index),
+        (None, None) => "",
+    }
 }
 
 fn iterate<'js>(

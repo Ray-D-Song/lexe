@@ -53,6 +53,7 @@ pub fn redefine_static_methods(ctx: &Ctx<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use lexe_test::test_sync_with;
+    use lexe_utils::primordials::{BasePrimordials, Primordial};
     use rquickjs::{prelude::Func, Array, CatchResultExt, IntoJs, Null, Object, Undefined, Value};
 
     use crate::{
@@ -92,6 +93,7 @@ mod tests {
     #[tokio::test]
     async fn json_parse_non_string() {
         test_sync_with(|ctx| {
+            BasePrimordials::init(&ctx)?;
             ctx.globals().set("parse", Func::from(json_parse_string))?;
 
             let result = ctx.eval::<(), _>("parse({})").catch(&ctx);
@@ -105,6 +107,22 @@ mod tests {
                 panic!("expected error")
             }
 
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn json_replacer_root() {
+        test_sync_with(|ctx| {
+            let input: Value = ctx.eval("({ original: true })")?;
+            let replacer: Value = ctx.eval(
+                r#"(function (key, value) {
+                    return key === "" && this[key] === value ? { replaced: [1] } : value;
+                })"#,
+            )?;
+            let actual = json_stringify_replacer_space(&ctx, input, Some(replacer), None)?;
+            assert_eq!(actual.as_deref(), Some(r#"{"replaced":[1]}"#));
             Ok(())
         })
         .await;

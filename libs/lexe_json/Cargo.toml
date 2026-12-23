@@ -22,7 +22,7 @@ simd-json = { version = "0.17", features = [
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false }
 lexe_test = { version = "0.1.15", path = "../lexe_test" }
-tokio = { version = "1", features = ["test-util"], default-features = false }
+tokio = { version = "1", features = ["macros", "rt", "test-util"], default-features = false }
 
 [build-dependencies]
 lexe_build = { version = "0.1.15", path = "../lexe_build" }

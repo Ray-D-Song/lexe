@@ -1035,6 +1035,9 @@ pub fn drain_child_microtasks_if_needed(
     loop {
         let rc = unsafe { qjs::JS_ExecutePendingJobForContext(rt, target_ctx) };
         if let Some(err) = unsafe { guard.map_triggered_error(target_ctx, parent_ctx) } {
+            // A promise callback may have queued its successor before the
+            // interrupt. It must not resume after the timeout guard is gone.
+            unsafe { qjs::JS_DiscardPendingJobsForContext(target_ctx) };
             return Err(err);
         }
         if rc == 0 {

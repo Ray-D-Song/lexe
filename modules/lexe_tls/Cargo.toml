@@ -84,5 +84,6 @@ pkcs8 = { version = "0.11.0", default-features = false, features = ["alloc", "en
 [dev-dependencies]
 lexe_events = { path = "../lexe_events" }
 lexe_test = { path = "../../libs/lexe_test" }
+lexe_test_net = { path = "../../libs/lexe_test_net" }
 lexe_net = { path = "../lexe_net" }
 lexe_test_tls = { path = "../../libs/lexe_test_tls", features = ["tls-ring"] }

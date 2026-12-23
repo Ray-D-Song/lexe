@@ -299,6 +299,34 @@ pub(crate) fn collect_views<'js>(
     Ok(views)
 }
 
+/// Borrow inherited standard streams via a short-lived duplicate. The original
+/// descriptor stays with the process, and a pipe read never holds the FDS lock.
+#[cfg(any(unix, windows))]
+fn duplicate_stdio(fd: i32) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        let owned = match fd {
+            0 => std::io::stdin().as_fd().try_clone_to_owned(),
+            1 => std::io::stdout().as_fd().try_clone_to_owned(),
+            2 => std::io::stderr().as_fd().try_clone_to_owned(),
+            _ => unreachable!(),
+        }?;
+        Ok(owned.into())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        let owned = match fd {
+            0 => std::io::stdin().as_handle().try_clone_to_owned(),
+            1 => std::io::stdout().as_handle().try_clone_to_owned(),
+            2 => std::io::stderr().as_handle().try_clone_to_owned(),
+            _ => unreachable!(),
+        }?;
+        Ok(owned.into())
+    }
+}
+
 /// Run `f` against `fd`, or throw `EBADF`.
 pub(crate) fn with_fd<T>(
     ctx: &Ctx<'_>,
@@ -309,6 +337,17 @@ pub(crate) fn with_fd<T>(
     let mut guard = FDS.lock().unwrap_or_else(|e| e.into_inner());
     let table = guard.get_or_insert_with(HashMap::new);
     let Some(entry) = table.get_mut(&fd) else {
+        #[cfg(any(unix, windows))]
+        if (0..=2).contains(&fd) && matches!(syscall, "fstat" | "read" | "write") {
+            drop(guard);
+            let file = duplicate_stdio(fd).map_err(|_| throw_ebadf(ctx, fd, syscall))?;
+            let mut entry = FdEntry {
+                file,
+                path: PathBuf::new(),
+                owns_raw_fd: false,
+            };
+            return f(&mut entry).map_err(|err| throw_fs_error(ctx, err, syscall, ""));
+        }
         return Err(throw_ebadf(ctx, fd, syscall));
     };
     let path = entry.path.to_string_lossy().into_owned();

@@ -2288,6 +2288,26 @@ int JS_ExecutePendingJobForContext(JSRuntime *rt, JSContext *target_ctx)
     return ret;
 }
 
+/* Cancel the remainder of an interrupted microtask checkpoint. The runtime
+   shares one job list across contexts, so preserve every other queue. */
+void JS_DiscardPendingJobsForContext(JSContext *target_ctx)
+{
+    JSRuntime *rt = target_ctx->rt;
+    struct list_head *el, *next;
+
+    list_for_each_safe(el, next, &rt->job_list) {
+        JSJobEntry *e = list_entry(el, JSJobEntry, link);
+        if (e->ctx != target_ctx)
+            continue;
+        list_del(&e->link);
+        for (int i = 0; i < e->argc; i++)
+            JS_FreeValueRT(rt, e->argv[i]);
+        js_free_rt(rt, e);
+    }
+    if (!rt->current_stack_frame && list_empty(&rt->job_list))
+        js_clear_kept_objects(rt);
+}
+
 static inline uint32_t atom_get_free(const JSAtomStruct *p)
 {
     return (uintptr_t)p >> 1;

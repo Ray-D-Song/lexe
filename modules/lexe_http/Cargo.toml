@@ -95,6 +95,7 @@ rustls = { version = "0.23", features = [
 
 [dev-dependencies]
 lexe_test = { path = "../../libs/lexe_test" }
+lexe_test_net = { path = "../../libs/lexe_test_net" }
 lexe_test_tls = { path = "../../libs/lexe_test_tls", features = ["tls-ring"] }
 lexe_net = { path = "../lexe_net" }
 lexe_tls = { path = "../lexe_tls", features = ["tls-ring"] }

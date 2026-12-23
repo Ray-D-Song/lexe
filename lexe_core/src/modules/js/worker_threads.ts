@@ -243,6 +243,7 @@ export class MessagePort {
 
   set onmessage(handler: ((ev: { data: unknown }) => void) | null) {
     this.#onmessage = typeof handler === "function" ? handler : null;
+    this.#syncParentRef();
     if (this.#onmessage) {
       this.#started = true;
       if (!this.#hasLocalPeer()) {
@@ -253,6 +254,18 @@ export class MessagePort {
 
   get isStarted(): boolean {
     return this.#started;
+  }
+
+  // The parent port has no hub id. Its listener lifetime, rather than the
+  // way the worker's script was loaded, determines whether it keeps running.
+  #syncParentRef(): void {
+    if (this !== workerParentPort) return;
+    if (!this.#closed && !this.#explicitUnref &&
+      (this.#onmessage || this.#listeners.get("message")?.size)) {
+      this.#loopRef.ref();
+    } else {
+      this.#loopRef.unref();
+    }
   }
 
   #hasLocalPeer(): boolean {
@@ -405,6 +418,7 @@ export class MessagePort {
     }
     set.add(listener);
     if (type === "message") {
+      this.#syncParentRef();
       this.#started = true;
       if (!this.#hasLocalPeer()) {
         this._attachHub();
@@ -420,6 +434,7 @@ export class MessagePort {
     if (wrapped) {
       set.delete(wrapped);
     }
+    if (type === "message") this.#syncParentRef();
   }
 
   on(type: string, listener: MessageListener): this {
@@ -456,6 +471,7 @@ export class MessagePort {
     } else {
       this.#listeners.delete(type);
     }
+    if (type === undefined || type === "message") this.#syncParentRef();
     return this;
   }
 
@@ -471,8 +487,6 @@ export class MessagePort {
     }
   }
 }
-
-const workerParentListeners = new Set<MessageListener>();
 
 /** Worker-side port talking to the parent over process IPC. */
 class WorkerParentPort extends MessagePort {

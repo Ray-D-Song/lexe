@@ -3,25 +3,17 @@
 
 //! Shared helpers for TLS integration tests.
 
-use lexe_buffer as buffer;
-use lexe_events::EventsModule;
 use lexe_net::NetModule;
-use lexe_test::{call_test, test_async_with, ModuleEvaluator};
-use rquickjs::{module::Evaluated, Ctx, Module};
+use lexe_test::{call_test, ModuleEvaluator};
+use lexe_test_net::test_with_net;
+use rquickjs::{module::Evaluated, CatchResultExt, Ctx, Module};
 
 use crate::TlsModule;
 
 pub async fn init_tls_modules(ctx: &Ctx<'_>) {
-    buffer::init(ctx).expect("buffer");
-    ModuleEvaluator::eval_rust::<EventsModule>(ctx.clone(), "events")
-        .await
-        .expect("events");
-    ModuleEvaluator::eval_rust::<NetModule>(ctx.clone(), "net")
-        .await
-        .expect("net");
-    ModuleEvaluator::eval_rust::<TlsModule>(ctx.clone(), "tls")
-        .await
-        .expect("tls");
+    ctx.eval::<(), _>("require('node:tls')")
+        .catch(ctx)
+        .expect("load node:tls");
 }
 
 pub async fn eval_tls_test<'js, T, A>(ctx: &Ctx<'js>, source: &str, args: A) -> T
@@ -40,5 +32,5 @@ where
     F: for<'js> FnOnce(Ctx<'js>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'js>>
         + Send,
 {
-    test_async_with(f).await;
+    test_with_net(|m| m.with_module(NetModule).with_module(TlsModule), f).await;
 }

@@ -319,19 +319,25 @@ describe("transferableAbortController and transferableAbortSignal", () => {
     const tSig = transferableAbortSignal(ac2.signal);
     const code = `
       import { parentPort, workerData } from "node:worker_threads";
+      // A transferred AbortSignal alone does not keep a worker alive.
+      parentPort.ref();
       workerData.signal.addEventListener("abort", () => {
         parentPort.postMessage({ aborted: true, reason: workerData.signal.reason });
+        parentPort.unref();
       });
+      parentPort.postMessage("ready");
     `;
     const worker = new Worker(
       new URL("data:text/javascript;base64," + Buffer.from(code).toString("base64")),
       { workerData: { signal: tSig }, transferList: [tSig] }
     );
+    const exited = new Promise<number>((resolve) => worker.once("exit", resolve));
+    const ready = await new Promise<unknown>((resolve) => worker.once("message", resolve));
+    expect(ready).toBe("ready");
     const workerReply = new Promise<any>((resolve) => worker.once("message", resolve));
-    await new Promise<void>((resolve) => worker.once("online", resolve));
     ac2.abort("cross-worker-cancel");
     const got = await workerReply;
     expect(got).toEqual({ aborted: true, reason: "cross-worker-cancel" });
-    await worker.terminate();
+    expect(await exited).toBe(0);
   });
 });

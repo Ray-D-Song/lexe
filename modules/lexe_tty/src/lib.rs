@@ -943,6 +943,7 @@ impl<'js> ReadStream<'js> {
                 return Ok(this.0.clone());
             }
             s.destroyed = true;
+            s.loop_ref.unreference();
             match std::mem::replace(&mut s.reader_state, ReaderState::Destroyed) {
                 ReaderState::Running { cancel, .. } => {
                     cancel.cancel();
@@ -1132,6 +1133,9 @@ impl<'js> ReadStream<'js> {
         }
 
         this.borrow().loop_ref.reference();
+        // An AbortSignal.timeout() created before the first stdin read may
+        // have been parked while no handle kept the runtime alive.
+        lexe_utils::perf::resume_timer_loop(&ctx)?;
         Self::spawn_reader_worker(this, ctx, fd, generation, worker_cancel)?;
         Ok(())
     }

@@ -1,0 +1,23 @@
+[package]
+name = "lexe_test_net"
+description = "Network integration test runtime for Lexe"
+version = "0.1.15"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+lexe_core = { path = "../../lexe_core", default-features = false, features = [
+  "macro",
+  "abort",
+  "async-hooks",
+  "buffer",
+  "events",
+  "path",
+  "process",
+  "string-decoder",
+  "timers",
+  "url",
+  "util",
+] }

@@ -291,24 +291,24 @@ describe("worker_threads Worker spawn", () => {
       "data:text/javascript;base64," + Buffer.from(base64Code).toString("base64")
     );
     const w1 = new Worker(base64Url, { workerData: { x: 41 } });
+    const exit1 = new Promise<number>((resolve) => w1.once("exit", resolve));
     const msg1 = await new Promise<unknown>((resolve, reject) => {
       w1.once("message", resolve);
       w1.once("error", reject);
     });
     expect(msg1).toEqual({ got: 42 });
-    w1.terminate();
-    await new Promise<void>((resolve) => w1.once("exit", () => resolve()));
+    expect(await exit1).toBe(0);
 
     const textCode = `import{parentPort}from"node:worker_threads";parentPort.postMessage("ok-text");`;
     const textUrl = new URL("data:text/javascript," + encodeURIComponent(textCode));
     const w2 = new Worker(textUrl);
+    const exit2 = new Promise<number>((resolve) => w2.once("exit", resolve));
     const msg2 = await new Promise<unknown>((resolve, reject) => {
       w2.once("message", resolve);
       w2.once("error", reject);
     });
     expect(msg2).toBe("ok-text");
-    w2.terminate();
-    await new Promise<void>((resolve) => w2.once("exit", () => resolve()));
+    expect(await exit2).toBe(0);
   });
 
   it("shares WebAssembly.Module across worker_threads via workerData and postMessage", async () => {

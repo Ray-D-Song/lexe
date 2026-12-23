@@ -158,6 +158,12 @@ fn cached_data_version_tag() -> u32 {
 
 fn encode_value_wire<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<TypedArray<'js, u8>> {
     let wire = serialize(&ctx, value, Opt(None))?;
+    if !wire.handles.is_empty() {
+        return Err(Exception::throw_message(
+            &ctx,
+            "SharedArrayBuffer or native handle could not be cloned.",
+        ));
+    }
     TypedArray::new_copy(ctx, &wire.body)
 }
 

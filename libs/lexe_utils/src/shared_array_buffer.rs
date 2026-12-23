@@ -5,10 +5,12 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rquickjs::qjs::{self, JSSharedArrayBufferFunctions};
-use rquickjs::{ArrayBuffer, ArrayBufferSource, Ctx, Exception, Function, IntoJs, Result, Value};
+use rquickjs::{ArrayBuffer, Ctx, Error, Exception, Function, Result, Value};
+
+use crate::clone_wire::{register_native_codec, NativeCloneCodec};
 
 type SabPtr = *mut std::ffi::c_void;
 
@@ -32,8 +34,7 @@ fn ptr_index() -> &'static Mutex<HashMap<usize, u64>> {
 
 unsafe extern "C" fn sab_alloc(_opaque: *mut std::ffi::c_void, size: u64) -> SabPtr {
     let len = size as usize;
-    let mut data = Vec::with_capacity(len);
-    data.resize(len, 0);
+    let mut data = vec![0; len];
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let ptr = data.as_mut_ptr() as SabPtr;
     let key = ptr as usize;
@@ -53,8 +54,15 @@ unsafe extern "C" fn sab_free(_opaque: *mut std::ffi::c_void, ptr: SabPtr) {
         return;
     }
     let key = ptr as usize;
-    if let Some(id) = ptr_index().lock().unwrap().remove(&key) {
-        blocks().lock().unwrap().remove(&id);
+    let mut index = ptr_index().lock().unwrap();
+    if let Some(&id) = index.get(&key) {
+        let mut blocks = blocks().lock().unwrap();
+        if let Some(block) = blocks.get(&id) {
+            if block.refs.fetch_sub(1, Ordering::Relaxed) == 1 {
+                index.remove(&key);
+                blocks.remove(&id);
+            }
+        }
     }
 }
 
@@ -71,6 +79,10 @@ unsafe extern "C" fn sab_dup(_opaque: *mut std::ffi::c_void, ptr: SabPtr) {
 }
 
 /// Install process-wide SAB hooks on a QuickJS runtime (call once per `JSRuntime`).
+///
+/// # Safety
+/// The runtime must be live and exclusively held, before any shared buffers
+/// have been created on it.
 pub unsafe fn install_on_runtime(rt: *mut qjs::JSRuntime) {
     let funcs = JSSharedArrayBufferFunctions {
         sab_alloc: Some(sab_alloc),
@@ -79,6 +91,32 @@ pub unsafe fn install_on_runtime(rt: *mut qjs::JSRuntime) {
         sab_opaque: std::ptr::null_mut(),
     };
     qjs::JS_SetSharedArrayBufferFunctions(rt, &funcs);
+    // The payload must keep the backing store alive between sender teardown
+    // and delivery. A numeric block id alone does not own a reference.
+    register_native_codec(NativeCloneCodec {
+        name: "SharedArrayBuffer",
+        transfer_only: false,
+        try_extract: |ctx, value, _| {
+            if !unsafe { qjs::JS_IsSharedArrayBuffer(value.as_raw()) } {
+                return Ok(None);
+            }
+            let raw = ArrayBuffer::from_value(value.clone())
+                .and_then(|ab| ab.as_raw())
+                .ok_or_else(|| Exception::throw_type(ctx, "Invalid SharedArrayBuffer"))?;
+            let mut handle = id_for_data_ptr(raw.ptr.as_ptr())
+                .and_then(WireSabHandle::new)
+                .ok_or_else(|| Exception::throw_type(ctx, "Unregistered SharedArrayBuffer"))?;
+            // QuickJS allocates at least one byte even for an empty SAB.
+            handle.len = raw.len;
+            Ok(Some(Arc::new(handle)))
+        },
+        try_rebuild: |ctx, handle| {
+            handle
+                .downcast_ref::<WireSabHandle>()
+                .map(|handle| handle.rebuild(ctx))
+                .transpose()
+        },
+    });
 }
 
 /// Lookup stable id for a SAB data pointer (for structured-clone wire).
@@ -98,12 +136,10 @@ pub fn block_len(id: u64) -> Option<usize> {
     blocks().lock().unwrap().get(&id).map(|b| b.data.len())
 }
 
-struct WireSabHandle {
+pub(crate) struct WireSabHandle {
     ptr: usize,
     len: usize,
 }
-
-unsafe impl Send for WireSabHandle {}
 
 impl WireSabHandle {
     fn new(id: u64) -> Option<Self> {
@@ -114,26 +150,43 @@ impl WireSabHandle {
             len,
         })
     }
+
+    fn rebuild<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        // JS_NewArrayBuffer calls sab_dup for a shared backing pointer and
+        // sab_free when the JS wrapper dies. A separate free callback is
+        // ignored by QuickJS when the shared hooks are installed.
+        let raw = unsafe {
+            qjs::JS_NewArrayBuffer(
+                ctx.as_raw().as_ptr(),
+                self.ptr as *mut u8,
+                self.len as _,
+                None,
+                std::ptr::null_mut(),
+                true,
+            )
+        };
+        let value = unsafe { Value::from_raw(ctx.clone(), raw) };
+        if value.is_exception() {
+            return Err(Error::Exception);
+        }
+        Ok(value)
+    }
 }
 
-unsafe impl ArrayBufferSource for WireSabHandle {
-    fn as_ptr(&self) -> *mut u8 {
-        self.ptr as *mut u8
-    }
-
-    fn len(&self) -> usize {
-        self.len
+impl Drop for WireSabHandle {
+    fn drop(&mut self) {
+        unsafe { sab_free(std::ptr::null_mut(), self.ptr as SabPtr) }
     }
 }
 
-/// Wrap an existing backing block in a new isolate's `SharedArrayBuffer` (refs via `sab_dup`).
+/// Rebuild a shared buffer from a legacy in-process block id.
 pub fn new_shared_array_buffer_value<'js>(ctx: &Ctx<'js>, id: u64) -> Result<Value<'js>> {
-    let handle = WireSabHandle::new(id)
-        .ok_or_else(|| Exception::throw_type(ctx, "Invalid SharedArrayBuffer reference"))?;
-    ArrayBuffer::from_source_shared(ctx.clone(), handle)?.into_js(ctx)
+    WireSabHandle::new(id)
+        .ok_or_else(|| Exception::throw_type(ctx, "Invalid SharedArrayBuffer reference"))?
+        .rebuild(ctx)
 }
 
-fn is_valid_typed_array_name(name: &str) -> bool {
+pub(crate) fn is_valid_typed_array_name(name: &str) -> bool {
     matches!(
         name,
         "Int8Array"

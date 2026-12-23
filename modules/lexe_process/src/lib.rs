@@ -196,7 +196,7 @@ fn dlopen<'js>(
     let ctx_ptr = ctx.as_raw();
     let flag_bits = flags.0.unwrap_or(0);
     let new_exports = lexe_napi::dlopen::process_dlopen(ctx_ptr, exports_val, &filename, flag_bits)
-        .map_err(|e| Exception::throw_message(&ctx, &e))?;
+        .map_err(|e| lexe_napi::dlopen::throw_dlopen_error(&ctx, &e))?;
     unsafe {
         let module_val = module.clone().into_value().as_raw();
         qjs::JS_SetPropertyStr(
@@ -785,7 +785,13 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     }
 
     // Real TTY/stdio streams (Node-compatible ReadStream / WriteStream).
-    process.set("stdin", lexe_tty::ReadStream::new(ctx.clone(), 0)?)?;
+    let stdin = lexe_tty::ReadStream::new(ctx.clone(), 0)?;
+    if stdin.borrow().is_tty() {
+        process.set("stdin", stdin)?;
+    } else {
+        let install: Function = ctx.eval(include_str!("stdin.js"))?;
+        install.call::<_, ()>((process.clone(), stdin))?;
+    }
     process.set("stdout", lexe_tty::WriteStream::new(ctx.clone(), 1)?)?;
     process.set("stderr", lexe_tty::WriteStream::new(ctx.clone(), 2)?)?;
 

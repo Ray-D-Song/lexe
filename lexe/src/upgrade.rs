@@ -414,8 +414,6 @@ pub async fn run_upgrade(args: &UpgradeArgs) -> Result<(), UpgradeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     #[test]
     fn test_normalize_version() {
@@ -510,6 +508,66 @@ mod tests {
             None
         ));
     }
+
+    #[cfg(not(all(
+        any(feature = "base", feature = "http"),
+        any(
+            feature = "tls-ring",
+            feature = "tls-aws-lc",
+            feature = "tls-graviola",
+            feature = "tls-openssl"
+        )
+    )))]
+    #[tokio::test]
+    async fn test_upgrade_without_http_preserves_binary() {
+        let dir = env::temp_dir().join(format!("lexe-upgrade-offline-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("lexe");
+        fs::write(&target, b"original").unwrap();
+        let latest = "http://127.0.0.1:0/releases/latest";
+        let base = "http://127.0.0.1:0/releases/download";
+
+        // Pinning the current release needs no HTTP. A new pinned release
+        // skips the redirect but still needs to download its checksums.
+        for (version, failure) in [
+            (Some("0.1.0"), None),
+            (None, Some("Cannot query")),
+            (Some("0.2.0"), Some("Cannot download")),
+        ] {
+            let args = UpgradeArgs {
+                version: version.map(str::to_owned),
+                ..Default::default()
+            };
+            let result = run_upgrade_inner(&args, &target, "0.1.0", latest, base, None).await;
+            if let Some(prefix) = failure {
+                let message = result.unwrap_err().to_string();
+                assert!(message.starts_with(prefix), "{message}");
+                assert!(message.contains("without HTTP/TLS support"), "{message}");
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+// Match the transport used by executable::fetch_url_bytes and fetch_redirect_location.
+#[cfg(all(
+    test,
+    any(feature = "base", feature = "http"),
+    any(
+        feature = "tls-ring",
+        feature = "tls-aws-lc",
+        feature = "tls-graviola",
+        feature = "tls-openssl"
+    )
+))]
+mod download_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     async fn spawn_upgrade_mock_server(
         latest_tag: String,

@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Bridge OS termination signals into the JS `process` `"signal"` event.
+//! Bridge OS signals into named JS process events.
 //!
 //! Signal streams are polled on a background task, which must never touch
 //! QuickJS: `AsyncRuntime::idle` holds the runtime lock while pending. Instead
@@ -44,33 +44,24 @@ pub async fn install(
         return Ok(());
     }
 
+    let listeners = vm
+        .ctx
+        .with(|ctx| lexe_process::lifecycle::observe_process_events(&ctx))
+        .await
+        .map_err(|e| e.to_string())?;
     let rt_addr = vm.js_runtime_key();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
     tokio::spawn(async move {
         while let Some(name) = rx.recv().await {
-            // Node: with no `signal` listener the OS default termination applies
-            // (except non-fatal signals like SIGWINCH whose default is ignore),
-            // so the process dies by signal (exit code 128+signum) without running
-            // `exit` handlers. Doing that here also avoids waiting for the runtime
-            // lock, which a parked `idle` can hold indefinitely.
-            #[cfg(feature = "base")]
-            if name == "SIGUSR2" && crate::diagnostics_cli::snapshot_signal() {
-                let mut pending = PENDING_SIGNALS.lock().unwrap();
-                if !pending.contains(&name) {
-                    pending.push_back(name);
-                }
-                drop(pending);
-                driver_poll::wake_native_drivers(rt_addr as *mut rquickjs::qjs::JSRuntime);
-                SIGNAL_WAKE.notify_one();
-                continue;
-            }
-            if name != "SIGWINCH"
-                && lexe_process::lifecycle::signal_listener_count_snapshot() == Some(0)
-            {
-                std::process::exit(i32::from(
-                    lexe_process::lifecycle::default_exit_code_for_signal(&name),
-                ));
+            // Read only the mirrored names here. Dispatching handlers must
+            // wait for JS, but unhandled signals must also stop tight loops.
+            let handled = {
+                let names = listeners.read().unwrap();
+                names.contains(&name) || names.contains("signal")
+            };
+            if !handled && name != "SIGWINCH" && name != "SIGUSR2" {
+                lexe_process::lifecycle::terminate_by_default(&name);
             }
             PENDING_SIGNALS.lock().unwrap().push_back(name);
             driver_poll::wake_native_drivers(rt_addr as *mut rquickjs::qjs::JSRuntime);
@@ -92,26 +83,30 @@ fn spawn_unix_listeners(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use tokio::signal::unix::{signal, SignalKind};
 
-    fn forward(kind: SignalKind, name: &'static str, tx: mpsc::UnboundedSender<String>) {
+    fn forward(
+        kind: SignalKind,
+        name: &'static str,
+        tx: mpsc::UnboundedSender<String>,
+    ) -> std::io::Result<()> {
+        let mut stream = signal(kind)?;
         tokio::spawn(async move {
-            if let Ok(mut stream) = signal(kind) {
-                while stream.recv().await.is_some() {
-                    if tx.send(name.into()).is_err() {
-                        break;
-                    }
+            while stream.recv().await.is_some() {
+                if tx.send(name.into()).is_err() {
+                    break;
                 }
             }
         });
+        Ok(())
     }
 
     #[cfg(feature = "base")]
     if crate::diagnostics_cli::snapshot_signal() {
-        forward(SignalKind::user_defined2(), "SIGUSR2", tx.clone());
+        forward(SignalKind::user_defined2(), "SIGUSR2", tx.clone())?;
     }
-    forward(SignalKind::interrupt(), "SIGINT", tx.clone());
-    forward(SignalKind::terminate(), "SIGTERM", tx.clone());
-    forward(SignalKind::hangup(), "SIGHUP", tx.clone());
-    forward(SignalKind::window_change(), "SIGWINCH", tx);
+    forward(SignalKind::interrupt(), "SIGINT", tx.clone())?;
+    forward(SignalKind::terminate(), "SIGTERM", tx.clone())?;
+    forward(SignalKind::hangup(), "SIGHUP", tx.clone())?;
+    forward(SignalKind::window_change(), "SIGWINCH", tx)?;
 
     Ok(())
 }

@@ -12,7 +12,10 @@ use tokio::net::UnixStream;
 use url::Url;
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let module = env::var("LEXE_FORK_MODULE").map_err(|_| "missing LEXE_FORK_MODULE")?;
+    let mut argv: Vec<_> = env::args().collect();
+    let script_path = resolve_script(argv.get(1).ok_or("missing fork module")?)?;
+    argv[1] = script_path.clone();
+    lexe_process::set_argv(argv);
     let fd: i32 = env::var("NODE_CHANNEL_FD")
         .map_err(|_| "missing NODE_CHANNEL_FD")?
         .parse()
@@ -39,19 +42,33 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // Install the IPC channel first: the script may use `process.send` and
     // `process.on("message")` during evaluation.
-    vm.ctx
-        .with(|ctx| install_child_process_ipc(&ctx, stream))
+    let ipc = vm
+        .ctx
+        .with(|ctx| {
+            let map = lexe_utils::env_store::current_env_map(&ctx);
+            let mut env = map.write().unwrap();
+            for key in [
+                "LEXE_FORK_CHILD",
+                "LEXE_FORK_SERIALIZATION",
+                "NODE_CHANNEL_FD",
+            ] {
+                env.remove(key);
+            }
+            drop(env);
+            install_child_process_ipc(&ctx, stream)
+        })
         .await
         .map_err(|e| e.to_string())?;
 
-    let script_path = resolve_script(&module)?;
     let import_url = Url::from_file_path(&script_path)
         .map_err(|_| format!("Path is not absolute: {script_path}"))?;
 
     // Run the script through the same drain loop the CLI uses, so pending
     // promises, IPC reads, and timers all get driven to completion.
+    crate::signal_bridge::install(&vm).await?;
     vm.run_file(import_url.as_str(), true, false).await;
     crate::drain::run_until_process_exit(&vm).await?;
+    ipc.finish().await?;
 
     Ok(())
 }

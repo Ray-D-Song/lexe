@@ -134,6 +134,16 @@ fn remove_listener_by_id<'js>(
     }
     drop(events);
 
+    if now_empty {
+        if let Some(class) = probe_class::<EventEmitter>(ctx, &this.0) {
+            class
+                .borrow_mut()
+                .on_event_changed_in(ctx, key.clone(), false)?;
+        } else if let Some(class) = probe_class::<EventTarget>(ctx, &this.0) {
+            class.borrow_mut().on_event_changed(key.clone(), false)?;
+        }
+    }
+
     if emit_meta {
         let event_val = event_key_to_value(ctx, key)?;
         EventEmitter::do_emit(
@@ -145,13 +155,6 @@ fn remove_listener_by_id<'js>(
         )?;
     }
 
-    if now_empty {
-        if let Some(class) = probe_class::<EventEmitter>(ctx, &this.0) {
-            class.borrow_mut().on_event_changed(key.clone(), false)?;
-        } else if let Some(class) = probe_class::<EventTarget>(ctx, &this.0) {
-            class.borrow_mut().on_event_changed(key.clone(), false)?;
-        }
-    }
     Ok(true)
 }
 
@@ -226,16 +229,37 @@ pub fn resolve_events<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<Events<'
         ctx.clone(),
         EventEmitter {
             events: events.clone(),
+            observers: Vec::new(),
         },
     )?;
     obj.set(sym, ee)?;
     Ok(events)
 }
 
+type ListenerObserver = Rc<dyn Fn(&Ctx<'_>, &str, bool)>;
+
 #[rquickjs::class]
 #[derive(Clone)]
 pub struct EventEmitter<'js> {
     pub events: Events<'js>,
+    observers: Vec<ListenerObserver>,
+}
+
+impl EventEmitter<'_> {
+    /// Notify native consumers of the first and last listener for each name.
+    /// Observers must not retain JS values or call back into the emitter.
+    pub fn observe_event_names(
+        &mut self,
+        ctx: &Ctx<'_>,
+        observer: impl Fn(&Ctx<'_>, &str, bool) + 'static,
+    ) {
+        for (key, _) in self.events.read().unwrap().iter() {
+            if let EventKey::String(name) = key {
+                observer(ctx, name, true);
+            }
+        }
+        self.observers.push(Rc::new(observer));
+    }
 }
 
 unsafe impl<'js> JsLifetime<'js> for EventEmitter<'js> {
@@ -245,6 +269,20 @@ unsafe impl<'js> JsLifetime<'js> for EventEmitter<'js> {
 impl<'js> Emitter<'js> for EventEmitter<'js> {
     fn get_event_list(&self) -> Arc<RwLock<EventList<'js>>> {
         self.events.clone()
+    }
+
+    fn on_event_changed_in(
+        &mut self,
+        ctx: &Ctx<'js>,
+        event: EventKey<'js>,
+        added: bool,
+    ) -> Result<()> {
+        if let EventKey::String(name) = event {
+            for observer in &self.observers {
+                observer(ctx, &name, added);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -261,6 +299,7 @@ impl<'js> EventEmitter<'js> {
         Self {
             #[allow(clippy::arc_with_non_send_sync)]
             events: Arc::new(RwLock::new(Vec::new())),
+            observers: Vec::new(),
         }
     }
 }
@@ -324,6 +363,15 @@ where
     /// listener table (the JS one).
     fn emits_through_js() -> bool {
         false
+    }
+
+    fn on_event_changed_in(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        event: EventKey<'js>,
+        added: bool,
+    ) -> Result<()> {
+        self.on_event_changed(event, added)
     }
 
     fn on_event_changed(&mut self, _event: EventKey<'js>, _added: bool) -> Result<()> {
@@ -431,6 +479,12 @@ where
         };
         drop(events);
 
+        if removed_last {
+            if let Some(class) = probe_class::<Self>(&ctx, &this.0) {
+                class.borrow_mut().on_event_changed_in(&ctx, key, false)?;
+            }
+        }
+
         // Node: emit "removeListener" after removal, without holding the list lock.
         if let Some(removed) = removed_cb {
             Self::do_emit(
@@ -440,12 +494,6 @@ where
                 Rest(vec![event, removed.into_value()]),
                 false,
             )?;
-        }
-
-        if removed_last {
-            if let Some(class) = probe_class::<Self>(&ctx, &this.0) {
-                class.borrow_mut().on_event_changed(key, false)?;
-            }
         }
 
         Ok(this.0)
@@ -608,7 +656,7 @@ where
         }
         if is_new {
             if let Some(class) = probe_class::<Self>(&ctx, &this.0) {
-                class.borrow_mut().on_event_changed(key, true)?;
+                class.borrow_mut().on_event_changed_in(&ctx, key, true)?;
             }
         }
         Ok(this.0)

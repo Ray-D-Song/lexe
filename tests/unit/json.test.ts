@@ -69,6 +69,17 @@ describe("JSON Parsing", () => {
 });
 
 describe("JSON Stringified", () => {
+  it("passes the empty root key to a replacer and traverses its replacement", () => {
+    const keys: string[] = [];
+    const encoded = JSON.stringify({ x: 1 }, (key, value) => {
+      keys.push(key);
+      return key === "" ? { y: [7] } : value;
+    });
+    expect(encoded).toBe('{"y":[7]}');
+    expect(keys).toEqual(["", "y", "0"]);
+    expect(JSON.stringify(1, (key, value) => (key === "" ? 2 : value))).toBe("2");
+  });
+
   it("should stringify JSON", () => {
     const data = { key: "value", age: 25 };
     const jsonString = JSON.stringify(data);

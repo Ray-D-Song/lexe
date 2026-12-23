@@ -25,4 +25,5 @@ tracing = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 lexe_test = { path = "../../libs/lexe_test" }
+lexe_test_net = { path = "../../libs/lexe_test_net" }
 rand = { version = "0.10.1", features = ["alloc"], default-features = false }

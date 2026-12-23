@@ -52,6 +52,7 @@ from forced calls via `flags`), used by `node:perf_hooks` GC observers.
 - `JS_SetGlobalObject` plus exotic `global_obj` handling in `JS_CheckDefineGlobalVar`, `JS_DefineGlobalVar`, and `JS_DefineGlobalFunction` for live contextified `Proxy` globals (using `JS_PROP_CONFIGURABLE` on exotic globals to match V8/Node descriptors), plus fixing the `js_proxy_define_property` ES2020 writable invariant check (`!(flags & JS_PROP_WRITABLE)`).
 - `build.rs` emits `cargo:rerun-if-changed=quickjs` and `cargo:rerun-if-changed=quickjs.bind.h`.
 - `JS_ExecutePendingJobForContext`: drains microtasks strictly belonging to one `JSContext` (`microtaskMode: "afterEvaluate"`).
+- `JS_DiscardPendingJobsForContext` cancels jobs left in that context when a VM interrupt stops the microtask drain. Jobs in the caller and other contexts stay queued.
 - `JS_SetDynamicImportHook`: intercepts `js_dynamic_import` for `importModuleDynamically` callbacks (`JS_UNINITIALIZED` falls back to default loader).
 - `JS_EVAL_FLAG_NO_RESOLVE`, `JS_READ_OBJ_NO_RESOLVE`, `JS_ValueToModule`, `JS_GetModuleReqCount`, `JS_GetModuleReqName`, `JS_GetModuleReqAttributes`, `JS_SetModuleReqModule`, `JS_SetModuleResolved`, `JS_VmLinkModule`, `JS_VmEvaluateModule`, `JS_GetModuleStatus`, `JS_GetModuleEvalException`, and `JS_ModuleHasTLA` for `vm.SourceTextModule` and `vm.SyntheticModule`.
 

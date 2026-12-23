@@ -79,7 +79,7 @@ async fn run_worker_isolate_async(start: WorkerIsolateStart) -> Result<(), Strin
     let resource_limits = start.resource_limits;
     let thread_inbox = start.thread_inbox;
 
-    let init_result: Result<bool, String> = vm
+    let init_result: Result<(), String> = vm
         .ctx
         .async_with(async move |ctx| {
             let to_main = to_main_init;
@@ -258,6 +258,8 @@ delete globalThis.__lexeWorkerBootstrapData;
                 return Err(message);
             }
 
+            // Report readiness before user code can post a message or exit.
+            let _ = to_main.send(WorkerToMain::Online);
             let mut opts = rquickjs::context::EvalOptions::default();
             opts.promise = true;
             let promise = match ctx.eval_with_options::<Promise, _>(body, opts).catch(&ctx) {
@@ -290,27 +292,22 @@ delete globalThis.__lexeWorkerBootstrapData;
                 return Err(message);
             }
 
-            let _ = to_main.send(WorkerToMain::Online);
-
-            Ok(start.eval)
+            Ok(())
         })
         .await;
 
     let rt_key = alive_ref.rt();
-    let idle_watch = Arc::clone(&alive_ref);
+    // Bootstrap owns a ref only until evaluation finishes. Live timers,
+    // message listeners and piped stdin now own their own references.
+    alive_ref.unreference();
     let run_result = match init_result {
-        Ok(is_eval) => {
-            if is_eval {
-                // `eval` workers drain their event loop naturally and exit once
-                // all referenced handles (timers, piped stdin, workerMessage) finish.
-                alive_ref.unreference();
-            }
+        Ok(()) => {
             let mut has_pending_tasks = true;
             loop {
                 if has_pending_tasks {
                     tokio::select! {
                         _ = vm.idle() => {
-                            if is_eval && !lexe_utils::event_loop::has_refed_handles(rt_key) {
+                            if !lexe_utils::event_loop::has_refed_handles(rt_key) {
                                 let _ = to_main.send(WorkerToMain::Exit {
                                     code: 0,
                                     signal: None,
@@ -325,7 +322,7 @@ delete globalThis.__lexeWorkerBootstrapData;
                             }
                         }
                     }
-                } else if is_eval && !lexe_utils::event_loop::has_refed_handles(rt_key) {
+                } else if !lexe_utils::event_loop::has_refed_handles(rt_key) {
                     let _ = to_main.send(WorkerToMain::Exit {
                         code: 0,
                         signal: None,
@@ -333,7 +330,7 @@ delete globalThis.__lexeWorkerBootstrapData;
                     break;
                 } else {
                     tokio::select! {
-                        _ = lexe_utils::event_loop::wait_until_io_unref(Arc::clone(&idle_watch)), if is_eval => {
+                        _ = lexe_utils::event_loop::wait_until_io_unref(Arc::clone(&alive_ref)) => {
                             has_pending_tasks = true;
                         }
                         ev = from_main.recv() => {
@@ -345,18 +342,11 @@ delete globalThis.__lexeWorkerBootstrapData;
                     }
                 }
             }
-            if !is_eval {
-                alive_ref.unreference();
-            }
-            drop(alive_ref);
             Ok(())
         },
-        Err(e) => {
-            alive_ref.unreference();
-            drop(alive_ref);
-            Err(e)
-        },
+        Err(e) => Err(e),
     };
+    drop(alive_ref);
 
     unregister_thread_inbox(thread_id);
     let _ = vm.idle().await;

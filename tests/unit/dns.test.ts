@@ -9,16 +9,27 @@ it("node:dns should be the same as dns", () => {
 
 const { lookup, promises } = defaultImport;
 
+// A local search domain or wildcard resolver can answer even for .invalid.
+// A 64-byte label exceeds the DNS limit, so getaddrinfo fails locally.
+const invalidHost = `${"x".repeat(64)}.invalid.`;
+const lookupFailure = {
+  code: "ENOTFOUND",
+  syscall: "getaddrinfo",
+  hostname: invalidHost,
+};
+
 // Promise wrapper for dns.lookup
 const dnsLookupAsync = (
   hostname: string,
   options?: number | dns.LookupOptions
 ) =>
   new Promise<dns.LookupAddress>((resolve, reject) => {
-    lookup(hostname, options as any, (err, address, family) => {
+    const done = (err: Error | null, address: string, family: number) => {
       if (err) reject(err);
       else resolve({ address, family });
-    });
+    };
+    if (options === undefined) lookup(hostname, done);
+    else lookup(hostname, options as any, done);
   });
 
 describe("lookup", () => {
@@ -42,21 +53,23 @@ describe("lookup", () => {
     expect(family).toEqual(4);
   });
 
-  if (process.platform !== "linux") {
-    it("Name resolution for localhost2 should result in an error (integer option)", async () => {
-      await expect(dnsLookupAsync("localhost2", 4)).rejects.toThrow("known");
-    });
+  it("reports ENOTFOUND with a numeric family", async () => {
+    await expect(dnsLookupAsync(invalidHost, 4)).rejects.toMatchObject(
+      lookupFailure
+    );
+  });
 
-    it("Name resolution for localhost2 should result in an error (optionless)", async () => {
-      await expect(dnsLookupAsync("localhost2")).rejects.toThrow("known");
-    });
+  it("reports ENOTFOUND without options", async () => {
+    await expect(dnsLookupAsync(invalidHost)).rejects.toMatchObject(
+      lookupFailure
+    );
+  });
 
-    it("Name resolution for localhost2 should result in an error (record option)", async () => {
-      await expect(dnsLookupAsync("localhost2", { family: 4 })).rejects.toThrow(
-        "known"
-      );
-    });
-  }
+  it("reports ENOTFOUND with an options object", async () => {
+    await expect(
+      dnsLookupAsync(invalidHost, { family: 4 })
+    ).rejects.toMatchObject(lookupFailure);
+  });
 });
 
 describe("dns/promises", () => {
@@ -94,12 +107,12 @@ describe("dns/promises", () => {
     expect(result.length > 0).toBeTruthy();
   });
 
-  if (process.platform !== "linux") {
-    it("should reject for a non-existent host", async () => {
-      const { lookup: lookupPromise } = await import("dns/promises");
-      await expect(lookupPromise("localhost2")).rejects.toThrow("known");
-    });
-  }
+  it("rejects with the same lookup error as the callback API", async () => {
+    const { lookup: lookupPromise } = await import("dns/promises");
+    await expect(lookupPromise(invalidHost)).rejects.toMatchObject(
+      lookupFailure
+    );
+  });
 
   it("dns.promises.lookup should be the same as dns/promises.lookup", async () => {
     const mod = await import("dns/promises");

@@ -1,4 +1,5 @@
 use lexe_test::{call_test, test_async_with, ModuleEvaluator};
+use lexe_test_net::test_with_net;
 use rquickjs::{Class, Ctx, Function};
 
 use super::HttpModule;
@@ -13,6 +14,18 @@ async fn eval_http_module(ctx: Ctx<'_>) {
     ModuleEvaluator::eval_rust::<HttpModule>(ctx.clone(), "http")
         .await
         .unwrap();
+}
+
+async fn test_http_with_net<F>(func: F)
+where
+    F: for<'js> FnOnce(Ctx<'js>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'js>>
+        + Send,
+{
+    test_with_net(
+        |m| m.with_module(lexe_net::NetModule).with_module(HttpModule),
+        func,
+    )
+    .await;
 }
 
 async fn eval_https_module(ctx: Ctx<'_>) {
@@ -787,88 +800,110 @@ async fn close_waits_for_active_connections() {
         })).await;
 }
 
+// Upgrade and CONNECT transfer ownership of the HTTP response to the application.
+const UPGRADE_RESPONSE: &str =
+    "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n";
+
+async fn check_upgrade_header(socket: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt;
+
+    let mut header = [0; UPGRADE_RESPONSE.len()];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        socket.read_exact(&mut header),
+    )
+    .await
+    .expect("upgrade response")
+    .unwrap();
+    assert_eq!(header, UPGRADE_RESPONSE.as_bytes());
+}
+
 #[tokio::test]
 async fn upgrades_a_connection_to_a_net_socket() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
-                export function test() {
+                export function test(handshake) {
                   const server = createServer();
-                  server.on('upgrade', (_req, socket) => { socket.write('upgraded'); socket.end(); });
+                  server.on('upgrade', (_req, socket) => {
+                    socket.write(handshake);
+                    socket.end('upgraded');
+                  });
                   server.listen(0, '127.0.0.1');
                   return new Promise(resolve => server.once('listening', () => resolve(server.address().port)));
                 }
             "#).await.unwrap();
-            let port: u16 = call_test(&ctx, &module, ()).await;
+            let port: u16 = call_test(&ctx, &module, (UPGRADE_RESPONSE,)).await;
             let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             socket.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n").await.unwrap();
             let mut response = Vec::new(); socket.read_to_end(&mut response).await.unwrap();
             let response = String::from_utf8(response).unwrap();
-            assert!(response.starts_with("HTTP/1.1 101"));
-            assert!(response.contains("upgraded"), "{response}");
+            assert_eq!(response, format!("{UPGRADE_RESPONSE}upgraded"));
         })).await;
 }
 
 #[tokio::test]
 async fn upgraded_socket_exposes_incoming_bytes_to_read() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
-                export function test() {
+                export function test(handshake) {
                   const server = createServer();
-                  server.on('upgrade', (_req, socket) => { globalThis.upgradedSocket = socket; });
+                  server.on('upgrade', (_req, socket) => {
+                    globalThis.upgradeRead = new Promise(resolve => {
+                      socket.once('readable', () => resolve(socket.read().toString()));
+                    });
+                    socket.write(handshake);
+                  });
                   server.listen(0, '127.0.0.1');
                   return new Promise(resolve => server.once('listening', () => resolve(server.address().port)));
                 }
-                export function readUpgrade() { return globalThis.upgradedSocket.read().toString(); }
+                export function readUpgrade() { return globalThis.upgradeRead; }
             "#).await.unwrap();
-            let port: u16 = call_test(&ctx, &module, ()).await;
+            let port: u16 = call_test(&ctx, &module, (UPGRADE_RESPONSE,)).await;
             let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             socket.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n").await.unwrap();
-            let mut headers = [0; 256];
-            let count = tokio::time::timeout(std::time::Duration::from_millis(100), socket.read(&mut headers)).await.unwrap().unwrap();
-            assert!(String::from_utf8_lossy(&headers[..count]).starts_with("HTTP/1.1 101"));
+            check_upgrade_header(&mut socket).await;
             socket.write_all(b"client-data").await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             let read_upgrade: Function = module.get("readUpgrade").unwrap();
-            let data: String = read_upgrade.call(()).unwrap();
+            let promise = read_upgrade.call::<_, rquickjs::Promise>(()).unwrap();
+            let data: String = tokio::time::timeout(std::time::Duration::from_secs(2), promise.into_future())
+                .await.expect("readable after upgrade").unwrap();
             assert_eq!(data, "client-data");
         })).await;
 }
 
 #[tokio::test]
 async fn upgraded_socket_emits_data_events() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
-                export function test() {
+                export function test(handshake) {
                   const server = createServer();
                   server.on('upgrade', (_req, socket) => {
                     globalThis.upgradeData = new Promise(resolve => socket.once('data', data => resolve(data.toString())));
+                    socket.write(handshake);
                   });
                   server.listen(0, '127.0.0.1');
                   return new Promise(resolve => server.once('listening', () => resolve(server.address().port)));
                 }
                 export function waitForUpgradeData() { return globalThis.upgradeData; }
             "#).await.unwrap();
-            let port: u16 = call_test(&ctx, &module, ()).await;
+            let port: u16 = call_test(&ctx, &module, (UPGRADE_RESPONSE,)).await;
             let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             socket.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n").await.unwrap();
-            let mut headers = [0; 256];
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(100), socket.read(&mut headers)).await.unwrap().unwrap();
+            check_upgrade_header(&mut socket).await;
             socket.write_all(b"event-data").await.unwrap();
             let wait_for_data: Function = module.get("waitForUpgradeData").unwrap();
             let promise = wait_for_data.call::<_, rquickjs::promise::MaybePromise>(()).unwrap();
-            let data: String = promise.into_future().await.unwrap();
+            let data: String = tokio::time::timeout(std::time::Duration::from_secs(2), promise.into_future())
+                .await.expect("data after upgrade").unwrap();
             assert_eq!(data, "event-data");
         })).await;
 }
@@ -877,13 +912,15 @@ async fn upgraded_socket_emits_data_events() {
 async fn routes_connect_to_connect_event() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
                   const server = createServer(() => { throw new Error('request must not run'); });
-                  server.on('connect', (_req, socket) => socket.end('tunnel'));
+                  server.on('connect', (_req, socket) => {
+                    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+                    socket.end('tunnel');
+                  });
                   server.listen(0, '127.0.0.1');
                   return new Promise(resolve => server.once('listening', () => resolve(server.address().port)));
                 }
@@ -893,8 +930,7 @@ async fn routes_connect_to_connect_event() {
             socket.write_all(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n").await.unwrap();
             let mut response = Vec::new(); socket.read_to_end(&mut response).await.unwrap();
             let response = String::from_utf8(response).unwrap();
-            assert!(response.starts_with("HTTP/1.1 200"));
-            assert!(response.contains("tunnel"), "{response}");
+            assert_eq!(response, "HTTP/1.1 200 Connection Established\r\n\r\ntunnel");
         })).await;
 }
 

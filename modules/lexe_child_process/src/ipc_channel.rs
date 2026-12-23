@@ -1,15 +1,18 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, OnceLock,
 };
 
 use lexe_context::CtxExtension;
-use lexe_events::Emitter;
+use lexe_events::{Emitter, EventEmitter};
 use lexe_utils::{
     clone_wire::{deserialize, serialize, CloneWirePayload},
+    event_loop::{wait_until_io_unref, EventLoopRef},
     fork_ipc::{self, FRAME_MESSAGE},
 };
 use rquickjs::{
@@ -17,8 +20,11 @@ use rquickjs::{
     Class, Ctx, Exception, Function, Null, Result, Value,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::net::{
+    unix::{OwnedReadHalf, OwnedWriteHalf},
+    UnixStream,
+};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::options::{throw_coded, SerializationMode};
 use crate::ChildProcess;
@@ -42,97 +48,143 @@ fn current_child_serialization() -> SerializationMode {
     })
 }
 
-pub fn install_child_process_ipc(ctx: &Ctx<'_>, stream: UnixStream) -> Result<()> {
+async fn read_packets(
+    reader: OwnedReadHalf,
+    mode: SerializationMode,
+    mut dispatch: impl FnMut(IpcPacket) -> Result<()>,
+) -> Result<()> {
+    match mode {
+        SerializationMode::Advanced => {
+            let mut reader = reader;
+            while let Ok((kind, wire)) = fork_ipc::read_frame_async(&mut reader).await {
+                match kind {
+                    FRAME_MESSAGE => dispatch(IpcPacket::Clone(wire))?,
+                    fork_ipc::FRAME_EXIT => break,
+                    _ => {},
+                }
+            }
+        },
+        SerializationMode::Json => {
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if !line.is_empty() {
+                    dispatch(IpcPacket::Json(line))?;
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+async fn write_packets(mut writer: OwnedWriteHalf, mut packets: UnboundedReceiver<IpcPacket>) {
+    while let Some(pkt) = packets.recv().await {
+        let res = match pkt {
+            IpcPacket::Clone(wire) => {
+                fork_ipc::write_frame_async(&mut writer, FRAME_MESSAGE, &wire).await
+            },
+            IpcPacket::Json(line) => {
+                let mut buf = line.into_bytes();
+                buf.push(b'\n');
+                writer.write_all(&buf).await
+            },
+        };
+        if res.is_err() {
+            break;
+        }
+    }
+    let _ = writer.shutdown().await;
+}
+
+pub struct ChildIpc(tokio::task::JoinHandle<()>);
+
+impl ChildIpc {
+    pub async fn finish(self) -> std::result::Result<(), tokio::task::JoinError> {
+        if let Some(slot) = CHILD_IPC_TX.get() {
+            slot.lock().unwrap().take();
+        }
+        self.0.await
+    }
+}
+
+pub fn install_child_process_ipc(ctx: &Ctx<'_>, stream: UnixStream) -> Result<ChildIpc> {
+    let process: Class<EventEmitter> = ctx.globals().get("process")?;
     let mode = current_child_serialization();
-    let (dispatch_tx, mut dispatch_rx) = unbounded_channel::<IpcPacket>();
-    let (writer_tx, mut writer_rx) = unbounded_channel::<IpcPacket>();
+    let (writer_tx, writer_rx) = unbounded_channel::<IpcPacket>();
     let tx_slot = CHILD_IPC_TX.get_or_init(|| Mutex::new(None));
     *tx_slot.lock().unwrap() = Some(writer_tx);
     CHILD_CONNECTED.store(true, Ordering::SeqCst);
 
-    let (read_half, mut write_half) = stream.into_split();
+    // Keep framing outside the JS task. An idle VM may stop polling messages,
+    // then acquire a listener after an asynchronous file read. Restarting the
+    // dispatcher must not discard a partial frame or an already queued message.
+    let (reader, writer) = stream.into_split();
+    let (closed, writer_closed) = tokio::sync::oneshot::channel();
+    let (tx, rx) = unbounded_channel();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = read_packets(reader, mode, |packet| {
+                let _ = tx.send(packet);
+                Ok(())
+            }) => {},
+            _ = writer_closed => {},
+        }
+    });
 
-    let ctx_disc = ctx.clone();
-    ctx.spawn_exit_simple(async move {
-        match mode {
-            SerializationMode::Advanced => {
-                let mut reader = read_half;
-                loop {
-                    match fork_ipc::read_frame_async(&mut reader).await {
-                        Ok((FRAME_MESSAGE, wire)) => {
-                            let _ = dispatch_tx.send(IpcPacket::Clone(wire));
-                        },
-                        Ok((fork_ipc::FRAME_EXIT, _)) | Err(_) => break,
-                        Ok(_) => {},
-                    }
-                }
-            },
-            SerializationMode::Json => {
-                let mut reader = BufReader::new(read_half);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
-                            if !trimmed.is_empty() {
-                                let _ = dispatch_tx.send(IpcPacket::Json(trimmed));
+    let rt = lexe_utils::perf::rt_key_for_ctx(ctx);
+    let channel = EventLoopRef::new_unreferenced_named(rt, "PipeWrap");
+    let listeners = Cell::new(0u8);
+    let inbox = Rc::new(RefCell::new(Some(rx)));
+    process
+        .borrow_mut()
+        .observe_event_names(ctx, move |ctx, name, added| {
+            let bit = match name {
+                "message" => 1,
+                "disconnect" => 2,
+                _ => return,
+            };
+            let mask = listeners.get();
+            listeners.set(if added { mask | bit } else { mask & !bit });
+            if listeners.get() == 0 || !CHILD_CONNECTED.load(Ordering::SeqCst) {
+                channel.unreference();
+                return;
+            }
+            channel.reference();
+            let Some(mut rx) = inbox.borrow_mut().take() else {
+                return;
+            };
+            let inbox = inbox.clone();
+            let channel = channel.clone();
+            let ctx_read = ctx.clone();
+            ctx.spawn_exit_simple(async move {
+                while channel.is_referenced() {
+                    tokio::select! {
+                        packet = rx.recv() => match packet {
+                            Some(pkt) => {
+                                if let Err(err) = dispatch_process_message(&ctx_read, pkt) {
+                                    channel.unreference();
+                                    *inbox.borrow_mut() = Some(rx);
+                                    return Err(err);
+                                }
+                            }
+                            None => {
+                                channel.unreference();
+                                return child_process_disconnect(ctx_read);
                             }
                         },
+                        _ = wait_until_io_unref(channel.clone()) => break,
                     }
                 }
-            },
-        }
-        let _ = emit_process_disconnect(&ctx_disc);
-        Ok(())
+                *inbox.borrow_mut() = Some(rx);
+                Ok(())
+            });
+        });
+    // An unreferenced channel can still send from pending promise callbacks
+    // or beforeExit. Keep the writer out of VM idle and join it at shutdown.
+    let writer = tokio::spawn(async move {
+        write_packets(writer, writer_rx).await;
+        let _ = closed.send(());
     });
 
-    ctx.spawn_exit_simple(async move {
-        while let Some(pkt) = writer_rx.recv().await {
-            let res = match pkt {
-                IpcPacket::Clone(wire) => {
-                    fork_ipc::write_frame_async(&mut write_half, FRAME_MESSAGE, &wire).await
-                },
-                IpcPacket::Json(line) => {
-                    let mut buf = line.into_bytes();
-                    buf.push(b'\n');
-                    let r = write_half.write_all(&buf).await;
-                    if r.is_ok() {
-                        write_half.flush().await
-                    } else {
-                        r
-                    }
-                },
-            };
-            if res.is_err() {
-                break;
-            }
-        }
-        let _ = write_half.shutdown().await;
-        Ok(())
-    });
-
-    let ctx_dispatch = ctx.clone();
-    ctx.spawn_exit_simple(async move {
-        while let Some(pkt) = dispatch_rx.recv().await {
-            dispatch_process_message(&ctx_dispatch, pkt)?;
-        }
-        Ok(())
-    });
-
-    let globals = ctx.globals();
-    // The fork child installs IPC before any module runs, so the `process`
-    // global may not exist yet; creating it here keeps `get::<Object>` from
-    // failing with "converting from js 'undefined' into type 'object'".
-    let process: rquickjs::Object = match globals.get::<_, Value>("process")? {
-        v if v.is_object() => v.as_object().cloned().expect("checked object"),
-        _ => {
-            let obj = rquickjs::Object::new(ctx.clone())?;
-            globals.set("process", obj.clone())?;
-            obj
-        },
-    };
     process.set("connected", true)?;
     process.set(
         "send",
@@ -142,7 +194,7 @@ pub fn install_child_process_ipc(ctx: &Ctx<'_>, stream: UnixStream) -> Result<()
         "disconnect",
         Function::new(ctx.clone(), child_process_disconnect)?.with_name("disconnect")?,
     )?;
-    Ok(())
+    Ok(ChildIpc(writer))
 }
 
 fn emit_process_disconnect(ctx: &Ctx<'_>) -> Result<()> {
@@ -183,6 +235,12 @@ fn encode_packet<'js>(
     match mode {
         SerializationMode::Advanced => {
             let wire = serialize(ctx, message, Opt(None))?;
+            if !wire.handles.is_empty() {
+                return Err(Exception::throw_message(
+                    ctx,
+                    "SharedArrayBuffer or native handle cannot be sent across processes",
+                ));
+            }
             Ok(IpcPacket::Clone(wire))
         },
         SerializationMode::Json => {
@@ -258,8 +316,8 @@ pub fn attach_ipc_to_child<'js>(
     ipc_loop_ref: Arc<lexe_utils::event_loop::EventLoopRef>,
     serialization: SerializationMode,
 ) -> Result<()> {
-    let (outbound, mut outbound_rx) = unbounded_channel::<IpcPacket>();
-    let (read_half, mut write_half) = stream.into_split();
+    let (outbound, outbound_rx) = unbounded_channel::<IpcPacket>();
+    let (read_half, write_half) = stream.into_split();
 
     {
         let mut borrow = instance.borrow_mut();
@@ -272,36 +330,10 @@ pub fn attach_ipc_to_child<'js>(
     let ctx2 = ctx.clone();
     let inst = instance.clone();
     ctx.spawn_exit_simple(async move {
-        match serialization {
-            SerializationMode::Advanced => {
-                let mut reader = read_half;
-                loop {
-                    match fork_ipc::read_frame_async(&mut reader).await {
-                        Ok((FRAME_MESSAGE, wire)) => {
-                            emit_ipc_message(inst.clone(), &ctx2, IpcPacket::Clone(wire))?;
-                        },
-                        Ok((fork_ipc::FRAME_EXIT, _)) | Err(_) => break,
-                        Ok(_) => {},
-                    }
-                }
-            },
-            SerializationMode::Json => {
-                let mut reader = BufReader::new(read_half);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
-                            if !trimmed.is_empty() {
-                                emit_ipc_message(inst.clone(), &ctx2, IpcPacket::Json(trimmed))?;
-                            }
-                        },
-                    }
-                }
-            },
-        }
+        let result = read_packets(read_half, serialization, |pkt| {
+            emit_ipc_message(inst.clone(), &ctx2, pkt)
+        })
+        .await;
         ipc_loop_ref.unreference();
         let was_connected = {
             let mut b = inst.borrow_mut();
@@ -313,31 +345,11 @@ pub fn attach_ipc_to_child<'js>(
         if was_connected {
             let _ = ChildProcess::emit_str(inst, &ctx2, "disconnect", vec![], false);
         }
-        Ok(())
+        result
     });
 
     ctx.spawn_exit_simple(async move {
-        while let Some(pkt) = outbound_rx.recv().await {
-            let res = match pkt {
-                IpcPacket::Clone(wire) => {
-                    fork_ipc::write_frame_async(&mut write_half, FRAME_MESSAGE, &wire).await
-                },
-                IpcPacket::Json(line) => {
-                    let mut buf = line.into_bytes();
-                    buf.push(b'\n');
-                    let r = write_half.write_all(&buf).await;
-                    if r.is_ok() {
-                        write_half.flush().await
-                    } else {
-                        r
-                    }
-                },
-            };
-            if res.is_err() {
-                break;
-            }
-        }
-        let _ = write_half.shutdown().await;
+        write_packets(write_half, outbound_rx).await;
         Ok(())
     });
 

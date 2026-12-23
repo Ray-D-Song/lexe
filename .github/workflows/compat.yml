@@ -367,6 +367,10 @@ jobs:
         run: cargo test -p v8_compat --lib
       - run: >
           cargo test
+          -p lexe_utils
+          -p lexe_json
+          -p lexe_compression
+          -p lexe_child_process
           -p lexe_events
           -p lexe_tty
           -p lexe_modules
@@ -375,6 +379,7 @@ jobs:
           -p lexe_fs
           --lib
       - run: cargo test -p lexe_napi --lib -- --test-threads=1
+      - run: cargo test -p lexe_compression --lib --no-default-features --features all-rust
       - run: cargo test -p lexe_sqlite --all-targets
 
   build-linux:
@@ -414,9 +419,11 @@ jobs:
           shared-key: build-linux-${{ needs.changes.outputs.v8 == 'true' && 'v8' || 'napi' }}
           cache-workspace-crates: "true"
           cache-on-failure: "true"
-      - name: Build lexe (once for Linux gates and compat)
+      - name: Build lexe for Linux gates and compat
         run: |
           if [ "${{ needs.changes.outputs.v8 }}" = "true" ]; then
+            cargo build -p lexe
+            cp target/debug/lexe target/debug/lexe-napi-only
             cargo build -p lexe --features v8-compat
             nm -D --defined-only target/debug/lexe |
               c++filt |
@@ -431,18 +438,22 @@ jobs:
         run: |
           cargo test -p lexe_v8 -p lexe_inspector --lib
           node compat/memory/check.mjs target/debug/lexe --compiled
-          cargo test -p lexe_http --lib upgrade_suppresses
+          cargo test -p lexe_net -p lexe_tls -p lexe_http -p lexe_http2 -p lexe_dns --lib
           node compat/http-upgrade/check.mjs target/debug/lexe
       - name: JS unit gates
         run: |
-          for filter in events readline util module fs sqlite worker_threads child_process executable webassembly wasi; do
+          node compat/process-lifecycle/check.mjs target/debug/lexe
+          for filter in clone json v8 vm zlib events readline util module require dns net tls http2 fs sqlite worker_threads child_process executable webassembly wasi; do
             ./target/debug/lexe test -d bundle/js/__tests__/unit --filter "$filter"
           done
+          LEXE_PLATFORM=browser ./target/debug/lexe test -d bundle/js/__tests__/unit --filter require.test
       - uses: actions/upload-artifact@v4
         if: needs.changes.outputs.has_linux_compat == 'true'
         with:
           name: lexe-linux-x64
-          path: target/debug/lexe
+          path: |
+            target/debug/lexe
+            target/debug/lexe-napi-only
           retention-days: 1
           compression-level: 1
 
@@ -483,6 +494,16 @@ jobs:
               (cd compat/v8-hello && npm run build)
               ;;
             node-sqlite)
+              ;;
+          esac
+          case "${{ matrix.case }}" in
+            v8-hello|better-sqlite3)
+              chmod +x target/debug/lexe-napi-only
+              addon=compat/v8-hello/build/Release/v8_hello.node
+              if [ "${{ matrix.case }}" = "better-sqlite3" ]; then
+                addon=compat/better-sqlite3/node_modules/better-sqlite3/build/Release/better_sqlite3.node
+              fi
+              target/debug/lexe-napi-only compat/v8-hello/unsupported.cjs "$addon"
               ;;
           esac
           if [ "${{ matrix.case }}" = "node-upstream" ]; then
@@ -676,6 +697,7 @@ jobs:
         run: |
           node compat/memory/check.mjs target/debug/lexe --compiled
           node compat/http-upgrade/check.mjs target/debug/lexe
+          node compat/process-lifecycle/check.mjs target/debug/lexe
       - name: Run napi-hello and vite-plus
         env:
           COMPAT_VP_VERSION_LOOPS: "100"

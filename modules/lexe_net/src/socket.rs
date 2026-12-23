@@ -1464,8 +1464,7 @@ pub fn apply_tcp_options(
 mod tests {
     use std::time::Duration;
 
-    use lexe_buffer as buffer;
-    use lexe_test::{call_test, test_async_with, ModuleEvaluator};
+    use lexe_test::{call_test, ModuleEvaluator};
     use rquickjs::{
         function::IntoArgs, module::Evaluated, prelude::Opt, prelude::This, Class, Ctx, FromJs,
         Module, Value,
@@ -1476,7 +1475,7 @@ mod tests {
         net::TcpListener,
     };
 
-    use crate::NetModule;
+    use crate::test_net;
 
     async fn server() -> u16 {
         // Use port 0 to let the OS assign an available port
@@ -1515,13 +1514,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_server_echo() {
-        test_async_with(|ctx| {
+        test_net(|ctx| {
             Box::pin(async move {
-                buffer::init(&ctx).unwrap();
-                ModuleEvaluator::eval_rust::<NetModule>(ctx.clone(), "net")
-                    .await
-                    .unwrap();
-
                 // Start server and get OS-assigned port
                 let port = server().await;
 
@@ -1561,13 +1555,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_set_no_delay_default_and_pre_connect() {
-        test_async_with(|ctx| {
+        test_net(|ctx| {
             Box::pin(async move {
-                buffer::init(&ctx).unwrap();
-                ModuleEvaluator::eval_rust::<NetModule>(ctx.clone(), "net")
-                    .await
-                    .unwrap();
-
                 let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
                 let port = listener.local_addr().unwrap().port();
                 let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1587,7 +1576,7 @@ mod tests {
                             if (ret !== socket) return 'not-this';
                             return new Promise((resolve, reject) => {
                                 socket.on('connect', () => {
-                                    resolve(socket);
+                                    resolve(socket._handle);
                                 });
                                 socket.on('error', reject);
                                 socket.setNoDelay(true);
@@ -1615,13 +1604,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_set_no_delay_toggle_after_connect() {
-        test_async_with(|ctx| {
+        test_net(|ctx| {
             Box::pin(async move {
-                buffer::init(&ctx).unwrap();
-                ModuleEvaluator::eval_rust::<NetModule>(ctx.clone(), "net")
-                    .await
-                    .unwrap();
-
                 let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
                 let port = listener.local_addr().unwrap().port();
                 let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1640,7 +1624,7 @@ mod tests {
                             return new Promise((resolve, reject) => {
                                 socket.on('connect', () => {
                                     socket.setNoDelay(false);
-                                    resolve(socket);
+                                    resolve(socket._handle);
                                 });
                                 socket.on('error', reject);
                             });
@@ -1677,13 +1661,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_set_keep_alive_pre_and_post_connect() {
-        test_async_with(|ctx| {
+        test_net(|ctx| {
             Box::pin(async move {
-                buffer::init(&ctx).unwrap();
-                ModuleEvaluator::eval_rust::<NetModule>(ctx.clone(), "net")
-                    .await
-                    .unwrap();
-
                 let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
                 let port = listener.local_addr().unwrap().port();
                 let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1702,7 +1681,7 @@ mod tests {
                             socket.setKeepAlive(true, 0);
                             return new Promise((resolve, reject) => {
                                 socket.on('connect', () => {
-                                    resolve(socket);
+                                    resolve(socket._handle);
                                 });
                                 socket.on('error', reject);
                                 socket.connect(port, '127.0.0.1');
@@ -1749,14 +1728,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_set_keep_alive_invalid_delay() {
-        test_async_with(|ctx| {
+    async fn test_native_keep_alive_rejects_invalid_delay() {
+        test_net(|ctx| {
             Box::pin(async move {
-                buffer::init(&ctx).unwrap();
-                ModuleEvaluator::eval_rust::<NetModule>(ctx.clone(), "net")
-                    .await
-                    .unwrap();
-
                 let module = ModuleEvaluator::eval_js(
                     ctx.clone(),
                     "test",
@@ -1767,7 +1741,7 @@ mod tests {
                             const cases = [];
                             for (const d of [-1, NaN, Infinity, -Infinity]) {
                                 try {
-                                    socket.setKeepAlive(true, d);
+                                    socket._handle.setKeepAlive(true, d);
                                     cases.push('ok');
                                 } catch (e) {
                                     cases.push(e.name || 'Error');
@@ -1793,13 +1767,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_set_options_on_unix_socket_noop() {
-        test_async_with(|ctx| {
+        test_net(|ctx| {
             Box::pin(async move {
-                buffer::init(&ctx).unwrap();
-                ModuleEvaluator::eval_rust::<NetModule>(ctx.clone(), "net")
-                    .await
-                    .unwrap();
-
                 let dir = std::env::temp_dir();
                 let path = dir.join(format!("lexe-net-ka-{}.sock", std::process::id()));
                 let _ = std::fs::remove_file(&path);
@@ -1843,13 +1812,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_connect_listener_throw_still_clears_tcp_control() {
-        test_async_with(|ctx| {
+        test_net(|ctx| {
             Box::pin(async move {
-                buffer::init(&ctx).unwrap();
-                ModuleEvaluator::eval_rust::<NetModule>(ctx.clone(), "net")
-                    .await
-                    .unwrap();
-
                 let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
                 let port = listener.local_addr().unwrap().port();
                 tokio::spawn(async move {
@@ -1874,7 +1838,7 @@ mod tests {
                                     // Tear down so rw_join completes and clears tcp_control.
                                     socket.destroy();
                                 });
-                                socket.on('close', () => resolve(socket));
+                                socket.on('close', () => resolve(socket._handle));
                                 socket.connect(port, '127.0.0.1');
                             });
                         }

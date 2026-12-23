@@ -215,6 +215,38 @@ it("supports microtaskMode: 'afterEvaluate' and catches infinite microtask loops
   expect((err as { code?: string }).code).toBe("ERR_SCRIPT_EXECUTION_TIMEOUT");
 });
 
+it("cancels only the interrupted afterEvaluate microtask queue", async () => {
+  const state = { entered: false, stale: false, fresh: false, parent: false };
+  const ctx = createContext({ state }, { microtaskMode: "afterEvaluate" });
+  const parentJob = Promise.resolve().then(() => {
+    state.parent = true;
+  });
+  let error: unknown;
+  try {
+    runInContext(
+      `Promise.resolve().then(() => {
+        state.entered = true;
+        Promise.resolve().then(() => { state.stale = true; });
+        while (true) {}
+      })`,
+      ctx,
+      { timeout: 30 }
+    );
+  } catch (err) {
+    error = err;
+  }
+  expect(error).toMatchObject({ code: "ERR_SCRIPT_EXECUTION_TIMEOUT" });
+  expect(state.entered).toBe(true);
+  runInContext("Promise.resolve().then(() => { state.fresh = true; })", ctx);
+  await parentJob;
+  expect(state).toEqual({
+    entered: true,
+    stale: false,
+    fresh: true,
+    parent: true,
+  });
+});
+
 it("implements Script, createScript, directives, cachedData, and timeouts", () => {
   const code = "base + 2\n//# sourceURL=unit-vm.js\n//# sourceMappingURL=unit-vm.js.map";
   const s1 = new Script(code, {

@@ -430,23 +430,7 @@ pub fn parse_options_object<'js>(
     }
 
     if validate_serialization {
-        if let Some(ser_val) = opts.get_optional::<_, Value>("serialization")? {
-            if !ser_val.is_undefined() {
-                let s = ser_val.as_string().and_then(|s| s.to_string().ok());
-                match s.as_deref() {
-                    Some("advanced") => out.serialization = SerializationMode::Advanced,
-                    Some("json") => out.serialization = SerializationMode::Json,
-                    _ => {
-                        return Err(throw_coded(
-                            ctx,
-                            true,
-                            "ERR_INVALID_ARG_VALUE",
-                            "The property 'options.serialization' must be one of: undefined, 'json', 'advanced'",
-                        ));
-                    },
-                }
-            }
-        }
+        out.serialization = parse_serialization_value(ctx, opts.get_optional("serialization")?)?;
     }
 
     if let Some(sig_val) = opts.get_optional::<_, Value>("signal")? {
@@ -482,7 +466,21 @@ pub fn parse_options_object<'js>(
     if let Some(stdio_val) = opts.get_optional::<_, Value>("stdio")? {
         if !stdio_val.is_undefined() {
             out.stdio_explicit = true;
+            let require_ipc = out.stdio.iter().any(|s| matches!(s, StdioSpec::Ipc));
+            let shorthand = stdio_val.is_string();
             out.stdio = parse_stdio(ctx, stdio_val)?;
+            if require_ipc {
+                if shorthand {
+                    out.stdio.push(StdioSpec::Ipc);
+                } else if !out.stdio.iter().any(|s| matches!(s, StdioSpec::Ipc)) {
+                    return Err(throw_coded(
+                        ctx,
+                        false,
+                        "ERR_CHILD_PROCESS_IPC_REQUIRED",
+                        "Forked processes must have an IPC channel",
+                    ));
+                }
+            }
         }
     }
 
@@ -690,6 +688,11 @@ pub fn build_command(
     if let Some(env_map) = &opts.env {
         command.env_clear();
         command.envs(env_map);
+    } else if std::env::var_os("LEXE_FORK_CHILD").is_some() {
+        command
+            .env_remove("LEXE_FORK_CHILD")
+            .env_remove("LEXE_FORK_SERIALIZATION")
+            .env_remove("NODE_CHANNEL_FD");
     }
 
     (command, exec_cmd, spawnargs)

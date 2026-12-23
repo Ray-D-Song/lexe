@@ -1167,9 +1167,7 @@ mod tests {
 
     #[test]
     fn data_listener_removed_returns_to_paused() {
-        let emitter = EventEmitter {
-            events: Arc::new(RwLock::new(Vec::new())),
-        };
+        let emitter = EventEmitter::new();
         let mut inner = ReadableStreamInner::new(emitter, true);
         inner.state = ReadableState::Flowing;
         inner.listener = Some("data");

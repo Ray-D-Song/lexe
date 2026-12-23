@@ -9,6 +9,7 @@ members = [
   "libs/lexe_json",
   "libs/lexe_numbers",
   "libs/lexe_test",
+  "libs/lexe_test_net",
   "libs/lexe_test_tls",
   "libs/lexe_utils",
   "v8_compat",
@@ -78,6 +79,13 @@ panic = "abort"
 
 # Keep QuickJS C engine at -O3 for JS execution speed and compact C call frames.
 [profile.dev.package.rquickjs-sys]
+opt-level = 3
+
+# Keep the CPU-heavy crypto APIs within the normal JS test timeout in dev.
+[profile.dev.package.num-bigint]
+opt-level = 3
+
+[profile.dev.package.scrypt]
 opt-level = 3
 
 [profile.release.package.rquickjs-sys]
