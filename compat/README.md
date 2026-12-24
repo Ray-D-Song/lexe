@@ -19,7 +19,13 @@ Run `make compat-next`, `make compat-vite-plus`, `make compat-better-sqlite3`, `
 
 **V8 C++ shim platform support:** Linux (x64, arm64) and macOS (Apple Silicon and Intel) are tested in CI. **Windows is not supported** for `v8-compat` — the C++ shim is Unix-only (`build.rs` links a static archive; no `rstr.dll` proxy path). Use WSL or a Linux/macOS host for V8-native addons (`better-sqlite3`, `v8-hello`).
 
-ABI constants for the V8 shim are pinned to **Node 24.3.0 / NODE_MODULE_VERSION 137** (not `refs/node`, which tracks a newer Node). Run `make check-v8-abi` locally after header changes; CI runs the same check on pull requests.
+The V8 shim and `refs/node` are pinned to **Node 24.3.0 / NODE_MODULE_VERSION 137**. Run `make check-v8-abi` locally after header changes. CI runs the same check on pull requests.
+
+## Upstream Node tests
+
+Initialize the pinned checkout with `git submodule update --init --depth 1 refs/node`. Run `node compat/node-upstream/run.mjs target/debug/lexe --passing-only` from the repository root to exercise the [required cases](node-upstream/manifest.json).
+
+[`refs/package.json`](../refs/package.json) starts a package scope without declaring `type`. This keeps the repository's `"type": "module"` from changing the format of upstream `.js` files. CommonJS fixtures retain `require`, `__filename` and their original source locations. Nested packages can still declare their own format.
 
 ## Process and OpenCode checks
 
