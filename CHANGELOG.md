@@ -4,6 +4,19 @@ All notable changes to Lexe are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.18] - 2026-12-24
+
+- Protect file contents when copying through hard links or symbolic links. Reject conflicting directory copies and invalid write options before changing the destination. Honor `flush` and Buffer-compatible encodings.
+- Preserve signed 64-bit SQLite values in BigInt mode, including row IDs, iterators and user-defined functions. Reject out-of-range BigInt parameters.
+- Shut down nested workers safely, release their listeners and wait for termination to complete. Preserve queued port messages and report delivery failures from `postMessageToThread()`.
+- Return exit code 13 for an unsettled top-level await in debug builds on macOS and Linux. Reject asynchronous module graphs in `require()` before evaluation and preserve ESM URL and JSON module identity.
+- Restore transform order and backpressure in `stream.compose()`, handle serialized Buffers and enforce decompression output limits.
+- Resolve relative Fetch redirects, preserve request policies, combine repeated headers and stop body reads when aborted. Expose distinct HTTP headers and trailers.
+- Support HTTP/2 file and descriptor responses, informational headers and outgoing trailers. Preserve per-stream async context and surface server handler exceptions.
+- Honor socket cancellation and TCP resets, finish TLS shutdown in order and avoid spurious errors when the peer has already closed.
+- Fix timer cancellation within a batch, unreferenced immediates, child process close events and promisified command output.
+- Run explicitly selected `node:test` files, report failures through the event stream and preserve mixed test and suite registration order.
+
 ## [0.1.17] - 2026-12-24
 
 - Preserve file contents, open flags and cursor positions across FileHandle writes and transfers. Honor cancellation before opening a path and between I/O chunks.
