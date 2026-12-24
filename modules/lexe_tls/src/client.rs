@@ -274,7 +274,7 @@ pub fn connect<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
                     allow_half_open,
                 )?;
 
-                let had_error = rw_join(&ctx2, readable_done, writable_done).await?;
+                let had_error = rw_join(&ctx2, &tls_socket2, readable_done, writable_done).await?;
                 tls_socket2.borrow_mut().tcp_control = None;
                 TlsSocket::emit_close(tls_socket2, &ctx2, had_error)?;
                 Ok(())
@@ -326,7 +326,7 @@ pub fn connect<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
                     allow_half_open,
                 )?;
 
-                let had_error = rw_join(&ctx2, readable_done, writable_done).await?;
+                let had_error = rw_join(&ctx2, &tls_socket2, readable_done, writable_done).await?;
                 tls_socket2.borrow_mut().tcp_control = None;
                 TlsSocket::emit_close(tls_socket2, &ctx2, had_error)?;
                 Ok(())

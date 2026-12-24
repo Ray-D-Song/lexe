@@ -216,13 +216,13 @@ describe("net.Socket timeout, resetAndDestroy, and destroySoon", () => {
 
   it("handles destroySoon() and resetAndDestroy()", async () => {
     const received: Buffer[] = [];
-    const serverConns: any[] = [];
-    const serverErrors: any[] = [];
+    const serverErrors: NodeJS.ErrnoException[] = [];
     const server = createServer((conn) => {
-      serverConns.push(conn);
       conn.on("data", (chunk) => received.push(Buffer.from(chunk)));
       conn.on("error", (err) => serverErrors.push(err));
     });
+    const nextPeer = () =>
+      new Promise<defaultImport.Socket>((resolve) => server.once("connection", resolve));
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const port = (server.address() as any).port;
 
@@ -237,30 +237,37 @@ describe("net.Socket timeout, resetAndDestroy, and destroySoon", () => {
     expect(unconnected.destroyed).toBe(true);
 
     // 2. destroySoon() flushes write before destroying
+    const first = nextPeer();
     const s1 = connect(port, "127.0.0.1");
     await new Promise<void>((resolve) => s1.on("connect", resolve));
+    const peer1 = await first;
+    const gracefulClose = new Promise<boolean>((resolve) => peer1.once("close", resolve));
     s1.write("hello-destroy-soon");
     await new Promise<void>((resolve) => {
       s1.once("close", () => resolve());
       s1.destroySoon();
     });
-    await new Promise((r) => setTimeout(r, 30));
+    expect(await gracefulClose).toBe(false);
+    expect(serverErrors).toHaveLength(0);
     expect(Buffer.concat(received).toString()).toBe("hello-destroy-soon");
     expect(s1.destroyed).toBe(true);
     expect(s1.writableEnded).toBe(true);
 
     // 3. Connected resetAndDestroy()
+    const second = nextPeer();
     const s2 = connect(port, "127.0.0.1");
     await new Promise<void>((resolve) => s2.on("connect", resolve));
+    const peer2 = await second;
+    const resetClose = new Promise<boolean>((resolve) => peer2.once("close", resolve));
     await new Promise<void>((resolve) => {
       s2.once("close", () => resolve());
       const ret = s2.resetAndDestroy();
       expect(ret).toBe(s2);
     });
     expect(s2.destroyed).toBe(true);
-    await new Promise((r) => setTimeout(r, 50));
-    expect(serverConns.length).toBe(2);
-    expect(serverErrors.length).toBeGreaterThanOrEqual(1);
+    expect(await resetClose).toBe(true);
+    expect(serverErrors).toHaveLength(1);
+    expect(serverErrors[0]).toMatchObject({ code: "ECONNRESET", syscall: "read" });
 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });

@@ -203,6 +203,40 @@ it("delivers a failed handshake to the TLSSocket before close", async () => {
   }
 });
 
+it("closes cleanly when the peer disconnects before the TLS close notification", async () => {
+  const server = legacyImport.createServer({ key: SERVER_KEY, cert: SERVER_CERT });
+  const events: string[] = [];
+  const peerClosed = new Promise<boolean>((resolve, reject) => {
+    server.once("secureConnection", (peer) => {
+      peer.on("error", reject);
+      peer.once("end", () => events.push("end"));
+      peer.once("finish", () => events.push("finish"));
+      peer.once("close", resolve);
+      peer.resume();
+      peer.write("ready");
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  const client = legacyImport.connect({ host: "127.0.0.1", port, ca: ROOT_CA });
+  try {
+    const clientClosed = new Promise<boolean>((resolve, reject) => {
+      client.on("error", reject);
+      client.once("close", resolve);
+      client.once("data", () => {
+        // Let the server finish its application write before closing TCP.
+        client.end();
+        client.destroy();
+      });
+    });
+    expect(await Promise.all([clientClosed, peerClosed])).toEqual([false, false]);
+    expect(events).toEqual(["end", "finish"]);
+  } finally {
+    client.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 it("supports pfx and encrypted private key with passphrase", async () => {
   const s1 = legacyImport.createServer(
     { pfx: Buffer.from(SERVER_PFX_B64, "base64"), passphrase: "pfx-secret" },

@@ -727,7 +727,8 @@ impl<'js> Server<'js> {
                         allow_half_open,
                     )?;
 
-                    let had_error = rw_join(&ctx, readable_done, writable_done).await?;
+                    let had_error =
+                        rw_join(&ctx, &tls_socket, readable_done, writable_done).await?;
                     TlsSocket::emit_close(tls_socket, &ctx, had_error)?;
                 },
                 Err(e) => {

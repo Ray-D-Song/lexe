@@ -165,6 +165,17 @@ impl<'js> WritableStream<'js> for TlsSocket<'js> {
     fn inner(&self) -> &WritableStreamInner<'js> {
         &self.writable_stream_inner
     }
+
+    fn shutdown_complete(&self, error: &io::Error) -> bool {
+        // After EOF, the peer may have gone away before our reciprocal
+        // close_notify. The writer has already flushed all application bytes.
+        error.kind() == io::ErrorKind::NotConnected
+            || ((self.destroyed || self.readable_stream_inner.is_ended())
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ))
+    }
 }
 
 #[rquickjs::methods(rename_all = "camelCase")]
@@ -259,7 +270,7 @@ impl<'js> TlsSocket<'js> {
             // The native side is always half-open for TLS; JS decides policy.
             let (readable_done, writable_done) =
                 Self::process_split_io(&this2, &ctx2, reader, writer, true)?;
-            let had_error = rw_join(&ctx2, readable_done, writable_done).await?;
+            let had_error = rw_join(&ctx2, &this2, readable_done, writable_done).await?;
             this2.borrow_mut().tcp_control = None;
             Self::emit_close(this2, &ctx2, had_error)?;
             Ok::<_, rquickjs::Error>(())
@@ -487,13 +498,13 @@ impl<'js> TlsSocket<'js> {
             ),
             None => (None, None),
         };
-        if let Some(cb) = callback {
-            Self::add_event_listener_str(this.clone(), &ctx, "finish", cb, true, true)?;
-        }
         if let Some(value) = value {
             WritableStream::write_flushed(This(this.0.clone()), ctx.clone(), value, Opt(None))?;
         }
-        WritableStream::end(This(this.clone()));
+        let complete = this.borrow_mut().writable_stream_inner.queue_end(callback);
+        if let Some(cb) = complete {
+            cb.call::<_, ()>(())?;
+        }
         Ok(this.0)
     }
 
@@ -1159,15 +1170,19 @@ impl<R: AsyncRead + Unpin> AsyncRead for CloseNotifyEofReader<R> {
     }
 }
 
-pub async fn rw_join(
-    ctx: &Ctx<'_>,
+pub async fn rw_join<'js>(
+    ctx: &Ctx<'js>,
+    socket: &Class<'js, TlsSocket<'js>>,
     readable_done: Receiver<bool>,
     writable_done: Receiver<bool>,
 ) -> Result<bool> {
-    let (readable_res, writable_res) = tokio::join!(readable_done, writable_done);
-    let had_error = readable_res.or_throw_msg(ctx, "Readable sender dropped")?
-        || writable_res.or_throw_msg(ctx, "Writable sender dropped")?;
-    Ok(had_error)
+    lexe_net::join_socket_io(ctx, socket, readable_done, writable_done, |s| {
+        matches!(
+            s.transport_state,
+            TransportState::HandoffPending | TransportState::Detached
+        )
+    })
+    .await
 }
 
 use rquickjs::Undefined;

@@ -29,7 +29,7 @@
 | node:inspector | ✔︎ | ✔︎⚠️ | `url()` returns `undefined`; `Session` supports in-process memory profiling; no remote server ([details](#nodeinspector)) |
 | node:inspector/promises | ✔︎ | ✔︎⚠️ | `url()` returns `undefined`; promise-only `Session` subclass supporting in-process HeapProfiler; no remote server ([details](#nodeinspector)) |
 | node:module | ✔︎ | ✔︎ | TypeScript stripping, worker `register`, on-disk bytecode compile cache, `Module._load`, and CJS/ESM loader ([notes](#nodemodule)) |
-| node:net | ✔︎ | ✔︎⚠️ | Aborting the connection signal also closes a connected socket with `ABORT_ERR`. Missing `_createServerHandle` and some `SocketAddress` and `BlockList` static helpers |
+| node:net | ✔︎ | ✔︎⚠️ | Aborting the connection signal also closes a connected socket with `ABORT_ERR`. `resetAndDestroy()` sends a TCP reset. A reading peer receives `ECONNRESET`. Missing `_createServerHandle` and some `SocketAddress` and `BlockList` static helpers |
 | node:os | ✔︎ | ✔︎ | — |
 | node:path | ✔︎ | ✔︎ | — |
 | node:path/posix | ✔︎ | ✔︎ | POSIX path semantics |
@@ -242,6 +242,7 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:tls`
 
+- A TLS socket flushes application data before sending `close_notify`. If the peer has already closed, a failed reciprocal shutdown after EOF can still complete cleanly. Application write and flush errors reach the caller.
 - Supports `pfx`/passphrase, encrypted PKCS#8 PEMs, async `SNICallback`, `ALPNCallback`, soft mTLS (`requestCert: true, rejectUnauthorized: false`), TLS session resumption (`session` / `ticket` / `"session"` event / `isSessionReused()`), `tls.rootCertificates`, `tls.getCACertificates()`, and write backpressure / `"drain"` signaling.
 - Intentionally enforces TLS 1.2+ (`TLS < 1.2` unsupported), rejects weak/custom `ciphers`/`sigalgs`/`dhparam`/`crl`/`psk`/`ocsp`, and disables `TLSSocket.renegotiate()` for security.
 

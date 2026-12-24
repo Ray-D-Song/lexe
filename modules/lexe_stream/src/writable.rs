@@ -89,12 +89,25 @@ impl<'js> WritableStreamInner<'js> {
     pub fn is_closed(&self) -> bool {
         self.is_closed
     }
+
+    // Return the callback to the caller if there is no longer a writer to
+    // notify it. JS callbacks must run outside the native handle borrow.
+    pub fn queue_end(&mut self, callback: Option<Function<'js>>) -> Option<Function<'js>> {
+        if self.is_finished {
+            return callback;
+        }
+        self.is_finished = true;
+        match self.command_tx.send(WriteCommand::End(callback)) {
+            Err(mpsc::error::SendError(WriteCommand::End(callback))) => callback,
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
 #[allow(dead_code)]
 pub enum WriteCommand<'js> {
-    End,
+    End(Option<Function<'js>>),
     Write(Value<'js>, Option<Function<'js>>, bool),
     Flush,
     FlushBarrier(oneshot::Sender<()>),
@@ -150,6 +163,11 @@ where
     fn inner_mut(&mut self) -> &mut WritableStreamInner<'js>;
 
     fn inner(&self) -> &WritableStreamInner<'js>;
+
+    fn shutdown_complete(&self, error: &std::io::Error) -> bool {
+        // macOS/BSD can report ENOTCONN after the peer has already closed.
+        error.kind() == std::io::ErrorKind::NotConnected
+    }
 
     fn add_writable_stream_prototype(ctx: &Ctx<'js>) -> Result<()> {
         let proto = Class::<Self>::prototype(ctx)?
@@ -210,15 +228,7 @@ where
     }
 
     fn end(this: This<Class<'js, Self>>) -> Class<'js, Self> {
-        if !this.borrow().inner().is_finished {
-            let mut borrow = this.borrow_mut();
-            let inner = borrow.inner_mut();
-            inner.is_finished = true;
-            let tx = inner.command_tx.clone();
-            drop(borrow);
-            //it doesn't matter if channel is closed because then writable is already closed
-            let _ = tx.send(WriteCommand::End);
-        }
+        this.borrow_mut().inner_mut().queue_end(None);
         this.0
     }
 
@@ -463,6 +473,16 @@ where
         writable: T,
         io_loop_ref: Option<Arc<EventLoopRef>>,
     ) -> Result<Receiver<bool>> {
+        Self::process_loop_with_release(this, ctx, writable, io_loop_ref, drop)
+    }
+
+    fn process_loop_with_release<T: AsyncWrite + Send + 'static + 'js + Unpin>(
+        this: Class<'js, Self>,
+        ctx: &Ctx<'js>,
+        writable: T,
+        io_loop_ref: Option<Arc<EventLoopRef>>,
+        release: fn(T),
+    ) -> Result<Receiver<bool>> {
         let mut borrow = this.borrow_mut();
         let inner = borrow.inner_mut();
         let mut is_destroyed = inner.is_destroyed;
@@ -538,14 +558,28 @@ where
                                             }
                                         }
                                     },
-                                    Some(WriteCommand::End) => {
-                                        writer.flush().await.or_throw(&ctx3)?;
-                                        // On macOS/BSD, shutting down a socket whose peer already closed returns ENOTCONN.
-                                        if let Err(err) = writer.shutdown().await {
-                                            if err.kind() != std::io::ErrorKind::NotConnected {
-                                                return Err(err).or_throw(&ctx3);
+                                    Some(WriteCommand::End(callback)) => {
+                                        // Only the transport shutdown can report an already
+                                        // closed peer. Always propagate failed data flushes.
+                                        let result = match writer.flush().await {
+                                            Err(error) => Err(error),
+                                            Ok(()) => match writer.shutdown().await {
+                                                Err(e) if this2.borrow().shutdown_complete(&e) => Ok(()),
+                                                result => result,
+                                            },
+                                        };
+                                        if let Some(callback) = callback {
+                                            match result {
+                                                Ok(()) => callback.call::<_, ()>(())?,
+                                                Err(err) => {
+                                                    let error = Exception::from_message(ctx3.clone(), &err.to_string())?;
+                                                    callback.call::<_, ()>((error,))?;
+                                                }
                                             }
+                                            // The JS Duplex owns finish and error for this command.
+                                            return Ok(());
                                         }
+                                        result.or_throw(&ctx3)?;
                                         break;
                                     },
                                     Some(WriteCommand::Flush) => writer.flush().await.or_throw(&ctx3)?,
@@ -576,7 +610,7 @@ where
                     }
                 }
 
-                drop(writer);
+                release(writer.into_inner());
 
                 // A JS Duplex owner already emits finish from _final. A
                 // native finish here would notify the same listeners twice.

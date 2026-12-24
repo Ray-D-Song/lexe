@@ -723,7 +723,19 @@ where
 
                         tokio::select! {
                             result = reader.as_mut().expect("reader").read_buf(&mut buffer) => {
-                                let bytes_read = result.or_throw(&ctx3)?;
+                                let bytes_read = match result {
+                                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {
+                                        let error = lexe_utils::error::system_error(&ctx3, "read ECONNRESET")?;
+                                        let obj = error.as_object();
+                                        obj.set("code", "ECONNRESET")?;
+                                        obj.set("syscall", "read")?;
+                                        if let Some(errno) = err.raw_os_error() {
+                                            obj.set("errno", -errno)?;
+                                        }
+                                        return Err(error.throw());
+                                    },
+                                    other => other.or_throw(&ctx3)?,
+                                };
                                 if bytes_read == 0 {
                                     reached_eof = true;
                                     break;

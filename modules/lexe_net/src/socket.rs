@@ -44,7 +44,8 @@ use tracing::trace;
 
 use super::{
     ensure_access, get_address_parts, get_default_auto_select_family,
-    get_default_auto_select_family_attempt_timeout, get_hostname, rw_join, ReadyState, LOCALHOST,
+    get_default_auto_select_family_attempt_timeout, get_hostname, join_socket_io, ReadyState,
+    LOCALHOST,
 };
 
 impl<'js> SteamEvents<'js> for Socket<'js> {
@@ -726,8 +727,14 @@ impl<'js> Socket<'js> {
                 let ctx4 = ctx3.clone();
                 ctx3.spawn_exit_simple(async move {
                     let _ = async {
-                        let join_result =
-                            rw_join(&ctx4, &this4, readable_done, writable_done).await;
+                        let join_result = join_socket_io(
+                            &ctx4,
+                            &this4,
+                            readable_done,
+                            writable_done,
+                            Socket::is_detached,
+                        )
+                        .await;
                         // Drop the option-control clone after drivers finish, even on error.
                         // This must not affect a normally closed primary stream.
                         this4.borrow_mut().tcp_control = None;
@@ -1126,7 +1133,18 @@ impl<'js> Socket<'js> {
             },
         };
         let (reader, writer) = stream.into_split();
-        match Self::process_stream(this, ctx, reader, writer, allow_half_open) {
+        // Dropping Tokio's TCP write half implicitly calls shutdown(SHUT_WR).
+        // That sends a FIN before SO_LINGER=0 can reset the connection on Linux.
+        // End already shuts down explicitly. On destroy, just release this half
+        // so the final descriptor close can apply the requested linger policy.
+        match Self::process_stream(
+            this,
+            ctx,
+            reader,
+            writer,
+            allow_half_open,
+            OwnedWriteHalf::forget,
+        ) {
             Ok(done) => Ok(done),
             Err(err) => {
                 // Clear control handle if the stream driver failed to start.
@@ -1184,7 +1202,7 @@ impl<'js> Socket<'js> {
         allow_half_open: bool,
     ) -> Result<(Receiver<bool>, Receiver<bool>)> {
         let (reader, writer) = stream.into_split();
-        Self::process_stream(this, ctx, reader, writer, allow_half_open)
+        Self::process_stream(this, ctx, reader, writer, allow_half_open, drop)
     }
 
     pub fn process_io<T: AsyncRead + AsyncWrite + Send + 'static + 'js + Unpin>(
@@ -1194,7 +1212,7 @@ impl<'js> Socket<'js> {
         allow_half_open: bool,
     ) -> Result<(Receiver<bool>, Receiver<bool>)> {
         let (reader, writer) = tokio::io::split(stream);
-        Self::process_stream(this, ctx, reader, writer, allow_half_open)
+        Self::process_stream(this, ctx, reader, writer, allow_half_open, drop)
     }
 
     fn process_stream<
@@ -1206,6 +1224,7 @@ impl<'js> Socket<'js> {
         reader: R,
         writer: W,
         allow_half_open: bool,
+        release_write: fn(W),
     ) -> Result<(Receiver<bool>, Receiver<bool>)> {
         let loop_ref = this.borrow().loop_ref.clone();
         // A JS `Duplex` owning this handle (`net.Socket`) gets the push-driven
@@ -1239,8 +1258,13 @@ impl<'js> Socket<'js> {
                 loop_ref.clone(),
             )?,
         };
-        let writable_done =
-            WritableStream::process_loop(this.clone(), ctx, writer, Some(loop_ref))?;
+        let writable_done = WritableStream::process_loop_with_release(
+            this.clone(),
+            ctx,
+            writer,
+            Some(loop_ref),
+            release_write,
+        )?;
 
         trace!("Connected to stream");
         let mut borrow = this.borrow_mut();

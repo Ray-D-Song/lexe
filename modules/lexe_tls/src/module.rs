@@ -118,15 +118,22 @@ const TLS_SOCKET_GLUE_JS: &str = r#"(function () {
         }
       }
 
-      // Native read loop reached EOF: end the readable side, then apply the
-      // half-open policy for the write side.
+      _final(callback) {
+        // Wait for close_notify before Duplex auto-destroy can close the TCP
+        // descriptor. The handle receives the callback even when there's no
+        // final data chunk.
+        if (this._handle?.transportAttached) return this._handle.end(callback);
+        super._final(callback);
+      }
+
+      // Let the end listener apply the half-open policy once the consumer
+      // has seen the final bytes. Starting shutdown here can put finish first.
       _onEof() {
         if (this._readableState && this._readableState.ended) return;
         this.push(null);
         if (this._readableState && this._readableState.flowing !== true) {
           this.resume();
         }
-        this._onReadableStreamEnd();
       }
 
       // --- TLS-only surface -------------------------------------------------

@@ -116,7 +116,14 @@ impl NetStream {
                 Socket::process_io(socket, ctx, pipe, allow_half_open)
             },
         }?;
-        let join_result = rw_join(ctx, socket, readable_done, writable_done).await;
+        let join_result = join_socket_io(
+            ctx,
+            socket,
+            readable_done,
+            writable_done,
+            Socket::is_detached,
+        )
+        .await;
         // Always release the control clone, including when join fails.
         socket.borrow_mut().tcp_control = None;
         let had_error = join_result?;
@@ -174,22 +181,28 @@ pub fn get_address_parts(
     ))
 }
 
-async fn rw_join<'js>(
+/// An I/O error on one half must wake the other half, even if a JS error
+/// listener handled it. During handoff the new transport owns both halves.
+pub async fn join_socket_io<'js, S>(
     ctx: &Ctx<'js>,
-    socket: &Class<'js, Socket<'js>>,
+    socket: &Class<'js, S>,
     mut readable_done: Receiver<bool>,
     mut writable_done: Receiver<bool>,
-) -> Result<bool> {
+    detached: fn(&S) -> bool,
+) -> Result<bool>
+where
+    S: ReadableStream<'js> + WritableStream<'js>,
+{
     let (readable_res, writable_res) = tokio::select! {
         r = &mut readable_done => {
-            if matches!(r, Ok(true)) && !socket.borrow().is_detached() {
+            if matches!(r, Ok(true)) && !detached(&socket.borrow()) {
                 WritableStream::destroy(This(socket.clone()), Opt(None));
             }
             let w = writable_done.await;
             (r, w)
         },
         w = &mut writable_done => {
-            if matches!(w, Ok(true)) && !socket.borrow().is_detached() {
+            if matches!(w, Ok(true)) && !detached(&socket.borrow()) {
                 ReadableStream::destroy(This(socket.clone()), Opt(None));
             }
             let r = readable_done.await;
