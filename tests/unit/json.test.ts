@@ -61,6 +61,21 @@ describe("JSON Parsing", () => {
     expect(parsedData).toStrictEqual({ bigInt: 888888888888888888 });
   });
 
+  it("parses large documents with JSON property and number semantics", () => {
+    const padding = " ".repeat(8 * 1024 * 1024);
+    const result = JSON.parse(
+      padding +
+        '{"__proto__":{"id":1},"v":0,"v":[-0,9007199254740993,"\\uD83D\\uDE80","\\u0000"]}'
+    );
+    expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
+    expect(Object.hasOwn(result, "__proto__")).toBe(true);
+    expect(result.__proto__.id).toBe(1);
+    expect(Object.is(result.v[0], -0)).toBe(true);
+    expect(result.v.slice(1)).toEqual([9007199254740992, "🚀", "\u0000"]);
+    expect(() => JSON.parse(padding + "[1,]")).toThrow(SyntaxError);
+    expect(() => JSON.parse(padding + "1\u0000")).toThrow(SyntaxError);
+  });
+
   it("should parse JSON with special characters", () => {
     const specialChars = "!@#$%^&*()_+-={}[]|;:,.<>?/";
     const parsedData = JSON.parse(`{"specialChars": "${specialChars}"}`);
@@ -77,7 +92,9 @@ describe("JSON Stringified", () => {
     });
     expect(encoded).toBe('{"y":[7]}');
     expect(keys).toEqual(["", "y", "0"]);
-    expect(JSON.stringify(1, (key, value) => (key === "" ? 2 : value))).toBe("2");
+    expect(JSON.stringify(1, (key, value) => (key === "" ? 2 : value))).toBe(
+      "2"
+    );
   });
 
   it("should stringify JSON", () => {

@@ -127,6 +127,7 @@ lexe_logging = { path = "../libs/lexe_logging" }
 lexe_modules = { path = "../lexe_modules", default-features = false }
 lexe_numbers = { path = "../libs/lexe_numbers" }
 lexe_utils = { path = "../libs/lexe_utils", default-features = false, features = ["bytearray-buffer"] }
+memmap2 = { version = "0.9", default-features = false }
 once_cell = { version = "1", features = ["std"], default-features = false }
 phf = { version = "0.13", default-features = false }
 quick-xml = { version = "0.40", default-features = false }

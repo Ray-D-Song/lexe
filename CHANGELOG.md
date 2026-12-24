@@ -6,6 +6,8 @@ All notable changes to Lexe are documented in this file.
 
 - Load single-executable bytecode, asset names and stored assets directly from the executable image. Writable asset buffers still get independent copies.
 - Package assets one at a time and use faster compression for bytecode of 8 MiB or more.
+- Release large bytecode decompression buffers immediately after loading on platforms with anonymous memory mappings.
+- Parse JSON documents of 8 MiB or more directly in QuickJS to avoid holding a second tree of parsed values.
 - Compile WebAssembly modules once and defer the default HTTPS and fetch clients until the first network request.
 
 ## [0.1.16] - 2026-12-23

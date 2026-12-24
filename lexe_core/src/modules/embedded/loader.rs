@@ -1,7 +1,8 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::{borrow::Cow, io, result::Result as StdResult};
+use std::{io, result::Result as StdResult};
 
+use memmap2::MmapMut;
 use once_cell::sync::Lazy;
 use rquickjs::{
     loader::{ImportAttributes, Loader},
@@ -12,7 +13,7 @@ use zstd::{bulk::Decompressor, dict::DecoderDictionary};
 
 use crate::bytecode::{
     BYTECODE_COMPRESSED, BYTECODE_FILE_EXT, BYTECODE_UNCOMPRESSED, BYTECODE_VERSION,
-    SIGNATURE_LENGTH,
+    LARGE_BYTECODE, SIGNATURE_LENGTH,
 };
 
 use super::{BYTECODE_CACHE, CJS_IMPORT_PREFIX, CJS_LOADER_PREFIX, COMPRESSION_DICT};
@@ -30,8 +31,42 @@ pub struct EmbeddedLoader;
 
 impl EmbeddedLoader {
     pub fn load_bytecode_module<'js>(ctx: Ctx<'js>, buf: &[u8]) -> Result<Module<'js>> {
-        let bytes = Self::get_module_bytecode(buf)?;
-        unsafe { Module::load(ctx, &bytes) }
+        let (_, compressed, input) = Self::get_bytecode_signature(buf)?;
+        let mut heap = Vec::new();
+        let mut mapping;
+        let bytes = if compressed {
+            let (size, input) = Self::uncompressed_size(input)?;
+            let mut decompressor = match DECOMPRESSOR_DICT.as_ref() {
+                Some(dictionary) => Decompressor::with_prepared_dictionary(dictionary)?,
+                None => Decompressor::new()?,
+            };
+
+            // Dropping a large Vec can leave its pages resident through app startup.
+            // A dedicated mapping releases them as soon as QuickJS finishes reading.
+            mapping = if size >= LARGE_BYTECODE {
+                MmapMut::map_anon(size).ok()
+            } else {
+                None
+            };
+            let bytes = if let Some(dest) = mapping.as_deref_mut() {
+                let written = decompressor.decompress_to_buffer(input, dest)?;
+                &dest[..written]
+            } else {
+                heap.try_reserve_exact(size).map_err(io::Error::other)?;
+                decompressor.decompress_to_buffer(input, &mut heap)?;
+                heap.as_slice()
+            };
+            if bytes.len() != size {
+                return Err(
+                    io::Error::new(io::ErrorKind::InvalidData, "Bytecode size mismatch").into(),
+                );
+            }
+            bytes
+        } else {
+            input
+        };
+        // This QuickJS build copies the serialized module during JS_ReadObject.
+        unsafe { Module::load(ctx, bytes) }
     }
 
     #[inline]
@@ -41,23 +76,6 @@ impl EmbeddedLoader {
         let uncompressed_size = u32::from_le_bytes(*size) as usize;
         let rest = &input[4..];
         Ok((uncompressed_size, rest))
-    }
-
-    fn get_module_bytecode(input: &[u8]) -> Result<Cow<'_, [u8]>> {
-        let (_, compressed, input) = Self::get_bytecode_signature(input)?;
-
-        if compressed {
-            let (size, input) = Self::uncompressed_size(input)?;
-            let mut buf = Vec::with_capacity(size);
-            let mut decompressor = match DECOMPRESSOR_DICT.as_ref() {
-                Some(dictionary) => Decompressor::with_prepared_dictionary(dictionary)?,
-                None => Decompressor::new()?,
-            };
-            decompressor.decompress_to_buffer(input, &mut buf)?;
-            return Ok(Cow::Owned(buf));
-        }
-
-        Ok(Cow::Borrowed(input))
     }
 
     fn get_bytecode_signature(input: &[u8]) -> StdResult<(&[u8], bool, &[u8]), io::Error> {
@@ -163,5 +181,55 @@ impl Loader for EmbeddedLoader {
         }
 
         Ok(module)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rquickjs::{Context, Function, Runtime, WriteOptions};
+    use zstd::bulk::Compressor;
+
+    use super::*;
+    use crate::bytecode::add_bytecode_header;
+
+    #[test]
+    fn large_module_outlives_its_decompression_buffer() -> Result<()> {
+        let runtime = Runtime::new()?;
+        let bytes = Context::full(&runtime)?.with(|ctx| {
+            let source = format!(
+                "const text = '{}'; export function size() {{ return text.length }}",
+                "a".repeat(LARGE_BYTECODE)
+            );
+            Module::declare(ctx, "large", source)?.write(WriteOptions::default())
+        })?;
+        assert!(bytes.len() >= LARGE_BYTECODE);
+        let mut compressor = Compressor::with_dictionary(1, COMPRESSION_DICT)?;
+        let input = add_bytecode_header(compressor.compress(&bytes)?, Some(bytes.len() as u32));
+        drop(bytes);
+        Context::full(&runtime)?.with(|ctx| {
+            let module = EmbeddedLoader::load_bytecode_module(ctx, &input)?;
+            drop(input);
+            let (module, promise) = module.eval()?;
+            promise.finish::<()>()?;
+            let size: Function = module.get("size")?;
+            assert_eq!(size.call::<_, usize>(())?, LARGE_BYTECODE);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn rejects_short_output_before_loading_bytecode() -> Result<()> {
+        let runtime = Runtime::new()?;
+        Context::full(&runtime)?.with(|ctx| {
+            let mut compressor = Compressor::with_dictionary(1, COMPRESSION_DICT)?;
+            for size in [64, LARGE_BYTECODE] {
+                let input = add_bytecode_header(compressor.compress(b"short")?, Some(size as u32));
+                assert!(matches!(
+                    EmbeddedLoader::load_bytecode_module(ctx.clone(), &input),
+                    Err(Error::Io(ref err)) if err.kind() == io::ErrorKind::InvalidData
+                ));
+            }
+            Ok(())
+        })
     }
 }

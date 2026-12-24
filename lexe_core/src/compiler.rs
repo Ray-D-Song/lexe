@@ -6,18 +6,15 @@ use rquickjs::{CatchResultExt, Context, Module, Runtime, WriteOptions};
 use tracing::trace;
 use zstd::bulk::Compressor;
 
-use crate::bytecode::add_bytecode_header;
+use crate::bytecode::{add_bytecode_header, LARGE_BYTECODE};
 use crate::compiler_common::{human_file_size, DummyLoader, DummyResolver};
 use crate::libs::{logging::print_error_and_exit, utils::result::ResultExt};
 use crate::modules::embedded::COMPRESSION_DICT;
 
-// On large bundles the highest zstd levels spend most of the build time
-// looking for marginally smaller matches. Keep small programs byte-identical.
-const LARGE_BYTECODE: usize = 8 * 1024 * 1024;
-
 fn compress_module(bytes: &[u8]) -> io::Result<Vec<u8>> {
     let uncompressed_len = u32::try_from(bytes.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Bytecode exceeds 4 GiB"))?;
+    // Higher levels spend most of the build time on marginal gains for large bundles.
     let level = if bytes.len() >= LARGE_BYTECODE {
         17
     } else {

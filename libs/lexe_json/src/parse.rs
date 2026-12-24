@@ -2,16 +2,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use lexe_utils::bytes::ObjectBytes;
-use rquickjs::{Array, Ctx, Exception, IntoJs, Null, Object, Result, Undefined, Value};
+use rquickjs::{Array, Ctx, Error, Exception, IntoJs, Null, Object, Result, Undefined, Value};
 use simd_json::{Node, StaticNode};
 
+// A multi-MiB document can require tens of MiB of tape alongside the JS objects.
+const LARGE_JSON: usize = 8 * 1024 * 1024;
+
 pub fn json_parse_string<'js>(ctx: Ctx<'js>, bytes: ObjectBytes<'js>) -> Result<Value<'js>> {
-    let bytes = bytes.as_bytes(&ctx)?;
-    json_parse(&ctx, bytes)
+    json_parse(&ctx, bytes.into_bytes(&ctx)?)
 }
 
 pub fn json_parse<'js, T: Into<Vec<u8>>>(ctx: &Ctx<'js>, json: T) -> Result<Value<'js>> {
     let mut json: Vec<u8> = json.into();
+    if json.len() >= LARGE_JSON {
+        // QuickJS builds the result directly, without an intermediate simd-json tape.
+        return ctx.json_parse(json).map_err(|err| match err {
+            // rquickjs checks for interior NULs before calling the parser.
+            Error::InvalidString(_) => Exception::throw_syntax(ctx, "Unexpected NUL in JSON"),
+            other => other,
+        });
+    }
     let tape = match simd_json::to_tape(&mut json) {
         Ok(tape) => tape,
         Err(err) => {

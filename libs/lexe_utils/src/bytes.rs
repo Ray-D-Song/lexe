@@ -416,6 +416,9 @@ pub fn get_coerced_string_bytes(
 
 fn bytes_from_js_string(string: String, offset: usize, length: Option<usize>) -> Vec<u8> {
     let (start, end) = get_start_end_indexes(string.len(), length, offset);
+    if start == 0 && end == string.len() {
+        return string.into_bytes();
+    }
     string.as_bytes()[start..end].to_vec()
 }
 

@@ -4,6 +4,8 @@
 pub const BYTECODE_VERSION: &str = "lrt01";
 pub const BYTECODE_COMPRESSED: u8 = b'c';
 pub const BYTECODE_UNCOMPRESSED: u8 = b'u';
+#[allow(dead_code)] // This file is also included by the build script.
+pub(crate) const LARGE_BYTECODE: usize = 8 * 1024 * 1024;
 
 macro_rules! define_extension {
     ($base:ident, $file:ident, $ext:expr) => {
