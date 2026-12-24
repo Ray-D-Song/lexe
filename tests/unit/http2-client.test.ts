@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import http2 from "node:http2";
 import net from "node:net";
 
@@ -151,6 +152,48 @@ it("applies backpressure in both directions during a streaming HTTP/2 echo", asy
     expect(stream.writableNeedDrain).toBe(false);
     stream.end("完");
     expect(await body).toBe(block + "完");
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
+it("closes an active HTTP/2 upload once when the TLS peer starts writing", async () => {
+  const fixture = (file: string) => readFileSync(`libs/lexe_test_tls/data/${file}`);
+  const server = http2.createSecureServer({
+    key: fixture("server.key"),
+    cert: fixture("server.pem"),
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const client = http2.connect(`https://127.0.0.1:${port}`, {
+    ca: fixture("root.pem"),
+    servername: "localhost",
+  });
+  try {
+    const events: string[] = [];
+    await new Promise<void>((resolve, reject) => {
+      client.on("error", reject);
+      client.once("close", resolve);
+      server.on("session", () => events.push("session"));
+      server.on("stream", (stream) => {
+        stream.on("error", reject);
+        stream.once("data", () => {
+          stream.write("reply");
+          events.push("write");
+          process.nextTick(() => request.destroy());
+        });
+      });
+      const request = client.request({ ":method": "POST" });
+      request.on("error", reject);
+      request.on("close", () => {
+        events.push("close");
+        client.close();
+      });
+      request.resume();
+      request.write(Buffer.alloc(64 * 1024));
+    });
+    expect(events).toEqual(["session", "write", "close"]);
   } finally {
     client.destroy();
     server.close();
