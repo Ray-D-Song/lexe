@@ -88,6 +88,12 @@ fn spawn_exit_boxed<'js>(
     }
 }
 
+/// Deliver an exception from a synchronous callback in a long-running I/O
+/// task without stopping unrelated operations owned by the same task.
+pub fn report_callback_error<'js>(ctx: &Ctx<'js>, err: CaughtError<'js>) {
+    handle_spawn_error(ctx, err, None);
+}
+
 fn handle_spawn_error<'js>(ctx: &Ctx<'js>, err: CaughtError<'js>, stack: Option<String>) {
     let error_handler = if let Some(handler) = ERROR_HANDLER.get() {
         handler

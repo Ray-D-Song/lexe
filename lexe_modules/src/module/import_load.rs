@@ -1,14 +1,12 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, ffi::CString, rc::Rc};
 
 use lexe_hooking::{invoke_async_hook, register_finalization_registry, HookType};
 use lexe_utils::{provider::ProviderType, result::ResultExt};
 use rquickjs::{atom::PredefinedAtom, qjs, Ctx, Module, Object, Result, Value};
-use tokio::time::Instant;
 use tracing::trace;
 
-use crate::modules::timers::poll_timers;
 use crate::package::loader::prepend_cjs_dirname_filename;
 
 use super::current_module::CurrentModuleGuard;
@@ -97,30 +95,53 @@ fn collect_imported_exports<'js>(
     Ok(value)
 }
 
-fn wait_for_import_promise<'js>(
+fn require_namespace<'js>(
     ctx: &Ctx<'js>,
-    import_promise: rquickjs::Promise<'js>,
-) -> Result<()> {
-    // This synchronous consumer propagates the rejection via Result.
-    unsafe { qjs::JS_MarkPromiseHandled(ctx.as_raw().as_ptr(), import_promise.as_raw()) };
-    let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
-    let mut deadline = Instant::now();
-    let mut executing_timers = Vec::new();
-
-    loop {
-        if let Some(result) = import_promise.result::<Value>() {
-            result?;
-            break;
+    specifier: &str,
+    meta: Option<Object<'js>>,
+) -> Result<Object<'js>> {
+    let name = CString::new(specifier)?;
+    let base = ctx
+        .script_or_module_name(1)
+        .map(|v| v.to_string())
+        .transpose()?
+        .unwrap_or_default();
+    let base = CString::new(base)?;
+    let meta = meta
+        .map(Object::into_value)
+        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    // QuickJS owns the resolved graph, including bytecode and circular imports.
+    // Refuse async graphs before executing any of their module bodies.
+    let namespace = unsafe {
+        let raw = qjs::JS_RequireModule(
+            ctx.as_raw().as_ptr(),
+            base.as_ptr(),
+            name.as_ptr(),
+            meta.as_raw(),
+        );
+        if qjs::JS_IsException(raw) {
+            return Err(rquickjs::Error::Exception);
         }
-
-        if deadline < Instant::now() {
-            poll_timers(rt, &mut executing_timers, None, Some(&mut deadline))?;
-        }
-
-        ctx.execute_pending_job();
+        Value::from_raw(ctx.clone(), raw)
+    };
+    if let Some(obj) = namespace.as_object() {
+        return Ok(obj.clone());
     }
-
-    Ok(())
+    let (code, message) = if namespace.is_null() {
+        (
+            "ERR_REQUIRE_CYCLE_MODULE",
+            "Cannot require an ES Module in a cycle",
+        )
+    } else {
+        (
+            "ERR_REQUIRE_ASYNC_MODULE",
+            "require() cannot be used on an ESM graph with top-level await. Use import() instead.",
+        )
+    };
+    let error =
+        rquickjs::Exception::from_message(ctx.clone(), &format!("{message} From {specifier}"))?;
+    error.as_object().set("code", code)?;
+    Err(error.throw())
 }
 
 pub fn load_source_via_import<'js>(
@@ -139,18 +160,45 @@ pub fn load_source_via_import<'js>(
     register_finalization_registry(&ctx, progress.clone().into_value(), uid, None)?;
     invoke_async_hook(&ctx, HookType::Init, ProviderType::TimerWrap, uid)?;
 
-    let declared_source = prepend_cjs_dirname_filename(filename, source.as_bytes())?;
-    let module = Module::declare(ctx.clone(), filename, declared_source)?;
-    if let Some(binding) = ctx.userdata::<RefCell<ModuleCache>>() {
-        binding
-            .borrow_mut()
-            .esm
-            .insert(filename.into(), module.clone());
-    }
-    let (evaluated_module, import_promise) = module.eval()?;
-    wait_for_import_promise(&ctx, import_promise)?;
-
-    let imported_object = evaluated_module.namespace()?;
+    // A direct new Module(...)._compile(source, path) can supply different
+    // source for a path already in the ESM cache. Only the record currently
+    // loading that file through require() shares the file's module identity.
+    let from_require = ctx
+        .userdata::<RefCell<RequireState>>()
+        .is_some_and(|state| state.borrow().progress.get(filename) == Some(&record));
+    let cached = if from_require {
+        crate::package::loader::get_live_cached_module(&ctx, filename, filename)
+    } else {
+        None
+    };
+    let module = if let Some(module) = cached {
+        module
+    } else {
+        let declared_source = prepend_cjs_dirname_filename(filename, source.as_bytes())?;
+        let url = super::resolver::path_or_url_to_file_url(filename);
+        let name = if from_require {
+            filename.to_string()
+        } else {
+            // QuickJS also caches declarations by name. Keep inline modules
+            // isolated there while preserving the original import.meta.url.
+            let cache = ctx.userdata::<RefCell<ModuleCache>>().or_throw(&ctx)?;
+            let mut cache = cache.borrow_mut();
+            cache.next_inline += 1;
+            format!("{url}#lexe-compile-{}", cache.next_inline)
+        };
+        let module = Module::declare(ctx.clone(), name, declared_source)?;
+        super::resolver::populate_import_meta(&ctx, &module.meta()?, &url)?;
+        if from_require {
+            if let Some(binding) = ctx.userdata::<RefCell<ModuleCache>>() {
+                binding
+                    .borrow_mut()
+                    .esm
+                    .insert(filename.into(), module.clone());
+            }
+        }
+        module
+    };
+    let imported_object = require_namespace(&ctx, filename, Some(module.meta()?))?;
     collect_imported_exports(&ctx, &import_name, &record, &progress, imported_object)
 }
 
@@ -169,26 +217,7 @@ pub fn load_file_via_import<'js>(
     register_finalization_registry(&ctx, progress.clone().into_value(), uid, None)?;
     invoke_async_hook(&ctx, HookType::Init, ProviderType::TimerWrap, uid)?;
 
-    let import_promise = Module::import(&ctx, import_specifier.as_bytes())?;
-    // This synchronous consumer propagates the rejection via Result.
-    unsafe { qjs::JS_MarkPromiseHandled(ctx.as_raw().as_ptr(), import_promise.as_raw()) };
-    let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
-
-    let mut deadline = Instant::now();
-    let mut executing_timers = Vec::new();
-
-    let imported_object = loop {
-        if let Some(x) = import_promise.result::<Object>() {
-            break x?;
-        }
-
-        if deadline < Instant::now() {
-            poll_timers(rt, &mut executing_timers, None, Some(&mut deadline))?;
-        }
-
-        ctx.execute_pending_job();
-    };
-
+    let imported_object = require_namespace(&ctx, &import_specifier, None)?;
     collect_imported_exports(&ctx, &import_name, &record, &progress, imported_object)
 }
 

@@ -42,7 +42,7 @@ pub static TRACE_WARNINGS: AtomicBool = AtomicBool::new(false);
 pub mod lifecycle;
 mod stats;
 
-pub use stats::{set_exec_argv, set_source_maps_default};
+pub use stats::{exec_argv, set_exec_argv, set_source_maps_default};
 
 fn process_id() -> u32 {
     #[cfg(target_family = "wasm")]
@@ -398,20 +398,26 @@ fn process_abort(ctx: Ctx<'_>) -> Result<()> {
     std::process::abort()
 }
 
-pub fn try_invoke_uncaught_exception_capture<'js>(ctx: &Ctx<'js>, error: Value<'js>) -> bool {
+/// Use the same monitor, capture and exception listeners as nextTick and
+/// promise rejection checkpoints for exceptions from native callbacks.
+pub fn dispatch_uncaught_exception<'js>(ctx: &Ctx<'js>, error: Value<'js>) -> bool {
     let Ok(process) = ctx.globals().get::<_, Object>("process") else {
         return false;
     };
-    let Ok(checker) = ctx.eval::<Function, _>(
-        r#"(proc, err) => {
-  const fn = proc[Symbol.for("lexe.invokeUncaughtCapture")];
-  if (typeof fn !== "function") return false;
-  return fn(err) === true;
-}"#,
-    ) else {
+    let Ok(key) = rquickjs::Symbol::new_global(ctx.clone(), "lexe.fatalException") else {
         return false;
     };
-    checker.call::<_, bool>((process, error)).unwrap_or(false)
+    let Ok(fatal) = process.get::<_, Function>(key) else {
+        return false;
+    };
+    // A worker's fatalExit can itself throw a termination exception.
+    if let Err(err) = fatal.call::<_, ()>((error, "uncaughtException")) {
+        if err.is_exception() {
+            ctx.catch();
+        }
+        return false;
+    }
+    true
 }
 
 fn build_env_proxy<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {

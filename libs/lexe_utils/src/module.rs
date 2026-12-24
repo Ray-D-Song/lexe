@@ -16,7 +16,11 @@ where
 {
     let default = Object::new(ctx.clone())?;
     f(&default)?;
+    export_object(exports, default)
+}
 
+/// Export the same object through multiple built-in entry points.
+pub fn export_object<'js>(exports: &Exports<'js>, default: Object<'js>) -> Result<()> {
     for name in default.keys::<String>() {
         let name = name?;
         let value: Value = default.get(&name)?;

@@ -127,14 +127,16 @@ fn read_pipe_capped(
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if out.len().saturating_add(n) > max_buffer {
+                // The triggering read belongs to the captured output, even
+                // when the child must be stopped because it crossed the cap.
+                out.extend_from_slice(&buf[..n]);
+                if out.len() > max_buffer {
                     overflow_flag.store(true, Ordering::SeqCst);
                     if let Some(p) = pid {
                         send_signal_raw(p, kill_signal);
                     }
                     break;
                 }
-                out.extend_from_slice(&buf[..n]);
             },
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -216,6 +218,12 @@ fn run_sync<'js>(
             let (code, errno) = io_error_to_errno(&err);
             let msg = format!("{syscall_name} {code}");
             let err_val = make_errno_error(ctx, code, errno, &syscall_name, Some(&exec_cmd), &msg)?;
+            if let Some(err) = err_val.as_object() {
+                err.set(
+                    "spawnargs",
+                    spawnargs.into_iter().skip(1).collect::<Vec<_>>(),
+                )?;
+            }
 
             let obj = Object::new(ctx.clone())?;
             obj.set("pid", 0)?;

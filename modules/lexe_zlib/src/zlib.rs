@@ -1,7 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use lexe_buffer::Buffer;
-use lexe_compression::raw_zlib::{RawZlibDecoder, RawZlibEncoder, ZlibMode, ZlibOptions};
+use lexe_compression::raw_zlib::{convert, ZlibMode, ZlibOptions};
 use lexe_context::CtxExtension;
 use lexe_utils::{bytes::ObjectBytes, object::ObjectExt, result::ResultExt};
 use rquickjs::{
@@ -11,7 +10,7 @@ use rquickjs::{
 
 use super::{define_cb_function, define_sync_function};
 
-fn throw_coded<'js>(ctx: &Ctx<'js>, err_name: &str, code: &str, msg: &str) -> Error {
+pub(crate) fn throw_coded<'js>(ctx: &Ctx<'js>, err_name: &str, code: &str, msg: &str) -> Error {
     let ctor: Function<'js> = match ctx.eval(err_name) {
         Ok(f) => f,
         Err(err) => return err,
@@ -95,75 +94,20 @@ pub fn parse_zlib_options<'js>(
     Ok(opts)
 }
 
-enum ZlibCommand {
-    Deflate,
-    DeflateRaw,
-    Gzip,
-    Inflate,
-    InflateRaw,
-    Gunzip,
-    Unzip,
-}
-
 fn zlib_converter<'js>(
     ctx: Ctx<'js>,
     bytes: ObjectBytes<'js>,
     options: Opt<Value<'js>>,
-    command: ZlibCommand,
+    mode: ZlibMode,
 ) -> Result<Value<'js>> {
-    let src = bytes.as_bytes(&ctx)?;
+    let output = super::OutputOptions::parse(&ctx, &options)?;
     let is_encode = matches!(
-        command,
-        ZlibCommand::Deflate | ZlibCommand::DeflateRaw | ZlibCommand::Gzip
+        mode,
+        ZlibMode::Deflate | ZlibMode::DeflateRaw | ZlibMode::Gzip
     );
     let opts = parse_zlib_options(&ctx, options, is_encode)?;
-
-    let out = match command {
-        ZlibCommand::Deflate => {
-            let mut enc = RawZlibEncoder::new(ZlibMode::Deflate, opts)?;
-            let mut dst = enc.compress_chunk(src)?;
-            dst.extend(enc.finish()?);
-            dst
-        },
-        ZlibCommand::DeflateRaw => {
-            let mut enc = RawZlibEncoder::new(ZlibMode::DeflateRaw, opts)?;
-            let mut dst = enc.compress_chunk(src)?;
-            dst.extend(enc.finish()?);
-            dst
-        },
-        ZlibCommand::Gzip => {
-            let mut enc = RawZlibEncoder::new(ZlibMode::Gzip, opts)?;
-            let mut dst = enc.compress_chunk(src)?;
-            dst.extend(enc.finish()?);
-            dst
-        },
-        ZlibCommand::Inflate => {
-            let mut dec = RawZlibDecoder::new(ZlibMode::Inflate, opts)?;
-            let mut dst = dec.decompress_chunk(src)?;
-            dst.extend(dec.finish()?);
-            dst
-        },
-        ZlibCommand::InflateRaw => {
-            let mut dec = RawZlibDecoder::new(ZlibMode::InflateRaw, opts)?;
-            let mut dst = dec.decompress_chunk(src)?;
-            dst.extend(dec.finish()?);
-            dst
-        },
-        ZlibCommand::Gunzip => {
-            let mut dec = RawZlibDecoder::new(ZlibMode::Gunzip, opts)?;
-            let mut dst = dec.decompress_chunk(src)?;
-            dst.extend(dec.finish()?);
-            dst
-        },
-        ZlibCommand::Unzip => {
-            let mut dec = RawZlibDecoder::new(ZlibMode::Unzip, opts)?;
-            let mut dst = dec.decompress_chunk(src)?;
-            dst.extend(dec.finish()?);
-            dst
-        },
-    };
-
-    Buffer(out).into_js(&ctx)
+    let src = bytes.as_bytes(&ctx)?;
+    output.finish(&ctx, convert(mode, opts, src, output.limit))
 }
 
 pub(crate) fn crc32<'js>(
@@ -204,23 +148,23 @@ pub(crate) fn crc32<'js>(
     Ok(f64::from(hasher.finalize()))
 }
 
-define_cb_function!(deflate, zlib_converter, ZlibCommand::Deflate);
-define_sync_function!(deflate_sync, zlib_converter, ZlibCommand::Deflate);
+define_cb_function!(deflate, zlib_converter, ZlibMode::Deflate);
+define_sync_function!(deflate_sync, zlib_converter, ZlibMode::Deflate);
 
-define_cb_function!(deflate_raw, zlib_converter, ZlibCommand::DeflateRaw);
-define_sync_function!(deflate_raw_sync, zlib_converter, ZlibCommand::DeflateRaw);
+define_cb_function!(deflate_raw, zlib_converter, ZlibMode::DeflateRaw);
+define_sync_function!(deflate_raw_sync, zlib_converter, ZlibMode::DeflateRaw);
 
-define_cb_function!(gzip, zlib_converter, ZlibCommand::Gzip);
-define_sync_function!(gzip_sync, zlib_converter, ZlibCommand::Gzip);
+define_cb_function!(gzip, zlib_converter, ZlibMode::Gzip);
+define_sync_function!(gzip_sync, zlib_converter, ZlibMode::Gzip);
 
-define_cb_function!(inflate, zlib_converter, ZlibCommand::Inflate);
-define_sync_function!(inflate_sync, zlib_converter, ZlibCommand::Inflate);
+define_cb_function!(inflate, zlib_converter, ZlibMode::Inflate);
+define_sync_function!(inflate_sync, zlib_converter, ZlibMode::Inflate);
 
-define_cb_function!(inflate_raw, zlib_converter, ZlibCommand::InflateRaw);
-define_sync_function!(inflate_raw_sync, zlib_converter, ZlibCommand::InflateRaw);
+define_cb_function!(inflate_raw, zlib_converter, ZlibMode::InflateRaw);
+define_sync_function!(inflate_raw_sync, zlib_converter, ZlibMode::InflateRaw);
 
-define_cb_function!(gunzip, zlib_converter, ZlibCommand::Gunzip);
-define_sync_function!(gunzip_sync, zlib_converter, ZlibCommand::Gunzip);
+define_cb_function!(gunzip, zlib_converter, ZlibMode::Gunzip);
+define_sync_function!(gunzip_sync, zlib_converter, ZlibMode::Gunzip);
 
-define_cb_function!(unzip, zlib_converter, ZlibCommand::Unzip);
-define_sync_function!(unzip_sync, zlib_converter, ZlibCommand::Unzip);
+define_cb_function!(unzip, zlib_converter, ZlibMode::Unzip);
+define_sync_function!(unzip_sync, zlib_converter, ZlibMode::Unzip);

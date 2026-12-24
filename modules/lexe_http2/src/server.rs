@@ -35,8 +35,8 @@ use rquickjs::{
     class::Trace,
     module::{Declarations, Exports, ModuleDef},
     prelude::{Func, Opt, Rest, This},
-    qjs, Array, Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Result, Undefined,
-    Value,
+    qjs, Array, CatchResultExt, Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object,
+    Result, Undefined, Value,
 };
 use tokio::{
     net::TcpListener,
@@ -358,33 +358,35 @@ impl<'js> Http2Server<'js> {
         let reject_unauthorized = server.borrow().reject_unauthorized;
         let sni_registry = server.borrow().sni_registry.clone();
 
+        // Numeric addresses need no DNS. Publish the ephemeral port before
+        // listen() returns while delivering the listening event asynchronously.
+        let bound = host.parse::<std::net::IpAddr>().ok().map(|ip| {
+            let listener = std::net::TcpListener::bind((ip, port))?;
+            listener.set_nonblocking(true)?;
+            TcpListener::from_std(listener)
+        });
+        if let Some(Ok(listener)) = &bound {
+            Self::set_bound_address(&ctx, &server, listener)?;
+        }
         ctx.spawn_exit_simple(async move {
-            let listener = match TcpListener::bind((host.as_str(), port)).await {
-                Ok(l) => l,
-                Err(e) => {
-                    listen_loop_ref.unreference();
-                    return Err(Exception::throw_message(&ctx2, &e.to_string()));
-                },
+            let binding = match bound {
+                Some(result) => result,
+                None => TcpListener::bind((host.as_str(), port)).await,
             };
-            let addr = match listener.local_addr() {
-                Ok(a) => a,
-                Err(e) => {
+            let listener = match binding {
+                Ok(listener) => listener,
+                Err(err) => {
                     listen_loop_ref.unreference();
-                    return Err(Exception::throw_message(&ctx2, &e.to_string()));
-                },
+                    let cause = Exception::from_message(ctx2.clone(), &err.to_string())?;
+                    if err.kind() == std::io::ErrorKind::AddrInUse {
+                        cause.set("code", "EADDRINUSE")?;
+                    }
+                    return Self::emit_str(server, &ctx2, "error", vec![cause.into_value()], false);
+                }
             };
-            let address = Object::new(ctx2.clone())?;
-            address.set("address", addr.ip().to_string())?;
-            address.set("port", addr.port())?;
-            address.set(
-                "family",
-                if addr.is_ipv4() { "IPv4" } else { "IPv6" },
-            )?;
-            server.borrow_mut().address = address.into_value();
-            server
-                .borrow()
-                .listening
-                .store(true, Ordering::Relaxed);
+            if !server.borrow().listening() {
+                Self::set_bound_address(&ctx2, &server, &listener)?;
+            }
             Self::emit_str(server.clone(), &ctx2, "listening", vec![], false)?;
             let mut accept_backoff = AcceptBackoff::new();
             loop {
@@ -448,6 +450,24 @@ impl<'js> Http2Server<'js> {
 }
 
 impl<'js> Http2Server<'js> {
+    fn set_bound_address(
+        ctx: &Ctx<'js>,
+        server: &Class<'js, Self>,
+        listener: &TcpListener,
+    ) -> Result<()> {
+        let addr = listener
+            .local_addr()
+            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
+        let address = Object::new(ctx.clone())?;
+        address.set("address", addr.ip().to_string())?;
+        address.set("port", addr.port())?;
+        address.set("family", if addr.is_ipv4() { "IPv4" } else { "IPv6" })?;
+        let mut state = server.borrow_mut();
+        state.address = address.into_value();
+        state.listening.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn alloc(
         ctx: Ctx<'js>,
         secure: Option<(Arc<SecureContext>, bool, bool)>,
@@ -569,6 +589,17 @@ async fn drive_server_respond(
             },
         };
         match msg {
+            ServerStreamMsg::Informational(response) => {
+                if let H2Responder::Stream(sender) = &mut responder {
+                    if let Err(err) = sender.send_informational(response) {
+                        return (
+                            resp_status,
+                            bytes_sent,
+                            Some(err.reason().unwrap_or(h2::Reason::INTERNAL_ERROR).into()),
+                        );
+                    }
+                }
+            },
             ServerStreamMsg::Head {
                 status,
                 headers,
@@ -614,16 +645,7 @@ async fn drive_server_respond(
                         let _ = s.send_data(Bytes::new(), true);
                     }
                     if has_trailers {
-                        let mut trailer_map = http::HeaderMap::new();
-                        for (k, v) in trailers {
-                            if let (Ok(name), Ok(val)) = (
-                                http::header::HeaderName::from_bytes(k.as_bytes()),
-                                http::header::HeaderValue::from_str(&v),
-                            ) {
-                                trailer_map.append(name, val);
-                            }
-                        }
-                        let _ = s.send_trailers(trailer_map);
+                        let _ = s.send_trailers(trailers);
                     }
                 }
                 break;
@@ -962,52 +984,45 @@ fn dispatch_stream<'js>(
         server_rx,
     ));
 
-    let _ = ServerHttp2Session::emit_str(
-        session.clone(),
-        ctx,
-        "stream",
-        vec![
+    let dispatched = (|| -> Result<()> {
+        let _scope = Http2Stream::enter(&stream, ctx)?;
+        let args = vec![
             stream.clone().into_value(),
-            stream_headers.clone().into_value(),
-            flags_val.clone(),
-        ],
-        false,
-    );
-
-    if let Some(srv) = server {
-        let _ = Http2Server::emit_str(
-            srv.clone(),
-            ctx,
-            "stream",
-            vec![
-                stream.clone().into_value(),
-                stream_headers.into_value(),
-                flags_val,
-            ],
-            false,
-        );
-        if srv.borrow().has_listener_str("request") {
-            let (req_val, res_val) =
-                match crate::compat::wrap_request_response(ctx, stream.clone(), stream.clone()) {
-                    Ok(pair) => pair,
-                    Err(_) => (stream.clone().into_value(), stream.clone().into_value()),
-                };
-            let _ =
-                Http2Server::emit_str(srv.clone(), ctx, "request", vec![req_val, res_val], false);
+            stream_headers.into_value(),
+            flags_val,
+        ];
+        ServerHttp2Session::emit_str(session.clone(), ctx, "stream", args.clone(), false)?;
+        if let Some(srv) = server {
+            Http2Server::emit_str(srv.clone(), ctx, "stream", args, false)?;
         }
-    } else if session.borrow().has_listener_str("request") {
-        let (req_val, res_val) =
-            match crate::compat::wrap_request_response(ctx, stream.clone(), stream.clone()) {
-                Ok(pair) => pair,
-                Err(_) => (stream.clone().into_value(), stream.clone().into_value()),
-            };
-        let _ = ServerHttp2Session::emit_str(
-            session.clone(),
-            ctx,
-            "request",
-            vec![req_val, res_val],
-            false,
-        );
+        let request_listener = match server {
+            Some(srv) => srv.borrow().has_listener_str("request"),
+            None => session.borrow().has_listener_str("request"),
+        };
+        if request_listener {
+            let (req, res) =
+                crate::compat::wrap_request_response(ctx, stream.clone(), stream.clone())?;
+            if let Some(srv) = server {
+                Http2Server::emit_str(srv.clone(), ctx, "request", vec![req, res], false)?;
+            } else {
+                ServerHttp2Session::emit_str(
+                    session.clone(),
+                    ctx,
+                    "request",
+                    vec![req, res],
+                    false,
+                )?;
+            }
+        }
+        Ok(())
+    })()
+    .catch(ctx);
+    if let Err(err) = dispatched {
+        // Reset only this stream. A process-level exception handler may
+        // recover and keep using the rest of the session.
+        let reset = Http2Stream::handler_failed(&stream, ctx);
+        lexe_context::report_callback_error(ctx, err);
+        return reset;
     }
 
     let ctx_s = ctx.clone();

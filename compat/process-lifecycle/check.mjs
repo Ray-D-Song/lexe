@@ -1,7 +1,9 @@
 // This harness owns process timeouts and exit assertions outside the runtime
 // under test. Run with: node compat/process-lifecycle/check.mjs <lexe | node>
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
+import { promisify } from "node:util";
 import { closeSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -152,13 +154,16 @@ test("beforeExit repeats only when callbacks create referenced work", () => {
 test("unsettled entry and unhandled rejection stop without running later effects", () => {
   const cases = [
     ["stalled.mjs", "await new Promise(() => {})", 13, /unsettled top-level await/],
+    ["stalled-parent.mjs", "import './stalled.mjs'", 13, /unsettled top-level await/],
+    ["stalled-import.mjs", "await import('./stalled.mjs')", 13, /unsettled top-level await/],
     ["reject.cjs", "Promise.reject(Error('rejected')); setTimeout(() => console.log('late'), 5)", 1, /rejected/],
     ["exit.cjs", "process.exitCode = 7; try { process.exit() } catch {} console.log('late')", 7, /^$/],
   ];
   for (const [file, source, status, diagnostic] of cases) {
     const result = spawnSync(runtime, [fixture(file, source)], { cwd: dir, encoding: "utf8", timeout: 5000 });
     assert.ifError(result.error);
-    assert.equal(result.status, status, result.stderr);
+    assert.equal(result.signal, null, [file, result.signal, result.stderr].join("\n"));
+    assert.equal(result.status, status, [file, result.stderr].join("\n"));
     assert.equal(result.stdout, "");
     assert.match(result.stderr, diagnostic);
   }
@@ -172,6 +177,52 @@ test("unsettled entry and unhandled rejection stop without running later effects
   assert.equal(run(handled), "caught\nunhandledRejection listener\ndone");
 });
 
+test("require rejects an asynchronous module graph before evaluation and import can run it", () => {
+  fixture("data.txt", "payload");
+  fixture("read.mjs", `
+    import { readFile } from 'node:fs/promises'
+    console.log('started')
+    export default await readFile('data.txt', 'utf8')
+  `);
+  fixture("parent-esm.mjs", "export { default } from './read.mjs'");
+  const entry = fixture("require-graph.mjs", `
+    import { createRequire } from 'node:module'
+    const load = createRequire(import.meta.url)
+    const attempt = () => {
+      try { load('./parent-esm.mjs') } catch (err) { console.log(err.code) }
+    }
+    attempt()
+    console.log((await import('./parent-esm.mjs')).default)
+    attempt()
+  `);
+  assert.equal(run(entry), "ERR_REQUIRE_ASYNC_MODULE\nstarted\npayload\nERR_REQUIRE_ASYNC_MODULE");
+});
+
+test("ESM URLs keep search and hash in the cache key and validate attributes on cache hits", () => {
+  fixture("with space.mjs", "export default import.meta.url");
+  fixture("config.json", '{"n":1}');
+  fixture("other.json", '{"n":2}');
+  const entry = fixture("urls.mjs", `
+    import { createRequire } from 'node:module'
+    const load = createRequire(import.meta.url)
+    try { createRequire('relative.js') } catch (err) { console.log(err.code) }
+    const url = './with%20space.mjs?v=1#part'
+    const a = await import(url)
+    console.log(a.default === import.meta.resolve(url), a === await import('./with space.mjs?v=1#part'),
+      a !== await import('./with%20space.mjs?v=2#part'), a !== await import('./with%20space.mjs?v=1#other'))
+    const json = { with: { type: 'json' } }
+    const config = (await import('./config.json', json)).default
+    console.log(config === load('./config.json'), load('./other.json') === (await import('./other.json', json)).default,
+      config !== (await import('./config.json?copy', json)).default)
+    try { await import('./config.json') } catch (err) { console.log(err.code) }
+    try { await import(url, json) } catch (err) { console.log(err.code) }
+  `);
+  assert.equal(run(entry), [
+    "ERR_INVALID_ARG_VALUE", "true true true true", "true true true",
+    "ERR_IMPORT_ATTRIBUTE_MISSING", "ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE",
+  ].join("\n"));
+});
+
 test("a caught module evaluation error does not also trigger unhandledRejection", () => {
   fixture("throw.mjs", "throw Error('module error')");
   const entry = fixture("caught-import.mjs", `
@@ -179,6 +230,69 @@ test("a caught module evaluation error does not also trigger unhandledRejection"
     try { await import('./throw.mjs') } catch (err) { console.log(err.message) }
   `);
   assert.equal(run(entry), "module error");
+});
+
+test("an idle HTTP agent does not wait for the peer's keep-alive timeout", async () => {
+  const server = createServer((_req, res) => res.end("ok"));
+  server.keepAliveTimeout = 60000;
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const entry = fixture("keep-alive.cjs", `
+    const http = require('node:http')
+    const agent = new http.Agent({keepAlive:true})
+    const options = { host:'127.0.0.1', port:${server.address().port}, agent }
+    http.get(options, res => {
+      let data = ''
+      res.on('data', chunk => data += chunk)
+      res.on('end', () => console.log(data))
+    })
+  `);
+  try {
+    const { stdout } = await promisify(execFile)(runtime, [entry], { timeout: 8000, killSignal: "SIGKILL" });
+    assert.equal(stdout.trim(), "ok");
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("an HTTP/2 handler exception reaches uncaughtException and resets only the failed stream", () => {
+  const entry = fixture("http2-throw.cjs", `
+    const http2 = require('node:http2')
+    const server = http2.createServer()
+    let failed
+    process.once('uncaughtException', (err, origin) => {
+      console.log(origin, err.message)
+      if (err.message !== 'handler failed') process.exit(2)
+      // Node 24.3 delegates recovery to the application. Record this explicitly
+      // so the baseline can finish and a missing Lexe reset still fails.
+      if (!failed.closed && !failed.destroyed) {
+        console.log('application reset')
+        failed.close(http2.constants.NGHTTP2_INTERNAL_ERROR)
+      }
+    })
+    server.on('stream', (stream, headers) => {
+      if (headers[':path'] === '/bad') {
+        failed = stream
+        stream.on('error', err => { if (err.code !== 'ERR_HTTP2_STREAM_ERROR') throw err })
+        throw Error('handler failed')
+      }
+      stream.end('recovered')
+    })
+    server.listen(0, '127.0.0.1', () => {
+      const client = http2.connect('http://127.0.0.1:' + server.address().port)
+      const bad = client.request({ ':path': '/bad' })
+      bad.on('error', err => console.log(err.code))
+      bad.once('close', () => {
+        const next = client.request()
+        next.on('data', chunk => console.log(chunk.toString()))
+        next.on('end', () => { client.close(); server.close() })
+        next.end()
+      })
+      bad.end()
+    })
+  `);
+  const recovery = runtime === process.execPath ? "application reset\n" : "";
+  assert.equal(run(entry), `uncaughtException handler failed\n${recovery}ERR_HTTP2_STREAM_ERROR\nrecovered`);
 });
 
 test("worker exit, exitCode and chdir never affect the parent", () => {
@@ -227,6 +341,81 @@ test("worker exit releases a listening socket before the parent reuses its port"
   assert.equal(run(file), "rebound 6 true");
 });
 
+test("terminate interrupts a blocked worker and releases its port before one exit", () => {
+  const entry = fixture("terminate-worker.mjs", `
+    import { Worker, postMessageToThread } from "node:worker_threads"
+    import { createServer } from "node:net"
+    import { once } from "node:events"
+    const w = new Worker(\`
+      const { parentPort } = require("node:worker_threads")
+      // Removing a VM timeout must leave the worker termination hook installed.
+      require("node:vm").runInThisContext("1 + 1", {timeout: 1000})
+      const server = require("node:net").createServer()
+      server.listen(0, "127.0.0.1", () => {
+        parentPort.postMessage(server.address().port)
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)
+        while (true) {}
+      })
+    \`, {eval: true})
+    const exits = []
+    w.on("exit", (...args) => exits.push(args))
+    const [port] = await once(w, "message")
+    try { await postMessageToThread(w.threadId, 1, 25) }
+    catch (e) { console.log(e.code) }
+    const result = await w.terminate()
+    const server = createServer().listen(port, "127.0.0.1")
+    await once(server, "listening")
+    console.log(result, w.threadId, JSON.stringify(exits), server.address().port === port)
+    server.close()
+  `);
+  assert.equal(run(entry), "ERR_WORKER_MESSAGING_TIMEOUT\n1 -1 [[1]] true");
+});
+
+test("nested workers deliver queued port messages and release listeners on natural exit", () => {
+  const entry = fixture("worker-tree.cjs", `
+    const { Worker, parentPort, MessageChannel, isMainThread, workerData } = require("node:worker_threads")
+    const { once } = require("node:events")
+    if (isMainThread) {
+      const refs = []
+      async function start() {
+        const captured = new Uint8Array(256 * 1024)
+        const worker = new Worker(__filename, { workerData: 1 })
+        refs.push(new WeakRef(captured), new WeakRef(worker))
+        worker.on("message", value => { captured[0] = value })
+        const [exit] = await once(worker, "exit")
+        console.log(exit, captured[0])
+      }
+      ;(async () => {
+        const { Session } = require("node:inspector/promises")
+        const session = new Session()
+        session.connect()
+        try {
+          await start()
+          for (let i = 0; i < 2; i++) {
+            await new Promise(resolve => setImmediate(resolve))
+            await session.post("HeapProfiler.collectGarbage")
+          }
+          console.log(refs.filter(ref => ref.deref() !== undefined).length)
+        } finally {
+          session.disconnect()
+        }
+      })()
+    } else if (workerData === 1) {
+      const { port1, port2 } = new MessageChannel()
+      port1.postMessage(42)
+      const child = new Worker(__filename, { workerData: port2, transferList: [port2] })
+      port1.once("message", data => { parentPort.postMessage(data); port1.close() })
+      child.once("error", err => { throw err })
+    } else {
+      workerData.once("message", value => {
+        workerData.postMessage(value)
+        workerData.close()
+      })
+    }
+  `);
+  assert.equal(run(entry), "0 42\n0");
+});
+
 test("node:test runs standalone and nested failures exactly once and reports them", () => {
   const file = fixture("negative.test.js", `
     const {test, describe, it} = require("node:test")
@@ -247,6 +436,39 @@ test("node:test runs standalone and nested failures exactly once and reports the
   fixture("empty.test.js", "void 0");
   assert.match(check("test", "-d", dir, "empty.test"), /No tests registered/);
   assert.match(check("test", "-d", dir, "no-match.test"), /No matching tests/);
+});
+
+test("node:test.run executes the requested files and reports failures without failing the caller", () => {
+  fixture("mixed.cjs", `
+    const {test} = require('node:test')
+    process.stdout.write('partial output')
+    test.only("first", () => {})
+    test("broken", () => { throw Error("intentional") })
+  `);
+  fixture("next.mjs", `
+    import {test, skip} from 'node:test'
+    test("planned", t => { t.plan(2); t.assert.ok(true) })
+    skip("later")
+  `);
+  const file = fixture("runner.cjs", `
+    const {run} = require('node:test')
+    const stream = run({files: ['mixed.cjs', 'next.mjs'], concurrency: false})
+    const failed = [], passed = [], events = []
+    let counts, success, output = ''
+    stream.on('test:fail', e => failed.push([e.name, e.details.error.code]))
+    stream.on('test:pass', e => passed.push(e.name))
+    stream.on('test:stdout', e => { output += e.message })
+    stream.on('test:summary', e => { counts = e.counts; success = e.success })
+    stream.on('data', e => { if (e.type === 'test:start') events.push(e.data.name) })
+    stream.on('end', () => console.log(JSON.stringify({failed, passed, events, counts, success, output})))
+  `);
+  const { failed, passed, events, counts, success, output } = JSON.parse(run(file));
+  assert.deepEqual(failed, [["broken", "ERR_TEST_FAILURE"], ["planned", "ERR_TEST_FAILURE"]]);
+  assert.deepEqual(passed, ["first", "later"]);
+  assert.deepEqual(events, ["first", "broken", "planned", "later"]);
+  assert.equal(success, false);
+  assert.deepEqual([counts.tests, counts.passed, counts.failed, counts.skipped], [4, 1, 2, 1]);
+  assert.equal(output, "partial output");
 });
 
 test("standard descriptors support fstat, read and write without closing the originals", () => {

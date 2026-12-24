@@ -6,6 +6,7 @@ import { PassThrough } from "node:stream";
 import { join } from "node:path";
 import { platform, tmpdir } from "node:os";
 import process from "node:process";
+import { promisify } from "node:util";
 const IS_WINDOWS = platform() === "win32";
 
 it("node:child_process should be the same as child_process", () => {
@@ -98,21 +99,32 @@ describe("spawn", () => {
     });
   });
 
-  it("should handle errors from the child process", (done) => {
+  it("reports ENOENT then close without an exit event", async () => {
     if (process.env._VIRTUAL_ENV) {
       //QEMU spawns nonexistent-command successfully
-      return done();
+      return;
     }
-    const command = "nonexistent-command";
-    const child = spawn(command);
+    const command = join(tmpdir(), `lexe-missing-${process.pid}`);
+    const child = spawn(command, ["arg"]);
+    const events: string[] = [];
+    let error: any;
     child.on("error", (err) => {
-      try {
-        expect(err).toBeTruthy();
-        done();
-      } catch (error) {
-        done(error);
-      }
+      events.push("error");
+      error = err;
     });
+    child.on("exit", () => events.push("exit"));
+    const closed = await new Promise((resolve) => {
+      child.on("close", (code, signal) => {
+        events.push("close");
+        resolve([code, signal]);
+      });
+    });
+    expect(events).toEqual(["error", "close"]);
+    expect(error.code).toBe("ENOENT");
+    expect(error.path).toBe(command);
+    expect(error.spawnargs).toEqual(["arg"]);
+    expect(closed).toEqual([error.errno, null]);
+    expect(child.exitCode).toBe(error.errno);
   });
 
   it("should handle child process termination", (done) => {
@@ -322,6 +334,8 @@ describe("spawnSync, execSync, and execFileSync", () => {
         maxBuffer: 128,
       });
       expect(capped.error?.code).toBe("ENOBUFS");
+      expect(capped.stdout.length).toBeGreaterThan(128);
+      expect(capped.output[1]).toEqual(capped.stdout);
     }
   });
 
@@ -468,6 +482,20 @@ describe("spawn options, properties, stdio, and unref", () => {
       });
     });
     expect(events).toEqual(["exit:0", "close:0"]);
+  });
+
+  it("promisified exec functions expose the child and both output streams", async () => {
+    const run = promisify(execFile);
+    const source = "process.stdout.write('out'); process.stderr.write('err')";
+    const pending = run(process.execPath, ["-e", source]);
+    expect(pending.child).toBeInstanceOf(ChildProcess);
+    expect(await pending).toEqual({ stdout: "out", stderr: "err" });
+    const error = await run(process.execPath, ["-e", source + "; process.exitCode = 7"])
+      .catch((err) => err);
+    expect([error.code, error.stdout, error.stderr]).toEqual([7, "out", "err"]);
+    const shell = promisify(exec)("echo hello");
+    expect(shell.child).toBeInstanceOf(ChildProcess);
+    expect((await shell).stdout.trim()).toBe("hello");
   });
 
   it("exec and execFile support encoding, timeout, and maxBuffer", async () => {

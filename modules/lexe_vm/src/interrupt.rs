@@ -4,7 +4,6 @@
 use std::{
     collections::HashMap,
     ffi::c_void,
-    ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex, OnceLock,
@@ -95,8 +94,8 @@ fn pop_sigint_handler() {
     }
 }
 
-unsafe extern "C" fn vm_interrupt_handler(_rt: *mut qjs::JSRuntime, opaque: *mut c_void) -> i32 {
-    let rt_key = opaque as usize;
+unsafe extern "C" fn vm_interrupt_handler(rt: *mut qjs::JSRuntime, _opaque: *mut c_void) -> i32 {
+    let rt_key = rt as usize;
     let Ok(mut map) = interrupt_states().lock() else {
         return 0;
     };
@@ -217,7 +216,7 @@ impl InterruptGuard {
 
         if was_empty {
             unsafe {
-                qjs::JS_SetInterruptHandler(rt, Some(vm_interrupt_handler), rt as *mut c_void);
+                qjs::JS_SetVMInterruptHandler(rt, Some(vm_interrupt_handler));
             }
         }
 
@@ -288,7 +287,7 @@ impl Drop for InterruptGuard {
         };
         if became_empty {
             unsafe {
-                qjs::JS_SetInterruptHandler(self.rt, None, ptr::null_mut());
+                qjs::JS_SetVMInterruptHandler(self.rt, None);
             }
         }
     }
@@ -297,6 +296,6 @@ impl Drop for InterruptGuard {
 pub fn clear_runtime_interrupts(rt: *mut qjs::JSRuntime) {
     interrupt_states().lock().unwrap().remove(&(rt as usize));
     unsafe {
-        qjs::JS_SetInterruptHandler(rt, None, ptr::null_mut());
+        qjs::JS_SetVMInterruptHandler(rt, None);
     }
 }

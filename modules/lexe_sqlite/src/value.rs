@@ -1,7 +1,9 @@
 use lexe_utils::bytes::ObjectBytes;
-use rquickjs::{Array, Ctx, Function, IntoJs, Object, Result, Value};
+use rquickjs::{qjs, Array, BigInt, Ctx, Function, IntoJs, Object, Result, Value};
 
-use crate::error::{throw_invalid_arg_type, throw_out_of_range, throw_sqlite_error};
+use crate::error::{
+    throw_invalid_arg_type, throw_invalid_arg_value, throw_out_of_range, throw_sqlite_error,
+};
 use crate::ffi::{
     self, sqlite3_context, sqlite3_stmt, sqlite3_value, SQLITE_BLOB, SQLITE_FLOAT, SQLITE_INTEGER,
     SQLITE_NULL, SQLITE_TEXT,
@@ -31,6 +33,37 @@ pub fn is_safe_integer(val: i64) -> bool {
     (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&val)
 }
 
+// JS_ToBigInt64 deliberately wraps modulo 2^64. Compare the round trip
+// before SQLite sees the value so an out-of-range key cannot alias a row.
+fn checked_bigint<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Option<i64>> {
+    let Some(bigint) = value.as_big_int() else {
+        return Ok(None);
+    };
+    let number = bigint.clone().to_i64()?;
+    let exact = BigInt::from_i64(ctx.clone(), number)?;
+    let same = unsafe {
+        qjs::JS_IsStrictEqual(
+            ctx.as_raw().as_ptr(),
+            value.as_raw(),
+            exact.as_value().as_raw(),
+        )
+    };
+    Ok(same.then_some(number))
+}
+
+fn integer_to_js<'js>(ctx: &Ctx<'js>, val: i64, read_bigints: bool) -> Result<Value<'js>> {
+    if read_bigints {
+        return Ok(BigInt::from_i64(ctx.clone(), val)?.into_value());
+    }
+    if is_safe_integer(val) {
+        return Ok(Value::new_float(ctx.clone(), val as f64));
+    }
+    Err(throw_out_of_range(
+        ctx,
+        format!("Value is too large to be represented as a JavaScript number: {val}"),
+    ))
+}
+
 pub fn sqlite_value_to_js<'js>(
     ctx: &Ctx<'js>,
     value: *mut sqlite3_value,
@@ -39,19 +72,7 @@ pub fn sqlite_value_to_js<'js>(
     unsafe {
         match ffi::sqlite3_value_type(value) {
             SQLITE_NULL => Ok(Value::new_null(ctx.clone())),
-            SQLITE_INTEGER => {
-                let val = ffi::sqlite3_value_int64(value);
-                if read_bigints {
-                    return val.into_js(ctx);
-                }
-                if is_safe_integer(val) {
-                    return Ok(Value::new_float(ctx.clone(), val as f64));
-                }
-                Err(throw_out_of_range(
-                    ctx,
-                    format!("Value is too large to be represented as a JavaScript number: {val}"),
-                ))
-            },
+            SQLITE_INTEGER => integer_to_js(ctx, ffi::sqlite3_value_int64(value), read_bigints),
             SQLITE_FLOAT => Ok(Value::new_float(
                 ctx.clone(),
                 ffi::sqlite3_value_double(value),
@@ -109,7 +130,7 @@ pub fn js_to_sqlite_result<'js>(
             return;
         }
         if value.is_big_int() {
-            if let Ok(v) = value.as_big_int().unwrap().clone().to_i64() {
+            if let Ok(Some(v)) = checked_bigint(ctx, &value) {
                 ffi::sqlite3_result_int64(sqlite_ctx, v);
                 return;
             }
@@ -160,17 +181,7 @@ pub fn column_to_js<'js>(
         match ffi::sqlite3_column_type(stmt, column) {
             SQLITE_NULL => Ok(Value::new_null(ctx.clone())),
             SQLITE_INTEGER => {
-                let val = ffi::sqlite3_column_int64(stmt, column);
-                if read_bigints {
-                    return val.into_js(ctx);
-                }
-                if is_safe_integer(val) {
-                    return Ok(Value::new_float(ctx.clone(), val as f64));
-                }
-                Err(throw_out_of_range(
-                    ctx,
-                    format!("Value is too large to be represented as a JavaScript number: {val}"),
-                ))
+                integer_to_js(ctx, ffi::sqlite3_column_int64(stmt, column), read_bigints)
             },
             SQLITE_FLOAT => Ok(Value::new_float(
                 ctx.clone(),
@@ -244,7 +255,7 @@ pub fn bind_js_value<'js>(
     value: Value<'js>,
 ) -> Result<()> {
     unsafe {
-        if value.is_null() || value.is_undefined() {
+        if value.is_null() {
             let r = ffi::sqlite3_bind_null(stmt, index);
             if r != ffi::SQLITE_OK {
                 return Err(throw_sqlite_error(ctx, ptr::null_mut()));
@@ -269,12 +280,9 @@ pub fn bind_js_value<'js>(
             return Ok(());
         }
         if value.is_big_int() {
-            let v = value
-                .as_big_int()
-                .unwrap()
-                .clone()
-                .to_i64()
-                .map_err(|_| throw_out_of_range(ctx, "BigInt value is too large for SQLite"))?;
+            let v = checked_bigint(ctx, &value)?.ok_or_else(|| {
+                throw_invalid_arg_value(ctx, "BigInt value is too large to bind.")
+            })?;
             let r = ffi::sqlite3_bind_int64(stmt, index, v);
             if r != ffi::SQLITE_OK {
                 return Err(throw_sqlite_error(ctx, ptr::null_mut()));
@@ -293,11 +301,10 @@ pub fn bind_js_value<'js>(
                 return Ok(());
             }
         }
-        Err(throw_invalid_arg_type(
+        Err(crate::error::throw_type_error_code(
             ctx,
-            "value",
-            "number, string, bigint, null, undefined, or ArrayBufferView",
-            &super::path::js_type_name(&value),
+            "ERR_INVALID_ARG_TYPE",
+            format!("Provided value cannot be bound to SQLite parameter {index}."),
         ))
     }
 }

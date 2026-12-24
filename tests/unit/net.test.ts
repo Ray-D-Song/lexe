@@ -1,11 +1,35 @@
 import fs from "node:fs";
 import defaultImport from "node:net";
+import { getEventListeners } from "node:events";
 import legacyImport from "net";
 import os from "node:os";
 import path from "node:path";
 
 it("node:net should be the same as net", () => {
   expect(defaultImport).toStrictEqual(legacyImport);
+});
+
+it("aborts a connected socket once and frees the abort listener on close", async () => {
+  const server = defaultImport.createServer((socket) => socket.on("error", () => {}));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as defaultImport.AddressInfo;
+  const ac = new AbortController();
+  const events: string[] = [];
+  const socket = defaultImport.createConnection({ port, host: "127.0.0.1", signal: ac.signal });
+  try {
+    socket.on("error", (err: any) => events.push([err.name, err.code, err.cause].join("/")));
+    socket.once("connect", () => {
+      events.push("connect");
+      ac.abort("stop");
+    });
+    const failed = await new Promise<boolean>((resolve) => socket.once("close", resolve));
+    expect(failed).toBe(true);
+    expect(events).toEqual(["connect", "AbortError/ABORT_ERR/stop"]);
+    expect(getEventListeners(ac.signal, "abort")).toHaveLength(0);
+  } finally {
+    socket.destroy();
+    server.close();
+  }
 });
 
 it("normalizes the initial keep-alive delay on the public Socket", () => {

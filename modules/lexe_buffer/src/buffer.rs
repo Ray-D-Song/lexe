@@ -8,12 +8,11 @@ use crate::codec::{
 };
 use lexe_encoding::{Encoder, NodeEncoding};
 use lexe_utils::{
-    bytes::{get_array_bytes, get_start_end_indexes, ObjectBytes},
+    bytes::ObjectBytes,
     error_messages::{ERROR_MSG_ARRAY_BUFFER_DETACHED, ERROR_MSG_NOT_ARRAY_BUFFER},
     iterable_enum,
     primordials::Primordial,
     result::ResultExt,
-    string::get_coerced_string,
 };
 use rquickjs::{
     atom::PredefinedAtom,
@@ -328,64 +327,121 @@ fn concat<'js>(ctx: Ctx<'js>, list: Array<'js>, max_length: Opt<usize>) -> Resul
     Buffer(bytes).into_js(&ctx)
 }
 
+fn from_buffer<'js>(
+    ctx: &Ctx<'js>,
+    buffer: ArrayBuffer<'js>,
+    offset: Option<Value<'js>>,
+    length: Option<Value<'js>>,
+) -> Result<Value<'js>> {
+    let number = |value: Value<'js>| value.get::<Coerced<f64>>().map(|v| v.0);
+    let offset = offset.map(number).transpose()?.unwrap_or(0.0);
+    let offset = if offset.is_nan() { 0.0 } else { offset };
+    let size = buffer.len() as f64;
+    let bounds = |name: &str| {
+        throw_coded(
+            ctx,
+            true,
+            "ERR_BUFFER_OUT_OF_BOUNDS",
+            format!("\"{name}\" is outside of buffer bounds"),
+        )
+    };
+    if offset > size {
+        return Err(bounds("offset"));
+    }
+    if offset <= -1.0 {
+        return Err(Exception::throw_range(
+            ctx,
+            "Start offset is outside the bounds of the buffer",
+        ));
+    }
+    let remaining = size - offset;
+    let len = length
+        .filter(|v| !v.is_undefined())
+        .map(number)
+        .transpose()?
+        .unwrap_or(remaining);
+    if len > remaining {
+        return Err(bounds("length"));
+    }
+    // Construct from the actual ArrayBuffer. A valueOf hook may have detached
+    // it, so never hold a borrowed byte slice while coercing the arguments.
+    Buffer::from_array_buffer_offset_length(ctx, buffer, offset as usize, len as usize)
+}
+
 fn from<'js>(
     ctx: Ctx<'js>,
-    value: Value<'js>,
+    mut value: Value<'js>,
     offset_or_encoding: Opt<Value<'js>>,
-    length: Opt<usize>,
+    length: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
-    let mut encoding: Option<String> = None;
-    let mut offset = 0;
-
-    if let Some(offset_or_encoding) = offset_or_encoding.0 {
-        if offset_or_encoding.is_string() {
-            encoding = Some(offset_or_encoding.get()?);
-        } else if offset_or_encoding.is_number() {
-            offset = offset_or_encoding.get()?;
+    // Follow wrappers without recursing into Rust on a cyclic valueOf chain.
+    for _ in 0..256 {
+        if let Some(js) = value.as_string() {
+            let encoding = offset_or_encoding
+                .0
+                .as_ref()
+                .and_then(Value::as_string)
+                .map(|s| s.to_string())
+                .transpose()?;
+            return Buffer::from_units(&ctx, &string_units(js)?, encoding.as_deref());
         }
-    }
-
-    if let Some(js) = value.as_string() {
-        let units = string_units(js)?;
-        return Buffer::from_units(&ctx, &units, encoding.as_deref());
-    }
-    if let Some(bytes) = get_array_bytes(&value, offset, length.0)? {
-        return Buffer::from_encoding(&ctx, bytes);
-    }
-
-    if let Some(obj) = value.as_object() {
-        // Buffer.from(view) copies elements (including narrowing wider
-        // integers). Only the explicit ArrayBuffer overload shares storage.
-        if unsafe {
-            qjs::JS_GetTypedArrayType(value.as_raw()) >= 0 || qjs::JS_IsDataView(value.as_raw())
-        } {
+        let Some(obj) = value.as_object().filter(|_| !value.is_function()) else {
+            break;
+        };
+        if let Some(buffer) = ArrayBuffer::from_object(obj.clone()) {
+            return from_buffer(&ctx, buffer, offset_or_encoding.0, length.0);
+        }
+        // A view copies and narrows its elements. Only the ArrayBuffer
+        // overload accepts a byte offset and shares the underlying storage.
+        if value.is_array()
+            || unsafe {
+                qjs::JS_GetTypedArrayType(value.as_raw()) >= 0 || qjs::JS_IsDataView(value.as_raw())
+            }
+        {
             return BufferPrimordials::get(&ctx)?
                 .constructor
                 .construct((value,));
         }
-        if let Some(ab_bytes) = ObjectBytes::from_array_buffer(obj)? {
-            let bytes = ab_bytes.as_bytes(&ctx)?;
-            let (start, end) = get_start_end_indexes(bytes.len(), length.0, offset);
-
-            let (array_buffer, _, source_offset) = ab_bytes.get_array_buffer()?.unwrap();
-            return Buffer::from_array_buffer_offset_length(
-                &ctx,
-                array_buffer,
-                start + source_offset,
-                end - start,
-            );
+        if let Some(method) = obj.get::<_, Value>("valueOf")?.as_function() {
+            let inner: Value = method.call((This(obj.clone()),))?;
+            if inner != value && (inner.is_string() || inner.is_object()) {
+                value = inner;
+                continue;
+            }
         }
+        let len: Value = obj.get("length")?;
+        if !len.is_undefined() {
+            if !len.is_number() || len.as_number().is_some_and(|n| n.is_nan() || n <= 0.0) {
+                return Buffer::from_encoding(&ctx, Vec::new());
+            }
+            return BufferPrimordials::get(&ctx)?
+                .constructor
+                .construct((value,));
+        }
+        if obj
+            .get::<_, Value>("type")?
+            .as_string()
+            .is_some_and(|s| s.to_string().is_ok_and(|name| name == "Buffer"))
+        {
+            let data: Value = obj.get("data")?;
+            if data.is_array() {
+                return BufferPrimordials::get(&ctx)?.constructor.construct((data,));
+            }
+        }
+        if let Some(method) = obj
+            .get::<_, Value>(Symbol::to_primitive(ctx.clone()))?
+            .as_function()
+        {
+            let inner: Value = method.call((This(obj.clone()), "string"))?;
+            if inner.is_string() {
+                value = inner;
+                continue;
+            }
+        }
+        break;
     }
-
-    if let Some(string) = get_coerced_string(&value) {
-        let units: Vec<u16> = string.encode_utf16().collect();
-        return Buffer::from_units(&ctx, &units, encoding.as_deref());
-    }
-
-    Err(Exception::throw_message(
-        &ctx,
-        "value must be typed DataView, Buffer, ArrayBuffer, Uint8Array or interpretable as string",
-    ))
+    Err(throw_coded(&ctx, false, "ERR_INVALID_ARG_TYPE",
+        "The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object".into()))
 }
 
 fn is_buffer<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<bool> {

@@ -198,7 +198,7 @@ where
     let (destroy, mut closed) = watch::channel(false);
     Socket::mark_connected(socket);
     Socket::attach_raw_destroy(socket, destroy);
-    let driver = tokio::spawn(async move {
+    let mut driver = tokio::spawn(async move {
         tokio::select! {
             _ = closed.changed() => (),
             _ = connection => (),
@@ -206,8 +206,14 @@ where
     });
     let sock = socket.clone();
     let js = ctx.clone();
+    let loop_ref = sock.borrow().loop_ref();
     ctx.spawn_exit_simple(async move {
-        let _ = driver.await;
+        tokio::select! {
+            _ = &mut driver => {}
+            // Agents unref pooled sockets. Do not wait for the peer's idle
+            // timeout once all referenced requests and handles are gone.
+            _ = lexe_utils::event_loop::wait_until_io_unref(loop_ref) => driver.abort(),
+        }
         // Process the final response and its nextTick callbacks before close.
         tokio::task::yield_now().await;
         Socket::clear_raw_handles(&sock);

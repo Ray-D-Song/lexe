@@ -122,26 +122,44 @@ impl Resolver for PackageResolver {
         ctx: &Ctx,
         base: &str,
         name: &str,
-        _attr: Option<ImportAttributes>,
+        attr: Option<ImportAttributes>,
     ) -> Result<String> {
         if name.starts_with(CJS_IMPORT_PREFIX) {
             return Ok(name.to_string());
         }
 
-        if let Some((fs_path, _)) = crate::module::resolver::file_url_to_path_and_query(name) {
-            if Path::new(&fs_path).is_file() {
-                return Ok(name.to_string());
-            }
-        }
+        use crate::module::resolver::{
+            file_specifier_url, file_url_to_path_and_query, validate_import_attributes,
+        };
 
         let base = base.trim_start_matches(CJS_IMPORT_PREFIX);
-        let base_fs = crate::module::resolver::file_url_to_path_and_query(base)
+        let base_fs = file_url_to_path_and_query(base)
             .map(|(p, _)| p)
             .unwrap_or_else(|| base.to_string());
 
         trace!("Try resolve '{}' from '{}'", name, base_fs);
-
-        require_resolve(ctx, name, &base_fs, None, true).map(|name| name.into_owned())
+        // Normal path requests retain the fast path and existing extension
+        // lookup. URL decorations only participate in module identity.
+        let url = if name.starts_with("file:") || name.contains(['%', '?', '#']) {
+            file_specifier_url(name, base)
+        } else {
+            None
+        };
+        if let Some(url) = url {
+            if let Some((path, suffix)) = file_url_to_path_and_query(url.as_str()) {
+                let resolved = require_resolve(ctx, &path, &base_fs, None, true)?.into_owned();
+                validate_import_attributes(ctx, &resolved, attr.as_ref())?;
+                if let Some(suffix) = suffix {
+                    let mut key = crate::module::resolver::path_or_url_to_file_url(&resolved);
+                    key.push_str(&suffix);
+                    return Ok(key);
+                }
+                return Ok(resolved);
+            }
+        }
+        let resolved = require_resolve(ctx, name, &base_fs, None, true)?.into_owned();
+        validate_import_attributes(ctx, &resolved, attr.as_ref())?;
+        Ok(resolved)
     }
 }
 

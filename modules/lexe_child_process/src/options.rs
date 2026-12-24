@@ -84,7 +84,7 @@ pub fn make_errno_error<'js>(
     path: Option<&str>,
     msg: &str,
 ) -> Result<Value<'js>> {
-    let ex = Exception::from_message(ctx.clone(), msg)?;
+    let ex = lexe_utils::error::system_error(ctx, msg)?;
     let obj = ex.as_object();
     obj.set("code", code)?;
     obj.set("errno", errno)?;
@@ -116,6 +116,14 @@ pub fn io_error_to_errno(err: &std::io::Error) -> (&'static str, i32) {
             Some(libc::ETIMEDOUT) => "ETIMEDOUT",
             _ => "ERR_SYSTEM_ERROR",
         },
+    };
+    // libuv uses portable negative error numbers on Windows.
+    #[cfg(windows)]
+    let raw = match code {
+        "ENOENT" => -4058,
+        "EACCES" => -4092,
+        "ETIMEDOUT" => -4039,
+        _ => raw,
     };
     (code, raw)
 }

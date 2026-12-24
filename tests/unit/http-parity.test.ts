@@ -705,6 +705,28 @@ describe("ServerResponse & http.Server parity", () => {
     }
   });
 
+  it("keeps unjoined header and trailer values on incoming requests and responses", async () => {
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { "X-List": ["one", "two"], Trailer: "X-End" });
+      res.write(JSON.stringify(req.headersDistinct["x-item"]));
+      res.addTrailers({ "X-End": "done" });
+      res.end();
+    });
+    const { port, close } = await listenServer(server);
+    try {
+      const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+        http.get({ host: "127.0.0.1", port, headers: { "X-Item": ["a", "b"], TE: "trailers" } }, resolve)
+          .on("error", reject);
+      });
+      expect(await readBody(response)).toBe('["a","b"]');
+      expect(response.headers["x-list"]).toBe("one, two");
+      expect(response.headersDistinct["x-list"]).toEqual(["one", "two"]);
+      expect(response.trailersDistinct["x-end"]).toEqual(["done"]);
+    } finally {
+      await close();
+    }
+  });
+
   it("supports insecureHTTPParser: true (bare LF, multi-space, CTL header, obs-fold, chunked, keep-alive)", async () => {
     const server = http.createServer(
       { insecureHTTPParser: true, maxRequestsPerSocket: 2 },

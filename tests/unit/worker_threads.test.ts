@@ -1,6 +1,7 @@
 import wtDefault, {
   MessageChannel,
   MessagePort,
+  receiveMessageOnPort,
   getEnvironmentData,
   setEnvironmentData,
   isMainThread,
@@ -85,70 +86,55 @@ describe("worker_threads MessageChannel", () => {
     port1.close();
   });
 
-  it("preserves delivery order", async () => {
+  it("shares one FIFO between synchronous receive and late message listeners", async () => {
     const { port1, port2 } = new MessageChannel();
-    const got: number[] = [];
-    port2.on("message", (v) => {
-      got.push(v as number);
-    });
-    port1.postMessage(1);
-    port1.postMessage(2);
-    port1.postMessage(3);
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(got).toEqual([1, 2, 3]);
-    port1.close();
-    port2.close();
+    try {
+      expect(port2.hasRef()).toBe(false);
+      port1.postMessage({ id: 1 });
+      port1.postMessage(undefined);
+      expect(receiveMessageOnPort(port2)).toEqual({ message: { id: 1 } });
+      expect(receiveMessageOnPort(port2)).toEqual({ message: undefined });
+      expect(receiveMessageOnPort(port2)).toBeUndefined();
+      port1.postMessage(2);
+      await new Promise(resolve => setImmediate(resolve));
+      const results: unknown[] = [];
+      const done = new Promise<void>(resolve => {
+        port2.on("message", data => results.push(data));
+        port2.addEventListener("message", event => {
+          results.push([event.type, event.data]);
+          if (event.data === 3) resolve();
+        });
+      });
+      expect(port2.hasRef()).toBe(true);
+      port1.postMessage(3);
+      await done;
+      expect(results).toEqual([2, ["message", 2], 3, ["message", 3]]);
+      expect(receiveMessageOnPort(port2)).toBeUndefined();
+    } finally {
+      port1.close();
+      port2.close();
+    }
   });
 
-  it("does not swallow listener exceptions", async () => {
+  it("runs later message listeners even if an earlier listener throws", async () => {
     const { port1, port2 } = new MessageChannel();
-    port2.on("message", () => {
-      throw new Error("listener boom");
-    });
-    // queueMicrotask will surface the error; ensure postMessage itself succeeds
-    // and the exception is not swallowed inside dispatch.
-    let threwInMicrotask = false;
-    const prev = (globalThis as any).process;
     try {
-      port1.postMessage({ ok: true });
-      await Promise.resolve();
-    } catch {
-      threwInMicrotask = true;
+      const seen: string[] = [];
+      port2.on("message", () => {
+        seen.push("first");
+        throw new Error("listener boom");
+      });
+      const done = new Promise<void>(resolve => port2.on("message", () => {
+        seen.push("second");
+        resolve();
+      }));
+      port1.postMessage(1);
+      await done;
+      expect(seen).toEqual(["first", "second"]);
+    } finally {
+      port1.close();
+      port2.close();
     }
-    // Depending on host unhandled-rejection handling, the throw may not
-    // reject this await; assert delivery path ran by using a second listener.
-    const { port1: a, port2: b } = new MessageChannel();
-    let saw = false;
-    let sawSecond = false;
-    b.on("message", () => {
-      saw = true;
-      throw new Error("boom");
-    });
-    b.on("message", () => {
-      sawSecond = true;
-    });
-    // First listener throws; second must still run (Node EventEmitter-like
-    // forEach of a snapshot). Our implementation iterates a copy and does not
-    // catch — so the second may not run if the first throws. Spec for
-    // MessagePort is that exceptions are reported, not that later listeners
-    // always run. Assert at least the throw is not converted to a silent drop
-    // of the message (saw becomes true before throw).
-    try {
-      a.postMessage(1);
-      await Promise.resolve();
-    } catch {
-      /* ignore */
-    }
-    expect(saw).toBe(true);
-    // sawSecond may or may not be true depending on throw timing; not required.
-    void sawSecond;
-    void threwInMicrotask;
-    void prev;
-    a.close();
-    b.close();
-    port1.close();
-    port2.close();
   });
 
   it("isolates environment data via clone on get", () => {
@@ -349,12 +335,15 @@ describe("worker_threads Worker spawn", () => {
   it("supports MessagePort.once() / parentPort.once() and handles uncaught worker errors cleanly", async () => {
     const { port1, port2 } = new MessageChannel();
     const seen: unknown[] = [];
-    port2.once("message", (v) => seen.push(v));
+    const first = new Promise<void>(resolve => port2.once("message", v => {
+      seen.push(v);
+      resolve();
+    }));
     port1.postMessage("first");
     port1.postMessage("second");
-    await Promise.resolve();
-    await Promise.resolve();
+    await first;
     expect(seen).toEqual(["first"]);
+    expect(receiveMessageOnPort(port2)).toEqual({ message: "second" });
     port1.close();
     port2.close();
 
@@ -427,6 +416,37 @@ describe("worker_threads Worker spawn", () => {
     delete process.env.LEXE_WT_ISO_TEST;
   });
 
+  it("resolves postMessageToThread only after a receiver handled the message", async () => {
+    const { Worker, postMessageToThread, threadId } = await import("node:worker_threads");
+    const worker = new Worker(`
+      const { parentPort } = require("node:worker_threads");
+      parentPort.once("message", () => {
+        process.on("workerMessage", () => { throw new Error("handler failed"); });
+        parentPort.postMessage("listening");
+        parentPort.ref();
+      });
+      parentPort.postMessage("ready");
+    `, { eval: true });
+    try {
+      const next = () => new Promise(resolve => worker.once("message", resolve));
+      expect(await next()).toBe("ready");
+      await expect(postMessageToThread(threadId, 1)).rejects.toMatchObject({
+        code: "ERR_WORKER_MESSAGING_SAME_THREAD",
+      });
+      await expect(postMessageToThread(worker.threadId, 1)).rejects.toMatchObject({
+        code: "ERR_WORKER_MESSAGING_FAILED",
+      });
+      const listening = next();
+      worker.postMessage("listen");
+      expect(await listening).toBe("listening");
+      await expect(postMessageToThread(worker.threadId, 1)).rejects.toMatchObject({
+        code: "ERR_WORKER_MESSAGING_ERRORED",
+      });
+    } finally {
+      await worker.terminate();
+    }
+  });
+
   it("supports postMessageToThread and process 'workerMessage' events", async () => {
     const { Worker, postMessageToThread, threadId: callerThreadId } = await import(
       "node:worker_threads"
@@ -440,6 +460,8 @@ describe("worker_threads Worker spawn", () => {
 
     const code = `
       import { parentPort, postMessageToThread, threadId, workerData } from "node:worker_threads";
+      // A process workerMessage listener alone does not keep Node alive.
+      parentPort.ref();
       process.on("workerMessage", (value, source) => {
         postMessageToThread(workerData.replyTo, { echoed: value, from: source, me: threadId });
       });

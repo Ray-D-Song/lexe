@@ -161,10 +161,10 @@ pub fn module_compile<'js>(
     // - explicit ESM (`.mjs` / `type: "module"`) → hand off to the ESM loader
     // - ambiguous typeless/no-scope → allow detect-module ESM fallback
     // - explicit CommonJS (`.cjs` / `type: "commonjs"`) → keep the CJS error
-    let allow_esm_loader_fallback = match detect_file_format(&filename) {
-        Ok(format) => format.allow_esm_loader_fallback(),
-        Err(err) => return Err(err.throw(&ctx)),
-    };
+    let format = detect_file_format(&filename).map_err(|err| err.throw(&ctx))?;
+    if !format.is_cjs() {
+        return load_esm_source_via_import(&ctx, module, &filename, code.to_string());
+    }
 
     let wrapped =
         format!("(function(exports, require, module, __filename, __dirname) {{ {code}\n}})");
@@ -188,13 +188,13 @@ pub fn module_compile<'js>(
             Ok(())
         },
         Err(cjs_err) => {
-            if !allow_esm_loader_fallback {
+            if !format.allow_esm_loader_fallback() {
                 return Err(cjs_err);
             }
-            match load_esm_source_via_import(&ctx, module, &filename, code.to_string()) {
-                Ok(()) => Ok(()),
-                Err(_) => Err(cjs_err),
+            if cjs_err.is_exception() {
+                let _ = ctx.catch();
             }
+            load_esm_source_via_import(&ctx, module, &filename, code.to_string())
         },
     }
 }
@@ -366,6 +366,9 @@ pub fn load_via_extensions<'js>(
     record.set("loaded", false)?;
     state.progress.insert(import_name.clone(), record.clone());
     drop(state);
+    // Nested require() calls may install context-local state during evaluation.
+    drop(binding);
+    drop(facade);
 
     if let Err(err) = call_extension_handler(&ctx, &record, import_name.as_ref()) {
         let _ = rollback_failed_load(&ctx, import_name.as_ref());

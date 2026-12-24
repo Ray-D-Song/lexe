@@ -53,6 +53,7 @@ describe("fs and fs/promises full Node.js parity", () => {
     }
     expect(F.FileReadStream).toBe(F.ReadStream);
     expect(F.FileWriteStream).toBe(F.WriteStream);
+    expect(F.promises).toBe(FP);
 
     for (const pName of ["unlink", "copyFile", "watch", "lchmod", "cp", "glob", "statfs"]) {
       expect(typeof FP[pName]).toBe("function");
@@ -156,6 +157,69 @@ describe("fs and fs/promises full Node.js parity", () => {
       expect(fs.readFileSync(dst2, "utf8")).toBe("copy-payload");
 
       expect(() => F.copyFileSync(src, dst, 999)).toThrow();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("checks identity and directory conflicts before changing any file", async () => {
+    const dir = makeTmpDir();
+    try {
+      const file = path.join(dir, "data");
+      const alias = path.join(dir, "alias");
+      const folder = path.join(dir, "folder");
+      const child = path.join(folder, "child");
+      fs.writeFileSync(file, "source");
+      fs.linkSync(file, alias);
+      fs.mkdirSync(folder);
+      fs.writeFileSync(child, "keep");
+      for (const sync of [true, false]) {
+        const copyFile = sync ? F.copyFileSync : FP.copyFile;
+        const cp = async (a: string, b: string) =>
+          (sync ? F.cpSync : FP.cp)(a, b, { recursive: true });
+        await copyFile(file, file);
+        await copyFile(file, alias);
+        await copyFile(file, file, fs.constants.COPYFILE_FICLONE);
+        await expect(cp(file, alias)).rejects.toMatchObject({ code: "ERR_FS_CP_EINVAL" });
+        await expect(cp(folder, path.join(folder, "new", "sub"))).rejects.toMatchObject({
+          code: "ERR_FS_CP_EINVAL",
+        });
+        await expect(cp(folder, file)).rejects.toMatchObject({ code: "ERR_FS_CP_DIR_TO_NON_DIR" });
+        await expect(cp(file, folder)).rejects.toMatchObject({ code: "ERR_FS_CP_NON_DIR_TO_DIR" });
+        if (process.platform !== "win32") {
+          const symlink = path.join(dir, "link-" + sync);
+          fs.symlinkSync(file, symlink);
+          await copyFile(file, symlink);
+          await expect(cp(symlink, folder)).rejects.toMatchObject({ code: "ERR_FS_CP_NON_DIR_TO_DIR" });
+        }
+        expect(fs.readFileSync(file, "utf8")).toBe("source");
+        expect(fs.readFileSync(alias, "utf8")).toBe("source");
+        expect(fs.lstatSync(folder).isDirectory()).toBe(true);
+        expect(fs.readdirSync(folder)).toEqual(["child"]);
+        expect(fs.readFileSync(child, "utf8")).toBe("keep");
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates flush before opening files and uses Buffer string encoding", async () => {
+    const dir = makeTmpDir();
+    try {
+      const file = path.join(dir, "data");
+      fs.writeFileSync(file, "keep");
+      const bad = { flush: "yes" };
+      expect(() => F.writeFileSync(file, "x", bad)).toThrow();
+      expect(() => F.createWriteStream(file, bad)).toThrow();
+      await expect(FP.writeFile(file, "x", bad)).rejects.toMatchObject({ code: "ERR_INVALID_ARG_TYPE" });
+      await expect(FP.appendFile(file, "x", bad)).rejects.toMatchObject({ code: "ERR_INVALID_ARG_TYPE" });
+      expect(fs.readFileSync(file, "utf8")).toBe("keep");
+      for (const encoding of ["ascii", "latin1", "utf16le"] as const) {
+        const text = "Aé😀";
+        F.writeFileSync(file, text, { encoding, flush: true });
+        await FP.appendFile(file, text, { encoding, flush: true });
+        expect(fs.readFileSync(file)).toEqual(Buffer.from(text + text, encoding));
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

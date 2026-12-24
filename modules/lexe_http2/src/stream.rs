@@ -16,6 +16,7 @@ use http::{
     header::{HeaderName, HeaderValue},
     HeaderMap, Request, Uri,
 };
+use lexe_async_hooks::{NativeAsyncResource, NativeAsyncScope};
 use lexe_buffer::Buffer;
 use lexe_context::CtxExtension;
 use lexe_events::{Emitter, EventEmitter, EventList};
@@ -75,6 +76,7 @@ impl Drop for WriteChunk {
 pub enum ClientStreamMsg {
     Data(Bytes),
     End(Option<Bytes>),
+    Trailers(HeaderMap),
     Reset(u32),
 }
 
@@ -92,6 +94,7 @@ pub type ClientPushStreamInit<'js> = (
 );
 
 pub enum ServerStreamMsg {
+    Informational(http::Response<()>),
     Head {
         status: u16,
         headers: Vec<(String, String)>,
@@ -100,7 +103,7 @@ pub enum ServerStreamMsg {
     Data(Bytes),
     End {
         body: Option<Bytes>,
-        trailers: Vec<(String, String)>,
+        trailers: HeaderMap,
     },
     PushPromise {
         request: Request<()>,
@@ -116,11 +119,25 @@ pub enum StreamRole {
     Response,
 }
 
+#[derive(PartialEq, Eq, Clone, Copy, Default)]
+enum TrailerState {
+    #[default]
+    Disabled,
+    Waiting,
+    Ready,
+    Sent,
+}
+
+fn stream_error(ctx: &Ctx<'_>, code: &str, message: &str) -> rquickjs::Error {
+    lexe_utils::error::with_code(ctx, Exception::throw_message(ctx, message), code)
+}
+
 #[rquickjs::class]
 pub struct Http2Stream<'js> {
     pub(crate) idle: IdleTimeout,
     pub(crate) session_idle: IdleTimeout,
     emitter: EventEmitter<'js>,
+    resource: Option<NativeAsyncResource>,
     role: StreamRole,
     method: String,
     path: String,
@@ -131,7 +148,8 @@ pub struct Http2Stream<'js> {
     pub(crate) status_code: u16,
     server_head_sent: bool,
     response_announced: bool,
-    server_trailers: Vec<(String, String)>,
+    server_trailers: HeaderMap,
+    trailer_state: TrailerState,
     pub(crate) closed: bool,
     pub(crate) destroyed: bool,
     rst_code: u32,
@@ -175,6 +193,8 @@ impl<'js> Http2Stream<'js> {
         id: Option<u32>,
         signal: Option<Value<'js>>,
     ) -> Result<()> {
+        let resource = NativeAsyncResource::new(ctx, this.clone().into_inner(), "HTTP2STREAM")?;
+        this.borrow_mut().resource = Some(resource);
         let server = this.borrow().role == StreamRole::Response;
         let init: Function = this.get(rquickjs::Symbol::new_global(
             ctx.clone(),
@@ -193,10 +213,43 @@ impl<'js> Http2Stream<'js> {
         Ok(())
     }
 
+    // The session can multiplex many different request contexts. Scope only
+    // the synchronous JS call, never the wait for the next frame.
+    pub(crate) fn enter(
+        this: &Class<'js, Self>,
+        ctx: &Ctx<'js>,
+    ) -> Result<Option<NativeAsyncScope<'js>>> {
+        let resource = this.borrow().resource;
+        resource
+            .map(|r| r.enter(ctx, this.clone().into_inner()))
+            .transpose()
+    }
+
+    pub(crate) fn emit_in_scope(
+        this: Class<'js, Self>,
+        ctx: &Ctx<'js>,
+        event: &str,
+        args: Vec<Value<'js>>,
+    ) -> Result<()> {
+        let _scope = Self::enter(&this, ctx)?;
+        Self::emit_str(this, ctx, event, args, false)
+    }
+
+    pub(crate) fn handler_failed(this: &Class<'js, Self>, ctx: &Ctx<'js>) -> Result<()> {
+        Self::terminate(
+            this,
+            ctx,
+            h2::Reason::INTERNAL_ERROR.into(),
+            None,
+            true,
+            true,
+        )
+    }
+
     pub(crate) fn ready(this: &Class<'js, Self>, ctx: &Ctx<'js>, id: u32) -> Result<()> {
         this.set("id", id)?;
         Self::publish(this, ctx, "start", None, None)?;
-        Self::emit_str(this.clone(), ctx, "ready", vec![], false)
+        Self::emit_in_scope(this.clone(), ctx, "ready", vec![])
     }
 
     fn publish(
@@ -280,16 +333,21 @@ impl<'js> Http2Stream<'js> {
         let js = ctx.clone();
         let notify = move || -> Result<()> {
             if aborted {
-                Self::emit_str(stream.clone(), &js, "aborted", vec![], false)?;
+                Self::emit_in_scope(stream.clone(), &js, "aborted", vec![])?;
             }
             if let Some(error) = error {
                 Self::publish(&stream, &js, "error", None, Some(error.clone()))?;
                 if stream.borrow().has_listener_str("error") {
-                    Self::emit_str(stream.clone(), &js, "error", vec![error], false)?;
+                    Self::emit_in_scope(stream.clone(), &js, "error", vec![error])?;
                 }
             }
             Self::publish(&stream, &js, "close", None, None)?;
-            Self::emit_str(stream, &js, "close", vec![], false)
+            let result = Self::emit_in_scope(stream.clone(), &js, "close", vec![]);
+            let resource = stream.borrow_mut().resource.take();
+            if let Some(resource) = resource {
+                resource.destroy(&js);
+            }
+            result
         };
         if reset {
             // A caller may install its error listener immediately after abort().
@@ -349,12 +407,16 @@ impl<'js> Http2Stream<'js> {
                     !s.destroyed && !s.closed && !s.writable_ended
                 };
                 if emit {
-                    Self::emit_str(stream, &context, "drain", vec![], false)?;
+                    Self::emit_in_scope(stream, &context, "drain", vec![])?;
                 }
                 Ok(())
             });
         }
         Bytes::from_owner(WriteChunk { bytes, pending })
+    }
+
+    pub(crate) fn wait_for_trailers(&mut self) {
+        self.trailer_state = TrailerState::Waiting;
     }
 
     pub(crate) fn finish(this: &Class<'js, Self>, ctx: &Ctx<'js>) {
@@ -369,7 +431,17 @@ impl<'js> Http2Stream<'js> {
             state.wait_empty().await;
             if !stream.borrow().destroyed {
                 stream.borrow_mut().writable_finished = true;
-                Self::emit_str(stream, &context, "finish", vec![], false)?;
+                Self::emit_in_scope(stream.clone(), &context, "finish", vec![])?;
+                if !stream.borrow().closed && stream.borrow().trailer_state == TrailerState::Waiting
+                {
+                    stream.borrow_mut().trailer_state = TrailerState::Ready;
+                    if stream.borrow().has_listener_str("wantTrailers") {
+                        Self::emit_in_scope(stream, &context, "wantTrailers", vec![])?;
+                    } else {
+                        let empty = Object::new(context.clone())?;
+                        Self::send_trailers(This(stream), context, empty.into_value())?;
+                    }
+                }
             }
             Ok(())
         });
@@ -394,7 +466,7 @@ impl<'js> Http2Stream<'js> {
                 part.into_js(ctx)?
             },
         };
-        Self::emit_str(this.clone(), ctx, "data", vec![value], false)
+        Self::emit_in_scope(this.clone(), ctx, "data", vec![value])
     }
 
     pub(crate) fn activity(&self) {
@@ -424,6 +496,7 @@ impl<'js> Http2Stream<'js> {
                 idle: IdleTimeout::default(),
                 session_idle: IdleTimeout::default(),
                 emitter: EventEmitter::new(),
+                resource: None,
                 role: StreamRole::Response,
                 method,
                 path,
@@ -434,7 +507,8 @@ impl<'js> Http2Stream<'js> {
                 status_code: 200,
                 server_head_sent: false,
                 response_announced: false,
-                server_trailers: Vec::new(),
+                server_trailers: HeaderMap::new(),
+                trailer_state: TrailerState::Disabled,
                 closed: false,
                 destroyed: false,
                 rst_code: 0,
@@ -470,6 +544,7 @@ impl<'js> Http2Stream<'js> {
                 idle: IdleTimeout::default(),
                 session_idle: IdleTimeout::default(),
                 emitter: EventEmitter::new(),
+                resource: None,
                 role: StreamRole::Request,
                 method,
                 path,
@@ -480,7 +555,8 @@ impl<'js> Http2Stream<'js> {
                 status_code: 200,
                 server_head_sent: false,
                 response_announced: false,
-                server_trailers: Vec::new(),
+                server_trailers: HeaderMap::new(),
+                trailer_state: TrailerState::Disabled,
                 closed: false,
                 destroyed: false,
                 rst_code: 0,
@@ -521,6 +597,7 @@ impl<'js> Http2Stream<'js> {
                 idle: IdleTimeout::default(),
                 session_idle: IdleTimeout::default(),
                 emitter: EventEmitter::new(),
+                resource: None,
                 role: StreamRole::Request,
                 method,
                 path,
@@ -531,7 +608,8 @@ impl<'js> Http2Stream<'js> {
                 status_code: 200,
                 server_head_sent: false,
                 response_announced: false,
-                server_trailers: Vec::new(),
+                server_trailers: HeaderMap::new(),
+                trailer_state: TrailerState::Disabled,
                 closed: false,
                 destroyed: false,
                 rst_code: 0,
@@ -585,23 +663,35 @@ impl<'js> Http2Stream<'js> {
         let headers = state.server_response_headers.clone();
         let status = state.status_code;
         drop(state);
+        let headers = match headers {
+            Some(h) => h,
+            None => Object::new(ctx.clone())?,
+        };
+        headers.set(":status", status)?;
+        this.set("sentHeaders", headers.clone())?;
         if lexe_utils::diagnostics::has_subscribers(ctx, "http2.server.stream.finish") {
-            let headers = match headers {
-                Some(h) => h,
-                None => Object::new(ctx.clone())?,
-            };
-            headers.set(":status", status)?;
             Self::received_headers(this, ctx, &headers, 5)?;
         }
         Ok(())
     }
 
-    fn send_server_head(&mut self, end_stream: bool) -> Result<()> {
+    fn send_server_head(&mut self, end_stream: bool, send_date: bool) -> Result<()> {
         if self.server_head_sent {
             return Ok(());
         }
-        self.server_head_sent = true;
+        if self.server_response_headers.is_none() {
+            self.server_response_headers = Some(Object::new(self.headers.ctx().clone())?);
+        }
+        if let Some(headers) = &self.server_response_headers {
+            if send_date && !headers.contains_key("date")? {
+                headers.set(
+                    "date",
+                    httpdate::fmt_http_date(std::time::SystemTime::now()),
+                )?;
+            }
+        }
         let headers = self.collect_server_headers()?;
+        self.server_head_sent = true;
         if let Some(ref tx) = self.server_tx {
             let _ = tx.send(ServerStreamMsg::Head {
                 status: self.status_code,
@@ -614,6 +704,43 @@ impl<'js> Http2Stream<'js> {
         }
         Ok(())
     }
+}
+
+fn field_map<'js>(ctx: &Ctx<'js>, headers: &Object<'js>, info: bool) -> Result<HeaderMap> {
+    let mut fields = HeaderMap::new();
+    for entry in headers.props::<String, Value>() {
+        let (name, value) = entry?;
+        if info && name == ":status" {
+            continue;
+        }
+        if name.starts_with(':') {
+            return Err(lexe_utils::error::with_code(
+                ctx,
+                Exception::throw_type(
+                    ctx,
+                    &format!(r#""{name}" is an invalid pseudoheader or is used incorrectly"#),
+                ),
+                "ERR_HTTP2_INVALID_PSEUDOHEADER",
+            ));
+        }
+        let key = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| stream_error(ctx, "ERR_INVALID_HTTP_TOKEN", "Invalid header name"))?;
+        let mut append = |value| -> Result<()> {
+            let text = value_to_string(ctx, value)?;
+            let value = HeaderValue::from_str(&text)
+                .map_err(|_| stream_error(ctx, "ERR_INVALID_CHAR", "Invalid header value"))?;
+            fields.append(key.clone(), value);
+            Ok(())
+        };
+        if let Some(arr) = value.as_array() {
+            for item in arr.iter::<Value>() {
+                append(item?)?;
+            }
+        } else if !value.is_undefined() {
+            append(value)?;
+        }
+    }
+    Ok(fields)
 }
 
 pub fn headers_to_js_object<'js>(
@@ -758,19 +885,22 @@ pub async fn pump_h2_recv_stream<'js>(
     if !stream.borrow().destroyed && !stream.borrow().closed {
         stream.borrow().activity();
         if let Ok(Some(trailers)) = body.trailers().await {
-            if let Ok(trailer_obj) = headers_to_js_object_no_status(ctx, &trailers) {
-                let _ = Http2Stream::emit_str(
-                    stream.clone(),
-                    ctx,
-                    "trailers",
-                    vec![trailer_obj.into_value()],
-                    false,
-                );
+            let trailer_obj = headers_to_js_object_no_status(ctx, &trailers)?;
+            let mut raw = Vec::with_capacity(2 * trailers.len());
+            for (key, value) in &trailers {
+                raw.push(key.as_str());
+                raw.push(value.to_str().unwrap_or(""));
             }
+            Http2Stream::emit_in_scope(
+                stream.clone(),
+                ctx,
+                "trailers",
+                vec![trailer_obj.into_value(), 5.into_js(ctx)?, raw.into_js(ctx)?],
+            )?;
         }
         Http2Stream::data(stream, ctx, None)?;
         stream.borrow_mut().readable_ended = true;
-        Http2Stream::emit_str(stream.clone(), ctx, "end", vec![], false)?;
+        Http2Stream::emit_in_scope(stream.clone(), ctx, "end", vec![])?;
     }
     Ok((bytes_read, true))
 }
@@ -882,6 +1012,69 @@ impl<'js> Http2Stream<'js> {
         Ok(this.0)
     }
 
+    #[qjs(get, enumerable)]
+    pub fn headers_sent(&self) -> bool {
+        self.server_head_sent || self.role == StreamRole::Request
+    }
+
+    pub fn additional_headers(
+        this: This<Class<'js, Self>>,
+        ctx: Ctx<'js>,
+        headers: Object<'js>,
+    ) -> Result<()> {
+        if this.borrow().closed {
+            return Err(stream_error(
+                &ctx,
+                "ERR_HTTP2_INVALID_STREAM",
+                "The stream has been destroyed",
+            ));
+        }
+        if this.borrow().headers_sent() {
+            return Err(stream_error(
+                &ctx,
+                "ERR_HTTP2_HEADERS_AFTER_RESPOND",
+                "Cannot specify additional headers after response initiated",
+            ));
+        }
+        let status = headers
+            .get::<_, Option<rquickjs::Coerced<i32>>>(":status")?
+            .map_or(100, |v| v.0);
+        if status == 101 {
+            return Err(stream_error(
+                &ctx,
+                "ERR_HTTP2_STATUS_101",
+                "HTTP status code 101 (Switching Protocols) is forbidden in HTTP/2",
+            ));
+        }
+        if !(100..200).contains(&status) {
+            return Err(lexe_utils::error::with_code(
+                &ctx,
+                Exception::throw_range(
+                    &ctx,
+                    &format!("Invalid informational status code: {status}"),
+                ),
+                "ERR_HTTP2_INVALID_INFO_STATUS",
+            ));
+        }
+        let mut response = http::Response::new(());
+        *response.status_mut() = http::StatusCode::from_u16(status as u16).unwrap();
+        *response.headers_mut() = field_map(&ctx, &headers, true)?;
+        let list = match this.get::<_, Option<Array>>("sentInfoHeaders")? {
+            Some(list) => list,
+            None => {
+                let list = Array::new(ctx.clone())?;
+                this.set("sentInfoHeaders", list.clone())?;
+                list
+            },
+        };
+        let snapshot = headers_to_js_object(&ctx, status as u16, response.headers())?;
+        list.set(list.len(), snapshot)?;
+        if let Some(tx) = &this.borrow().server_tx {
+            let _ = tx.send(ServerStreamMsg::Informational(response));
+        }
+        Ok(())
+    }
+
     pub fn respond(
         this: This<Class<'js, Self>>,
         ctx: Ctx<'js>,
@@ -895,12 +1088,29 @@ impl<'js> Http2Stream<'js> {
                 "respond is only valid on a server HTTP/2 stream",
             ));
         }
-        let end_stream = options
-            .0
-            .as_ref()
-            .and_then(|v| v.as_object())
-            .and_then(|o| o.get::<_, Option<bool>>("endStream").ok().flatten())
-            .unwrap_or(false);
+        if this.borrow().closed {
+            return Err(stream_error(
+                &ctx,
+                "ERR_HTTP2_INVALID_STREAM",
+                "The stream has been destroyed",
+            ));
+        }
+        if this.borrow().headers_sent() {
+            return Err(stream_error(
+                &ctx,
+                "ERR_HTTP2_HEADERS_SENT",
+                "Response has already been initiated",
+            ));
+        }
+        let option = |name: &str, default| -> Result<bool> {
+            let Some(opts) = options.0.as_ref().and_then(Value::as_object) else {
+                return Ok(default);
+            };
+            Ok(opts.get::<_, Option<bool>>(name)?.unwrap_or(default))
+        };
+        let wait = option("waitForTrailers", false)?;
+        let end_stream = option("endStream", false)?;
+        let send_date = option("sendDate", true)?;
 
         let mut stream = this.borrow_mut();
         let resp_headers = Object::new(ctx.clone())?;
@@ -912,8 +1122,13 @@ impl<'js> Http2Stream<'js> {
             }
             apply_header_value(&ctx, &resp_headers, hdrs)?;
         }
+        let end_stream =
+            end_stream || matches!(stream.status_code, 204 | 205 | 304) || stream.method == "HEAD";
+        if wait && !end_stream {
+            stream.wait_for_trailers();
+        }
         stream.server_response_headers = Some(resp_headers);
-        stream.send_server_head(end_stream)?;
+        stream.send_server_head(end_stream, send_date)?;
         drop(stream);
         Self::announce_headers(&this, &ctx)?;
         if end_stream {
@@ -985,7 +1200,7 @@ impl<'js> Http2Stream<'js> {
             let data = Self::enqueue(&this, &ctx, bytes);
             let mut stream = this.borrow_mut();
             let sent = if stream.role == StreamRole::Response {
-                stream.send_server_head(false)?;
+                stream.send_server_head(false, true)?;
                 stream
                     .server_tx
                     .as_ref()
@@ -1013,6 +1228,7 @@ impl<'js> Http2Stream<'js> {
         ctx: Ctx<'js>,
         status: Value<'js>,
         headers: Opt<Value<'js>>,
+        send_date: Opt<bool>,
     ) -> Result<()> {
         if this.borrow().role != StreamRole::Response {
             return Err(Exception::throw_type(
@@ -1028,8 +1244,9 @@ impl<'js> Http2Stream<'js> {
             apply_header_value(&ctx, &resp_headers, extra)?;
         }
         stream.server_response_headers = Some(resp_headers);
-        stream.send_server_head(false)?;
-        Ok(())
+        stream.send_server_head(false, send_date.0.unwrap_or(true))?;
+        drop(stream);
+        Self::announce_headers(&this, &ctx)
     }
 
     pub fn add_trailers(
@@ -1040,24 +1257,60 @@ impl<'js> Http2Stream<'js> {
         if this.borrow().role != StreamRole::Response {
             return Ok(());
         }
-        let mut pairs = Vec::new();
         if let Some(obj) = headers.as_object() {
-            for entry in obj.props::<String, Value>() {
-                let (key, val) = entry?;
-                let lower = key.to_ascii_lowercase();
-                if lower.starts_with(':') {
-                    continue;
-                }
-                if let Some(arr) = val.as_array() {
-                    for item in arr.iter::<Value>() {
-                        pairs.push((lower.clone(), value_to_string(&ctx, item?)?));
-                    }
-                } else if !val.is_undefined() {
-                    pairs.push((lower, value_to_string(&ctx, val)?));
-                }
-            }
+            let fields = field_map(&ctx, obj, false)?;
+            this.borrow_mut().server_trailers.extend(fields);
         }
-        this.borrow_mut().server_trailers.extend(pairs);
+        Ok(())
+    }
+
+    pub fn send_trailers(
+        this: This<Class<'js, Self>>,
+        ctx: Ctx<'js>,
+        headers: Value<'js>,
+    ) -> Result<()> {
+        if this.borrow().closed {
+            return Err(stream_error(
+                &ctx,
+                "ERR_HTTP2_INVALID_STREAM",
+                "The stream has been destroyed",
+            ));
+        }
+        match this.borrow().trailer_state {
+            TrailerState::Sent => {
+                return Err(stream_error(
+                    &ctx,
+                    "ERR_HTTP2_TRAILERS_ALREADY_SENT",
+                    "Trailing headers have already been sent",
+                ))
+            },
+            TrailerState::Ready => {},
+            _ => {
+                return Err(stream_error(
+                    &ctx,
+                    "ERR_HTTP2_TRAILERS_NOT_READY",
+                    "Trailing headers are not ready",
+                ))
+            },
+        }
+        let obj = headers.as_object().ok_or_else(|| {
+            lexe_utils::error::invalid_arg(&ctx, "headers", "object", Some(&headers))
+        })?;
+        let fields = field_map(&ctx, obj, false)?;
+        this.set(
+            "sentTrailers",
+            headers_to_js_object_no_status(&ctx, &fields)?,
+        )?;
+        let mut state = this.borrow_mut();
+        state.trailer_state = TrailerState::Sent;
+        if let Some(tx) = state.server_tx.take() {
+            let _ = tx.send(ServerStreamMsg::End {
+                body: None,
+                trailers: fields,
+            });
+        } else if let Some(tx) = &state.write_tx {
+            let _ = tx.send(ClientStreamMsg::Trailers(fields));
+        }
         Ok(())
     }
 
@@ -1082,6 +1335,24 @@ impl<'js> Http2Stream<'js> {
             }
             return Ok(this.0);
         }
+        if this.borrow().trailer_state == TrailerState::Waiting {
+            // Keep the write side open after the last DATA frame. The finish
+            // task waits for queued bytes before publishing wantTrailers.
+            if let Some(value) = data_val {
+                Self::write(
+                    This(this.0.clone()),
+                    ctx.clone(),
+                    value,
+                    Opt(None),
+                    Opt(None),
+                )?;
+            }
+            Self::finish(&this, &ctx);
+            if let Some(cb) = callback {
+                cb.defer(())?;
+            }
+            return Ok(this.0);
+        }
         let body = data_val
             .map(|v| value_to_bytes(&ctx, v))
             .transpose()?
@@ -1089,7 +1360,7 @@ impl<'js> Http2Stream<'js> {
         Self::finish(&this, &ctx);
 
         if this.borrow().role == StreamRole::Response {
-            this.borrow_mut().send_server_head(false)?;
+            this.borrow_mut().send_server_head(false, true)?;
             Self::announce_headers(&this, &ctx)?;
             // Queue END_STREAM after any PUSH_PROMISE frames submitted in
             // this turn. Once END_STREAM reaches h2 no more pushes are legal.

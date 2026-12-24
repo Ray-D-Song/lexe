@@ -21,7 +21,6 @@ use std::{
     thread,
 };
 
-use lexe_context::CtxExtension;
 use lexe_utils::{
     bytes::ObjectBytes,
     clone_wire::{deserialize, serialize, CloneWirePayload},
@@ -33,10 +32,11 @@ use rquickjs::{
     function::Opt,
     module::{Declarations, Exports, ModuleDef},
     prelude::{Func, This},
-    Class, Coerced, Ctx, Exception, Function, IntoJs, Null, Object, Result, TypedArray, Undefined,
-    Value,
+    CatchResultExt, Class, Coerced, Ctx, Exception, Function, Object, Promise, Result, TypedArray,
+    Undefined, Value,
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::{oneshot, watch};
 
 thread_local! {
     static PARENT_TO_MAIN: RefCell<Option<UnboundedSender<WorkerToMain>>> = const { RefCell::new(None) };
@@ -60,10 +60,21 @@ pub struct WorkerIsolateStart {
     pub resource_limits: WorkerResourceLimits,
     pub to_main: UnboundedSender<WorkerToMain>,
     pub from_main: UnboundedReceiver<MainToWorker>,
-    pub thread_inbox: UnboundedReceiver<(u64, CloneWirePayload)>,
+    pub thread_inbox: UnboundedReceiver<ThreadInboxItem>,
+    pub terminate: watch::Receiver<bool>,
 }
 
-type ThreadInboxItem = (u64, CloneWirePayload);
+pub struct ThreadInboxItem {
+    source_id: u64,
+    wire: CloneWirePayload,
+    ack: oneshot::Sender<Delivery>,
+}
+
+enum Delivery {
+    Received,
+    NoListener,
+    Threw,
+}
 type ThreadInboxRxSlot = Arc<Mutex<Option<UnboundedReceiver<ThreadInboxItem>>>>;
 
 #[derive(Clone)]
@@ -85,17 +96,13 @@ pub fn unregister_thread_inbox(thread_id: u64) {
     thread_hub().lock().unwrap().remove(&thread_id);
 }
 
-pub fn attach_thread_inbox<'js>(
-    _ctx: &Ctx<'js>,
-    thread_id: u64,
-    rx: UnboundedReceiver<(u64, CloneWirePayload)>,
-) {
+pub fn attach_thread_inbox(thread_id: u64, rx: UnboundedReceiver<ThreadInboxItem>) {
     if let Some(entry) = thread_hub().lock().unwrap().get(&thread_id) {
         *entry.rx.lock().unwrap() = Some(rx);
     }
 }
 
-fn start_thread_inbox_pump(ctx: &Ctx<'_>) {
+pub fn start_thread_inbox_pump(ctx: &Ctx<'_>) {
     let thread_id = worker_thread_id();
     let Some(entry) = thread_hub().lock().unwrap().get(&thread_id).cloned() else {
         return;
@@ -117,15 +124,15 @@ fn start_thread_inbox_pump(ctx: &Ctx<'_>) {
         loop {
             tokio::select! {
                 maybe = rx.recv() => {
-                    let Some((source_id, wire)) = maybe else {
+                    let Some(item) = maybe else {
                         channel_closed = true;
                         break;
                     };
-                    dispatch_thread_message(&ctx_clone, source_id, &wire);
+                    dispatch_thread_message(&ctx_clone, item);
                 }
                 _ = wait_until_io_unref(Arc::clone(&loop_ref)) => {
-                    while let Ok((source_id, wire)) = rx.try_recv() {
-                        dispatch_thread_message(&ctx_clone, source_id, &wire);
+                    while let Ok(item) = rx.try_recv() {
+                        dispatch_thread_message(&ctx_clone, item);
                     }
                     break;
                 }
@@ -138,17 +145,23 @@ fn start_thread_inbox_pump(ctx: &Ctx<'_>) {
     });
 }
 
-fn dispatch_thread_message(ctx: &Ctx<'_>, source_id: u64, wire: &CloneWirePayload) {
-    let Ok(val) = deserialize(ctx, wire) else {
-        return;
-    };
-    let Ok(proc_obj) = ctx.globals().get::<_, Object>("process") else {
-        return;
-    };
-    let Ok(emit_fn) = proc_obj.get::<_, Function>("emit") else {
-        return;
-    };
-    let _ = emit_fn.call::<_, Value>((This(proc_obj), "workerMessage", val, source_id as f64));
+fn dispatch_thread_message(ctx: &Ctx<'_>, item: ThreadInboxItem) {
+    let result = (|| -> Result<bool> {
+        let val = deserialize(ctx, &item.wire)?;
+        let process: Object = ctx.globals().get("process")?;
+        let emit: Function = process.get("emit")?;
+        emit.call((This(process), "workerMessage", val, item.source_id as f64))
+    })();
+    let _ = item.ack.send(match result {
+        Ok(true) => Delivery::Received,
+        Ok(false) => Delivery::NoListener,
+        Err(err) => {
+            if err.is_exception() {
+                let _ = ctx.catch();
+            }
+            Delivery::Threw
+        },
+    });
 }
 
 pub type WorkerIsolateRunner = fn(WorkerIsolateStart);
@@ -159,27 +172,26 @@ pub fn set_worker_isolate_runner(runner: WorkerIsolateRunner) {
     let _ = WORKER_ISOLATE_RUNNER.set(runner);
 }
 
-struct WorkerRegistry {
-    workers: Mutex<Vec<WorkerHandleInner>>,
-}
-
-struct WorkerHandleInner {
-    to_worker: UnboundedSender<MainToWorker>,
-    registry_id: u64,
-}
-
-static WORKER_REGISTRY: OnceLock<WorkerRegistry> = OnceLock::new();
-
-fn registry() -> &'static WorkerRegistry {
-    WORKER_REGISTRY.get_or_init(|| WorkerRegistry {
-        workers: Mutex::new(Vec::new()),
-    })
-}
-
 struct WorkerState {
     to_worker: UnboundedSender<MainToWorker>,
-    _loop_ref: Arc<EventLoopRef>,
-    registry_id: u64,
+    terminate: watch::Sender<bool>,
+    parent_id: u64,
+    id: u64,
+}
+
+impl WorkerState {
+    fn stop(&self) {
+        self.terminate.send_replace(true);
+        // Waking a blocked Atomics.wait uses only the numeric worker id.
+        unsafe { rquickjs::qjs::JS_WakeWorker(self.id) };
+    }
+}
+
+type WorkerRegistry = Mutex<HashMap<u64, Arc<WorkerState>>>;
+
+fn registry() -> &'static WorkerRegistry {
+    static WORKERS: OnceLock<WorkerRegistry> = OnceLock::new();
+    WORKERS.get_or_init(Mutex::default)
 }
 
 fn resolve_worker_filename(ctx: &Ctx<'_>, filename: String) -> Result<String> {
@@ -209,31 +221,6 @@ fn transfer_options<'js>(transfer: Opt<Value<'js>>) -> Opt<Object<'js>> {
             }
         },
     }
-}
-
-thread_local! {
-    /// JS event sinks keyed by worker thread id.
-    ///
-    /// Storing a `Persistent` here (instead of capturing the `Function` inside a
-    /// `'js` closure handed to JS) lets teardown release every worker root
-    /// explicitly; a captured `Function` outlives the context and aborts QuickJS
-    /// with `gc_obj_list`.
-    static WORKER_EVENT_SINKS: RefCell<HashMap<u64, rquickjs::Persistent<Function<'static>>>> =
-        RefCell::new(HashMap::new());
-}
-
-fn register_event_sink<'js>(ctx: &Ctx<'js>, thread_id: u64, on_event: Function<'js>) {
-    let saved = rquickjs::Persistent::save(ctx, on_event);
-    WORKER_EVENT_SINKS.with(|sinks| {
-        sinks.borrow_mut().insert(thread_id, saved);
-    });
-}
-
-fn restore_event_sink<'js>(thread_id: u64, ctx: &Ctx<'js>) -> Option<Function<'js>> {
-    WORKER_EVENT_SINKS.with(|sinks| {
-        let saved = sinks.borrow().get(&thread_id).cloned()?;
-        saved.restore(ctx).ok()
-    })
 }
 
 fn spawn_worker<'js>(
@@ -308,10 +295,9 @@ fn spawn_worker<'js>(
     let env_wire = serialize(&ctx, env_snapshot, Opt(None))?;
 
     let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed);
-    register_event_sink(&ctx, thread_id, on_event.clone());
     let (to_main_tx, mut to_main_rx) = unbounded_channel::<WorkerToMain>();
     let (to_worker_tx, to_worker_rx) = unbounded_channel::<MainToWorker>();
-    let (thread_inbox_tx, thread_inbox_rx) = unbounded_channel::<(u64, CloneWirePayload)>();
+    let (thread_inbox_tx, thread_inbox_rx) = unbounded_channel::<ThreadInboxItem>();
     thread_hub().lock().unwrap().insert(
         thread_id,
         ThreadHubEntry {
@@ -321,21 +307,17 @@ fn spawn_worker<'js>(
         },
     );
 
-    let registry_id = thread_id;
-    registry().workers.lock().unwrap().push(WorkerHandleInner {
-        to_worker: to_worker_tx.clone(),
-        registry_id,
-    });
-
     let loop_ref = EventLoopRef::new_referenced(event_loop::rt_key_from_ptr(unsafe {
         rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr())
     }
         as *mut std::ffi::c_void));
-
+    start_thread_inbox_pump(&ctx);
+    let (terminate_tx, terminate) = watch::channel(false);
     let state = Arc::new(WorkerState {
         to_worker: to_worker_tx,
-        _loop_ref: loop_ref.clone(),
-        registry_id,
+        terminate: terminate_tx,
+        parent_id: worker_thread_id(),
+        id: thread_id,
     });
 
     thread::Builder::new()
@@ -357,10 +339,13 @@ fn spawn_worker<'js>(
                     to_main: to_main_tx,
                     from_main: to_worker_rx,
                     thread_inbox: thread_inbox_rx,
+                    terminate,
                 });
             }
         })
+        .inspect_err(|_| unregister_thread_inbox(thread_id))
         .or_throw(&ctx)?;
+    registry().lock().unwrap().insert(thread_id, state.clone());
 
     let out = Object::new(ctx.clone())?;
     out.set("threadId", thread_id)?;
@@ -407,25 +392,8 @@ fn spawn_worker<'js>(
     let state_term = state.clone();
     out.set(
         "terminate",
-        Func::from(move |ctx: Ctx<'js>| {
-            unregister_thread_inbox(state_term.registry_id);
-            let _ = state_term.to_worker.send(MainToWorker::Terminate);
-            registry()
-                .workers
-                .lock()
-                .unwrap()
-                .retain(|w| w.registry_id != state_term.registry_id);
-            if let Ok(exit_obj) = Object::new(ctx.clone()) {
-                let _ = exit_obj.set("code", 1i32);
-                let _ = exit_obj.set("signal", "SIGTERM");
-                let _ = dispatch_worker_event_js(
-                    ctx.clone(),
-                    state_term.registry_id,
-                    "exit".to_string(),
-                    Opt(Some(exit_obj.into_value())),
-                );
-            }
-            Ok::<(), rquickjs::Error>(())
+        Func::from(move || {
+            state_term.stop();
         }),
     )?;
 
@@ -466,144 +434,75 @@ fn spawn_worker<'js>(
         }),
     )?;
 
+    // Only the receive task roots the JS callback. It must finish before its
+    // parent VM goes away, even if that VM is itself a terminating worker.
     let ctx_events = ctx.clone();
-    let loop_ref_stdout = loop_ref.clone();
-    let dispatch_id = thread_id;
-    ctx.spawn_exit_simple(async move {
-        while let Some(ev) = to_main_rx.recv().await {
-            if let Some(exit_event) = dispatch_worker_event(&ctx_events, dispatch_id, ev) {
-                emit_worker_exit_object(&ctx_events, dispatch_id, exit_event);
-                break;
+    ctx.spawn(async move {
+        let mut stopping = false;
+        let code = loop {
+            tokio::select! {
+                event = to_main_rx.recv() => match event {
+                    Some(WorkerToMain::Exit { code, .. }) => break code,
+                    None => break 1,
+                    Some(event) if !stopping => {
+                        if let Err(err) = dispatch_worker_event(&ctx_events, &on_event, event).catch(&ctx_events) {
+                            lexe_context::report_callback_error(&ctx_events, err);
+                        }
+                    }
+                    Some(_) => {}
+                },
+                _ = wait_until_io_unref(loop_ref.clone()), if !stopping => {
+                    stopping = true;
+                    state.stop();
+                }
+            }
+        };
+        unregister_thread_inbox(thread_id);
+        registry().lock().unwrap().remove(&thread_id);
+        loop_ref.unreference();
+        if !stopping {
+            if let Err(err) = on_event.call::<_, ()>(("exit", code)).catch(&ctx_events) {
+                lexe_context::report_callback_error(&ctx_events, err);
             }
         }
-        loop_ref_stdout.unreference();
-        Ok(())
     });
-
     Ok(out)
 }
 
-/// Forward one worker event to the JS side dispatch hook. Returns the exit
-/// payload when the worker finished.
-fn dispatch_worker_event(
-    ctx: &Ctx<'_>,
-    thread_id: u64,
-    ev: WorkerToMain,
-) -> Option<(i32, Option<String>)> {
-    match ev {
-        WorkerToMain::Online => {
-            let _ =
-                dispatch_worker_event_js(ctx.clone(), thread_id, "online".to_string(), Opt(None));
-            None
-        },
-        WorkerToMain::Message(wire) => {
-            if let Ok(value) = deserialize(ctx, &wire) {
-                let _ = dispatch_worker_event_js(
-                    ctx.clone(),
-                    thread_id,
-                    "message".to_string(),
-                    Opt(Some(value)),
-                );
-            }
-            None
-        },
+fn dispatch_worker_event<'js>(
+    ctx: &Ctx<'js>,
+    sink: &Function<'js>,
+    event: WorkerToMain,
+) -> Result<()> {
+    match event {
+        WorkerToMain::Online => sink.call(("online",)),
+        WorkerToMain::Message(wire) => sink.call(("message", deserialize(ctx, &wire)?)),
         WorkerToMain::Stdout(bytes) => {
-            if let Ok(arr) = TypedArray::<u8>::new_copy(ctx.clone(), &bytes) {
-                let _ = dispatch_worker_event_js(
-                    ctx.clone(),
-                    thread_id,
-                    "stdout".to_string(),
-                    Opt(Some(arr.into_value())),
-                );
-            }
-            None
+            sink.call(("stdout", TypedArray::<u8>::new_copy(ctx.clone(), &bytes)?))
         },
         WorkerToMain::Stderr(bytes) => {
-            if let Ok(arr) = TypedArray::<u8>::new_copy(ctx.clone(), &bytes) {
-                let _ = dispatch_worker_event_js(
-                    ctx.clone(),
-                    thread_id,
-                    "stderr".to_string(),
-                    Opt(Some(arr.into_value())),
-                );
-            }
-            None
+            sink.call(("stderr", TypedArray::<u8>::new_copy(ctx.clone(), &bytes)?))
         },
         WorkerToMain::Error(msg) => {
-            if let Ok(err) = Object::new(ctx.clone()) {
-                let _ = err.set("message", msg);
-                let _ = dispatch_worker_event_js(
-                    ctx.clone(),
-                    thread_id,
-                    "error".to_string(),
-                    Opt(Some(err.into_value())),
-                );
-            }
-            None
+            sink.call(("error", Exception::from_message(ctx.clone(), &msg)?))
         },
-        WorkerToMain::Exit { code, signal } => {
-            unregister_thread_inbox(thread_id);
-            Some((code, signal))
-        },
+        WorkerToMain::Exit { .. } => unreachable!(),
     }
-}
-
-fn emit_worker_exit_object(ctx: &Ctx<'_>, thread_id: u64, (code, signal): (i32, Option<String>)) {
-    let Ok(exit_obj) = Object::new(ctx.clone()) else {
-        return;
-    };
-    let _ = exit_obj.set("code", code);
-    let signal_val: Value = match signal {
-        Some(s) => match s.into_js(ctx) {
-            Ok(v) => v,
-            Err(_) => return,
-        },
-        None => Null.into_value(ctx.clone()),
-    };
-    let _ = exit_obj.set("signal", signal_val);
-    let _ = dispatch_worker_event_js(
-        ctx.clone(),
-        thread_id,
-        "exit".to_string(),
-        Opt(Some(exit_obj.into_value())),
-    );
 }
 
 pub fn set_worker_parent_channel(tx: UnboundedSender<WorkerToMain>) {
     PARENT_TO_MAIN.with(|c| *c.borrow_mut() = Some(tx));
 }
 
-/// Native side of the worker event dispatch: restores the sink registered for
-/// this thread id and calls it.
-fn dispatch_worker_event_js<'js>(
-    ctx: Ctx<'js>,
-    thread_id: u64,
-    event: String,
-    arg: Opt<Value<'js>>,
-) -> Result<()> {
-    let Some(sink) = restore_event_sink(thread_id, &ctx) else {
-        return Ok(());
-    };
-    match arg.0 {
-        Some(value) => sink.call::<_, ()>((event, value))?,
-        None => sink.call::<_, ()>((event, Undefined.into_value(ctx.clone())))?,
-    }
-    Ok(())
-}
-
-/// Release every worker handle held by the process-wide registry.
-///
-/// The registry keeps `mpsc::Sender`s alive for the whole process, so a handle
-/// that is still registered keeps its worker's channel open. Dropping them
-/// before runtime teardown lets the worker read loops finish and release the JS
-/// values they captured (otherwise QuickJS aborts with `gc_obj_list`).
+/// Request shutdown only for direct children of this isolate. Their event
+/// pumps release the remaining registry entries after executor teardown.
 pub fn shutdown_workers() {
-    if let Some(registry) = WORKER_REGISTRY.get() {
-        registry.workers.lock().unwrap().clear();
+    let parent = worker_thread_id();
+    for worker in registry().lock().unwrap().values() {
+        if worker.parent_id == parent {
+            worker.stop();
+        }
     }
-    // Drop the saved JS sinks: they are the only Rust-side roots for worker
-    // objects, and QuickJS asserts none remain when the runtime is freed.
-    WORKER_EVENT_SINKS.with(|sinks| sinks.borrow_mut().clear());
 }
 
 pub fn worker_parent_post_message_hook<'js>(
@@ -642,34 +541,82 @@ pub fn worker_write_stderr_hook<'js>(ctx: Ctx<'js>, chunk: Value<'js>) -> Result
     Ok(())
 }
 
+fn messaging_error(ctx: &Ctx<'_>, code: &str, message: &str) -> rquickjs::Error {
+    let Ok(err) = Exception::from_message(ctx.clone(), message) else {
+        return Exception::throw_message(ctx, message);
+    };
+    let _ = err.as_object().set("code", code);
+    err.throw()
+}
+
 fn post_message_to_thread_js<'js>(
     ctx: Ctx<'js>,
     target_id_f: f64,
     value: Value<'js>,
     transfer: Opt<Value<'js>>,
-) -> Result<()> {
+    timeout: Opt<Option<f64>>,
+) -> Result<Promise<'js>> {
     let target_id = target_id_f as u64;
     let source_id = worker_thread_id();
-    let entry_opt = thread_hub().lock().unwrap().get(&target_id).cloned();
-    let Some(entry) = entry_opt else {
-        let err: Object = ctx
-            .globals()
-            .get::<_, Function>("Error")?
-            .call(("Target thread could not be reached",))?;
-        err.set("code", "ERR_WORKER_MESSAGING_FAILED")?;
-        return Err(ctx.throw(err.into_value()));
+    let failed = |ctx: &Ctx<'_>| {
+        messaging_error(
+            ctx,
+            "ERR_WORKER_MESSAGING_FAILED",
+            "Target thread could not be reached",
+        )
     };
-    let wire = serialize(&ctx, value, transfer_options(transfer))?;
-    if entry.tx.send((source_id, wire)).is_err() {
-        unregister_thread_inbox(target_id);
-        let err: Object = ctx
-            .globals()
-            .get::<_, Function>("Error")?
-            .call(("Target thread could not be reached",))?;
-        err.set("code", "ERR_WORKER_MESSAGING_FAILED")?;
-        return Err(ctx.throw(err.into_value()));
+    if target_id == source_id {
+        return Err(messaging_error(
+            &ctx,
+            "ERR_WORKER_MESSAGING_SAME_THREAD",
+            "Cannot send a message to the same thread",
+        ));
     }
-    Ok(())
+    let entry = thread_hub()
+        .lock()
+        .unwrap()
+        .get(&target_id)
+        .cloned()
+        .ok_or_else(|| failed(&ctx))?;
+    let wire = serialize(&ctx, value, transfer_options(transfer))?;
+    let (ack, reply) = oneshot::channel();
+    entry
+        .tx
+        .send(ThreadInboxItem {
+            source_id,
+            wire,
+            ack,
+        })
+        .map_err(|_| failed(&ctx))?;
+
+    let rt = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+    let pending = EventLoopRef::new_referenced(event_loop::rt_key_from_ptr(rt.cast()));
+    Promise::wrap_future(&ctx.clone(), async move {
+        let delivery = async {
+            if let Some(ms) = timeout.0.flatten().filter(|ms| ms.is_finite()) {
+                tokio::time::timeout(std::time::Duration::from_millis(ms as u64), reply)
+                    .await
+                    .map_err(|_| {
+                        messaging_error(
+                            &ctx,
+                            "ERR_WORKER_MESSAGING_TIMEOUT",
+                            "Sending a message to another thread timed out",
+                        )
+                    })
+            } else {
+                Ok(reply.await)
+            }
+        };
+        tokio::select! {
+            result = delivery => match result? {
+                Ok(Delivery::Received) => Ok(()),
+                Ok(Delivery::Threw) => Err(messaging_error(&ctx, "ERR_WORKER_MESSAGING_ERRORED",
+                    "The receiving thread threw an error")),
+                _ => Err(failed(&ctx)),
+            },
+            _ = wait_until_io_unref(pending.clone()) => Err(failed(&ctx)),
+        }
+    })
 }
 
 fn worker_parent_post_message<'js>(
@@ -688,7 +635,7 @@ fn worker_parent_post_message<'js>(
 fn worker_broadcast_env<'js>(ctx: Ctx<'js>, key: Value<'js>, value: Value<'js>) -> Result<()> {
     let key_wire = serialize(&ctx, key, Opt(None))?;
     let value_wire = serialize(&ctx, value, Opt(None))?;
-    for worker in registry().workers.lock().unwrap().iter() {
+    for worker in registry().lock().unwrap().values() {
         let _ = worker.to_worker.send(MainToWorker::EnvPatch {
             key: key_wire.clone(),
             value: value_wire.clone(),
@@ -717,10 +664,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     }
 
     globals.set("__lexePortCreatePair", Func::from(port_hub::create_pair))?;
-    globals.set(
-        "__lexePortPeer",
-        Func::from(|id: f64| port_hub::peer_id(id as u64).map(|p| p as f64)),
-    )?;
+    globals.set("__lexePortReceive", Func::from(port_hub::receive_message))?;
     globals.set(
         "__lexePortClose",
         Func::from(|id: f64| port_hub::close_port(id as u64)),
@@ -732,14 +676,24 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         "__lexeWorkerPostToThread",
         Func::from(post_message_to_thread_js),
     )?;
-    globals.set(
-        "__lexeWorkerStartThreadInbox",
-        Func::from(|ctx: Ctx<'_>| start_thread_inbox_pump(&ctx)),
-    )?;
-
+    if !worker_is_main_thread() && !globals.contains_key("__lexeWorkerStartThreadInbox")? {
+        globals.set(
+            "__lexeWorkerStartThreadInbox",
+            Func::from(|ctx: Ctx<'_>| start_thread_inbox_pump(&ctx)),
+        )?;
+        // A worker may install a receiver and await its first message during
+        // module evaluation. A process listener by itself is unreferenced.
+        ctx.eval::<(), _>(
+            r#"
+            process.on("newListener", name => {
+                if (name === "workerMessage") __lexeWorkerStartThreadInbox();
+            });
+        "#,
+        )?;
+    }
     if worker_is_main_thread() && !globals.contains_key("__lexeWorkerMainInboxInstalled")? {
         globals.set("__lexeWorkerMainInboxInstalled", true)?;
-        let (tx, rx) = unbounded_channel::<(u64, CloneWirePayload)>();
+        let (tx, rx) = unbounded_channel::<ThreadInboxItem>();
         thread_hub().lock().unwrap().insert(
             0,
             ThreadHubEntry {
@@ -750,46 +704,12 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         );
     }
 
-    ctx.eval::<(), _>(
-        r#"(function() {
-  if (globalThis.__lexeWorkerMsgListenerHooked) return;
-  if (typeof process === "undefined" || typeof process.on !== "function") return;
-  globalThis.__lexeWorkerMsgListenerHooked = true;
-  const msgRef = typeof globalThis.__lexeCreateLoopRefController === "function"
-    ? globalThis.__lexeCreateLoopRefController()
-    : { ref() {}, unref() {} };
-  const sync = () => {
-    const count = typeof process.listenerCount === "function" ? process.listenerCount("workerMessage") : 0;
-    if (count > 0) {
-      msgRef.ref();
-      globalThis.__lexeWorkerStartThreadInbox?.();
-    } else {
-      msgRef.unref();
-    }
-  };
-  process.on("newListener", (ev) => {
-    if (ev === "workerMessage") {
-      msgRef.ref();
-      globalThis.__lexeWorkerStartThreadInbox?.();
-    }
-  });
-  process.on("removeListener", (ev) => {
-    if (ev === "workerMessage") queueMicrotask(sync);
-  });
-  sync();
-})();"#,
-    )?;
-
     globals.set(
         "__lexeWorkerIsMainThread",
         Func::from(worker_is_main_thread_ctx),
     )?;
     globals.set("__lexeWorkerThreadId", Func::from(worker_thread_id_ctx))?;
     globals.set("__lexeWorkerSpawn", Func::from(spawn_worker))?;
-    globals.set(
-        "__lexeWorkerDispatchEvent",
-        Func::from(dispatch_worker_event_js),
-    )?;
     globals.set("__lexeWorkerBroadcastEnv", Func::from(worker_broadcast_env))?;
     // Expose global MessagePort / MessageChannel lazily from node:worker_threads so
     // `globalThis.MessagePort === import("node:worker_threads").MessagePort` while keeping init ordering safe.

@@ -41,6 +41,12 @@ const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function () {
     const encoding = opts.encoding == null ? "utf8" : opts.encoding;
     const mode = opts.mode === undefined ? 0o666 : opts.mode;
     const autoClose = opts.autoClose === undefined ? true : Boolean(opts.autoClose);
+    const flush = opts.flush ?? false;
+    if (typeof flush !== "boolean") {
+      const err = new TypeError('The "options.flush" property must be of type boolean');
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
     const emitClose = opts.emitClose === undefined ? true : Boolean(opts.emitClose);
     const highWaterMark = opts.highWaterMark == null ? 16 * 1024 : opts.highWaterMark;
     const start = opts.start;
@@ -66,6 +72,11 @@ const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function () {
       }
       if (fdOpt === null && typeof customFs.open !== "function") {
         const err = new TypeError('The "options.fs.open" property must be of type function');
+        err.code = "ERR_INVALID_ARG_TYPE";
+        throw err;
+      }
+      if (flush && typeof customFs.fsync !== "function") {
+        const err = new TypeError('The "options.fs.fsync" property must be of type function');
         err.code = "ERR_INVALID_ARG_TYPE";
         throw err;
       }
@@ -137,26 +148,20 @@ const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function () {
         return;
       }
       closed = true;
-      if (fileHandle !== null) {
-        const fh = fileHandle;
-        fileHandle = null;
-        stream.fd = null;
-        fh.close().then(
-          () => { if (typeof cb === "function") cb(null); },
-          (e) => { if (typeof cb === "function") cb(e); }
-        );
-        return;
+      const fh = fileHandle;
+      const fd = stream.fd;
+      fileHandle = null;
+      stream.fd = null;
+      if (fd == null) return cb(null);
+      const ops = customFs || fs;
+      function close(syncErr) {
+        const done = (err) => cb(syncErr || err || null);
+        if (fh) fh.close().then(() => done(), done);
+        else ops.close(fd, done);
       }
-      if (stream.fd !== null) {
-        const toClose = stream.fd;
-        stream.fd = null;
-        const closeFn = customFs && typeof customFs.close === "function" ? customFs.close : fs.close;
-        closeFn(toClose, (e) => {
-          if (typeof cb === "function") cb(e || null);
-        });
-        return;
-      }
-      if (typeof cb === "function") cb(null);
+      if (!flush) close();
+      else if (fh) fh.sync().then(() => close(), close);
+      else ops.fsync(fd, close);
     }
 
     function toBuffer(chunk, enc) {

@@ -8,14 +8,14 @@ use rquickjs::atom::PredefinedAtom;
 use rquickjs::class::{Trace, Tracer};
 use rquickjs::function::Opt;
 use rquickjs::prelude::Rest;
-use rquickjs::{Array, Class, Ctx, IntoJs, JsLifetime, Object, Result, Value};
+use rquickjs::{Array, BigInt, Class, Ctx, IntoJs, JsLifetime, Object, Result, Value};
 
 use crate::database::{BusyScope, DatabaseInner};
 use crate::error::{
     throw_illegal_constructor, throw_invalid_arg_type, throw_invalid_state, throw_sqlite_error,
 };
 use crate::ffi::{self, sqlite3_stmt, SQLITE_DONE, SQLITE_ROW};
-use crate::path::{js_type_name, null_prototype_object};
+use crate::path::null_prototype_object;
 use crate::value::{bind_js_value, is_plain_named_params, row_array, row_object};
 
 pub struct StatementInner<'js> {
@@ -189,10 +189,11 @@ impl<'js> StatementInner<'js> {
 
         let _ = self.reset_after_execution(ctx);
 
-        let result = null_prototype_object(ctx)?;
+        // Result metadata has Object.prototype, unlike a row returned by get().
+        let result = Object::new(ctx.clone())?;
         if self.read_bigints.get() {
-            result.set("changes", changes)?;
-            result.set("lastInsertRowid", last_id)?;
+            result.set("changes", BigInt::from_i64(ctx.clone(), changes)?)?;
+            result.set("lastInsertRowid", BigInt::from_i64(ctx.clone(), last_id)?)?;
         } else {
             result.set("changes", changes as f64)?;
             result.set("lastInsertRowid", last_id as f64)?;
@@ -421,29 +422,27 @@ impl<'js> StatementSync<'js> {
         Ok(arr)
     }
 
-    pub fn set_read_big_ints(&self, ctx: Ctx<'js>, value: Value<'js>) -> Result<()> {
+    pub fn set_read_big_ints(&self, ctx: Ctx<'js>, value: Opt<Value<'js>>) -> Result<()> {
         self.inner.require_live(&ctx)?;
-        let value = value.as_bool().ok_or_else(|| {
-            throw_invalid_arg_type(&ctx, "value", "boolean", &js_type_name(&value))
-        })?;
+        let value = boolean_option(&ctx, "readBigInts", value)?;
         self.inner.read_bigints.set(value);
         Ok(())
     }
 
-    pub fn set_return_arrays(&self, ctx: Ctx<'js>, value: Value<'js>) -> Result<()> {
+    pub fn set_return_arrays(&self, ctx: Ctx<'js>, value: Opt<Value<'js>>) -> Result<()> {
         self.inner.require_live(&ctx)?;
-        let value = value.as_bool().ok_or_else(|| {
-            throw_invalid_arg_type(&ctx, "value", "boolean", &js_type_name(&value))
-        })?;
+        let value = boolean_option(&ctx, "returnArrays", value)?;
         self.inner.return_arrays.set(value);
         Ok(())
     }
 
-    pub fn set_allow_bare_named_parameters(&self, ctx: Ctx<'js>, value: Value<'js>) -> Result<()> {
+    pub fn set_allow_bare_named_parameters(
+        &self,
+        ctx: Ctx<'js>,
+        value: Opt<Value<'js>>,
+    ) -> Result<()> {
         self.inner.require_live(&ctx)?;
-        let value = value.as_bool().ok_or_else(|| {
-            throw_invalid_arg_type(&ctx, "value", "boolean", &js_type_name(&value))
-        })?;
+        let value = boolean_option(&ctx, "allowBareNamedParameters", value)?;
         self.inner.allow_bare_named.set(value);
         *self.inner.bare_named_cache.borrow_mut() = None;
         Ok(())
@@ -452,12 +451,10 @@ impl<'js> StatementSync<'js> {
     pub fn set_allow_unknown_named_parameters(
         &self,
         ctx: Ctx<'js>,
-        value: Value<'js>,
+        value: Opt<Value<'js>>,
     ) -> Result<()> {
         self.inner.require_live(&ctx)?;
-        let value = value.as_bool().ok_or_else(|| {
-            throw_invalid_arg_type(&ctx, "value", "boolean", &js_type_name(&value))
-        })?;
+        let value = boolean_option(&ctx, "enabled", value)?;
         self.inner.allow_unknown_named.set(value);
         Ok(())
     }
@@ -585,6 +582,16 @@ pub fn install_statement_iterator_prototype<'js>(ctx: &Ctx<'js>) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn boolean_option(ctx: &Ctx<'_>, name: &str, value: Opt<Value<'_>>) -> Result<bool> {
+    value.0.and_then(|v| v.as_bool()).ok_or_else(|| {
+        crate::error::throw_type_error_code(
+            ctx,
+            "ERR_INVALID_ARG_TYPE",
+            format!("The \"{name}\" argument must be a boolean."),
+        )
+    })
 }
 
 fn iterator_result<'js>(ctx: &Ctx<'js>, done: bool) -> Result<Object<'js>> {

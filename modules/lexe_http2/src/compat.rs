@@ -67,9 +67,9 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
         if (typeof this.push === "function") this.push(null);
         else if (typeof this.emit === "function") this.emit("end");
       });
-      stream.on("trailers", (trailers) => {
+      stream.on("trailers", (trailers, _flags, raw) => {
         this._trailers = trailers || {};
-        this._rawTrailers = buildRawHeaders(this._trailers);
+        this._rawTrailers = raw ?? buildRawHeaders(this._trailers);
       });
       stream.on("aborted", () => {
         this._aborted = true;
@@ -399,7 +399,7 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
     if (this._headersSent) return;
     this._headersSent = true;
     if (this._stream && typeof this._stream.writeHead === "function") {
-      this._stream.writeHead(this._statusCode, this._headers);
+      this._stream.writeHead(this._statusCode, this._headers, this._sendDate);
     }
   };
 
@@ -426,7 +426,7 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
     }
     this._headersSent = true;
     if (this._stream && typeof this._stream.writeHead === "function") {
-      this._stream.writeHead(this._statusCode, this._headers);
+      this._stream.writeHead(this._statusCode, this._headers, this._sendDate);
     }
     return this;
   };
@@ -565,8 +565,16 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
     });
   };
 
-  Http2ServerResponse.prototype.writeContinue = function writeContinue() {};
-  Http2ServerResponse.prototype.writeEarlyHints = function writeEarlyHints() {};
+  Http2ServerResponse.prototype.writeContinue = function writeContinue() {
+    if (this._headersSent || this._stream.closed || this._stream.destroyed) return false;
+    this._stream.additionalHeaders({ ":status": 100 });
+    return true;
+  };
+  Http2ServerResponse.prototype.writeEarlyHints = function writeEarlyHints(hints) {
+    if (!hints?.link) return;
+    const link = Array.isArray(hints.link) ? hints.link.join(", ") : hints.link;
+    if (link) this._stream.additionalHeaders({ ...hints, link, ":status": 103 });
+  };
 
   target.Http2ServerRequest = Http2ServerRequest;
   target.Http2ServerResponse = Http2ServerResponse;
@@ -581,13 +589,26 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
   };
 })"#;
 
+// In-memory duplex sessions do not own a socket reference. An outstanding
+// file operation still needs the loop until its last DATA frame is sent.
+fn retain_file_transfer(ctx: Ctx<'_>) -> Result<Function<'_>> {
+    let rt = lexe_utils::perf::rt_key_for_ctx(&ctx);
+    let handle = lexe_utils::event_loop::EventLoopRef::new_referenced_named(rt, "FSReqCallback");
+    Function::new(ctx, move || handle.unreference())
+}
+
 pub fn init_compat_classes<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result<()> {
     let factory: Function = ctx.eval(COMPAT_CLASSES_SCRIPT)?;
     let stream_ctor: Value = default.get("Http2Stream")?;
     let init: Function = ctx.eval(include_str!("stream_lifecycle.js"))?;
     let proto = Class::<Http2Stream>::prototype(ctx)?
         .ok_or_else(|| Exception::throw_type(ctx, "Http2Stream prototype missing"))?;
-    init.call::<_, ()>((proto,))?;
+    let files: Function = ctx.eval(include_str!("file_response.js"))?;
+    init.call::<_, ()>((
+        proto,
+        files,
+        rquickjs::prelude::Func::from(retain_file_transfer),
+    ))?;
     let helper: Object = factory.call((default.clone(), stream_ctor))?;
     let wrap_fn: Function = helper.get("wrapRequestResponse")?;
     if let Some(proto) = Class::<Http2Server>::prototype(ctx)? {

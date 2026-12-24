@@ -47,17 +47,19 @@ fn run_worker_isolate(start: WorkerIsolateStart) {
 async fn run_worker_isolate_async(
     start: WorkerIsolateStart,
 ) -> Result<(i32, Option<String>), String> {
+    let sqlite_enabled = !lexe_process::exec_argv()
+        .iter()
+        .any(|arg| arg == "--no-experimental-sqlite");
     let mut vm_opts = VmOptions {
-        module_builder: ModuleBuilder::with_config(ModuleBuilderConfig {
-            sqlite_enabled: false,
-        })
-        .with_global(lexe_core::modules::embedded::init)
-        .with_global(lexe_core::builtins_inspect::init)
-        .with_global(lexe_worker_threads::init)
-        .with_module(lexe_core::modules::lexe::hex::LexeHexModule)
-        .with_module(lexe_core::modules::lexe::qjs::LexeQjsModule)
-        .with_module(lexe_core::modules::lexe::util::LexeUtilModule)
-        .with_module(lexe_core::modules::lexe::xml::LexeXmlModule),
+        sqlite_enabled,
+        module_builder: ModuleBuilder::with_config(ModuleBuilderConfig { sqlite_enabled })
+            .with_global(lexe_core::modules::embedded::init)
+            .with_global(lexe_core::builtins_inspect::init)
+            .with_global(lexe_worker_threads::init)
+            .with_module(lexe_core::modules::lexe::hex::LexeHexModule)
+            .with_module(lexe_core::modules::lexe::qjs::LexeQjsModule)
+            .with_module(lexe_core::modules::lexe::util::LexeUtilModule)
+            .with_module(lexe_core::modules::lexe::xml::LexeXmlModule),
         ..VmOptions::default()
     };
     if let Some(stack_mb) = start.resource_limits.stack_size_mb {
@@ -67,6 +69,14 @@ async fn run_worker_isolate_async(
     }
     let vm = Vm::from_options(vm_opts).await.map_err(|e| e.to_string())?;
 
+    // The mailbox cannot interrupt synchronous JS or a pending entry module.
+    // Monitor the same cancellation request in all three execution phases.
+    let mut terminate = start.terminate;
+    let interrupt = terminate.clone();
+    vm.runtime
+        .set_interrupt_handler(Some(Box::new(move || *interrupt.borrow())))
+        .await;
+    let mut bootstrap_cancel = terminate.clone();
     let exit = Arc::new(WorkerExit::default());
     let init_exit = Arc::clone(&exit);
     let (stop, stopping) = tokio::sync::watch::channel(false);
@@ -99,7 +109,12 @@ async fn run_worker_isolate_async(
             ctx.store_userdata(lexe_utils::event_loop::WorkerTasks(stopping))
                 .map_err(|_| "could not install worker cancellation state".to_string())?;
             lexe_worker_threads::init(&ctx).map_err(|e| e.to_string())?;
-            attach_thread_inbox(&ctx, thread_id, thread_inbox);
+            unsafe {
+                let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+                rquickjs::qjs::JS_SetWorkerId(rt, thread_id);
+                rquickjs::qjs::JS_SetCanBlock(rt, true);
+            }
+            attach_thread_inbox(thread_id, thread_inbox);
 
             let worker_data = deserialize(&ctx, &start.worker_data).map_err(|e| e.to_string())?;
             let env_data = deserialize(&ctx, &start.env_snapshot).map_err(|e| e.to_string())?;
@@ -269,6 +284,7 @@ delete globalThis.__lexeWorkerBootstrapData;
                 .catch(&ctx).map_err(|e| e.to_string())?;
             tokio::select! {
                 biased;
+                _ = bootstrap_cancel.wait_for(|quit| *quit) => {},
                 _ = init_exit.wait() => {},
                 result = promise.into_future::<()>() => result.catch(&ctx).map_err(|e| e.to_string())?,
             }
@@ -276,6 +292,11 @@ delete globalThis.__lexeWorkerBootstrapData;
         })
         .await;
 
+    // Deliver messages sent during startup after the entry module has had
+    // a chance to install its process listeners.
+    vm.ctx
+        .with(|ctx| lexe_worker_threads::start_thread_inbox_pump(&ctx))
+        .await;
     let rt_key = alive_ref.rt();
     // Bootstrap owns a ref only until evaluation finishes. Live timers,
     // message listeners and piped stdin now own their own references.
@@ -283,22 +304,29 @@ delete globalThis.__lexeWorkerBootstrapData;
     if let Err(err) = init_result {
         exit.fail(err);
     }
-    let mut terminated = false;
     let mut poll_vm = true;
-    while !exit.requested() {
+    while !exit.requested() && !*terminate.borrow() {
         tokio::select! {
             biased;
+            _ = terminate.wait_for(|quit| *quit) => break,
             _ = exit.wait() => break,
             ev = from_main.recv() => {
                 if handle_main_event(&vm, ev).await {
-                    terminated = true;
                     break;
                 }
                 poll_vm = true;
             }
             _ = vm.idle(), if poll_vm => {
                 if !lexe_utils::event_loop::has_refed_handles(rt_key) {
-                    break;
+                    vm.ctx.with(|ctx| {
+                        if let Err(err) = lexe_process::lifecycle::emit_before_exit(&ctx).catch(&ctx) {
+                            exit.fail(err.to_string());
+                        }
+                    }).await;
+                    if !lexe_utils::event_loop::has_refed_handles(rt_key) {
+                        break;
+                    }
+                    continue;
                 }
                 poll_vm = false;
             }
@@ -307,6 +335,8 @@ delete globalThis.__lexeWorkerBootstrapData;
             }
         }
     }
+    let terminated = *terminate.borrow() || from_main.is_closed();
+    vm.runtime.set_interrupt_handler(None).await;
     if !terminated && !exit.requested() {
         vm.ctx
             .with(|ctx| {
@@ -314,7 +344,8 @@ delete globalThis.__lexeWorkerBootstrapData;
             })
             .await;
     }
-    let code = if terminated { 0 } else { exit.code() };
+    let code = if terminated { 1 } else { exit.code() };
+    lexe_worker_threads::shutdown_workers();
     lexe_utils::event_loop::stop_worker(rt_key);
     stop.send_replace(true);
     drop(alive_ref);
@@ -339,7 +370,7 @@ delete globalThis.__lexeWorkerBootstrapData;
         })
         .await;
     vm.shutdown().await;
-    Ok((code, exit.take_error()))
+    Ok((code, if terminated { None } else { exit.take_error() }))
 }
 
 async fn handle_main_event(vm: &Vm, ev: Option<MainToWorker>) -> bool {
@@ -369,7 +400,6 @@ async fn handle_main_event(vm: &Vm, ev: Option<MainToWorker>) -> bool {
             }
             false
         },
-        Some(MainToWorker::Terminate) => true,
         Some(MainToWorker::Message(wire)) => {
             vm.ctx
                 .with(|ctx| {

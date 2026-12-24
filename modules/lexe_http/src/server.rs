@@ -173,6 +173,33 @@ where
     Ok((headers_obj, raw))
 }
 
+// Keep the original field lines even for headers whose normal representation
+// is joined. Most requests never ask for this second view.
+fn distinct_fields<'js>(
+    ctx: Ctx<'js>,
+    raw: &[String],
+    cached: &mut Option<Object<'js>>,
+) -> Result<Object<'js>> {
+    if let Some(fields) = cached {
+        return Ok(fields.clone());
+    }
+    let fields = Object::new_proto(ctx.clone(), None)?;
+    for pair in raw.chunks_exact(2) {
+        let name = pair[0].to_ascii_lowercase();
+        let values = match fields.get::<_, Option<Array>>(name.as_str())? {
+            Some(values) => values,
+            None => {
+                let values = Array::new(ctx.clone())?;
+                fields.set(name, values.clone())?;
+                values
+            },
+        };
+        values.set(values.len(), pair[1].as_str())?;
+    }
+    *cached = Some(fields.clone());
+    Ok(fields)
+}
+
 pub(crate) fn create_server<'js>(
     ctx: Ctx<'js>,
     args: Rest<Value<'js>>,
@@ -310,8 +337,10 @@ pub struct IncomingMessage<'js> {
     url: String,
     headers: Object<'js>,
     raw_headers: Vec<String>,
+    headers_distinct: Option<Object<'js>>,
     trailers: Object<'js>,
     raw_trailers: Vec<String>,
+    trailers_distinct: Option<Object<'js>>,
     body: Vec<u8>,
     total_body_bytes: usize,
     complete: bool,
@@ -338,6 +367,8 @@ impl<'js> Trace<'js> for IncomingMessage<'js> {
         self.emitter.trace(t);
         self.headers.trace(t);
         self.trailers.trace(t);
+        self.headers_distinct.trace(t);
+        self.trailers_distinct.trace(t);
         self.errored.trace(t);
         self.socket.trace(t);
     }
@@ -362,6 +393,8 @@ impl<'js> IncomingMessage<'js> {
             raw_headers: Vec::new(),
             trailers: Object::new(ctx.clone())?,
             raw_trailers: Vec::new(),
+            headers_distinct: None,
+            trailers_distinct: None,
             body: Vec::new(),
             total_body_bytes: 0,
             complete: false,
@@ -400,6 +433,14 @@ impl<'js> IncomingMessage<'js> {
     #[qjs(get, enumerable)]
     fn headers(&self) -> Object<'js> {
         self.headers.clone()
+    }
+    #[qjs(get, enumerable)]
+    fn headers_distinct(&mut self, ctx: Ctx<'js>) -> Result<Object<'js>> {
+        distinct_fields(ctx, &self.raw_headers, &mut self.headers_distinct)
+    }
+    #[qjs(get, enumerable)]
+    fn trailers_distinct(&mut self, ctx: Ctx<'js>) -> Result<Object<'js>> {
+        distinct_fields(ctx, &self.raw_trailers, &mut self.trailers_distinct)
     }
     #[qjs(get, enumerable)]
     fn raw_headers(&self) -> Vec<String> {
@@ -562,6 +603,8 @@ impl<'js> IncomingMessage<'js> {
             raw_headers,
             trailers: Object::new(ctx.clone())?,
             raw_trailers: Vec::new(),
+            headers_distinct: None,
+            trailers_distinct: None,
             body: Vec::new(),
             total_body_bytes: 0,
             complete: false,
@@ -596,6 +639,8 @@ impl<'js> IncomingMessage<'js> {
             raw_headers,
             trailers: Object::new(ctx.clone())?,
             raw_trailers: Vec::new(),
+            headers_distinct: None,
+            trailers_distinct: None,
             body: Vec::new(),
             total_body_bytes: 0,
             complete: false,
@@ -1121,6 +1166,7 @@ impl<'js> IncomingMessage<'js> {
     }
 
     pub(crate) fn push_trailer(&mut self, name: &str, value: String) {
+        self.trailers_distinct = None;
         self.raw_trailers.push(name.to_string());
         self.raw_trailers.push(value.clone());
         let _ = self.trailers.set(name, value);
@@ -3208,7 +3254,7 @@ fn emit_client_error<'js>(
 /// Drive microtasks while Hyper awaits async HTTP handlers.
 pub(crate) struct JsEventLoopPump {
     rt: *mut qjs::JSRuntime,
-    executing_timers: Vec<Option<ExecutingTimer>>,
+    executing_timers: Vec<ExecutingTimer>,
 }
 
 impl JsEventLoopPump {

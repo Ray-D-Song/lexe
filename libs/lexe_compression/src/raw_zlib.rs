@@ -91,6 +91,20 @@ pub fn validate_zlib_options(opts: &ZlibOptions, is_encode: bool) -> io::Result<
     Ok(())
 }
 
+/// Read at most one byte beyond the requested size. In particular, do not
+/// reserve the advertised decompressed size before validating it.
+pub fn read_limited(reader: impl io::Read, limit: usize) -> io::Result<Vec<u8>> {
+    use io::Read;
+    let mut out = Vec::new();
+    reader
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut out)?;
+    if out.len() > limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(out)
+}
+
 #[cfg(feature = "flate2-c")]
 mod imp {
     use std::ffi::CStr;
@@ -102,6 +116,32 @@ mod imp {
     use libz_ng_sys as z;
 
     use super::{validate_zlib_options, ZlibMode, ZlibOptions};
+
+    pub fn convert(
+        mode: ZlibMode,
+        opts: ZlibOptions,
+        input: &[u8],
+        limit: usize,
+    ) -> io::Result<(Vec<u8>, u64)> {
+        if matches!(
+            mode,
+            ZlibMode::Deflate | ZlibMode::DeflateRaw | ZlibMode::Gzip
+        ) {
+            let mut encoder = RawZlibEncoder::new(mode, opts)?;
+            encoder.remaining = limit;
+            let mut out = encoder.compress_chunk(input)?;
+            let consumed = encoder.bytes_written();
+            out.extend(encoder.finish()?);
+            Ok((out, consumed))
+        } else {
+            let mut decoder = RawZlibDecoder::new(mode, opts)?;
+            decoder.remaining = limit;
+            let mut out = decoder.decompress_chunk(input)?;
+            let consumed = decoder.bytes_written();
+            out.extend(decoder.finish()?);
+            Ok((out, consumed))
+        }
+    }
 
     const ZLIB_VERSION_CSTR: &[u8] = b"1.2.11\0";
 
@@ -142,6 +182,7 @@ mod imp {
         mode: ZlibMode,
         opts: ZlibOptions,
         total_in: u64,
+        remaining: usize,
     }
 
     unsafe impl Send for RawZlibEncoder {}
@@ -168,6 +209,7 @@ mod imp {
                 mode,
                 opts,
                 total_in: 0,
+                remaining: usize::MAX,
             };
             let raw_wb = mode.raw_window_bits(enc.opts.window_bits);
             let rc = unsafe {
@@ -312,6 +354,10 @@ mod imp {
 
                     let avail_out = unsafe { (*self.strm).avail_out as usize };
                     let written = scratch.len() - avail_out;
+                    self.remaining = self
+                        .remaining
+                        .checked_sub(written)
+                        .ok_or(io::ErrorKind::FileTooLarge)?;
                     out.extend_from_slice(&scratch[..written]);
 
                     match rc {
@@ -348,9 +394,11 @@ mod imp {
         strm: *mut z::z_stream,
         initialized: bool,
         reached_end: bool,
+        multi_member: bool,
         mode: ZlibMode,
         opts: ZlibOptions,
         total_in: u64,
+        remaining: usize,
     }
 
     unsafe impl Send for RawZlibDecoder {}
@@ -375,9 +423,11 @@ mod imp {
                 strm,
                 initialized: false,
                 reached_end: false,
+                multi_member: mode == ZlibMode::Gunzip,
                 mode,
                 opts,
                 total_in: 0,
+                remaining: usize::MAX,
             };
             let raw_wb = mode.raw_window_bits(dec.opts.window_bits);
             let rc = unsafe {
@@ -435,6 +485,7 @@ mod imp {
                 return Err(unsafe { zlib_err(rc, self.strm) });
             }
             self.reached_end = false;
+            self.multi_member = self.mode == ZlibMode::Gunzip;
             self.apply_raw_dictionary()
         }
 
@@ -453,11 +504,22 @@ mod imp {
         }
 
         fn process(&mut self, input: &[u8], flush: i32) -> io::Result<Vec<u8>> {
+            // Automatic unzip accepts both formats. Only gzip permits
+            // concatenated members, and its first magic byte cannot start zlib.
+            if self.mode == ZlibMode::Unzip
+                && unsafe { (*self.strm).total_in == 0 }
+                && !input.is_empty()
+            {
+                self.multi_member = input[0] == 0x1f;
+            }
             if self.reached_end {
+                if input.first() == Some(&0) {
+                    self.multi_member = false;
+                }
                 if input.is_empty() {
                     return Ok(Vec::new());
                 }
-                if matches!(self.mode, ZlibMode::Gunzip | ZlibMode::Unzip) {
+                if self.multi_member {
                     let rc = unsafe { z::inflateReset(self.strm) };
                     if rc != z::Z_OK {
                         return Err(unsafe { zlib_err(rc, self.strm) });
@@ -501,13 +563,18 @@ mod imp {
 
                     let avail_out = unsafe { (*self.strm).avail_out as usize };
                     let written = scratch.len() - avail_out;
+                    self.remaining = self
+                        .remaining
+                        .checked_sub(written)
+                        .ok_or(io::ErrorKind::FileTooLarge)?;
                     out.extend_from_slice(&scratch[..written]);
 
                     match rc {
                         z::Z_STREAM_END => {
-                            if matches!(self.mode, ZlibMode::Gunzip | ZlibMode::Unzip)
-                                && (after_avail_in > 0 || !is_last)
-                            {
+                            if input.get(end - after_avail_in) == Some(&0) {
+                                self.multi_member = false;
+                            }
+                            if self.multi_member && (after_avail_in > 0 || !is_last) {
                                 let rrc = unsafe { z::inflateReset(self.strm) };
                                 if rrc != z::Z_OK {
                                     return Err(unsafe { zlib_err(rrc, self.strm) });
@@ -573,6 +640,56 @@ mod imp {
     use flate2::{Compression, FlushCompress, FlushDecompress};
 
     use super::{validate_zlib_options, ZlibMode, ZlibOptions};
+
+    pub fn convert(
+        mode: ZlibMode,
+        opts: ZlibOptions,
+        input: &[u8],
+        limit: usize,
+    ) -> io::Result<(Vec<u8>, u64)> {
+        use super::read_limited;
+        use flate2::bufread::{
+            DeflateDecoder, DeflateEncoder, GzDecoder, GzEncoder, ZlibDecoder, ZlibEncoder,
+        };
+        let encode = matches!(
+            mode,
+            ZlibMode::Deflate | ZlibMode::DeflateRaw | ZlibMode::Gzip
+        );
+        validate_zlib_options(&opts, encode)?;
+        if opts.dictionary.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "dictionary option requires compression-c feature",
+            ));
+        }
+        let level = if opts.level < 0 {
+            Compression::default()
+        } else {
+            Compression::new(opts.level as u32)
+        };
+        let mut rest = input;
+        let out = match mode {
+            ZlibMode::Deflate => read_limited(ZlibEncoder::new(&mut rest, level), limit)?,
+            ZlibMode::DeflateRaw => read_limited(DeflateEncoder::new(&mut rest, level), limit)?,
+            ZlibMode::Gzip => read_limited(GzEncoder::new(&mut rest, level), limit)?,
+            ZlibMode::InflateRaw => read_limited(DeflateDecoder::new(&mut rest), limit)?,
+            ZlibMode::Unzip if !input.starts_with(&[0x1f, 0x8b]) => {
+                read_limited(ZlibDecoder::new(&mut rest), limit)?
+            },
+            ZlibMode::Inflate => read_limited(ZlibDecoder::new(&mut rest), limit)?,
+            ZlibMode::Unzip | ZlibMode::Gunzip => {
+                let mut out = Vec::new();
+                loop {
+                    out.extend(read_limited(GzDecoder::new(&mut rest), limit - out.len())?);
+                    if rest.is_empty() || rest[0] == 0 {
+                        break;
+                    }
+                }
+                out
+            },
+        };
+        Ok((out, (input.len() - rest.len()) as u64))
+    }
 
     fn map_flush_compress(kind: i32) -> io::Result<FlushCompress> {
         match kind {
@@ -887,11 +1004,27 @@ mod imp {
 }
 
 #[cfg(any(feature = "flate2-c", feature = "flate2-rust"))]
-pub use imp::{RawZlibDecoder, RawZlibEncoder};
+pub use imp::{convert, RawZlibDecoder, RawZlibEncoder};
 
 #[cfg(all(test, any(feature = "flate2-c", feature = "flate2-rust")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_limit_covers_all_members_and_accepts_exact_size() -> io::Result<()> {
+        let opts = ZlibOptions::default();
+        let member = vec![0u8; 32_768];
+        let (gz, _) = convert(ZlibMode::Gzip, opts.clone(), &member, usize::MAX)?;
+        let padded = [gz.as_slice(), &gz, &[0; 8]].concat();
+        for mode in [ZlibMode::Gunzip, ZlibMode::Unzip] {
+            let (plain, consumed) = convert(mode, opts.clone(), &padded, 65_536)?;
+            assert_eq!(plain.len(), 65_536);
+            assert_eq!(consumed, (2 * gz.len()) as u64);
+            let err = convert(mode, opts.clone(), &padded, 65_535).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+        }
+        Ok(())
+    }
 
     #[test]
     fn repeated_flushes_make_data_available_before_finish() -> io::Result<()> {

@@ -425,13 +425,10 @@ where
         let on = Function::new(ctx.clone(), Self::evt_add_event_listener)?;
         let off = Function::new(ctx.clone(), Self::remove_event_listener)?;
 
-        proto.set(
-            Symbol::new_global(ctx.clone(), "lexe.event.listeners")?,
-            Func::from(Self::listeners),
-        )?;
+        let listeners = Function::new(ctx.clone(), Self::listeners)?;
+        let install: Function = ctx.eval(include_str!("event_target.js"))?;
+        install.call::<_, ()>((proto.clone(), on, off, listeners))?;
         proto.set("dispatchEvent", Func::from(Self::evt_dispatch_event))?;
-        proto.set("addEventListener", on)?;
-        proto.set("removeEventListener", off)?;
 
         Ok(proto)
     }

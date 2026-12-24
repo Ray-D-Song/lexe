@@ -331,38 +331,33 @@ describe("Buffer.from", () => {
     expect(Buffer.from(input4, "utf16le").toString("hex")).toEqual("0ddf3cd80edf");
   });
 
-  it("should create a buffer from a portion of an array with offset and length", () => {
-    const byteArray = [65, 66, 67, 68, 69]; // ASCII values of A, B, C, D, E
-    const offset = 1;
-    const length = 3;
-
-    // @ts-ignore
-    const buffer = Buffer.from(byteArray, offset, length);
-
-    expect(buffer.length).toEqual(length);
-    for (let i = 0; i < length; i++) {
-      expect(buffer[i]).toEqual(byteArray[offset + i]);
-    }
+  it("restores Buffer JSON and narrows array-like objects without stringifying them", () => {
+    const bytes = Buffer.from([0, 255, 128, 65]);
+    expect(Buffer.from(JSON.parse(JSON.stringify(bytes)))).toEqual(bytes);
+    expect(Buffer.from({ 0: 256, 1: -1, 2: 384, 3: 65, length: 4 })).toEqual(bytes);
+    expect(Buffer.from({ valueOf: () => "41" }, "hex").toString()).toBe("A");
+    expect(Buffer.from({ [Symbol.toPrimitive]: () => "42" }, "hex").toString()).toBe("B");
+    expect(() => Buffer.from({} as any)).toThrow(TypeError);
+    expect(() => Buffer.from({ type: "Buffer", data: "text" } as any)).toThrow(TypeError);
+    expect((Buffer.from as any)([0, 255, 128, 65], 2, 1)).toEqual(bytes);
   });
 
-  it("should handle offset and length overflows", () => {
-    const byteArray = [65, 66, 67, 68, 69]; // ASCII values of A, B, C, D, E
-    let length = 99;
-    let offset = 0;
-    // @ts-ignore
-    let buffer = Buffer.from(byteArray, offset, length);
-    expect(buffer.length).toEqual(byteArray.length);
-    for (let i = 0; i < length; i++) {
-      expect(buffer[i]).toEqual(byteArray[offset + i]);
+  it("validates ArrayBuffer ranges before sharing storage", () => {
+    const ab = new ArrayBuffer(4);
+    const slice = Buffer.from(ab, 2, 2);
+    slice[0] = 42;
+    expect(new Uint8Array(ab)[2]).toBe(42);
+    expect(Buffer.from(ab, 4).length).toBe(0);
+    for (const [offset, length] of [[4, 1], [5, 0], [2, 3]]) {
+      let error: any;
+      try {
+        Buffer.from(ab, offset, length);
+      } catch (e) {
+        error = e;
+      }
+      expect(error).toBeInstanceOf(RangeError);
+      expect(error.code).toBe("ERR_BUFFER_OUT_OF_BOUNDS");
     }
-
-    // @ts-ignore
-    buffer = Buffer.from(byteArray, 99, 2);
-    expect(buffer.length).toEqual(0);
-
-    // @ts-ignore
-    buffer = Buffer.from(byteArray, 99, 999);
-    expect(buffer.length).toEqual(0);
   });
 
   it("shares ArrayBuffer storage and copies typed array elements", () => {

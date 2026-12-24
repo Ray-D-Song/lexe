@@ -43,7 +43,7 @@ impl Resolver for ModuleResolver {
         ctx: &Ctx<'_>,
         base: &str,
         name: &str,
-        _attr: Option<ImportAttributes<'_>>,
+        attr: Option<ImportAttributes<'_>>,
     ) -> Result<String> {
         let name = name.trim_start_matches(CJS_IMPORT_PREFIX);
         let name = if name
@@ -65,6 +65,7 @@ impl Resolver for ModuleResolver {
 
         if !has_hooks {
             if let Some(resolved) = resolve_native_module_name(name, &self.modules) {
+                validate_import_attributes(ctx, &resolved, attr.as_ref())?;
                 trace!("+- Resolved by `NativeModule`: {}", resolved);
                 return Ok(resolved);
             }
@@ -138,9 +139,66 @@ pub fn file_url_to_path_and_query(input: &str) -> Option<(String, Option<String>
         return None;
     }
     let parsed = Url::parse(input).ok()?;
-    let query = parsed.query().map(|q| format!("?{q}"));
+    let suffix = &parsed[url::Position::AfterPath..];
+    let query = (!suffix.is_empty()).then(|| suffix.to_owned());
     let fs_path = parsed.to_file_path().ok()?;
     Some((fs_path.to_string_lossy().replace('\\', "/"), query))
+}
+
+/// Resolve URL syntax before turning it into a filesystem path. Bare package
+/// names (including #imports) must still go through package resolution.
+pub(crate) fn file_specifier_url(spec: &str, parent: &str) -> Option<Url> {
+    if spec.starts_with("file:") {
+        return Url::parse(spec).ok();
+    }
+    if !spec.starts_with("./") && !spec.starts_with("../") && !spec.starts_with('/') {
+        return None;
+    }
+    let parent = Url::parse(&path_or_url_to_file_url(parent)).ok()?;
+    let url = parent.join(spec).ok()?;
+    (url.scheme() == "file").then_some(url)
+}
+
+/// Check at resolution time, before QuickJS can reuse an already loaded module.
+pub(crate) fn validate_import_attributes(
+    ctx: &Ctx<'_>,
+    path: &str,
+    attributes: Option<&ImportAttributes<'_>>,
+) -> Result<()> {
+    let reject = |code: &str, message: String| -> Result<()> {
+        let ctor: Constructor = ctx.globals().get("TypeError")?;
+        let err: Object = ctor.construct((message,))?;
+        err.set("code", code)?;
+        Err(ctx.throw(err.into_value()))
+    };
+    let mut ty = None;
+    if let Some(attrs) = attributes {
+        for key in attrs.keys() {
+            let key = key?;
+            if key != "type" {
+                return reject(
+                    "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED",
+                    format!("Import attribute \"{key}\" is not supported"),
+                );
+            }
+        }
+        ty = attrs.get_type()?;
+    }
+    match (path.ends_with(".json"), ty.as_deref()) {
+        (true, None) => reject(
+            "ERR_IMPORT_ATTRIBUTE_MISSING",
+            format!("Module \"{path}\" needs an import attribute of \"type: json\""),
+        ),
+        (false, Some("json")) => reject(
+            "ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE",
+            format!("Module \"{path}\" is not of type \"json\""),
+        ),
+        (_, Some(value)) if value != "json" => reject(
+            "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED",
+            format!("Import attribute \"type\" of value \"{value}\" is not supported"),
+        ),
+        _ => Ok(()),
+    }
 }
 
 fn url_or_path_to_fs_path(input: &str) -> String {
@@ -199,15 +257,8 @@ pub fn default_esm_resolve(ctx: &Ctx<'_>, spec: &str, parent_url_or_path: &str) 
 
     let parent_fs = url_or_path_to_fs_path(parent_url_or_path);
 
-    if let Some((fs_path, query)) = file_url_to_path_and_query(spec) {
-        if Path::new(&fs_path).is_file() {
-            let mut url = path_or_url_to_file_url(&fs_path);
-            if let Some(q) = query {
-                url.push_str(&q);
-            }
-            return Ok(url);
-        }
-        return module_not_found_esm(ctx, spec, parent_url_or_path);
+    if let Some(url) = file_specifier_url(spec, parent_url_or_path) {
+        return Ok(url.into());
     }
 
     match require_resolve_with_options(ctx, spec, &parent_fs, None, true, None) {

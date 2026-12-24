@@ -147,16 +147,47 @@ describe("stream state predicates and helpers", () => {
     expect(received.join("")).toBe("ping");
   });
 
-  it("compose pipes streams left to right", async () => {
-    const { Readable, PassThrough, compose } = await import("node:stream");
-    const upper = new PassThrough();
-    upper.on("data", () => {});
-    const out: string[] = [];
-    const sink = new PassThrough();
-    sink.on("data", (c: Buffer) => out.push(c.toString().toUpperCase()));
-    compose(Readable.from([Buffer.from("ab")]), upper, sink);
-    await new Promise((res) => setTimeout(res, 30));
-    expect(out.join("")).toBe("AB");
+  it("compose writes to the first transform and reads the last with backpressure", async () => {
+    const { Transform, Duplex, compose } = await import("node:stream");
+    const stage = (name: string) => new Transform({
+      highWaterMark: 1,
+      objectMode: true,
+      transform(chunk, _encoding, callback) {
+        setImmediate(() => callback(null, name + "(" + chunk + ")"));
+      },
+    });
+    const head = stage("A");
+    const tail = stage("B");
+    const pipeline = compose(head, tail);
+    expect(pipeline).toBeInstanceOf(Duplex);
+    expect(pipeline).not.toBe(tail);
+    const expected = Array.from({ length: 48 }, (_, i) => "B(A(" + i + "))");
+    let blocked = false;
+    for (let i = 0; i < expected.length; i++) {
+      if (!pipeline.write(i)) blocked = true;
+    }
+    pipeline.end();
+    const result = [];
+    for await (const chunk of pipeline) result.push(chunk);
+    expect(blocked).toBe(true);
+    expect(result).toEqual(expected);
+  });
+
+  it("compose adapts async iterables and forwards transform errors", async () => {
+    const { Readable, Transform, compose } = await import("node:stream");
+    const numbers = compose(Readable.from([1, 2]), async function* (source) {
+      for await (const n of source) yield n * 2;
+    });
+    const results = [];
+    for await (const n of numbers) results.push(n);
+    expect(results).toEqual([2, 4]);
+
+    const broken = compose(new Transform({
+      transform(_chunk, _encoding, cb) { cb(new Error("stage failed")); },
+    }), new Transform({ transform(chunk, _encoding, cb) { cb(null, chunk); } }));
+    const failure = new Promise(resolve => broken.once("error", resolve));
+    broken.end("x");
+    expect((await failure as Error).message).toBe("stage failed");
   });
 
   it("addAbortSignal destroys the stream when the signal aborts", async () => {

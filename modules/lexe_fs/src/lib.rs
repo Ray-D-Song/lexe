@@ -209,7 +209,7 @@ const FS_STREAM_CLASSES_JS: &str = r#"(function () {
 
 /// Full `cp` / `cpSync` JS helpers supporting `recursive`, `force`,
 /// `errorOnExist`, `preserveTimestamps`, `dereference`, `verbatimSymlinks`, and `filter`.
-const FS_CP_HELPER_JS: &str = r#"(function (api) {
+const FS_CP_HELPER_JS: &str = r#"(function (api, conflict) {
   "use strict";
 
   function joinPath(a, b) {
@@ -232,6 +232,15 @@ const FS_CP_HELPER_JS: &str = r#"(function (api) {
     const err = new Error(message);
     err.code = code;
     return err;
+  }
+
+  function checkTarget(src, dest, from, to) {
+    if ((to || from.isDirectory()) && conflict(src, dest, from.isDirectory())) {
+      throw makeCpError("ERR_FS_CP_EINVAL", "Cannot copy " + src + " to " + dest);
+    }
+    if (!to || from.isDirectory() === to.isDirectory()) return;
+    const code = from.isDirectory() ? "ERR_FS_CP_DIR_TO_NON_DIR" : "ERR_FS_CP_NON_DIR_TO_DIR";
+    throw makeCpError(code, "Incompatible source and destination: " + src + " -> " + dest);
   }
 
   function normalizeCpOptions(options) {
@@ -291,6 +300,7 @@ const FS_CP_HELPER_JS: &str = r#"(function (api) {
       if (!runFilter(curSrc, curDest)) return;
       const destLstat = api.lstatSync(curDest, { throwIfNoEntry: false });
 
+      checkTarget(curSrc, curDest, curStat, destLstat);
       if (curStat.isSymbolicLink()) {
         if (destLstat !== undefined) {
           if (!opts.force) {
@@ -299,7 +309,7 @@ const FS_CP_HELPER_JS: &str = r#"(function (api) {
             }
             return;
           }
-          api.rmSync(curDest, { recursive: true, force: true });
+          if (destLstat.isSymbolicLink()) api.unlinkSync(curDest);
         }
         let linkTarget = api.readlinkSync(curSrc);
         if (!opts.verbatimSymlinks) {
@@ -316,16 +326,7 @@ const FS_CP_HELPER_JS: &str = r#"(function (api) {
         if (!opts.recursive) {
           throw makeCpError("ERR_FS_EISDIR", `${curSrc} is a directory (use recursive: true)`);
         }
-        if (destLstat !== undefined && !destLstat.isDirectory()) {
-          if (!opts.force) {
-            if (opts.errorOnExist) {
-              throw makeCpError("ERR_FS_CP_EEXIST", `Destination already exists: ${curDest}`);
-            }
-            return;
-          }
-          api.rmSync(curDest, { recursive: true, force: true });
-        }
-        if (destLstat === undefined || !destLstat.isDirectory()) {
+        if (destLstat === undefined) {
           api.mkdirSync(curDest, { recursive: true });
         }
         const names = api.readdirSync(curSrc);
@@ -342,9 +343,6 @@ const FS_CP_HELPER_JS: &str = r#"(function (api) {
       }
 
       if (destLstat !== undefined) {
-        if (destLstat.isDirectory()) {
-          throw makeCpError("ERR_FS_CP_DIR_TO_NON_DIR", `Cannot overwrite directory ${curDest} with non-directory`);
-        }
         if (!opts.force) {
           if (opts.errorOnExist) {
             throw makeCpError("ERR_FS_CP_EEXIST", `Destination already exists: ${curDest}`);
@@ -381,6 +379,7 @@ const FS_CP_HELPER_JS: &str = r#"(function (api) {
       }
       const destLstat = await tryLstatAsync(curDest);
 
+      checkTarget(curSrc, curDest, curStat, destLstat);
       if (curStat.isSymbolicLink()) {
         if (destLstat !== null) {
           if (!opts.force) {
@@ -389,7 +388,7 @@ const FS_CP_HELPER_JS: &str = r#"(function (api) {
             }
             return;
           }
-          await api.rm(curDest, { recursive: true, force: true });
+          if (destLstat.isSymbolicLink()) await api.unlink(curDest);
         }
         let linkTarget = await api.readlink(curSrc);
         if (!opts.verbatimSymlinks) {
@@ -406,16 +405,7 @@ const FS_CP_HELPER_JS: &str = r#"(function (api) {
         if (!opts.recursive) {
           throw makeCpError("ERR_FS_EISDIR", `${curSrc} is a directory (use recursive: true)`);
         }
-        if (destLstat !== null && !destLstat.isDirectory()) {
-          if (!opts.force) {
-            if (opts.errorOnExist) {
-              throw makeCpError("ERR_FS_CP_EEXIST", `Destination already exists: ${curDest}`);
-            }
-            return;
-          }
-          await api.rm(curDest, { recursive: true, force: true });
-        }
-        if (destLstat === null || !destLstat.isDirectory()) {
+        if (destLstat === null) {
           await api.mkdir(curDest, { recursive: true });
         }
         const names = await api.readdir(curSrc);
@@ -432,9 +422,6 @@ const FS_CP_HELPER_JS: &str = r#"(function (api) {
       }
 
       if (destLstat !== null) {
-        if (destLstat.isDirectory()) {
-          throw makeCpError("ERR_FS_CP_DIR_TO_NON_DIR", `Cannot overwrite directory ${curDest} with non-directory`);
-        }
         if (!opts.force) {
           if (opts.errorOnExist) {
             throw makeCpError("ERR_FS_CP_EEXIST", `Destination already exists: ${curDest}`);
@@ -724,6 +711,19 @@ fn ensure_fs_base_classes_registered<'js>(ctx: &Ctx<'js>) -> Result<()> {
     Ok(())
 }
 
+#[derive(rquickjs::JsLifetime)]
+struct FsPromises<'js>(Object<'js>);
+
+fn promises_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    if let Some(promises) = ctx.userdata::<FsPromises>() {
+        return Ok(promises.0.clone());
+    }
+    let promises = Object::new(ctx.clone())?;
+    export_promises(ctx, &promises)?;
+    let _ = ctx.store_userdata(FsPromises(promises.clone()));
+    Ok(promises)
+}
+
 pub struct FsPromisesModule;
 
 impl ModuleDef for FsPromisesModule {
@@ -769,10 +769,7 @@ impl ModuleDef for FsPromisesModule {
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
         ensure_fs_base_classes_registered(ctx)?;
 
-        export_default(ctx, exports, |default| {
-            export_promises(ctx, default)?;
-            Ok(())
-        })
+        lexe_utils::module::export_object(exports, promises_object(ctx)?)
     }
 }
 
@@ -924,8 +921,7 @@ impl ModuleDef for FsModule {
             .and_then(|c| c.as_function().cloned());
 
         export_default(ctx, exports, |default| {
-            let promises = Object::new(ctx.clone())?;
-            export_promises(ctx, &promises)?;
+            let promises = promises_object(ctx)?;
             export_constants(ctx, default)?;
             default.set("F_OK", CONSTANT_F_OK)?;
             default.set("R_OK", CONSTANT_R_OK)?;
@@ -1044,7 +1040,8 @@ impl ModuleDef for FsModule {
             globals.set("__lexeFsWriteStreamClass", write_stream_ctor)?;
 
             let cp_factory: Function = ctx.eval(FS_CP_HELPER_JS)?;
-            let cp_fns: Object = cp_factory.call((default.clone(),))?;
+            let cp_fns: Object =
+                cp_factory.call((default.clone(), Func::from(fs_extra::cp_conflict)))?;
             let cp_sync_fn: Value = cp_fns.get("copySync")?;
             default.set("cpSync", cp_sync_fn)?;
 
@@ -1335,7 +1332,7 @@ fn export_promises<'js>(ctx: &Ctx<'js>, exports: &Object<'js>) -> Result<()> {
         cp_api.set(key, exports.get::<_, Value>(key)?)?;
     }
     let cp_factory: Function = ctx.eval(FS_CP_HELPER_JS)?;
-    let cp_fns: Object = cp_factory.call((cp_api,))?;
+    let cp_fns: Object = cp_factory.call((cp_api, Func::from(fs_extra::cp_conflict)))?;
     exports.set("cp", cp_fns.get::<_, Value>("copyAsync")?)?;
 
     Ok(())

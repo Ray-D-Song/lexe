@@ -30,6 +30,43 @@ const {
   zstdDecompressSync,
 } = defaultImport;
 
+describe("one-shot output bounds and engine information", () => {
+  const zlib = defaultImport as any;
+  it("enforces the same size limit across codecs, including callback errors", async () => {
+    const data = Buffer.alloc(65537, 65);
+    for (const [encode, decode, engine] of [
+      ["gzip", "gunzip", "Gunzip"],
+      ["deflate", "inflate", "Inflate"],
+      ["deflateRaw", "inflateRaw", "InflateRaw"],
+      ["brotliCompress", "brotliDecompress", "BrotliDecompress"],
+      ["zstdCompress", "zstdDecompress", "ZstdDecompress"],
+    ]) {
+      const packed = zlib[encode + "Sync"](data);
+      const exact = zlib[decode + "Sync"](packed, { maxOutputLength: data.length, info: true });
+      expect(exact.buffer.equals(data)).toBe(true);
+      expect(exact.engine).toBeInstanceOf(zlib[engine]);
+      expect(exact.engine.bytesWritten).toBe(packed.length);
+      const opts = { maxOutputLength: data.length - 1 };
+      expect(() => zlib[decode + "Sync"](packed, opts)).toThrow(RangeError);
+      const error = await new Promise(resolve => zlib[decode](packed, opts, resolve));
+      expect(error).toMatchObject({ code: "ERR_BUFFER_TOO_LARGE" });
+    }
+    expect(() => zlib.gzipSync("x", { maxOutputLength: 0 })).toThrow(RangeError);
+    expect(() => zlib.gzipSync("x", { maxOutputLength: "8" })).toThrow(TypeError);
+  });
+
+  it("counts all gzip members, ignores trailing zeros and ends after one deflate member", () => {
+    const a = gzipSync("abc");
+    const concat = Buffer.concat([a, a, Buffer.alloc(8)]);
+    const { buffer, engine } = zlib.gunzipSync(concat, { info: true });
+    expect(buffer.toString()).toBe("abcabc");
+    expect(engine.bytesWritten).toBe(2 * a.length);
+    expect(() => zlib.unzipSync(concat, { maxOutputLength: 5 })).toThrow(RangeError);
+    const b = deflateSync("abc");
+    expect(zlib.unzipSync(Buffer.concat([b, b])).toString()).toBe("abc");
+  });
+});
+
 describe("deflate/inflate", () => {
   it("deflate/inflate", (done) => {
     deflate(data, (err, compressed) => {

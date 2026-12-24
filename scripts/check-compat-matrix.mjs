@@ -89,8 +89,8 @@ for (const row of tableRows) {
     continue;
   }
 
-  const isPlainPass = row.lexeCol === "✔︎";
-  if (isPlainPass && hasSurfaceGaps) {
+  // The asterisk records a JS implementation and says nothing about gaps.
+  if (row.lexeCol.includes("✔") && !row.lexeCol.includes("⚠") && hasSurfaceGaps) {
     failures.push(
       `[${row.api}] marked ✔︎ in docs/compatibility.md without ⚠️, but compat/api-surface/allowlist.json records surface gaps`
     );
@@ -100,11 +100,16 @@ for (const row of tableRows) {
     const hasHeading =
       compatText.includes(`#### \`${row.api}\``) ||
       compatText.includes(`### \`${row.api}\``) ||
-      row.notes.length > 0;
+      (row.notes.length > 0 && row.notes !== "—");
     if (!hasHeading) {
       failures.push(`[${row.api}] marked ${row.lexeCol} without partial-support details`);
     }
   }
+}
+
+const documented = new Set(tableRows.map(row => row.mod));
+for (const mod of trackedModules) {
+  if (!documented.has(mod)) failures.push(`[node:${mod}] probed but missing from docs/compatibility.md`);
 }
 
 for (const mod of Object.keys(moduleAllowlist)) {

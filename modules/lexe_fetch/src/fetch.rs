@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
-use hyper::{header::HeaderName, Method, Request, Uri};
+use hyper::{Method, Request, Uri};
 use lexe_abort::AbortSignal;
 use lexe_buffer::{Blob, File};
 use lexe_context::CtxExtension;
@@ -192,34 +192,15 @@ async fn fetch_http<'js>(
     let mut uri = url
         .parse::<Uri>()
         .map_err(|_| Exception::throw_type(ctx, &["Invalid URL :", &url].concat()))?;
-    let initial_uri: Uri = uri.clone();
     let method_string = method.to_string();
 
     ensure_url_access(ctx, &uri)?;
-
-    // For streaming bodies - stream from JS to hyper via channel
-    if let Some(RequestBody::Stream(stream)) = body {
-        return send_stream(
-            ctx,
-            client,
-            stream,
-            method,
-            method_string,
-            uri,
-            headers.as_ref(),
-            start,
-            fetch_start_ms,
-            abort_receiver,
-        )
-        .await;
-    }
 
     let (res, redirected, guard, timing) = send(
         ctx,
         client,
         method,
         &mut uri,
-        &initial_uri,
         headers.as_ref(),
         body.as_ref(),
         abort_receiver.as_ref(),
@@ -292,13 +273,10 @@ async fn send_stream<'js>(
     client: &HyperClient,
     stream: Class<'js, ReadableStream<'js>>,
     method: Method,
-    method_string: String,
     uri: Uri,
     headers: Option<&Headers>,
-    start: Instant,
-    fetch_start_ms: f64,
-    abort_receiver: Option<mc_oneshot::Receiver<Value<'js>>>,
-) -> Result<Response<'js>> {
+    abort_receiver: Option<&mc_oneshot::Receiver<Value<'js>>>,
+) -> Result<hyper::Response<hyper::body::Incoming>> {
     crate::body_helpers::validate_stream_usable(ctx, &stream, "fetch")?;
     if let Some(scheme) = uri.scheme_str() {
         if let ("http", Some(port)) = (scheme, uri.authority().and_then(|a| a.port_u16())) {
@@ -413,14 +391,13 @@ async fn send_stream<'js>(
     let request = req.body(box_body).or_throw(ctx)?;
 
     // Race request against stream error and abort signal
-    let request_start_ms = time::monotonic_elapsed_ms();
     let request_fut = client.request(request);
     tokio::pin!(request_fut);
     let mut err_rx = std::pin::pin!(err_rx);
     let mut err_done = false;
 
     let res = loop {
-        if let Some(abort_rx) = abort_receiver.as_ref() {
+        if let Some(abort_rx) = abort_receiver {
             select! {
                 biased;
                 reason = abort_rx.recv() => {
@@ -453,39 +430,17 @@ async fn send_stream<'js>(
             }
         }
     };
-    let response_start_ms = time::monotonic_elapsed_ms();
-    let fetch_timing = build_fetch_timing(
-        uri.to_string(),
-        &res,
-        fetch_start_ms,
-        0.0,
-        0.0,
-        request_start_ms,
-        response_start_ms,
-    );
-
-    Response::from_incoming(
-        ctx.clone(),
-        res,
-        method_string,
-        uri.to_string(),
-        start,
-        false,
-        abort_receiver,
-        HeadersGuard::Response,
-        Some(fetch_timing),
-    )
+    Ok(res)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn send<'js>(
     ctx: &Ctx<'js>,
     client: &HyperClient,
-    method: Method,
+    mut method: Method,
     uri: &mut Uri,
-    initial_uri: &Uri,
     headers: Option<&Headers>,
-    body: Option<&RequestBody<'js>>,
+    mut body: Option<&RequestBody<'js>>,
     abort_receiver: Option<&mc_oneshot::Receiver<Value<'js>>>,
     redirect: &str,
 ) -> Result<(
@@ -495,51 +450,86 @@ async fn send<'js>(
     SendTiming,
 )> {
     let mut redirect_count = 0;
-    let mut response_status = 0;
+    let mut same_origin = true;
+    let mut drop_body_headers = false;
     let mut redirect_start_ms = 0.0;
     let mut redirect_end_ms = 0.0;
 
     let (res, guard, request_start_ms, response_start_ms) = loop {
-        let (req, guard) = build_request(
-            ctx,
-            &method,
-            uri,
-            headers,
-            body,
-            &response_status,
-            initial_uri,
-        )?;
-
         let req_start = time::monotonic_elapsed_ms();
-        let res = if let Some(abort_receiver) = abort_receiver {
-            select! {
-                res = client.request(req) => res.or_throw(ctx)?,
-                reason = abort_receiver.recv() => return Err(ctx.throw(reason))
-            }
+        let (res, guard) = if let Some(RequestBody::Stream(stream)) = body {
+            let result = send_stream(
+                ctx,
+                client,
+                stream.clone(),
+                method.clone(),
+                uri.clone(),
+                headers,
+                abort_receiver,
+            )
+            .await?;
+            (result, HeadersGuard::Response)
         } else {
-            client.request(req).await.or_throw(ctx)?
+            let (req, guard) = build_request(
+                ctx,
+                &method,
+                uri,
+                headers,
+                body,
+                drop_body_headers,
+                same_origin,
+            )?;
+            let res = if let Some(abort_receiver) = abort_receiver {
+                select! {
+                    biased;
+                    reason = abort_receiver.recv() => return Err(ctx.throw(reason)),
+                    res = client.request(req) => res.or_throw(ctx)?,
+                }
+            } else {
+                client.request(req).await.or_throw(ctx)?
+            };
+            (res, guard)
         };
         let resp_start = time::monotonic_elapsed_ms();
 
-        let status = res.status();
-        if status.is_redirection() {
-            match res.headers().get(HeaderName::from_static("location")) {
-                Some(location_headers) => {
-                    if let Ok(location_str) = location_headers.to_str() {
-                        *uri = location_str.parse().or_throw(ctx)?;
-                        ensure_url_access(ctx, uri)?;
-                    }
-                },
-                None => break (res, guard, req_start, resp_start),
-            };
-        } else {
+        let status = res.status().as_u16();
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) || redirect == "manual" {
+            break (res, guard, req_start, resp_start);
+        }
+        let failure = || Exception::throw_type(ctx, "fetch failed");
+        if redirect == "error" {
+            return Err(failure());
+        }
+        let Some(location) = res.headers().get(hyper::header::LOCATION) else {
             break (res, guard, req_start, resp_start);
         };
+        if redirect_count >= MAX_REDIRECT_COUNT
+            || (status != 303 && matches!(body, Some(RequestBody::Stream(_))))
+        {
+            return Err(failure());
+        }
 
-        if redirect == "manual" {
-            break (res, guard, req_start, resp_start);
-        } else if redirect == "error" {
-            return Err(Exception::throw_message(ctx, "Unexpected redirect"));
+        // Resolve each hop against the response URL. Only a followed redirect
+        // may change the response URL or drop credentials and body headers.
+        let location = location.to_str().map_err(|_| failure())?;
+        let mut target = url::Url::parse(&uri.to_string())
+            .and_then(|base| base.join(location))
+            .map_err(|_| failure())?;
+        if !matches!(target.scheme(), "http" | "https")
+            || !target.username().is_empty()
+            || target.password().is_some()
+        {
+            return Err(failure());
+        }
+        target.set_fragment(None);
+        let next: Uri = target.as_str().parse().map_err(|_| failure())?;
+        ensure_url_access(ctx, &next)?;
+        same_origin &= is_same_origin(uri, &next);
+        *uri = next;
+        if should_change_method(status, &method) {
+            method = Method::GET;
+            body = None;
+            drop_body_headers = true;
         }
 
         if redirect_count == 0 {
@@ -547,11 +537,6 @@ async fn send<'js>(
         }
         redirect_end_ms = resp_start;
         redirect_count += 1;
-        if redirect_count >= MAX_REDIRECT_COUNT {
-            return Err(Exception::throw_message(ctx, "Max retries exceeded"));
-        }
-
-        response_status = res.status().as_u16();
     };
 
     Ok((
@@ -984,8 +969,8 @@ fn build_request<'js>(
     uri: &Uri,
     headers: Option<&Headers>,
     body: Option<&RequestBody<'js>>,
-    prev_status: &u16,
-    initial_uri: &Uri,
+    drop_body_headers: bool,
+    same_origin: bool,
 ) -> Result<(Request<BoxBody<Bytes, HyperBodyError>>, HeadersGuard)> {
     if let Some(scheme) = uri.scheme_str() {
         if !matches!(scheme, "http" | "https") {
@@ -999,29 +984,24 @@ fn build_request<'js>(
         }
     }
 
-    let same_origin = is_same_origin(uri, initial_uri);
     let guard = if same_origin {
         HeadersGuard::Response
     } else {
         HeadersGuard::Immutable
     };
 
-    let change_method = should_change_method(*prev_status, method);
-
-    let (method_to_use, body) = if change_method {
-        (Method::GET, None)
-    } else {
-        (method.clone(), body)
-    };
-
-    let mut req = Request::builder().method(method_to_use).uri(uri.clone());
+    let mut req = Request::builder().method(method).uri(uri.clone());
 
     let mut detected_headers = HashSet::new();
 
     if let Some(headers) = headers {
         for (header_name, value) in headers.iter() {
             detected_headers.insert(header_name);
-            if change_method && is_request_body_header_name(header_name) {
+            // A rewritten GET also loses the old body's framing. Content-Length
+            // is separate from the four Fetch request-body header names.
+            if drop_body_headers
+                && (header_name == "content-length" || is_request_body_header_name(header_name))
+            {
                 continue;
             }
             if !same_origin && is_cors_non_wildcard_request_header_name(header_name) {
@@ -1112,7 +1092,10 @@ fn is_request_body_header_name(key: &str) -> bool {
 }
 
 fn is_cors_non_wildcard_request_header_name(key: &str) -> bool {
-    matches!(key, "authorization")
+    matches!(
+        key,
+        "authorization" | "proxy-authorization" | "cookie" | "host"
+    )
 }
 
 enum RequestBody<'js> {
@@ -1157,7 +1140,7 @@ fn get_fetch_options<'js>(
     let mut method = None;
     let mut body = None;
     let mut abort_receiver = None;
-    let mut redirect = String::from("");
+    let mut redirect = String::from("follow");
     let mut integrity = String::from("");
     let mut agent = None;
 
@@ -1313,7 +1296,7 @@ fn get_fetch_options<'js>(
                     &["Invalid redirect option: ", redirect_str].concat(),
                 ));
             }
-            redirect.push_str(redirect_str);
+            redirect = redirect_opt;
         }
 
         if let Some(integrity_opt) =

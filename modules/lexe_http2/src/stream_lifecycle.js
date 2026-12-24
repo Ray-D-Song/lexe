@@ -1,4 +1,4 @@
-(function (proto) {
+(function (proto, installFileResponses, retain) {
   // Keep the native emitter and I/O methods on Http2Stream. The stream
   // prototypes supply the standard Duplex state, pipe and iteration APIs.
   let Duplex;
@@ -11,6 +11,14 @@
   class ClientHttp2Stream {}
   Object.setPrototypeOf(ServerHttp2Stream.prototype, proto);
   Object.setPrototypeOf(ClientHttp2Stream.prototype, proto);
+  // Only the server side may initiate a response or send 1xx headers.
+  for (const name of ["respond", "additionalHeaders", "pushStream", "writeHead", "addTrailers"]) {
+    const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+    if (!descriptor) continue;
+    Object.defineProperty(ServerHttp2Stream.prototype, name, descriptor);
+    if (descriptor.configurable) delete proto[name];
+  }
+  installFileResponses(ServerHttp2Stream.prototype, retain);
   const inspect = Symbol.for("nodejs.util.inspect.custom");
   const cleanup = Symbol("removeAbortListener");
 

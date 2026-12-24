@@ -42,6 +42,33 @@ it("createWriteStream produces a WriteStream", () => {
   stream.destroy();
 });
 
+it("flushes a write stream before close, also closing on fsync errors", async () => {
+  for (const fail of [false, true]) {
+    const calls: string[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const stream = fs.createWriteStream(path.join(dir, "flush"), {
+        flush: true,
+        fs: {
+          open: fs.open, write: fs.write, writev: fs.writev,
+          fsync(fd, done) {
+            calls.push("fsync");
+            if (fail) done(new Error("flush failed"));
+            else fs.fsync(fd, done);
+          },
+          close(fd, done) {
+            calls.push("close");
+            fs.close(fd, done);
+          },
+        },
+      } as any);
+      stream.on("error", (err) => fail ? calls.push(err.message) : reject(err));
+      stream.on("close", resolve);
+      stream.end("saved");
+    });
+    expect(calls).toEqual(fail ? ["fsync", "close", "flush failed"] : ["fsync", "close"]);
+  }
+});
+
 it("opendir yields entries and is a Dir", async () => {
   const target = makeDir();
   fs.writeFileSync(path.join(target, "one.txt"), "1");

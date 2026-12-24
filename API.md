@@ -933,7 +933,7 @@ Also available as `node:stream/web`. Its Web Streams, text encoding stream, and 
 
 ## test
 
-> Embedded JS (`bundle/js/test.js`). Exports `test`, `describe` / `suite`, `it`, hook helpers, `test.skip` / `only` / `todo`, and `run()` (summary object). Top-level `test()` runs immediately and returns a `Promise`. Node’s `TestsStream` / `node --test` file discovery are not implemented yet.
+> Use `node:test` for `test`, `describe` / `suite`, `it`, hooks, `skip`, `only`, `todo` and assertion helpers. `run({ files })` returns an object-mode readable stream. Listen for `test:fail` and consume the stream with `resume()` or `for await`. Without a file list, Lexe's `await run()` returns a summary of the local plan. See [test runner coverage](docs/compatibility.md#nodetest).
 
 ## timers
 

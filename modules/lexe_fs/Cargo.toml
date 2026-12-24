@@ -23,6 +23,7 @@ lexe_utils = { version = "0.1.17", path = "../../libs/lexe_utils", features = [
   "fs",
 ], default-features = false }
 notify = "8.2"
+same-file = "1"
 rand = { version = "0.10.1", features = [
   "alloc",
   "thread_rng",

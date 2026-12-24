@@ -179,6 +179,7 @@ impl ModuleHookState<'_> {
 #[derive(Default)]
 pub(crate) struct ModuleCache<'js> {
     pub(crate) esm: HashMap<Rc<str>, Module<'js>>,
+    pub(crate) next_inline: u64,
 }
 
 unsafe impl<'js> JsLifetime<'js> for ModuleCache<'js> {

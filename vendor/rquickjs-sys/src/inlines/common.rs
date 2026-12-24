@@ -161,6 +161,9 @@ extern "C" {
     );
     pub fn JS_ExecutePendingJobForContext(rt: *mut JSRuntime, target_ctx: *mut JSContext) -> c_int;
     pub fn JS_DiscardPendingJobsForContext(target_ctx: *mut JSContext);
+    pub fn JS_SetWorkerId(rt: *mut JSRuntime, id: u64);
+    pub fn JS_SetVMInterruptHandler(rt: *mut JSRuntime, cb: JSInterruptHandler);
+    pub fn JS_WakeWorker(id: u64);
     pub fn JS_ValueToModule(val: JSValueConst) -> *mut JSModuleDef;
     pub fn JS_ModuleToValue(ctx: *mut JSContext, m: *mut JSModuleDef) -> JSValue;
     pub fn JS_GetModuleReqCount(m: *mut JSModuleDef) -> c_int;
@@ -181,6 +184,8 @@ extern "C" {
     pub fn JS_GetModuleStatus(m: *mut JSModuleDef) -> c_int;
     pub fn JS_GetModuleEvalException(ctx: *mut JSContext, m: *mut JSModuleDef) -> JSValue;
     pub fn JS_ModuleHasTLA(m: *mut JSModuleDef) -> bool;
+    pub fn JS_RequireModule(ctx: *mut JSContext, base: *const c_char, name: *const c_char,
+                            declared_meta: JSValueConst) -> JSValue;
     pub fn JS_IsNonDetachableArrayBuffer(obj: JSValueConst) -> c_int;
     pub fn JS_SetNonDetachableArrayBuffer(obj: JSValueConst, non_detachable: bool) -> c_int;
     pub fn JS_IsSharedArrayBuffer(obj: JSValueConst) -> bool;

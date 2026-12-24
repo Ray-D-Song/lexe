@@ -719,11 +719,17 @@ impl<'js> ChildProcess<'js> {
                 instance.set("stdio", stdio_arr)?;
                 let ctx3 = ctx.clone();
                 let (err_code, errno) = options::io_error_to_errno(&err);
-                let cmd_name = cfg.command;
+                let cmd_name = instance.borrow().spawnfile.clone();
                 let err_message = format!("spawn {cmd_name} {err_code}");
 
                 ctx.spawn_exit(async move {
-                    instance3.borrow().loop_ref.unreference();
+                    let spawnargs = {
+                        let mut state = instance3.borrow_mut();
+                        state.loop_ref.unreference();
+                        state.kill_tx = None;
+                        state.exit_code = Some(errno);
+                        state.spawnargs.iter().skip(1).cloned().collect::<Vec<_>>()
+                    };
                     let ex = options::make_errno_error(
                         &ctx3,
                         err_code,
@@ -732,11 +738,25 @@ impl<'js> ChildProcess<'js> {
                         Some(&cmd_name),
                         &err_message,
                     )?;
-                    if !instance3.borrow().emitter.has_listener_str("error") {
-                        return Err(ctx3.throw(ex));
+                    if let Some(err) = ex.as_object() {
+                        err.set("spawnargs", spawnargs)?;
                     }
+                    // No OS child exists. Report the failed spawn before closing
+                    // its stdio and the handle, without emitting an exit event.
                     ChildProcess::emit_str(instance3.clone(), &ctx3, "error", vec![ex], false)?;
-                    Ok(())
+                    if let Some(stdin) = stdin_instance {
+                        WritableStream::destroy(This(stdin), Opt(None));
+                    }
+                    for pipe in [stdout_instance, stderr_instance].into_iter().flatten() {
+                        ReadableStream::destroy(This(pipe), Opt(None));
+                    }
+                    ChildProcess::emit_str(
+                        instance3,
+                        &ctx3,
+                        "close",
+                        vec![errno.into_js(&ctx3)?, Null.into_value(ctx3.clone())],
+                        false,
+                    )
                 })?;
             },
         }
@@ -1225,7 +1245,7 @@ const EXEC_HELPERS_JS: &str = r#"(function(){
     return child;
   };
 
-  return {
+  const methods = {
     exec(command, options, callback) {
       if (typeof options === "function") { callback = options; options = {}; }
       return runExec(true, command, [], options, callback);
@@ -1240,6 +1260,23 @@ const EXEC_HELPERS_JS: &str = r#"(function(){
       return runExec(false, file, args || [], options, callback);
     },
   };
+  for (const method of Object.values(methods)) {
+    Object.defineProperty(method, Symbol.for("nodejs.util.promisify.custom"), {
+      configurable: true,
+      value(...args) {
+        let child;
+        const pending = new Promise((resolve, reject) => {
+          child = method(...args, (error, stdout, stderr) => {
+            if (error) reject(Object.assign(error, { stdout, stderr }));
+            else resolve({ stdout, stderr });
+          });
+        });
+        pending.child = child;
+        return pending;
+      },
+    });
+  }
+  return methods;
 })()"#;
 
 impl From<ChildProcessModule> for ModuleInfo<ChildProcessModule> {

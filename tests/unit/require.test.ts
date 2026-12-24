@@ -281,12 +281,12 @@ describe("require() CJS/ESM default interop", () => {
 });
 
 //create a test that spawns a subprocess and executes require.mjs from fixtures and captures stdout
-it("should handle blocking requires", async () => {
+it("rejects require of a timer-backed TLA and still permits import from a timer", async () => {
   const { code, stdout } = await spawnCapture(process.argv0, [
     `${CWD}/fixtures/require.mjs`,
   ]);
   expect(code).toBe(0);
   expect(stdout).toBe(
-    ["1", "2", "3", "4", "5", "hello world!", "6", ""].join("\n")
+    ["1", "2", "3", "4", "5", "ERR_REQUIRE_ASYNC_MODULE", "hello world!", "6", ""].join("\n")
   );
 });

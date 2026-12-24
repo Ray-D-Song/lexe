@@ -81,25 +81,7 @@ impl Headers {
             return Err(Exception::throw_type(&ctx, "Invalid value of key"));
         }
 
-        let str_key = key.as_ref();
-        if str_key == HEADERS_KEY_SET_COOKIE {
-            return {
-                self.headers.push((key, value.into()));
-                Ok(())
-            };
-        }
-        if let Some((_, existing_value)) = self.headers.iter_mut().find(|(k, _)| k == &key) {
-            let mut new_value = String::with_capacity(existing_value.len() + 2 + value.len());
-            new_value.push_str(existing_value);
-            match str_key {
-                HEADERS_KEY_COOKIE => new_value.push_str("; "),
-                _ => new_value.push_str(", "),
-            }
-            new_value.push_str(&value);
-            *existing_value = new_value.into();
-        } else {
-            self.headers.push((key, value.into()));
-        }
+        self.append_value(key, value.into());
         Ok(())
     }
 
@@ -238,23 +220,64 @@ impl Headers {
         self.headers.iter().map(|(k, v)| (k.as_ref(), v.as_ref()))
     }
 
-    pub fn from_http_headers(header_map: &HeaderMap, guard: HeadersGuard) -> Result<Self> {
-        let mut headers = Vec::new();
-        for (n, v) in header_map.iter() {
-            headers.push((
-                n.as_str().into(),
-                String::from_utf8_lossy(v.as_bytes()).into(),
-            ));
+    fn append_value(&mut self, key: ImmutableString, value: ImmutableString) {
+        let str_key = key.as_ref();
+        if str_key == HEADERS_KEY_SET_COOKIE {
+            self.headers.push((key, value));
+            return;
         }
-        Ok(Self { headers, guard })
+        if let Some((_, existing_value)) = self.headers.iter_mut().find(|(k, _)| k == &key) {
+            let mut new_value = String::with_capacity(existing_value.len() + 2 + value.len());
+            new_value.push_str(existing_value);
+            match str_key {
+                HEADERS_KEY_COOKIE => new_value.push_str("; "),
+                _ => new_value.push_str(", "),
+            }
+            new_value.push_str(&value);
+            *existing_value = new_value.into();
+        } else {
+            self.headers.push((key, value));
+        }
+    }
+
+    pub fn from_http_headers(header_map: &HeaderMap, guard: HeadersGuard) -> Result<Self> {
+        let mut result = Self {
+            headers: Vec::with_capacity(header_map.len()),
+            guard,
+        };
+        for name in header_map.keys() {
+            let mut values = header_map.get_all(name).iter();
+            let Some(first) = values.next() else { continue };
+            let mut combined = String::from_utf8_lossy(first.as_bytes());
+            for value in values {
+                let next = String::from_utf8_lossy(value.as_bytes());
+                if name == HEADERS_KEY_SET_COOKIE {
+                    result.headers.push((name.as_str().into(), combined.into()));
+                    combined = next;
+                } else {
+                    let text = combined.to_mut();
+                    text.push_str(if name == HEADERS_KEY_COOKIE {
+                        "; "
+                    } else {
+                        ", "
+                    });
+                    text.push_str(&next);
+                }
+            }
+            result.headers.push((name.as_str().into(), combined.into()));
+        }
+        Ok(result)
     }
 
     pub fn from_pairs(pairs: Vec<(String, String)>, guard: HeadersGuard) -> Self {
-        let headers = pairs
-            .into_iter()
-            .map(|(k, v)| (k.into(), v.into()))
-            .collect();
-        Self { headers, guard }
+        let mut result = Self {
+            headers: Vec::with_capacity(pairs.len()),
+            guard,
+        };
+        for (key, value) in pairs {
+            result.append_value(key.to_ascii_lowercase().into(), value.into());
+        }
+        result
     }
 
     pub fn from_value<'js>(ctx: &Ctx<'js>, value: Value<'js>, guard: HeadersGuard) -> Result<Self> {

@@ -6,7 +6,7 @@ use rquickjs::{qjs, Coerced, Ctx, Error, Object, Result, Type, Value};
 
 /// Reads a JS string as UTF-16 code units, keeping lone surrogates intact
 /// (`rquickjs::String::to_string` fails on them).
-pub(crate) fn string_units(js: &rquickjs::String<'_>) -> Result<Vec<u16>> {
+pub fn string_units(js: &rquickjs::String<'_>) -> Result<Vec<u16>> {
     let ctx = js.ctx();
     let mut len = MaybeUninit::uninit();
     let ptr = unsafe {

@@ -295,6 +295,7 @@ struct JSRuntime {
     /* list of JSGCObjectHeader.link. List of allocated GC objects (used
        by the garbage collector) */
     struct list_head gc_obj_list;
+    struct list_head detached_modules;
     /* list of JSGCObjectHeader.link. Used during JS_FreeValueRT() */
     struct list_head gc_zero_ref_count_list;
     struct list_head tmp_obj_list; /* used during GC */
@@ -320,6 +321,7 @@ struct JSRuntime {
 
     JSInterruptHandler *interrupt_handler;
     void *interrupt_opaque;
+    JSInterruptHandler *vm_interrupt_handler;
 
     JSPromiseHook *promise_hook;
     void *promise_hook_opaque;
@@ -362,6 +364,7 @@ struct JSRuntime {
     JSSharedArrayBufferFunctions sab_funcs;
 
     bool can_block; /* true if Atomics.wait can block */
+    uint64_t worker_id;
     uint32_t dump_flags : 24;
 
     /* Shape hash table */
@@ -549,6 +552,7 @@ struct JSContext {
     int interrupt_counter;
 
     struct list_head loaded_modules; /* list of JSModuleDef.link */
+    uint64_t require_epoch;
 
     /* if NULL, RegExp compilation is not supported */
     JSValue (*compile_regexp)(JSContext *ctx, JSValueConst pattern,
@@ -986,6 +990,8 @@ struct JSModuleDef {
     JSModuleInitFunc *init_func; /* only used for C modules */
     int await_line; /* last suspended top-level await, for entry diagnostics */
     bool has_tla; /* true if func_obj contains await */
+    bool detached;
+    uint64_t require_epoch;
     bool resolved;
     bool func_created;
     JSModuleStatus status : 8;
@@ -2022,6 +2028,7 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
 
     init_list_head(&rt->context_list);
     init_list_head(&rt->gc_obj_list);
+    init_list_head(&rt->detached_modules);
     init_list_head(&rt->gc_zero_ref_count_list);
     rt->gc_phase = JS_GC_PHASE_NONE;
 
@@ -2166,6 +2173,18 @@ void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, void *opaque)
     rt->interrupt_opaque = opaque;
 }
 
+/* A scoped vm timeout must not overwrite the runtime's termination hook. */
+void JS_SetVMInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb)
+{
+    rt->vm_interrupt_handler = cb;
+}
+
+static inline bool js_interrupt_requested(JSRuntime *rt)
+{
+    return (rt->interrupt_handler && rt->interrupt_handler(rt, rt->interrupt_opaque)) ||
+           (rt->vm_interrupt_handler && rt->vm_interrupt_handler(rt, NULL));
+}
+
 void JS_SetDynamicImportHook(JSRuntime *rt, JSDynamicImportHook *cb, void *opaque)
 {
     rt->dynamic_import_hook = cb;
@@ -2186,6 +2205,11 @@ void JS_SetGlobalObject(JSContext *ctx, JSValue global_obj)
 void JS_SetCanBlock(JSRuntime *rt, bool can_block)
 {
     rt->can_block = can_block;
+}
+
+void JS_SetWorkerId(JSRuntime *rt, uint64_t id)
+{
+    rt->worker_id = id;
 }
 
 void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
@@ -2498,6 +2522,14 @@ void JS_FreeRuntime(JSRuntime *rt)
        before FreeRuntime. Do not force-free: that masks root leaks and can
        free live objects still held by N-API / driver state. */
     assert(list_empty(&rt->gc_obj_list));
+
+    /* Host compile-only handles are borrowed pointers. Once all jobs and
+       reactions are gone, their empty module records can be reclaimed. */
+    list_for_each_safe(el, el1, &rt->detached_modules) {
+        JSModuleDef *m = list_entry(el, JSModuleDef, link);
+        list_del(el);
+        js_free_rt(rt, m);
+    }
 
     /* free the classes */
     for(i = 0; i < rt->class_count; i++) {
@@ -6994,7 +7026,13 @@ static void js_free_value_rt(JSRuntime *rt, JSValue v)
         }
         break;
     case JS_TAG_MODULE:
-        abort(); /* never freed here */
+        /* The loaded_modules list owns a reference until the module has
+           been unlinked. Promise reactions can release the last reference
+           later, including from a different module's finalizer. */
+        if (!((JSModuleDef *)JS_VALUE_GET_PTR(v))->detached)
+            abort();
+        list_del(&((JSModuleDef *)JS_VALUE_GET_PTR(v))->link);
+        js_free_rt(rt, JS_VALUE_GET_PTR(v));
         break;
     case JS_TAG_BIG_INT:
         {
@@ -8471,11 +8509,9 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
     ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
-    if (rt->interrupt_handler) {
-        if (rt->interrupt_handler(rt, rt->interrupt_opaque)) {
-            JS_ThrowInterrupted(ctx);
-            return -1;
-        }
+    if (js_interrupt_requested(rt)) {
+        JS_ThrowInterrupted(ctx);
+        return -1;
     }
     return 0;
 }
@@ -30030,7 +30066,9 @@ static void js_free_module_def(JSContext *ctx, JSModuleDef *m)
     JS_FreeValue(ctx, m->resolving_funcs[1]);
     JS_FreeValue(ctx, m->private_value);
     list_del(&m->link);
-    js_free(ctx, m);
+    m->detached = true;
+    list_add_tail(&m->link, &ctx->rt->detached_modules);
+    JS_FreeValue(ctx, JS_MKPTR(JS_TAG_MODULE, m));
 }
 
 #ifndef QJS_DISABLE_PARSER
@@ -31433,6 +31471,8 @@ static JSValue js_load_module_fulfilled(JSContext *ctx, JSValueConst this_val,
     JSModuleDef *m = JS_VALUE_GET_PTR(func_data[2]);
     JSValue ret, ns;
 
+    if (m->detached)
+        return JS_UNDEFINED;
     /* return the module namespace */
     ns = JS_GetModuleNamespace(ctx, m);
     if (JS_IsException(ns)) {
@@ -31763,6 +31803,8 @@ static JSValue js_async_module_execution_rejected(JSContext *ctx, JSValueConst t
     JSValueConst error = argv[0];
     int i;
 
+    if (module->detached)
+        return JS_UNDEFINED;
     if (js_check_stack_overflow(ctx->rt, 0))
         return JS_ThrowStackOverflow(ctx);
 
@@ -31805,6 +31847,8 @@ static JSValue js_async_module_execution_fulfilled(JSContext *ctx, JSValueConst 
     ExecModuleList exec_list_s, *exec_list = &exec_list_s;
     int i;
 
+    if (module->detached)
+        return JS_UNDEFINED;
     if (module->status == JS_MODULE_STATUS_EVALUATED) {
         assert(module->eval_has_exception);
         return JS_UNDEFINED;
@@ -32091,6 +32135,86 @@ JSValue JS_VmEvaluateModule(JSContext *ctx, JSModuleDef *m)
     if (!m)
         return JS_EXCEPTION;
     return js_evaluate_module(ctx, m);
+}
+
+/* Check the resolved graph without starting evaluation, including cycles
+   and modules already evaluated by a preceding dynamic import. */
+static int js_check_require_graph(JSContext *ctx, JSModuleDef *m)
+{
+    int i, ret;
+    if (m->require_epoch == ctx->require_epoch)
+        return 0;
+    if (js_check_stack_overflow(ctx->rt, 0)) {
+        JS_ThrowStackOverflow(ctx);
+        return -1;
+    }
+    m->require_epoch = ctx->require_epoch;
+    if (m->has_tla)
+        return 1;
+    for (i = 0; i < m->req_module_entries_count; i++) {
+        JSModuleDef *dep = m->req_module_entries[i].module;
+        if (!dep) {
+            JS_ThrowReferenceError(ctx, "unresolved module dependency");
+            return -1;
+        }
+        ret = js_check_require_graph(ctx, dep);
+        if (ret)
+            return ret;
+    }
+    return 0;
+}
+
+/* A synchronous require returns a namespace, undefined for an async graph,
+   or null for a cycle through an evaluating ES module. Never pump JS jobs
+   or timers on the caller's stack. */
+JSValue JS_RequireModule(JSContext *ctx, const char *base, const char *name,
+                         JSValueConst declared_meta)
+{
+    JSModuleDef *m = NULL;
+    struct list_head *el;
+    JSValue promise, result;
+    int ret;
+
+    if (JS_IsObject(declared_meta)) {
+        list_for_each_prev(el, &ctx->loaded_modules) {
+            JSModuleDef *item = list_entry(el, JSModuleDef, link);
+            if (JS_IsStrictEqual(ctx, item->meta_obj, declared_meta)) {
+                m = item;
+                break;
+            }
+        }
+        if (!m)
+            return JS_ThrowReferenceError(ctx, "unknown module '%s'", name);
+    } else {
+        m = js_host_resolve_imported_module(ctx, base, name, JS_UNDEFINED);
+        if (!m)
+            return JS_EXCEPTION;
+    }
+    if (js_resolve_module(ctx, m) < 0)
+        return JS_EXCEPTION;
+    ctx->require_epoch++;
+    ret = js_check_require_graph(ctx, m);
+    if (ret)
+        return ret < 0 ? JS_EXCEPTION : JS_UNDEFINED;
+    if (m->status == JS_MODULE_STATUS_EVALUATING)
+        return JS_NULL;
+    promise = JS_EvalFunction(ctx, JS_NewModuleValue(ctx, m));
+    if (JS_IsException(promise))
+        return JS_EXCEPTION;
+    JS_MarkPromiseHandled(ctx, promise);
+    switch (JS_PromiseState(ctx, promise)) {
+    case JS_PROMISE_FULFILLED:
+        result = JS_GetModuleNamespace(ctx, m);
+        break;
+    case JS_PROMISE_REJECTED:
+        result = JS_Throw(ctx, JS_PromiseResult(ctx, promise));
+        break;
+    default:
+        result = JS_UNDEFINED;
+        break;
+    }
+    JS_FreeValue(ctx, promise);
+    return result;
 }
 
 #ifndef QJS_DISABLE_PARSER
@@ -48960,8 +49084,7 @@ int lre_check_timeout(void *opaque)
 {
     JSContext *ctx = opaque;
     JSRuntime *rt = ctx->rt;
-    return (rt->interrupt_handler &&
-            rt->interrupt_handler(rt, rt->interrupt_opaque));
+    return js_interrupt_requested(rt);
 }
 
 void *lre_realloc(void *opaque, void *ptr, size_t size)
@@ -61906,6 +62029,7 @@ static JSValue js_atomics_isLockFree(JSContext *ctx,
 
 typedef struct JSAtomicsWaiter {
     struct list_head link;
+    uint64_t worker_id;
     bool linked;
     js_cond_t cond;
     int32_t *ptr;
@@ -61999,12 +62123,17 @@ static JSValue js_atomics_wait(JSContext *ctx,
     }
 
     waiter = &waiter_s;
+    waiter->worker_id = ctx->rt->worker_id;
     waiter->ptr = ptr;
     js_cond_init(&waiter->cond);
     waiter->linked = true;
     list_add_tail(&waiter->link, &js_atomics_waiter_list);
 
-    if (timeout == INT64_MAX) {
+    /* A worker can be stopped just before joining the wait list. Check
+       under the same mutex used by JS_WakeWorker to avoid a lost wakeup. */
+    if (waiter->worker_id && js_interrupt_requested(ctx->rt)) {
+        ret = 0;
+    } else if (timeout == INT64_MAX) {
         js_cond_wait(&waiter->cond, &js_atomics_mutex);
         ret = 0;
     } else {
@@ -62014,6 +62143,8 @@ static JSValue js_atomics_wait(JSContext *ctx,
         list_del(&waiter->link);
     js_mutex_unlock(&js_atomics_mutex);
     js_cond_destroy(&waiter->cond);
+    if (waiter->worker_id && __js_poll_interrupts(ctx))
+        return JS_EXCEPTION;
     if (ret == -1) {
         return JS_AtomToString(ctx, JS_ATOM_timed_out);
     } else {
@@ -62111,6 +62242,27 @@ static int JS_AddIntrinsicAtomics(JSContext *ctx)
 }
 
 #endif /* CONFIG_ATOMICS */
+
+/* Called by the owner thread after requesting interruption. Never access
+   a different thread's JSRuntime, which may already have been destroyed. */
+void JS_WakeWorker(uint64_t id)
+{
+#ifdef CONFIG_ATOMICS
+    struct list_head *el;
+    if (!id)
+        return;
+    js_once(&js_atomics_once, js__atomics_init);
+    js_mutex_lock(&js_atomics_mutex);
+    list_for_each(el, &js_atomics_waiter_list) {
+        JSAtomicsWaiter *waiter = list_entry(el, JSAtomicsWaiter, link);
+        if (waiter->worker_id == id) {
+            js_cond_signal(&waiter->cond);
+            break;
+        }
+    }
+    js_mutex_unlock(&js_atomics_mutex);
+#endif
+}
 
 static int js_uint8array_funcs_init(JSContext *ctx);
 

@@ -100,7 +100,9 @@ impl Vm {
         // builtins so require() uses load_via_import instead of disk paths.
         // Keep lexe:* private and out of Module.builtinModules.
         for &name in BYTECODE_CACHE.keys() {
-            if !name.starts_with("lexe:") {
+            if name == "test" {
+                global_attachment = global_attachment.add_node_only_name(name);
+            } else if !name.starts_with("lexe:") {
                 global_attachment = global_attachment.add_name(name);
             }
         }
@@ -422,9 +424,16 @@ fn rejection_tracker_cache<'js>(ctx: &Ctx<'js>) -> Result<RejectionTrackerCache<
 }
 
 fn handle_uncaught_error<'js>(ctx: &Ctx<'js>, err: rquickjs::CaughtError<'js>) {
-    if let rquickjs::CaughtError::Exception(ref ex) = err {
-        #[cfg(feature = "process")]
-        if crate::modules::process::try_invoke_uncaught_exception_capture(ctx, ex.clone().into()) {
+    #[cfg(feature = "process")]
+    {
+        let value = match &err {
+            rquickjs::CaughtError::Exception(ex) => Some(ex.clone().into_value()),
+            rquickjs::CaughtError::Value(value) => Some(value.clone()),
+            _ => None,
+        };
+        if value
+            .is_some_and(|value| crate::modules::process::dispatch_uncaught_exception(ctx, value))
+        {
             return;
         }
     }

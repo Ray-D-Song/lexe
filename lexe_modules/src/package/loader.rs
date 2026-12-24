@@ -1,12 +1,12 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::{cell::RefCell, fs::File, io::Read};
+use std::cell::RefCell;
 
 use lexe_json::escape::escape_json_string;
 use lexe_utils::result::ResultExt;
 use rquickjs::{
     loader::{ImportAttributes, Loader},
-    qjs, Ctx, Error, Exception, Function, Module, Object, Result, Value,
+    qjs, Ctx, Error, Function, Module, Object, Result, Value,
 };
 
 extern "C" {
@@ -23,7 +23,7 @@ fn is_module_name_loaded(ctx: &Ctx<'_>, name: &str) -> bool {
     unsafe { JS_IsLoadedModuleByName(ctx.as_raw().as_ptr(), c_name.as_ptr()) != 0 }
 }
 
-fn get_live_cached_module<'js>(
+pub(crate) fn get_live_cached_module<'js>(
     ctx: &Ctx<'js>,
     cache_key: &str,
     declared_name: &str,
@@ -148,7 +148,24 @@ impl PackageLoader {
 
         // Preload through the normal CJS `_compile` path (CJS-first, ESM-syntax fallback)
         // rather than declaring the source as ESM via `__cjs:`.
-        let export_object: Value = require.call((name,))?;
+        let export_object: Value = match require.call((name,)) {
+            Ok(value) => value,
+            Err(err) if err.is_exception() => {
+                let cause = ctx.catch();
+                if cause
+                    .as_object()
+                    .and_then(|e| e.get::<_, String>("code").ok())
+                    .as_deref()
+                    == Some("ERR_REQUIRE_ASYNC_MODULE")
+                {
+                    if let Some(module) = get_live_cached_module(&ctx, name, name) {
+                        return Ok(module);
+                    }
+                }
+                return Err(ctx.throw(cause));
+            },
+            Err(err) => return Err(err),
+        };
 
         // If require already instantiated this path as ESM (syntax fallback), reuse it.
         if let Some(module) = get_live_cached_module(&ctx, name, name) {
@@ -225,25 +242,23 @@ impl PackageLoader {
         //json files can never be from CJS imports as they are handled by require
         if !from_cjs_import {
             if path.ends_with(".json") {
-                let attr_json = attr
-                    .clone()
-                    .and_then(|v| v.get_type().ok().flatten())
-                    .is_some_and(|v| v == "json");
-
-                if !attr_json {
-                    let msg = ["'", path, "' needs an import attribute of 'type: json'"].concat();
-                    return Err(Exception::throw_type(&ctx, &msg));
+                crate::module::resolver::validate_import_attributes(&ctx, path, attr.as_ref())?;
+                let mut json = String::new();
+                if url_path
+                    .as_ref()
+                    .is_some_and(|(_, suffix)| suffix.is_some())
+                {
+                    let contents = std::fs::read(path)?;
+                    json.push_str("export default JSON.parse(\"");
+                    escape_json_string(&mut json, &contents);
+                } else {
+                    // Share the CommonJS cache in either load order. Query and
+                    // fragment variants have independent ESM identities.
+                    json.push_str("export default require(\"");
+                    escape_json_string(&mut json, path.as_bytes());
                 }
-
-                let mut file = File::open(path)?;
-                let mut contents = Vec::new();
-                file.read_to_end(&mut contents)?;
-                let mut json = String::with_capacity(contents.len() + 40);
-                json.push_str("export default JSON.parse(\"");
-                escape_json_string(&mut json, &contents);
                 json.push_str("\");");
-                trace!("+- Loading module as json: {}\n", normalized_name);
-                return Ok((Module::declare(ctx, path, json)?, None));
+                return Ok((Module::declare(ctx, normalized_name, json)?, None));
             }
             // .mjs → ESM; .cjs → CJS; .js / extensionless follow package "type"
             // (and `__cjsm:` always forces the CJS facade).

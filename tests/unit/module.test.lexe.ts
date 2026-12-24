@@ -317,11 +317,14 @@ it("native _compile preserves syntax errors for invalid JavaScript", () => {
   expect(() => _require(target)).toThrow();
 });
 
-it("_compile uses inline source instead of re-reading the file on ESM fallback", () => {
+it("_compile uses inline source without replacing a cached file's ESM exports", async () => {
   const target = `${CWD}/fixtures/hello.js`;
+  const original = await import(target);
   const mod = new Module(target);
   mod._compile("export default 123;", target);
   expect(mod.exports.default).toBe(123);
+  expect(await import(target)).toBe(original);
+  expect(original.hello).toBe("hello world!");
 });
 
 it("custom require extensions do not affect ESM import resolution", async () => {

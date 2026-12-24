@@ -48,6 +48,26 @@ it("should clear timeout", async () => {
   expect(status).toEqual("cleared");
 });
 
+it("can cancel another ready timer or immediate before its callback runs", async () => {
+  const fired: string[] = [];
+  await new Promise<void>((resolve) => {
+    setImmediate(() => clearImmediate(next));
+    const next = setImmediate(() => fired.push("immediate"));
+    setImmediate(resolve);
+  });
+  await new Promise<void>((resolve) => {
+    const handle = setTimeout(() => fired.push("string"), 1);
+    clearTimeout(String(+handle));
+    // Clearing unrelated IDs cannot make a previously cancelled timer refreshable.
+    for (let i = 0; i < 4100; i++) clearTimeout(1_000_000 + i);
+    handle.refresh();
+    setTimeout(() => clearTimeout(next), 1);
+    const next = setTimeout(() => fired.push("timeout"), 1);
+    setTimeout(resolve, 5);
+  });
+  expect(fired).toEqual([]);
+});
+
 it("should set interval", async () => {
   const start = Date.now();
   let count = 1;
@@ -162,6 +182,7 @@ it("Immediate exposes ref(), unref(), hasRef(), and Symbol.dispose without refre
   expect(typeof im[Symbol.dispose]).toBe("function");
   expect((im as any).refresh).toBeUndefined();
   im[Symbol.dispose]();
+  expect(im.ref().hasRef()).toBe(false);
 });
 
 it("util.promisify(setTimeout) resolves with value and supports options", async () => {

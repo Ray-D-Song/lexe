@@ -418,7 +418,13 @@ impl<'js> Response<'js> {
                 let content_encoding = content_encoding.clone();
                 let timing = self.timing.clone();
                 drop(body_guard);
-                let stream = create_body_stream(&ctx, incoming, content_encoding, timing)?;
+                let stream = create_body_stream(
+                    &ctx,
+                    incoming,
+                    content_encoding,
+                    timing,
+                    self.abort_receiver.clone(),
+                )?;
                 *self.body_stream.write().unwrap() = Some(stream.clone());
                 Ok(stream)
             },
@@ -589,6 +595,7 @@ impl<'js> Response<'js> {
                     incoming.clone(),
                     content_encoding.clone(),
                     self.timing.clone(),
+                    self.abort_receiver.clone(),
                 )?;
                 let stream = Class::<ReadableStream>::from_value(&stream_val)?;
                 let (branch1, branch2) =
@@ -899,90 +906,7 @@ impl<'js> Response<'js> {
         })
     }
 
-    #[allow(clippy::await_holding_lock)]
-    #[allow(clippy::readonly_write_lock)]
     async fn take_bytes(&self, ctx: &Ctx<'js>) -> Result<Option<Vec<u8>>> {
-        // Fast path: if no stream was ever created, skip all stream checks
-        // and take the incoming body directly without cloning Arc/String.
-        let body_stream_exists = self.body_stream.read().unwrap().is_some();
-
-        if !body_stream_exists {
-            let mut body_guard = self.body.write().unwrap();
-            match &mut *body_guard {
-                BodyVariant::Incoming(incoming, enc) => {
-                    let body = incoming
-                        .write()
-                        .unwrap()
-                        .take()
-                        .ok_or(Exception::throw_message(ctx, "Already read"))?;
-                    let encoding = enc.take();
-                    drop(body_guard);
-
-                    let has_decoder = encoding
-                        .as_deref()
-                        .is_some_and(|e| !matches!(e, "" | "identity"));
-
-                    if !has_decoder {
-                        let collected = body
-                            .collect()
-                            .await
-                            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
-                        let bytes: Vec<u8> = collected.to_bytes().into();
-                        if let Some(t) = &self.timing {
-                            t.add_encoded(bytes.len() as u64);
-                            t.add_decoded(bytes.len() as u64);
-                            t.emit_once(ctx);
-                        }
-                        return Ok(Some(bytes));
-                    }
-
-                    let collected = body
-                        .collect()
-                        .await
-                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
-                    let raw = collected.to_bytes();
-                    if let Some(t) = &self.timing {
-                        t.add_encoded(raw.len() as u64);
-                    }
-                    if let Some(mut dec) = encoding
-                        .as_deref()
-                        .and_then(|enc| StreamingDecoder::new(enc).ok())
-                    {
-                        let mut decompressed = dec
-                            .decompress_chunk(&raw)
-                            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
-                        let remaining = dec
-                            .finish()
-                            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
-                        if !remaining.is_empty() {
-                            decompressed.extend_from_slice(&remaining);
-                        }
-                        if let Some(t) = &self.timing {
-                            t.add_decoded(decompressed.len() as u64);
-                            t.emit_once(ctx);
-                        }
-                        return Ok(Some(decompressed));
-                    }
-                    let bytes: Vec<u8> = raw.into();
-                    if let Some(t) = &self.timing {
-                        t.add_decoded(bytes.len() as u64);
-                        t.emit_once(ctx);
-                    }
-                    return Ok(Some(bytes));
-                },
-                BodyVariant::Empty => return Ok(None),
-                BodyVariant::Provided(None) => {
-                    return Err(Exception::throw_message(ctx, "Already read"))
-                },
-                BodyVariant::Provided(Some(_)) => {
-                    // Fall through to take_provided
-                    drop(body_guard);
-                    return take_provided(ctx, &self.body).await;
-                },
-            }
-        }
-
-        // Slow path: stream was accessed, need to check if it's locked/disturbed
         if let Some(stream_value) = self.body_stream.read().unwrap().as_ref() {
             if let Some(stream) = stream_value
                 .as_object()
@@ -1010,6 +934,7 @@ impl<'js> Response<'js> {
                 &incoming,
                 content_encoding.as_deref(),
                 self.timing.as_deref(),
+                self.abort_receiver.as_ref(),
             )
             .await;
         }
@@ -1035,36 +960,26 @@ async fn take_incoming<'js>(
     incoming: &Arc<RwLock<Option<Incoming>>>,
     content_encoding: Option<&str>,
     timing: Option<&FetchTiming>,
+    abort: Option<&mc_oneshot::Receiver<Value<'js>>>,
 ) -> Result<Option<Vec<u8>>> {
     let body = incoming
         .write()
         .unwrap()
         .take()
-        .ok_or(Exception::throw_message(ctx, "Already read"))?;
+        .ok_or_else(|| Exception::throw_message(ctx, "Already read"))?;
 
-    let has_decoder = content_encoding.is_some_and(|e| !matches!(e, "" | "identity"));
-
-    if !has_decoder {
-        // Fast path: collect entire body at once — http-body-util handles
-        // internal buffering efficiently and avoids per-frame async overhead.
-        let collected = body
-            .collect()
-            .await
-            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
-        let bytes: Vec<u8> = collected.to_bytes().into();
-        if let Some(t) = timing {
-            t.add_encoded(bytes.len() as u64);
-            t.add_decoded(bytes.len() as u64);
-            t.emit_once(ctx);
+    // A signal can fire after headers, before the first read or while a
+    // read is pending. Prefer it to an already buffered frame.
+    let collected = if let Some(abort) = abort {
+        tokio::select! {
+            biased;
+            reason = abort.recv() => return Err(ctx.throw(reason)),
+            result = body.collect() => result,
         }
-        return Ok(Some(bytes));
+    } else {
+        body.collect().await
     }
-
-    // Decompression path: collect raw bytes then decompress in one shot
-    let collected = body
-        .collect()
-        .await
-        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
+    .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
     let raw = collected.to_bytes();
     if let Some(t) = timing {
         t.add_encoded(raw.len() as u64);
@@ -1205,6 +1120,7 @@ fn create_body_stream<'js>(
     incoming: Arc<RwLock<Option<Incoming>>>,
     content_encoding: Option<String>,
     timing: Option<Arc<FetchTiming>>,
+    abort: Option<mc_oneshot::Receiver<Value<'js>>>,
 ) -> Result<Value<'js>> {
     let has_decoder = content_encoding
         .as_ref()
@@ -1219,11 +1135,13 @@ fn create_body_stream<'js>(
     let incoming_for_native = incoming.clone();
     let decoder_for_native = decoder_state.clone();
     let timing_for_native = timing.clone();
+    let abortable = abort.is_some();
 
     let pull = PullAlgorithm::from_fn(
         move |ctx: Ctx<'js>, controller: ReadableStreamControllerClass<'js>| {
             let incoming = incoming.clone();
             let decoder_state = decoder_state.clone();
+            let abort = abort.clone();
             let timing = timing.clone();
 
             let ctrl_class: ReadableStreamDefaultControllerClass = match controller {
@@ -1256,9 +1174,22 @@ fn create_body_stream<'js>(
                     },
                 };
 
-                match read_body_chunk(&mut body, &decoder_state, has_decoder, timing.as_deref())
-                    .await
-                {
+                let read =
+                    read_body_chunk(&mut body, &decoder_state, has_decoder, timing.as_deref());
+                let result = if let Some(abort) = abort {
+                    tokio::select! {
+                        biased;
+                        reason = abort.recv() => {
+                            readable_stream_default_controller_error_stream(ctrl_class, reason)?;
+                            resolveable.resolve_undefined()?;
+                            return Ok(());
+                        }
+                        result = read => result,
+                    }
+                } else {
+                    read.await
+                };
+                match result {
                     Ok(Some(bytes)) => {
                         // Put the body back for the next pull, then enqueue the chunk
                         *incoming.write().unwrap() = Some(body);
@@ -1296,8 +1227,9 @@ fn create_body_stream<'js>(
         CancelAlgorithm::ReturnPromiseUndefined,
     )?;
 
-    // Set native_pull on controller for reader.read() fast-path
-    {
+    // Signal-bearing streams must go through the controller so that abort
+    // rejects outstanding reads and reader.closed with the same reason.
+    if !abortable {
         let incoming2 = incoming_for_native;
         let state2 = decoder_for_native;
         let timing2 = timing_for_native;

@@ -33,7 +33,22 @@ beforeAll((done) => {
     socket.on("data", (data) => {
       requestData += data.toString();
 
-      if (requestData.includes("POST /echo")) {
+      if (requestData.includes(" /jump/")) {
+        socket.end("HTTP/1.1 302 Found\r\nLocation: ../next\r\nContent-Length: 0\r\n\r\n");
+      } else if (requestData.includes(" /next ")) {
+        socket.end("HTTP/1.1 307 Temporary Redirect\r\nLocation: /target\r\nContent-Length: 0\r\n\r\n");
+      } else if (requestData.includes(" /target ")) {
+        const method = requestData.split(" ")[0];
+        const bodyHeaders = requestData.match(/^content-(?:length|type):/gim) ?? [];
+        const result = [method, ...bodyHeaders.map(name => name.toLowerCase()).sort()].join(" ");
+        socket.end(
+          "HTTP/1.1 200 OK\r\nX-List: one\r\nX-List: two\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n" +
+          `Content-Length: ${result.length}\r\n\r\n${result}`
+        );
+      } else if (requestData.includes("GET /hold ")) {
+        // No EOF. A pending read can finish only if cancellation works.
+        socket.write("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfirst");
+      } else if (requestData.includes("POST /echo")) {
         // For chunked requests, wait for the final chunk marker
         if (requestData.toLowerCase().includes("transfer-encoding: chunked")) {
           if (!requestData.includes("0\r\n\r\n")) return; // Wait for more data
@@ -104,6 +119,39 @@ afterAll(() => {
 });
 
 describe("fetch", () => {
+  it("follows relative hops without resurrecting POST and preserves Request policy", async () => {
+    const start = `${url}/jump/first`;
+    const request = new Request(start, { redirect: "manual" });
+    expect(request.clone().redirect).toBe("manual");
+    const manual = await fetch(request);
+    expect([manual.status, manual.redirected, manual.url]).toEqual([302, false, start]);
+    await expect(fetch(new Request(request, { redirect: "error" }))).rejects.toThrow(TypeError);
+    const post = {
+      method: "POST", body: "x",
+      headers: { "content-length": "1", "content-type": "text/plain" },
+    };
+    const followed = await fetch(request, { redirect: "follow", ...post });
+    expect([followed.status, followed.redirected, followed.url, await followed.text()])
+      .toEqual([200, true, `${url}/target`, "GET"]);
+    expect(followed.headers.get("x-list")).toBe("one, two");
+    expect(followed.headers.getSetCookie()).toEqual(["a=1", "b=2"]);
+    const preserved = await fetch(`${url}/next`, post);
+    expect(await preserved.text()).toBe("POST content-length: content-type:");
+  });
+
+  it("aborts both a pending body read and a whole-body read after headers", async () => {
+    for (const stream of [true, false]) {
+      const ac = new AbortController();
+      const res = await fetch(`${url}/hold`, { signal: ac.signal });
+      const reader = stream ? res.body!.getReader() : null;
+      if (reader) expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
+      const read = reader ? reader.read() : res.text();
+      ac.abort();
+      await expect(read).rejects.toMatchObject({ name: "AbortError" });
+      expect(res.bodyUsed).toBe(true);
+    }
+  });
+
   it("should fetch a website", async () => {
     const res = await fetch(url);
 

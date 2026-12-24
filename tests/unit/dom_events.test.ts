@@ -1,4 +1,32 @@
+import { getEventListeners } from "node:events";
+
 describe("DOM Events", () => {
+  it("tracks listener objects by identity and removes aborted listeners during dispatch", () => {
+    const target = new EventTarget();
+    const ac = new AbortController();
+    const seen: string[] = [];
+    const handler = {
+      handleEvent(event: Event) {
+        expect(this).toBe(handler);
+        seen.push(event.type);
+      },
+    };
+    target.addEventListener("ping", handler, { signal: ac.signal });
+    target.addEventListener("ping", handler);
+    expect(getEventListeners(target, "ping")).toEqual([handler]);
+    target.dispatchEvent(new Event("ping"));
+    target.removeEventListener("ping", handler);
+    expect(getEventListeners(ac.signal, "abort")).toHaveLength(0);
+
+    target.addEventListener("ping", () => ac.abort(), { once: true });
+    target.addEventListener("ping", handler, { signal: ac.signal });
+    target.dispatchEvent(new Event("ping"));
+    target.addEventListener("ping", handler, { signal: ac.signal });
+    target.dispatchEvent(new Event("ping"));
+    expect(getEventListeners(target, "ping")).toHaveLength(0);
+    expect(seen).toEqual(["ping"]);
+  });
+
   it("supports Event phases, preventDefault, stopImmediatePropagation, and composedPath", () => {
     const ev = new Event("submit", { bubbles: true, cancelable: true, composed: true });
     expect(ev.type).toBe("submit");

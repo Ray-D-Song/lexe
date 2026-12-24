@@ -1,6 +1,13 @@
 import assert from "node:assert";
+import { isBuiltin } from "node:module";
 import nodeTest, {
   __resetTestPlanForTests,
+  assert as testAssert,
+  mock,
+  snapshot,
+  only,
+  skip,
+  todo,
   after,
   afterEach,
   before,
@@ -24,9 +31,100 @@ it("exports node:test surface", () => {
   expect(typeof beforeEach).toBe("function");
   expect(typeof afterEach).toBe("function");
   expect(nodeTest).toBe(test);
-  expect(typeof test.skip).toBe("function");
-  expect(typeof test.only).toBe("function");
-  expect(typeof test.todo).toBe("function");
+  expect(isBuiltin("test")).toBe(false);
+  expect(isBuiltin("node:test")).toBe(true);
+  expect([test.skip, test.only, test.todo]).toEqual([skip, only, todo]);
+  expect(typeof mock.method).toBe("function");
+  expect(typeof snapshot.setResolveSnapshotPath).toBe("function");
+});
+
+it("preserves mixed registration order and keeps async suites separate", async () => {
+  __resetTestPlanForTests();
+  const order: string[] = [];
+  test("first", () => {
+    order.push("first");
+  });
+  describe("outer", async (ctx) => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    before(() => {
+      order.push("before " + ctx.fullName);
+    });
+    test("inner", (t) => {
+      order.push(t.fullName);
+    });
+    after(() => {
+      order.push("after");
+    });
+  });
+  test("last", () => {
+    order.push("last");
+  });
+  const result = await run();
+  expect(result.pass).toBe(3);
+  expect(order).toEqual([
+    "first",
+    "before outer",
+    "outer > inner",
+    "after",
+    "last",
+  ]);
+});
+
+it("counts assertions and subtests, scopes mock methods and runs cleanup", async () => {
+  __resetTestPlanForTests();
+  const order: string[] = [];
+  const obj = { read: () => "original" };
+  let signal: AbortSignal;
+  testAssert.register("isMock", (value) => assert.strictEqual(value, "mocked"));
+  test("parent", async (t) => {
+    signal = t.signal;
+    t.plan(4);
+    t.before(() => {
+      order.push("before");
+    });
+    t.after(() => {
+      order.push("after");
+    });
+    t.beforeEach((c) => {
+      order.push("before " + c.name);
+    });
+    t.afterEach((c) => {
+      order.push("after " + c.name);
+    });
+    const read = t.mock.method(obj, "read", () => "mocked");
+    t.assert.isMock(obj.read());
+    t.assert.strictEqual(read.mock.callCount(), 1);
+    t.runOnly(true);
+    await t.test("filtered", () => {
+      throw Error("unexpected");
+    });
+    await t.test("child", { only: true }, (c) => {
+      c.assert.strictEqual(c.fullName, "parent > child");
+      order.push("child");
+    });
+    let attempts = 0;
+    t.assert.strictEqual(
+      await t.waitFor(
+        () => {
+          if (!attempts++) throw Error("try again");
+          return "ready";
+        },
+        { interval: 1 }
+      ),
+      "ready"
+    );
+  });
+  const result = await run();
+  expect(result.fail).toBe(0);
+  expect(order).toEqual([
+    "before",
+    "before child",
+    "child",
+    "after child",
+    "after",
+  ]);
+  expect(signal!.aborted).toBe(true);
+  expect(obj.read()).toBe("original");
 });
 
 it("run() executes describe/tests with hooks", async () => {
@@ -60,13 +158,7 @@ it("run() executes describe/tests with hooks", async () => {
   expect(result.fail).toBe(0);
   expect(result.pass).toBe(1);
   expect(result.skip).toBe(1);
-  expect(order).toEqual([
-    "before",
-    "beforeEach",
-    "test",
-    "afterEach",
-    "after",
-  ]);
+  expect(order).toEqual(["before", "beforeEach", "test", "afterEach", "after"]);
 });
 
 it("top-level test() returns a promise that runs the test", async () => {

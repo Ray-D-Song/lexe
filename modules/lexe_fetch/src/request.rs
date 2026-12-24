@@ -70,6 +70,7 @@ pub struct Request<'js> {
     body_stream: RwLock<Option<Value<'js>>>,
     signal: Option<Class<'js, AbortSignal<'js>>>,
     mode: RequestMode,
+    redirect: String,
     integrity: String,
     keepalive: bool,
     agent: Option<Class<'js, Agent>>,
@@ -102,6 +103,7 @@ impl<'js> Request<'js> {
             body_stream: RwLock::new(None),
             signal: None,
             mode: RequestMode::Cors,
+            redirect: "follow".into(),
             integrity: String::new(),
             keepalive: false,
             agent: None,
@@ -125,6 +127,7 @@ impl<'js> Request<'js> {
                 request.url = input_req.url.clone();
                 request.method = input_req.method.clone();
                 request.mode = input_req.mode.clone();
+                request.redirect = input_req.redirect.clone();
                 request.integrity = input_req.integrity.clone();
                 request.keepalive = input_req.keepalive;
                 request.signal = input_req.signal.clone();
@@ -258,6 +261,11 @@ impl<'js> Request<'js> {
     }
 
     #[qjs(get)]
+    fn redirect(&self) -> String {
+        self.redirect.clone()
+    }
+
+    #[qjs(get)]
     fn integrity(&self) -> String {
         self.integrity.clone()
     }
@@ -356,6 +364,7 @@ impl<'js> Request<'js> {
                     body_stream: RwLock::new(None),
                     signal: self.signal.clone(),
                     mode: self.mode.clone(),
+                    redirect: self.redirect.clone(),
                     integrity: self.integrity.clone(),
                     keepalive: self.keepalive,
                     agent: self.agent.clone(),
@@ -394,6 +403,7 @@ impl<'js> Request<'js> {
                         body_stream: RwLock::new(None),
                         signal: self.signal.clone(),
                         mode: self.mode.clone(),
+                        redirect: self.redirect.clone(),
                         integrity: self.integrity.clone(),
                         keepalive: self.keepalive,
                         agent: self.agent.clone(),
@@ -413,6 +423,7 @@ impl<'js> Request<'js> {
             body_stream: RwLock::new(None),
             signal: self.signal.clone(),
             mode: self.mode.clone(),
+            redirect: self.redirect.clone(),
             integrity: self.integrity.clone(),
             keepalive: self.keepalive,
             agent: self.agent.clone(),
@@ -562,6 +573,12 @@ fn assign_request<'js>(request: &mut Request<'js>, ctx: Ctx<'js>, obj: &Object<'
     if let Some(mode) = obj.get_optional::<_, String>("mode")? {
         request.mode = mode.try_into().or_throw(&ctx)?;
     }
+    if let Some(redirect) = obj.get_optional::<_, String>("redirect")? {
+        if !matches!(redirect.as_str(), "follow" | "manual" | "error") {
+            return Err(Exception::throw_type(&ctx, "Invalid redirect option"));
+        }
+        request.redirect = redirect;
+    }
     if let Some(integrity) = obj.get_optional::<_, Value>("integrity")? {
         if !integrity.is_undefined() && !integrity.is_null() {
             request.integrity = integrity.get::<Coerced<String>>()?.0;
@@ -667,12 +684,13 @@ fn assign_request<'js>(request: &mut Request<'js>, ctx: Ctx<'js>, obj: &Object<'
         } else {
             HeadersGuard::Request
         };
-        let mut headers = Headers::from_value(
-            &ctx,
-            obj.get_optional("headers")?
-                .unwrap_or_else(|| Null.into_js(&ctx).unwrap()),
-            guard,
-        )?;
+        let mut headers = if let Some(value) = obj.get_optional("headers")? {
+            Headers::from_value(&ctx, value, guard)?
+        } else if let Some(headers) = &request.headers {
+            headers.borrow().clone()
+        } else {
+            Headers::from_value(&ctx, Null.into_js(&ctx)?, guard)?
+        };
         if !headers.has(ctx.clone(), HEADERS_KEY_CONTENT_TYPE.into())? {
             if let Some(value) = content_type {
                 headers.set(

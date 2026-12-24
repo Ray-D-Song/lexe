@@ -69,8 +69,15 @@ pub fn create_fs_error<'js>(
     path: &str,
 ) -> Result<Exception<'js>> {
     let code = io_error_code(&err);
-    let message = format!("{code}: {err}, {syscall} '{path}'");
-    let exception = Exception::from_message(ctx.clone(), &message)?;
+    let description = match code {
+        "ENOENT" => "no such file or directory".to_owned(),
+        "EISDIR" => "illegal operation on a directory".to_owned(),
+        "EEXIST" => "file already exists".to_owned(),
+        "ENOTDIR" => "not a directory".to_owned(),
+        _ => err.to_string(),
+    };
+    let message = format!("{code}: {description}, {syscall} '{path}'");
+    let exception = lexe_utils::error::system_error(ctx, &message)?;
     exception.as_object().set("code", code)?;
     exception.as_object().set("path", path)?;
     exception.as_object().set("syscall", syscall)?;

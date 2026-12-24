@@ -42,6 +42,7 @@ lexe_context = { version = "0.1.17", path = "../../libs/lexe_context" }
 lexe_encoding = { version = "0.1.17", path = "../../libs/lexe_encoding" }
 lexe_http = { version = "0.1.17", default-features = false, path = "../lexe_http" }
 lexe_json = { version = "0.1.17", path = "../../libs/lexe_json" }
+url = { version = "2", features = ["std"], default-features = false }
 lexe_url = { version = "0.1.17", path = "../lexe_url" }
 lexe_utils = { version = "0.1.17", path = "../../libs/lexe_utils", default-features = false }
 lexe_stream_web = { version = "0.1.17", path = "../lexe_stream_web" }

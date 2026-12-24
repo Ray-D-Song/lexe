@@ -62,6 +62,42 @@ describe("sqlite constants", () => {
 });
 
 describe("DatabaseSync basics", () => {
+  it("round trips distinct 64-bit keys through queries, UDFs and run results", () => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      db.exec("CREATE TABLE records(id INTEGER PRIMARY KEY, name TEXT)");
+      const insert = db.prepare("INSERT INTO records VALUES (?, ?)");
+      insert.setReadBigInts(true);
+      const id = 9007199254740993n;
+      insert.run(id - 1n, "A");
+      expect(insert.run(id, "B")).toStrictEqual({ changes: 1n, lastInsertRowid: id });
+      const ids = db.prepare("SELECT id FROM records ORDER BY id");
+      expect(() => ids.get()).toThrow();
+      ids.setReadBigInts(true);
+      const rows = ids.all();
+      expect([...ids.iterate()]).toEqual(rows);
+      expect(rows.map(row => row.id)).toEqual([id - 1n, id]);
+      const query = db.prepare("SELECT name FROM records WHERE id=?");
+      expect(query.get(rows[1].id)?.name).toBe("B");
+      db.function("identity64", { useBigIntArguments: true }, value => {
+        expect(typeof value).toBe("bigint");
+        return value;
+      });
+      const echo = db.prepare("SELECT identity64(?) AS v");
+      echo.setReadBigInts(true);
+      for (const v of [5n, id, -(1n << 63n), (1n << 63n) - 1n]) {
+        expect(echo.get(v)?.v).toBe(v);
+      }
+      for (const bad of [1n << 63n, -(1n << 63n) - 1n]) {
+        expect(() => query.get(bad)).toThrow(/BigInt/);
+      }
+      db.function("overflow64", () => 1n << 63n);
+      expect(() => db.prepare("SELECT overflow64()").get()).toThrow();
+    } finally {
+      db.close();
+    }
+  });
+
   it("supports independent in-memory databases", () => {
     const db1 = new DatabaseSync(":memory:");
     const db2 = new DatabaseSync(":memory:");
@@ -495,17 +531,23 @@ describe("disabled sqlite mode", () => {
         } catch (err) {
           code = err.code;
         }
-        console.log(JSON.stringify({
-          code,
+        const { Worker } = require("node:worker_threads");
+        const worker = new Worker(
+          "require('node:worker_threads').parentPort.postMessage(require('node:module').isBuiltin('node:sqlite'))",
+          { eval: true }
+        );
+        worker.once('message', workerEnabled => console.log(JSON.stringify({
+          code, workerEnabled,
           isBuiltin: Module.isBuiltin('node:sqlite'),
           listed: Module.builtinModules.includes('node:sqlite'),
           version: process.versions.sqlite,
-        }));
+        })));
       `,
     ]);
     const result = JSON.parse(stdout.trim());
     expect(result.code).toBe("ERR_UNKNOWN_BUILTIN_MODULE");
     expect(result.isBuiltin).toBe(false);
+    expect(result.workerEnabled).toBe(false);
     expect(result.listed).toBe(true);
     expect(result.version).toBe("3.50.1");
   });

@@ -1,8 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::io::Read;
-
-use lexe_buffer::Buffer;
+use lexe_compression::raw_zlib::read_limited;
 use lexe_context::CtxExtension;
 use lexe_utils::{bytes::ObjectBytes, result::ResultExt};
 use rquickjs::{
@@ -20,21 +18,21 @@ enum BrotliCommand {
 fn brotli_converter<'js>(
     ctx: Ctx<'js>,
     bytes: ObjectBytes<'js>,
-    _options: Opt<Value<'js>>,
+    options: Opt<Value<'js>>,
     command: BrotliCommand,
 ) -> Result<Value<'js>> {
+    let output = super::OutputOptions::parse(&ctx, &options)?;
+
     let src = bytes.as_bytes(&ctx)?;
-
-    let mut dst: Vec<u8> = Vec::with_capacity(src.len());
-
-    let _ = match command {
-        BrotliCommand::Compress => lexe_compression::brotli::encoder(src).read_to_end(&mut dst)?,
+    let result = match command {
+        BrotliCommand::Compress => {
+            read_limited(lexe_compression::brotli::encoder(src), output.limit)
+        },
         BrotliCommand::Decompress => {
-            lexe_compression::brotli::decoder(src).read_to_end(&mut dst)?
+            read_limited(lexe_compression::brotli::decoder(src), output.limit)
         },
     };
-
-    Buffer(dst).into_js(&ctx)
+    output.finish(&ctx, result.map(|bytes| (bytes, src.len() as u64)))
 }
 
 define_cb_function!(br_comp, brotli_converter, BrotliCommand::Compress);

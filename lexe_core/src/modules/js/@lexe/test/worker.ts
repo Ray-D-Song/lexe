@@ -28,8 +28,7 @@ type SuiteFunction = (
 
 type TestSuite = TestSettings &
   TestSetup & {
-    tests?: Test[];
-    suites?: TestSuite[];
+    entries: (Test | TestSuite)[];
     parent?: TestSuite;
     containsOnly?: boolean;
     desc: string;
@@ -85,16 +84,13 @@ class TestAgent {
   private client: SocketClient;
   private rootSuite: RootSuite = TestAgent.createRootSuite();
   private currentSuite!: TestSuite;
-  private currentSuites: TestSuite[] = [];
   private suiteLoadPromises: (() => Promise<void>)[] = [];
   private describe: SuiteFunctionWithOptions;
   private testFunction: SuiteFunctionWithOptions;
-  private onlyCount: number = 0;
 
   static createRootSuite(): RootSuite {
     return {
-      tests: [],
-      suites: [],
+      entries: [],
       containsOnly: false,
       desc: "root",
       testCount: 0,
@@ -129,32 +125,21 @@ class TestAgent {
     skip = false,
   }: TestSettings = {}): SuiteFunctionWithOptions {
     return (desc: string, fn: () => Promise<void>, timeout?: number) => {
+      // Reserve the suite's position at registration time. Its async body can
+      // finish later without moving it past tests declared after describe().
+      const parent = this.currentSuite;
+      const suite: TestSuite = {
+        entries: [],
+        parent,
+        only: only || parent.only,
+        skip: skip || parent.skip,
+        desc,
+        timeout: timeout || parent.timeout,
+      };
+      parent.entries.push(suite);
       this.suiteLoadPromises.push(async () => {
-        let parent: TestSuite = this.currentSuites.shift() ?? this.rootSuite;
-        this.currentSuite = {
-          tests: [],
-          suites: [],
-          parent,
-          only: only || parent.only,
-          skip,
-          desc,
-          timeout: timeout || parent.timeout,
-        };
-        parent.suites!!.push(this.currentSuite);
-        let beforeLength = this.suiteLoadPromises.length;
-
+        this.currentSuite = suite;
         await fn();
-        let afterLength = this.suiteLoadPromises.length;
-
-        let items = this.suiteLoadPromises.splice(
-          beforeLength,
-          afterLength - beforeLength
-        );
-        if (items.length) {
-          this.suiteLoadPromises.unshift(...items);
-          let subSuites = new Array(items.length).fill(this.currentSuite);
-          this.currentSuites.unshift(...subSuites);
-        }
       });
     };
   }
@@ -172,7 +157,7 @@ class TestAgent {
       }
       let onlyValue = only || suite.only;
       if (onlyValue) {
-        this.onlyCount++;
+        this.rootSuite.onlyCount++;
         suite.containsOnly = true;
         let p = suite.parent;
 
@@ -188,7 +173,7 @@ class TestAgent {
         only: onlyValue,
         timeout: timeout || suite.timeout,
       };
-      suite.tests?.push(test);
+      suite.entries.push(test);
     };
   }
 
@@ -303,45 +288,43 @@ class TestAgent {
     return JSON.parse(response) as SocketReturnType<T>;
   }
 
-  private async runTests(testSuite: TestSuite, tests: Test[] = []) {
-    for (const test of tests) {
-      if (test.skip || (this.onlyCount > 0 && !test.only)) {
-        continue;
-      }
+  private async runTest(testSuite: TestSuite, test: Test) {
+    if (test.skip || (this.rootSuite.onlyCount > 0 && !test.only)) {
+      return;
+    }
 
-      let started = performance.now();
+    let started = performance.now();
 
-      try {
-        await this.sendMessage("start", {
-          started,
-          desc: test.desc,
-          isSuite: false,
-          timeout: test.timeout,
-        });
+    try {
+      await this.sendMessage("start", {
+        started,
+        desc: test.desc,
+        isSuite: false,
+        timeout: test.timeout,
+      });
 
-        await this.runHook(testSuite, "beforeEach");
+      await this.runHook(testSuite, "beforeEach");
 
-        started = performance.now();
+      started = performance.now();
 
-        await this.executeAsyncOrCallbackFn(test.fn, test.timeout);
+      await this.executeAsyncOrCallbackFn(test.fn, test.timeout);
 
-        const end = performance.now();
+      const end = performance.now();
 
-        await this.runHook(testSuite, "afterEach");
+      await this.runHook(testSuite, "afterEach");
 
-        await this.sendMessage("end", {
-          ended: end,
-          started,
-          isSuite: false,
-        });
-      } catch (error: any) {
-        await this.sendMessage("error", {
-          error,
-          started,
-          ended: performance.now(),
-          workerId: this.workerId,
-        });
-      }
+      await this.sendMessage("end", {
+        ended: end,
+        started,
+        isSuite: false,
+      });
+    } catch (error: any) {
+      await this.sendMessage("error", {
+        error,
+        started,
+        ended: performance.now(),
+        workerId: this.workerId,
+      });
     }
   }
 
@@ -354,10 +337,8 @@ class TestAgent {
     try {
       const rootSuite = TestAgent.createRootSuite();
       this.rootSuite = rootSuite;
-      this.onlyCount = 0;
 
       this.currentSuite = this.rootSuite;
-      this.currentSuites = [];
 
       let index = entry.lastIndexOf("/");
       if (index !== -1) {
@@ -438,11 +419,14 @@ class TestAgent {
   }
   async runSuite(suite: TestSuite, started: number) {
     await this.runHook(suite, "beforeAll", suite.timeout);
-    await this.runTests(suite, suite.tests);
-    for (const child of suite.suites ?? []) {
+    for (const child of suite.entries) {
+      if ("fn" in child) {
+        await this.runTest(suite, child);
+        continue;
+      }
       if (
         child.skip ||
-        (this.onlyCount > 0 && !child.only && !child.containsOnly)
+        (this.rootSuite.onlyCount > 0 && !child.only && !child.containsOnly)
       ) {
         continue;
       }

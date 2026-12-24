@@ -5,7 +5,7 @@
 //! `fs/promises` stay consistent.
 
 use lexe_utils::result::ResultExt;
-use rquickjs::{function::Opt, Ctx, Exception, IntoJs, Result};
+use rquickjs::{function::Opt, Ctx, IntoJs, Result};
 
 use crate::fd_sync::throw_out_of_range;
 
@@ -67,7 +67,68 @@ fn macos_clonefile(src: &str, dest: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `fs.copyFileSync(src, dest[, mode])`.
+// Compare open handles before truncating. String comparisons miss hard links,
+// symlink aliases and a destination replaced between a stat and an open.
+fn copy_file_impl(src: &str, dest: &str, flags: i32) -> std::io::Result<()> {
+    use same_file::Handle;
+    use std::fs::{File, OpenOptions};
+
+    let exclusive = flags & 1 != 0;
+    let input = Handle::from_file(File::open(src)?)?;
+    let metadata = input.as_file().metadata()?;
+    if metadata.is_dir() {
+        return Err(std::io::ErrorKind::IsADirectory.into());
+    }
+    #[cfg(target_os = "macos")]
+    if flags & 6 != 0 {
+        // clonefile never overwrites an existing name. Don't unlink it first.
+        match macos_clonefile(src, dest) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && !exclusive => {},
+            Err(err)
+                if flags & 4 != 0
+                    || exclusive && err.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                return Err(err)
+            },
+            Err(_) => {},
+        }
+    }
+    if exclusive && flags & 4 != 0 && std::fs::symlink_metadata(dest).is_ok() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    if flags & 4 != 0 {
+        // A forced clone may never silently degrade to a byte copy.
+        if !exclusive && same_file::is_same_file(src, dest).unwrap_or(false) {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        return Err(std::io::Error::from_raw_os_error(libc::ENOSYS));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        return Err(std::io::Error::from_raw_os_error(libc::ENOTSUP));
+        #[cfg(not(unix))]
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    let output = Handle::from_file(
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .create_new(exclusive)
+            .truncate(false)
+            .open(dest)?,
+    )?;
+    if input == output {
+        return Ok(());
+    }
+    let mut dst = output.as_file();
+    if dst.metadata()?.is_file() {
+        dst.set_len(0)?;
+    }
+    std::io::copy(&mut input.as_file(), &mut dst)?;
+    let _ = dst.set_permissions(metadata.permissions());
+    Ok(())
+}
+
 pub fn copy_file_sync<'js>(
     ctx: Ctx<'js>,
     src: String,
@@ -76,59 +137,10 @@ pub fn copy_file_sync<'js>(
 ) -> Result<()> {
     lexe_utils::permissions::ensure_fs_read(&ctx, &src)?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &dest)?;
-    let flags = validate_copyfile_mode(&ctx, mode)?;
-    let excl = (flags & 1) != 0;
-    let ficlone = (flags & 2) != 0;
-    let ficlone_force = (flags & 4) != 0;
-
-    if ficlone_force || ficlone {
-        #[cfg(target_os = "macos")]
-        {
-            if !excl && std::fs::metadata(&src).is_ok() && std::fs::symlink_metadata(&dest).is_ok()
-            {
-                let _ = std::fs::remove_file(&dest);
-            }
-            match macos_clonefile(&src, &dest) {
-                Ok(()) => return Ok(()),
-                Err(err) if ficlone_force => {
-                    return Err(throw_copyfile_error(&ctx, err, &src, &dest));
-                },
-                Err(_) => {},
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        if ficlone_force {
-            #[cfg(unix)]
-            let err = std::io::Error::from_raw_os_error(libc::ENOTSUP);
-            #[cfg(not(unix))]
-            let err = std::io::Error::new(std::io::ErrorKind::Unsupported, "ENOTSUP");
-            return Err(throw_copyfile_error(&ctx, err, &src, &dest));
-        }
-    }
-
-    if excl {
-        let mut src_file = std::fs::File::open(&src)
-            .map_err(|err| throw_copyfile_error(&ctx, err, &src, &dest))?;
-        let perms = src_file
-            .metadata()
-            .map_err(|err| throw_copyfile_error(&ctx, err, &src, &dest))?
-            .permissions();
-        let mut dst_file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest)
-            .map_err(|err| throw_copyfile_error(&ctx, err, &src, &dest))?;
-        std::io::copy(&mut src_file, &mut dst_file)
-            .map_err(|err| throw_copyfile_error(&ctx, err, &src, &dest))?;
-        let _ = dst_file.set_permissions(perms);
-        return Ok(());
-    }
-
-    std::fs::copy(&src, &dest).map_err(|err| throw_copyfile_error(&ctx, err, &src, &dest))?;
-    Ok(())
+    copy_file_impl(&src, &dest, validate_copyfile_mode(&ctx, mode)?)
+        .map_err(|err| throw_copyfile_error(&ctx, err, &src, &dest))
 }
 
-/// `fs.promises.copyFile(src, dest[, mode])`.
 pub async fn copy_file<'js>(
     ctx: Ctx<'js>,
     src: String,
@@ -138,64 +150,56 @@ pub async fn copy_file<'js>(
     lexe_utils::permissions::ensure_fs_read(&ctx, &src)?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &dest)?;
     let flags = validate_copyfile_mode(&ctx, mode)?;
-    let excl = (flags & 1) != 0;
-    let ficlone = (flags & 2) != 0;
-    let ficlone_force = (flags & 4) != 0;
+    let (src, dest, result) = tokio::task::spawn_blocking(move || {
+        let result = copy_file_impl(&src, &dest, flags);
+        (src, dest, result)
+    })
+    .await
+    .or_throw(&ctx)?;
+    result.map_err(|err| throw_copyfile_error(&ctx, err, &src, &dest))
+}
 
-    if ficlone_force || ficlone {
-        #[cfg(target_os = "macos")]
-        {
-            if !excl
-                && tokio::fs::metadata(&src).await.is_ok()
-                && tokio::fs::symlink_metadata(&dest).await.is_ok()
-            {
-                let _ = tokio::fs::remove_file(&dest).await;
-            }
-            match macos_clonefile(&src, &dest) {
-                Ok(()) => return Ok(()),
-                Err(err) if ficlone_force => {
-                    return Err(throw_copyfile_error(&ctx, err, &src, &dest));
-                },
-                Err(_) => {},
+#[cfg(unix)]
+fn same_entry(src: &str, dest: &str) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    // Compare directory entries, including dangling symlinks, without opening
+    // devices, pipes or files that we may have no permission to read.
+    let a = std::fs::symlink_metadata(src)?;
+    let b = std::fs::symlink_metadata(dest)?;
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+#[cfg(not(unix))]
+fn same_entry(src: &str, dest: &str) -> std::io::Result<bool> {
+    same_file::is_same_file(src, dest)
+}
+
+/// Fail closed on aliases, including a directory copied into one of its descendants.
+pub(crate) fn cp_conflict(ctx: Ctx<'_>, src: String, dest: String, is_dir: bool) -> Result<bool> {
+    use std::path::Path;
+    lexe_utils::permissions::ensure_fs_read(&ctx, &src)?;
+    lexe_utils::permissions::ensure_fs_write(&ctx, &dest)?;
+    if src == dest {
+        return Ok(true);
+    }
+    match same_entry(&src, &dest) {
+        Ok(true) => return Ok(true),
+        Ok(false) => {},
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+        Err(e) => return Err(e).or_throw(&ctx),
+    }
+    if is_dir {
+        let source = std::fs::canonicalize(&src).or_throw(&ctx)?;
+        let target = std::path::absolute(Path::new(&dest)).or_throw(&ctx)?;
+        for ancestor in target.ancestors() {
+            match std::fs::canonicalize(ancestor) {
+                Ok(dir) => return Ok(dir.starts_with(&source)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).or_throw(&ctx),
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        if ficlone_force {
-            #[cfg(unix)]
-            let err = std::io::Error::from_raw_os_error(libc::ENOTSUP);
-            #[cfg(not(unix))]
-            let err = std::io::Error::new(std::io::ErrorKind::Unsupported, "ENOTSUP");
-            return Err(throw_copyfile_error(&ctx, err, &src, &dest));
-        }
     }
-
-    if excl {
-        let mut src_file = tokio::fs::File::open(&src)
-            .await
-            .map_err(|err| throw_copyfile_error(&ctx, err, &src, &dest))?;
-        let perms = src_file
-            .metadata()
-            .await
-            .map_err(|err| throw_copyfile_error(&ctx, err, &src, &dest))?
-            .permissions();
-        let mut dst_file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest)
-            .await
-            .map_err(|err| throw_copyfile_error(&ctx, err, &src, &dest))?;
-        tokio::io::copy(&mut src_file, &mut dst_file)
-            .await
-            .map_err(|err| throw_copyfile_error(&ctx, err, &src, &dest))?;
-        let _ = dst_file.set_permissions(perms).await;
-        return Ok(());
-    }
-
-    let _ = &Exception::throw_message;
-    tokio::fs::copy(&src, &dest)
-        .await
-        .map_err(|err| throw_copyfile_error(&ctx, err, &src, &dest))?;
-    Ok(())
+    Ok(false)
 }
 
 /// `fs.promises.link(existingPath, newPath)`.

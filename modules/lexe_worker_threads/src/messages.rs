@@ -42,5 +42,4 @@ pub enum MainToWorker {
     },
     StdinData(Vec<u8>),
     StdinEnd,
-    Terminate,
 }

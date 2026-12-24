@@ -307,21 +307,18 @@ pub fn is_ipv6<'js>(ctx: Ctx<'js>, value: Value<'js>) -> bool {
     is_ip(ctx, value) == 6
 }
 
-/// `net.getDefaultAutoSelectFamily()` — process-wide flag, default `true`.
-static AUTO_SELECT_FAMILY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// `net.getDefaultAutoSelectFamilyAttemptTimeout()` — default `250` ms.
-static AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(250);
+// Each worker owns its networking defaults. Changing a timeout in one
+// isolate must not compound it in workers created from that isolate.
+thread_local! {
+    static AUTO_SELECT_FAMILY: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT: std::cell::Cell<u32> = const { std::cell::Cell::new(250) };
+}
 
 pub fn get_default_auto_select_family() -> bool {
-    AUTO_SELECT_FAMILY.load(std::sync::atomic::Ordering::Relaxed)
+    AUTO_SELECT_FAMILY.get()
 }
 
 /// `net.setDefaultAutoSelectFamily(value)`.
-///
-/// Only stores the flag: this runtime has no Happy-Eyeballs connect logic, so
-/// toggling it does not change connection behaviour (documented in the PR).
 pub fn set_default_auto_select_family(ctx: Ctx<'_>, value: Value<'_>) -> Result<bool> {
     let Some(value) = value.as_bool() else {
         return Err(crate::blocklist::throw_coded(
@@ -331,12 +328,12 @@ pub fn set_default_auto_select_family(ctx: Ctx<'_>, value: Value<'_>) -> Result<
             "The \"value\" argument must be of type boolean",
         ));
     };
-    AUTO_SELECT_FAMILY.store(value, std::sync::atomic::Ordering::Relaxed);
+    AUTO_SELECT_FAMILY.set(value);
     Ok(value)
 }
 
 pub fn get_default_auto_select_family_attempt_timeout() -> u32 {
-    AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT.load(std::sync::atomic::Ordering::Relaxed)
+    AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT.get()
 }
 
 /// `net.setDefaultAutoSelectFamilyAttemptTimeout(value)` — `1..=2147483647`.
@@ -361,7 +358,7 @@ pub fn set_default_auto_select_family_attempt_timeout(
             "The value of \"value\" is out of range. It must be >= 1 && <= 2147483647",
         ));
     }
-    AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT.store(value as u32, std::sync::atomic::Ordering::Relaxed);
+    AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT.set(value as u32);
     Ok(value as u32)
 }
 
@@ -420,7 +417,9 @@ const NET_SOCKET_GLUE_JS: &str = r#"(function () {
         this._closeEmitted = false;
         this.timeout = undefined;
         this._timeoutTimer = null;
+        this._bindAbortSignal(opts.signal);
         this.on("close", (hadError) => {
+          this._removeAbortListener?.();
           this._closeEmitted = true;
           this.connecting = false;
           this._clearTimeout();
@@ -544,6 +543,7 @@ const NET_SOCKET_GLUE_JS: &str = r#"(function () {
       }
 
       _destroy(err, callback) {
+        this._removeAbortListener?.();
         this._clearTimeout();
         this.connecting = false;
         // A write still held back because the transport never attached can
@@ -554,7 +554,9 @@ const NET_SOCKET_GLUE_JS: &str = r#"(function () {
           const reason = err || new Error("Socket is closed");
           process.nextTick(() => pending.callback(reason));
         }
-        if (this._handle) this._handle.destroy(err);
+        // Duplex reports the error through callback. Passing it to the
+        // transport too would emit it twice on an attached socket.
+        if (this._handle) this._handle.destroy();
         callback(err);
         // `emitClose: false` above means Duplex adds no `close` of its own. The
         // native side only emits one while it still owns this object, and
@@ -608,7 +610,39 @@ const NET_SOCKET_GLUE_JS: &str = r#"(function () {
 
       // --- public surface ---------------------------------------------------
 
+      _bindAbortSignal(signal) {
+        if (signal === undefined) return;
+        if (typeof signal?.aborted !== "boolean" ||
+            typeof signal.addEventListener !== "function" ||
+            typeof signal.removeEventListener !== "function") {
+          const error = new TypeError('The "signal" option must be an AbortSignal');
+          error.code = "ERR_INVALID_ARG_TYPE";
+          throw error;
+        }
+        this._removeAbortListener?.();
+        const abort = () => {
+          if (this.destroyed) return;
+          const err = new Error("The operation was aborted", { cause: signal.reason });
+          err.name = "AbortError";
+          err.code = "ABORT_ERR";
+          this.destroy(err);
+        };
+        if (signal.aborted) {
+          process.nextTick(abort);
+          return;
+        }
+        signal.addEventListener("abort", abort, {
+          once: true, [Symbol.for("lexe.event.resistStop")]: true
+        });
+        this._removeAbortListener = () => {
+          signal.removeEventListener("abort", abort);
+          this._removeAbortListener = undefined;
+        };
+      }
+
       connect(...args) {
+        this._bindAbortSignal(args[0]?.signal);
+        if (args[0]?.signal?.aborted) return this;
         // A trailing callback is the `connect` listener. Register it on this
         // Duplex: the handle dispatches events through the JS owner, so a
         // listener stored in the handle's own table would never fire.
@@ -713,6 +747,9 @@ const NET_SOCKET_GLUE_JS: &str = r#"(function () {
         return super.destroy(error);
       }
 
+      get bufferSize() {
+        return this.writableLength;
+      }
       get readyState() {
         return this._handle ? this._handle.readyState : "closed";
       }

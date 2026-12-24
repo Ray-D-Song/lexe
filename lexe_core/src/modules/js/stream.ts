@@ -17,6 +17,8 @@ import finished from "readable-stream/lib/internal/streams/end-of-stream.js";
 import { addAbortSignal as attachAbortSignal } from "readable-stream/lib/internal/streams/add-abort-signal.js";
 // @ts-ignore
 import { pipeline as runPipeline } from "readable-stream/lib/internal/streams/pipeline.js";
+// @ts-ignore
+import compose from "readable-stream/lib/internal/streams/compose.js";
 
 import { inherits } from "node:util";
 // @ts-ignore
@@ -486,37 +488,6 @@ function addAbortSignal(signal: AbortSignal, stream: any): any {
   if (signal.aborted) onAbort();
   else signal.addEventListener("abort", onAbort, { once: true });
   return stream;
-}
-
-/**
- * Chain streams so the last one receives everything the first emits.
- *
- * Node distinguishes pipelines (async iterators / functions / web streams) from
- * plain Node streams; here both paths collapse to the same duplex wiring.
- */
-function compose(...streams: any[]): any {
-  if (streams.length === 0) {
-    throw new TypeError("The 'streams' argument must be specified");
-  }
-  if (streams.length === 1) {
-    return streams[0];
-  }
-
-  // A leading function is a pipeline source (Node allows `compose(fn, ...)`).
-  let source = streams[0];
-  let startIndex = 1;
-  if (typeof source === "function" && !isNodeStream(source)) {
-    const factory = source;
-    const iterableSource = factory({ signal: undefined });
-    source = Readable.from(iterableSource as any);
-  }
-
-  for (let i = startIndex; i < streams.length; i++) {
-    const next = streams[i];
-    if (next == null) continue;
-    source = source.pipe(next);
-  }
-  return source;
 }
 
 /** Two Duplex objects wired to each other (Node's `duplexPair()`). */

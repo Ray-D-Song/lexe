@@ -3,6 +3,7 @@
 
 use lexe_timers::IdleTimeout;
 use std::{
+    future::{poll_fn, Future},
     io,
     pin::Pin,
     sync::Arc,
@@ -244,11 +245,13 @@ impl<'js> ClientHttp2Session<'js> {
         }
 
         let mut end_stream = None;
+        let mut wait_for_trailers = false;
         let mut signal = None;
         if let Some(options) = options.0 {
             signal = options.get::<_, Option<Value>>("signal")?;
             for (name, expected) in [
                 ("endStream", "boolean"),
+                ("waitForTrailers", "boolean"),
                 ("parent", "number"),
                 ("exclusive", "boolean"),
                 ("silent", "boolean"),
@@ -269,6 +272,8 @@ impl<'js> ClientHttp2Session<'js> {
                 }
                 if name == "endStream" {
                     end_stream = value.as_bool();
+                } else if name == "waitForTrailers" {
+                    wait_for_trailers = value.as_bool().unwrap_or(false);
                 }
             }
         }
@@ -304,7 +309,8 @@ impl<'js> ClientHttp2Session<'js> {
             }
         }
 
-        let end_stream = end_stream.unwrap_or(matches!(method.as_str(), "GET" | "HEAD" | "DELETE"));
+        let end_stream = !wait_for_trailers
+            && end_stream.unwrap_or(matches!(method.as_str(), "GET" | "HEAD" | "DELETE"));
         let (write_tx, mut write_rx) = mpsc::unbounded_channel::<ClientStreamMsg>();
         let (req_stream, paused, resume_notify) = Http2Stream::new_client_request(
             &ctx,
@@ -317,6 +323,19 @@ impl<'js> ClientHttp2Session<'js> {
 
         req_stream.borrow_mut().session_idle = this.borrow().idle.clone();
         req_stream.borrow().activity();
+        if wait_for_trailers {
+            req_stream.borrow_mut().wait_for_trailers();
+        }
+        let sent = Object::new(ctx.clone())?;
+        sent.set(":method", method.as_str())?;
+        sent.set(":path", path.as_str())?;
+        sent.set(":scheme", scheme.as_str())?;
+        sent.set(":authority", authority.as_str())?;
+        for item in headers.props::<String, Value>() {
+            let (key, value) = item?;
+            sent.set(key, value)?;
+        }
+        req_stream.set("sentHeaders", sent)?;
         req_stream.borrow_mut().headers = headers;
         Http2Stream::initialize(&req_stream, &ctx, this.0.clone().into_inner(), None, signal)?;
         if end_stream {
@@ -394,6 +413,12 @@ impl<'js> ClientHttp2Session<'js> {
                                     return;
                                 }
                                 ended = true;
+                            },
+                            ClientStreamMsg::Trailers(fields) => {
+                                if !ended {
+                                    let _ = send_stream.send_trailers(fields);
+                                    ended = true;
+                                }
                             },
                             ClientStreamMsg::Reset(code) => {
                                 send_stream.send_reset(h2::Reason::from(code));
@@ -485,13 +510,12 @@ impl<'js> ClientHttp2Session<'js> {
                         p_stream.borrow_mut().headers = p_resp_hdrs.clone();
                         let flags = if p_body.is_end_stream() { 5u32 } else { 4 };
                         Http2Stream::received_headers(&p_stream, &push_ctx2, &p_resp_hdrs, flags)?;
-                        let _ = Http2Stream::emit_str(
+                        Http2Stream::emit_in_scope(
                             p_stream.clone(),
                             &push_ctx2,
                             "push",
                             vec![p_resp_hdrs.into_value(), flags.into_js(&push_ctx2)?],
-                            false,
-                        );
+                        )?;
                         let (_, completed) = pump_h2_recv_stream(
                             &push_ctx2,
                             &p_stream,
@@ -510,7 +534,41 @@ impl<'js> ClientHttp2Session<'js> {
                 Ok(())
             });
 
-            let resp = match resp_future.await {
+            // Poll interim and final headers together. The latter may be
+            // available before response EOF, so never await 1xx on its own.
+            enum ResponseHead {
+                Informational(http::Response<()>),
+                Final(http::Response<h2::RecvStream>),
+            }
+            let response = loop {
+                let outcome = poll_fn(|cx| {
+                    if let Poll::Ready(Some(info)) = resp_future.poll_informational(cx) {
+                        return Poll::Ready(info.map(ResponseHead::Informational));
+                    }
+                    Pin::new(&mut resp_future)
+                        .poll(cx)
+                        .map_ok(ResponseHead::Final)
+                })
+                .await;
+                match outcome {
+                    Ok(ResponseHead::Informational(info)) => {
+                        let status = info.status().as_u16();
+                        let fields = headers_to_js_object(&ctx2, status, info.headers())?;
+                        if status == 100 {
+                            Http2Stream::emit_in_scope(stream.clone(), &ctx2, "continue", vec![])?;
+                        }
+                        Http2Stream::emit_in_scope(
+                            stream.clone(),
+                            &ctx2,
+                            "headers",
+                            vec![fields.into_value(), 4.into_js(&ctx2)?],
+                        )?;
+                    },
+                    Err(e) => break Err(e),
+                    Ok(ResponseHead::Final(response)) => break Ok(response),
+                }
+            };
+            let resp = match response {
                 Ok(r) => r,
                 Err(e) => {
                     let _ = push_stop_tx.send(());
@@ -537,13 +595,12 @@ impl<'js> ClientHttp2Session<'js> {
             }
             let flags = if body.is_end_stream() { 5u32 } else { 4 };
             Http2Stream::received_headers(&stream, &ctx2, &header_obj, flags)?;
-            let _ = Http2Stream::emit_str(
+            Http2Stream::emit_in_scope(
                 stream.clone(),
                 &ctx2,
                 "response",
                 vec![header_obj.into_value(), flags.into_js(&ctx2)?],
-                false,
-            );
+            )?;
 
             let (bytes_read, completed) =
                 pump_h2_recv_stream(&ctx2, &stream, &mut body, &paused, &resume_notify, false)
@@ -733,7 +790,10 @@ where
     let _ = handshake_tx.send(Ok(send_request));
     control.connected()?;
 
-    let socket_val = socket_for_connect_event.unwrap_or_else(|| Undefined.into_value(ctx.clone()));
+    let socket_val = match socket_for_connect_event {
+        Some(socket) => socket,
+        None => session.get("socket")?,
+    };
     let _ = ClientHttp2Session::emit_str(
         session.clone(),
         ctx,
@@ -937,6 +997,9 @@ pub fn connect<'js>(
     )?;
     let idle = session.borrow().idle.clone();
     let control = Control::new(&ctx, &session, options.as_ref(), false, idle)?;
+    if let Some(custom) = &custom_socket_val {
+        session.set("socket", custom.clone())?;
+    }
     if let Some(listener) = listener {
         ClientHttp2Session::add_event_listener_str(
             session.clone(),
@@ -1058,6 +1121,20 @@ pub fn connect<'js>(
                     let tcp = TcpStream::connect((host.as_str(), port))
                         .await
                         .map_err(|e| Exception::throw_message(&ctx2, &e.to_string()))?;
+                    if let Some(socket) = session.get::<_, Option<Object>>("socket")? {
+                        for (kind, address) in
+                            [("local", tcp.local_addr()), ("remote", tcp.peer_addr())]
+                        {
+                            if let Ok(addr) = address {
+                                socket.set(format!("{kind}Address"), addr.ip().to_string())?;
+                                socket.set(format!("{kind}Port"), addr.port())?;
+                                socket.set(
+                                    format!("{kind}Family"),
+                                    if addr.is_ipv4() { "IPv4" } else { "IPv6" },
+                                )?;
+                            }
+                        }
+                    }
                     if secure {
                         let tls_opts = tls_opts.unwrap();
                         let context = if let Some(sc) = tls_opts.secure_context.clone() {

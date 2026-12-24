@@ -1,3 +1,7 @@
+import { createRequire } from "node:module";
+
+const load = createRequire(import.meta.url);
+
 async function main() {
   console.log(1);
   await new Promise((res) => setTimeout(res, 5));
@@ -10,7 +14,12 @@ async function main() {
       await new Promise((res) => setTimeout(res, 5));
       console.log(5);
 
-      require("./handler.mjs");
+      try {
+        load("./handler.mjs");
+      } catch (err) {
+        console.log(err.code);
+      }
+      await import("./handler.mjs");
 
       console.log(6);
     }, 5);

@@ -1158,6 +1158,10 @@ impl<'js> Socket<'js> {
         borrow.raw_reader = None;
     }
 
+    pub fn loop_ref(&self) -> Arc<EventLoopRef> {
+        self.loop_ref.clone()
+    }
+
     pub fn has_raw_destroy(&self) -> bool {
         self.raw_destroy.is_some()
     }

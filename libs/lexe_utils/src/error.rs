@@ -1,6 +1,8 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use rquickjs::{CatchResultExt, CaughtError, Ctx, Error, IntoJs, Result, Value};
+use rquickjs::{
+    object::Property, CatchResultExt, CaughtError, Ctx, Error, Exception, IntoJs, Result, Value,
+};
 
 pub trait ErrorExtensions<'js> {
     fn into_value(self, ctx: &Ctx<'js>) -> Result<Value<'js>>;
@@ -20,6 +22,17 @@ impl<'js> ErrorExtensions<'js> for CaughtError<'js> {
             CaughtError::Value(val) => val,
         })
     }
+}
+
+/// Return a native error with the same message descriptor as new Error().
+pub fn system_error<'js>(ctx: &Ctx<'js>, message: &str) -> Result<Exception<'js>> {
+    let error = Exception::from_message(ctx.clone(), message)?;
+    // rquickjs sets "message" by assignment, making it enumerable.
+    error.as_object().remove("message")?;
+    error
+        .as_object()
+        .prop("message", Property::from(message).writable().configurable())?;
+    Ok(error)
 }
 
 // Use the intrinsic error classes even if the application has replaced the

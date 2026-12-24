@@ -507,7 +507,7 @@
     },
     "test-http2-compat-serverrequest-trailers.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-compat-serverrequest.js": {
       "suite": "http2",
@@ -719,7 +719,7 @@
     },
     "test-http2-error-order.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-exceeds-server-trailer-size.js": {
       "suite": "http2",
@@ -731,7 +731,7 @@
     },
     "test-http2-generic-streams-sendfile.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-generic-streams.js": {
       "suite": "http2",
@@ -772,7 +772,7 @@
     },
     "test-http2-info-headers.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-invalid-last-stream-id.js": {
       "suite": "http2",
@@ -1006,19 +1006,19 @@
     },
     "test-http2-respond-file-204.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-respond-file-304.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-respond-file-404.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-respond-file-compat.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-respond-file-error-dir.js": {
       "suite": "http2",
@@ -1042,23 +1042,23 @@
     },
     "test-http2-respond-file-fd-range.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-respond-file-fd.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-respond-file-filehandle.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-respond-file-push.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-respond-file-range.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-respond-file-with-pipe.js": {
       "suite": "http2",
@@ -1066,7 +1066,7 @@
     },
     "test-http2-respond-file.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-respond-nghttperrors.js": {
       "suite": "http2",
@@ -1096,7 +1096,7 @@
     },
     "test-http2-sent-headers.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-serve-file.js": {
       "suite": "http2",
@@ -1309,11 +1309,11 @@
     },
     "test-http2-trailers-after-session-close.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-trailers.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-unbound-socket-proxy.js": {
       "suite": "http2",
@@ -1448,6 +1448,22 @@
       "suite": "querystring",
       "expected": "xfail"
     },
+    "test-runner-plan.mjs": {
+      "suite": "test_runner",
+      "expected": "pass"
+    },
+    "test-sqlite-data-types.js": {
+      "suite": "sqlite",
+      "expected": "pass"
+    },
+    "test-sqlite-timeout.js": {
+      "suite": "sqlite",
+      "expected": "pass"
+    },
+    "test-stream-compose.js": {
+      "suite": "stream",
+      "expected": "pass"
+    },
     "test-string-decoder-end.js": {
       "suite": "string_decoder",
       "expected": "xfail"
@@ -1512,6 +1528,18 @@
     "test-url-urltooptions.js": {
       "suite": "url",
       "expected": "xfail"
+    },
+    "test-worker-message-port-receive-message.js": {
+      "suite": "worker_threads",
+      "expected": "pass"
+    },
+    "test-worker-messaging.js": {
+      "suite": "worker_threads",
+      "expected": "pass"
+    },
+    "test-zlib-maxOutputLength.js": {
+      "suite": "zlib",
+      "expected": "pass"
     }
   }
 }

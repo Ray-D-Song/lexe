@@ -4,7 +4,8 @@ mod idle;
 pub use idle::IdleTimeout;
 
 use std::{
-    collections::VecDeque,
+    cell::Cell,
+    collections::HashMap,
     pin::{pin, Pin},
     ptr::NonNull,
     rc::Rc,
@@ -29,8 +30,8 @@ use rquickjs::{
     class::Trace,
     module::{Declarations, Exports, ModuleDef},
     prelude::{Func, Opt},
-    qjs, Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Persistent, Result, Symbol,
-    Value,
+    qjs, CatchResultExt, Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Persistent,
+    Result, Symbol, Value,
 };
 use tokio::{
     select,
@@ -38,13 +39,11 @@ use tokio::{
     time::{Instant, Sleep},
 };
 
-const MAX_CLEARED_ID_HISTORY: usize = 4096;
-
-static TIMER_ID: AtomicUsize = AtomicUsize::new(0);
+static TIMER_ID: AtomicUsize = AtomicUsize::new(1);
 static RT_TIMER_STATE: Lazy<Mutex<Vec<RuntimeTimerState>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
 pub struct RuntimeTimerState {
-    timers: Vec<Timeout>,
+    timers: HashMap<usize, Timeout>,
     rt: *mut qjs::JSRuntime,
     running: bool,
     deadline: Instant,
@@ -54,9 +53,6 @@ pub struct RuntimeTimerState {
     /// and defer destroy until after After, matching Node's lifecycle order
     /// (init → before → after → destroy).
     executing_hook_id: usize,
-    /// Bounded recent numeric IDs explicitly cleared via `clearTimeout(id)`/`clearInterval(id)`
-    /// so `handle.refresh()` stays a no-op even after a numeric clear.
-    cleared_ids: VecDeque<usize>,
 }
 impl RuntimeTimerState {
     fn new(rt: *mut qjs::JSRuntime) -> Self {
@@ -68,57 +64,23 @@ impl RuntimeTimerState {
             running: false,
             notify: Default::default(),
             executing_hook_id: 0,
-            cleared_ids: VecDeque::new(),
-        }
-    }
-
-    fn record_cleared_id(&mut self, id: usize) {
-        if !self.cleared_ids.contains(&id) {
-            if self.cleared_ids.len() >= MAX_CLEARED_ID_HISTORY {
-                self.cleared_ids.pop_front();
-            }
-            self.cleared_ids.push_back(id);
         }
     }
 }
 
 unsafe impl Send for RuntimeTimerState {}
 
-#[derive(Clone)]
-pub struct Timeout {
-    callback: Option<Persistent<Function<'static>>>,
+struct Timeout {
+    callback: Persistent<Function<'static>>,
     deadline: Instant,
     raw_ctx: NonNull<qjs::JSContext>,
-    id: usize,
     hook_id: usize,
     repeating: bool,
     interval: u64,
-    /// Set when the timer was cleared *inside its own callback*. The clear
-    /// must not fire destroy immediately (that would drop the id_map entry
-    /// before After runs and leak the async context stack); poll_timers
-    /// fires destroy after After once this flag is set.
-    pending_destroy: bool,
-    referenced: bool,
-    /// The same handle the JS `TimerHandle` holds, so clearing the timer can
-    /// release its hold on the event loop.
+    // Shared only within this runtime. Numeric clears must permanently
+    // disable refresh even after the timer leaves the pending queue.
+    cancelled: Option<Rc<Cell<bool>>>,
     loop_ref: Arc<EventLoopRef>,
-}
-
-impl Default for Timeout {
-    fn default() -> Self {
-        Self {
-            callback: None,
-            deadline: Instant::now(),
-            raw_ctx: NonNull::dangling(),
-            id: 0,
-            hook_id: 0,
-            repeating: false,
-            interval: 0,
-            pending_destroy: false,
-            referenced: true,
-            loop_ref: EventLoopRef::new_unreferenced(0),
-        }
-    }
 }
 
 /// Node-compatible `Timeout` handle returned from `setTimeout` / `setInterval`.
@@ -133,7 +95,7 @@ pub struct TimerHandle<'js> {
     interval: u64,
     repeating: bool,
     referenced: bool,
-    destroyed: bool,
+    cancelled: Rc<Cell<bool>>,
 }
 
 type RtKey = usize;
@@ -157,7 +119,6 @@ impl<'js> TimerHandle<'js> {
         {
             let mut h = this.borrow_mut();
             h.referenced = true;
-            h.loop_ref.reference();
             set_timer_referenced(h.rt, h.id, true);
         }
         this.0
@@ -167,7 +128,6 @@ impl<'js> TimerHandle<'js> {
         {
             let mut h = this.borrow_mut();
             h.referenced = false;
-            h.loop_ref.unreference();
             set_timer_referenced(h.rt, h.id, false);
         }
         this.0
@@ -175,14 +135,14 @@ impl<'js> TimerHandle<'js> {
 
     #[qjs(rename = "hasRef")]
     pub fn has_ref(&self) -> bool {
-        self.loop_ref.is_referenced()
+        self.referenced
     }
 
     pub fn refresh(
         this: rquickjs::prelude::This<Class<'js, Self>>,
         ctx: Ctx<'js>,
     ) -> Result<Class<'js, Self>> {
-        let (id, rt_key, interval, repeating, referenced, destroyed, callback, loop_ref) = {
+        let (id, rt_key, interval, repeating, referenced, cancelled, callback, loop_ref) = {
             let h = this.borrow();
             (
                 h.id,
@@ -190,12 +150,12 @@ impl<'js> TimerHandle<'js> {
                 h.interval,
                 h.repeating,
                 h.referenced,
-                h.destroyed,
+                h.cancelled.clone(),
                 h.callback.clone(),
                 h.loop_ref.clone(),
             )
         };
-        if destroyed {
+        if cancelled.get() {
             return Ok(this.0);
         }
 
@@ -203,44 +163,15 @@ impl<'js> TimerHandle<'js> {
         let now = Instant::now();
         let new_deadline = now + Duration::from_millis(interval);
 
-        enum RefreshOutcome {
-            Updated,
-            ClearedBefore,
-            Missing,
-        }
-
-        let outcome = {
+        {
             let mut rt_timers = RT_TIMER_STATE.lock().unwrap();
             let state = get_timer_state(&mut rt_timers, rt_ptr);
-            if state.cleared_ids.contains(&id) {
-                RefreshOutcome::ClearedBefore
-            } else if let Some(timeout) = state.timers.iter_mut().find(|t| t.id == id) {
-                if timeout.callback.is_some() && !timeout.pending_destroy {
-                    timeout.deadline = new_deadline;
-                    if new_deadline < state.deadline {
-                        state.deadline = new_deadline;
-                    }
-                    state.notify.notify_one();
-                    RefreshOutcome::Updated
-                } else {
-                    RefreshOutcome::Missing
-                }
-            } else {
-                RefreshOutcome::Missing
-            }
-        };
-
-        match outcome {
-            RefreshOutcome::Updated => return Ok(this.0),
-            RefreshOutcome::ClearedBefore => {
-                {
-                    let mut h = this.borrow_mut();
-                    h.destroyed = true;
-                    h.callback = None;
-                }
+            if let Some(timeout) = state.timers.get_mut(&id) {
+                timeout.deadline = new_deadline;
+                state.deadline = state.deadline.min(new_deadline);
+                state.notify.notify_one();
                 return Ok(this.0);
-            },
-            RefreshOutcome::Missing => {},
+            }
         }
 
         // One-shot timer already fired; re-arm using the same ID and settings.
@@ -264,20 +195,18 @@ impl<'js> TimerHandle<'js> {
 
         let timeout = Timeout {
             deadline: new_deadline,
-            callback: Some(persistent_cb),
+            callback: persistent_cb,
             raw_ctx: ctx.as_raw(),
-            id,
             hook_id,
             repeating,
             interval,
-            pending_destroy: false,
-            referenced,
+            cancelled: Some(cancelled),
             loop_ref,
         };
 
         let mut rt_timer = RT_TIMER_STATE.lock().unwrap();
         let state = get_timer_state(&mut rt_timer, rt_ptr);
-        state.timers.push(timeout);
+        state.timers.insert(id, timeout);
         if state.running {
             if new_deadline < state.deadline {
                 state.deadline = new_deadline;
@@ -327,13 +256,11 @@ impl Trace<'_> for ImmediateHandle {
 impl ImmediateHandle {
     #[qjs(rename = "ref")]
     pub fn js_ref(this: rquickjs::prelude::This<Class<'_, Self>>) -> Class<'_, Self> {
-        this.borrow().loop_ref.reference();
         set_timer_referenced(this.borrow().rt, this.borrow().id, true);
         this.0
     }
 
     pub fn unref(this: rquickjs::prelude::This<Class<'_, Self>>) -> Class<'_, Self> {
-        this.borrow().loop_ref.unreference();
         set_timer_referenced(this.borrow().rt, this.borrow().id, false);
         this.0
     }
@@ -352,9 +279,11 @@ fn set_timer_referenced(rt: RtKey, id: usize, referenced: bool) {
     let Some(state) = rt_timers.iter_mut().find(|s| s.rt == rt_ptr) else {
         return;
     };
-    if let Some(timeout) = state.timers.iter_mut().find(|t| t.id == id) {
-        timeout.referenced = referenced;
-        if !referenced {
+    if let Some(timeout) = state.timers.get_mut(&id) {
+        if referenced {
+            timeout.loop_ref.reference();
+        } else {
+            timeout.loop_ref.unreference();
             state.notify.notify_one();
         }
     }
@@ -362,11 +291,16 @@ fn set_timer_referenced(rt: RtKey, id: usize, referenced: bool) {
 
 fn timer_id_from_value<'js>(_ctx: &Ctx<'js>, value: Value<'js>) -> Option<usize> {
     if let Some(n) = value.as_number() {
-        return Some(n as usize);
+        return (n.is_finite() && n > 0.0 && n.fract() == 0.0).then_some(n as usize);
+    }
+    if let Some(text) = value.as_string() {
+        let text = text.to_string().ok()?;
+        let id = text.parse::<usize>().ok()?;
+        return (text == id.to_string()).then_some(id);
     }
     if let Ok(handle) = Class::<TimerHandle>::from_value(&value) {
         let mut h = handle.borrow_mut();
-        h.destroyed = true;
+        h.cancelled.set(true);
         h.callback = None;
         return Some(h.id);
     }
@@ -479,35 +413,28 @@ pub fn set_timeout_interval<'js>(
         EventLoopRef::new_unreferenced(rt_key)
     };
 
+    let cancelled = (!is_immediate).then(|| Rc::new(Cell::new(false)));
     let timeout = Timeout {
         deadline,
-        callback: Some(callback),
+        callback,
         raw_ctx: ctx.as_raw(),
-        id,
         hook_id,
         repeating,
         interval: delay,
-        pending_destroy: false,
-        referenced,
+        cancelled: cancelled.clone(),
         loop_ref: loop_ref.clone(),
     };
 
     let mut rt_timer = RT_TIMER_STATE.lock().unwrap();
     let state = get_timer_state(&mut rt_timer, rt_ptr);
-    state.timers.push(timeout);
-    if deadline < state.deadline {
-        state.deadline = deadline;
-    }
-    let next_deadline = earliest_timer_deadline(state).unwrap_or(deadline);
-    let task_running = state.running;
-    if task_running {
-        if next_deadline < state.deadline {
-            state.deadline = next_deadline;
-        }
+    state.timers.insert(id, timeout);
+    if state.running {
         if deadline <= state.deadline {
+            state.deadline = deadline;
             state.notify.notify_one();
         }
     } else if should_keep_timer_loop(state, rt_key) {
+        let next_deadline = earliest_timer_deadline(state).unwrap_or(deadline);
         state.running = true;
         state.deadline = next_deadline;
         let timer_abort = state.notify.clone();
@@ -538,7 +465,7 @@ pub fn set_timeout_interval<'js>(
                 interval: delay,
                 repeating,
                 referenced,
-                destroyed: false,
+                cancelled: cancelled.expect("timeout cancellation state"),
             },
         )?;
         handle.into_js(ctx)
@@ -551,35 +478,20 @@ fn get_timer_state<'a>(
 ) -> &'a mut RuntimeTimerState {
     let rt_timers = state_ref.iter_mut().find(|state| state.rt == rt);
 
-    //save a branch
-    unsafe { rt_timers.unwrap_unchecked() }
+    rt_timers.expect("timer state is initialized before use")
 }
 
 fn earliest_timer_deadline(state: &RuntimeTimerState) -> Option<Instant> {
-    state
-        .timers
-        .iter()
-        .filter(|t| t.callback.is_some() && !t.pending_destroy)
-        .map(|t| t.deadline)
-        .min()
+    state.timers.values().map(|t| t.deadline).min()
 }
 
 fn should_keep_timer_loop(state: &RuntimeTimerState, rt_key: RtKey) -> bool {
-    let has_timers = state.timers.iter().any(|t| t.callback.is_some());
+    let has_timers = !state.timers.is_empty();
     let has_eld = lexe_utils::perf::has_active_eld_samplers(rt_key);
     if !has_timers && !has_eld {
         return false;
     }
-    if event_loop::has_http_inflight(rt_key) {
-        return true;
-    }
-    if event_loop::has_refed_handles(rt_key) {
-        return true;
-    }
-    state
-        .timers
-        .iter()
-        .any(|t| t.callback.is_some() && t.referenced)
+    event_loop::has_http_inflight(rt_key) || event_loop::has_refed_handles(rt_key)
 }
 
 fn clear_timeout_interval<'js>(ctx: Ctx<'js>, id: Opt<Value<'js>>) -> Result<()> {
@@ -591,37 +503,20 @@ fn clear_timeout_interval<'js>(ctx: Ctx<'js>, id: Opt<Value<'js>>) -> Result<()>
         let mut rt_timers = RT_TIMER_STATE.lock().unwrap();
 
         let state = get_timer_state(&mut rt_timers, rt);
-        state.record_cleared_id(id);
-        if let Some(timeout) = state.timers.iter_mut().find(|t| t.id == id) {
-            let _ = timeout.callback.take();
-            timeout.repeating = false;
-            timeout.deadline = Instant::now() - Duration::from_secs(1);
-            // A cleared timer owns no further work: release its hold on the
-            // event loop and drop the entry so the process can drain.
-            timeout.referenced = false;
-            timeout.loop_ref.clone().unreference();
+        if let Some(timeout) = state.timers.remove(&id) {
+            if let Some(cancelled) = &timeout.cancelled {
+                cancelled.set(true);
+            }
+            timeout.loop_ref.unreference();
             let hook_id = timeout.hook_id;
-            // If this timer's own callback is currently executing, defer the
-            // destroy until After has run and popped the async context
-            // (otherwise After cannot find the id_map entry and the context
-            // stack leaks). External clears fire destroy immediately.
-            let self_clear = state.executing_hook_id == hook_id && hook_id != 0;
-            if self_clear {
-                timeout.pending_destroy = true;
-                // Wake the timer loop so it re-polls now and drops the pending
-                // entry, instead of sleeping until the next interval cycle
-                // (which would delay process exit by a full period).
-                state.notify.notify_one();
-                drop(rt_timers);
-                return Ok(());
-            }
+            let executing = state.executing_hook_id == hook_id;
             state.notify.notify_one();
-            // Drop async-id map entry for this timer resource.
             drop(rt_timers);
-            if let Ok(Some(func)) = ctx.globals().get_optional::<_, Function>("invokeAsyncHook") {
-                let _ = func.call::<_, ()>(("destroy", "Timeout", hook_id));
+            drop(timeout);
+            // A self-cleared interval still needs its async context for After.
+            if !executing {
+                destroy_timer_hook(&ctx, hook_id);
             }
-            return Ok(());
         }
     }
 
@@ -982,7 +877,7 @@ fn create_spawn_loop(
     ctx.spawn_exit_simple(async move {
         let mut sleep = pin!(tokio::time::sleep_until(deadline));
 
-        let mut executing_timers: Vec<Option<ExecutingTimer>> = Default::default();
+        let mut executing_timers: Vec<ExecutingTimer> = Default::default();
 
         loop {
             select! {
@@ -1027,14 +922,18 @@ pub fn resume_timer_loop_if_idle(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
-pub struct ExecutingTimer(
-    Instant,
-    NonNull<qjs::JSContext>,
-    Persistent<Function<'static>>,
-    usize, // hook resource id for async hooks (not the external timer id)
-);
+#[derive(Clone, Copy)]
+pub struct ExecutingTimer {
+    deadline: Instant,
+    id: usize,
+    hook_id: usize,
+}
 
-unsafe impl Send for ExecutingTimer {}
+fn destroy_timer_hook(ctx: &Ctx<'_>, hook_id: usize) {
+    if let Ok(Some(func)) = ctx.globals().get_optional::<_, Function>("invokeAsyncHook") {
+        let _ = func.call::<_, ()>(("destroy", "Timeout", hook_id));
+    }
+}
 
 /// RAII guard that clears `executing_hook_id` on drop so an early `?`
 /// return from Before/After/callback cannot leave the marker stale.
@@ -1052,7 +951,7 @@ impl Drop for ExecutingGuard {
 
 pub fn poll_timers(
     rt: *mut qjs::JSRuntime,
-    call_vec: &mut Vec<Option<ExecutingTimer>>,
+    call_vec: &mut Vec<ExecutingTimer>,
     sleep: Option<&mut Pin<&mut Sleep>>,
     deadline: Option<&mut Instant>,
 ) -> Result<bool> {
@@ -1068,47 +967,33 @@ pub fn poll_timers(
     let state = get_timer_state(&mut rt_timers, rt);
     let now = Instant::now();
 
-    let mut had_items = false;
-    let mut lowest = now + FAR_FUTURE;
-    state.timers.retain_mut(|timeout| {
-        had_items = true;
-        if timeout.deadline < now {
-            let ctx = timeout.raw_ctx;
-            if let Some(cb) = timeout.callback.take() {
-                if !timeout.repeating {
-                    // A one-shot timer is finished once it has fired: release
-                    // its hold on the loop so the process can drain.
-                    timeout.referenced = false;
-                    timeout.loop_ref.unreference();
-                    call_vec.push(Some(ExecutingTimer(
-                        timeout.deadline,
-                        ctx,
-                        cb,
-                        timeout.hook_id,
-                    )));
-                    return false;
-                }
-                timeout.deadline = now + Duration::from_millis(timeout.interval);
-                if timeout.deadline < lowest {
-                    lowest = timeout.deadline;
-                }
-                call_vec.push(Some(ExecutingTimer(
-                    timeout.deadline,
-                    ctx,
-                    cb.clone(),
-                    timeout.hook_id,
-                )));
-                timeout.callback.replace(cb);
-            } else {
-                return false;
-            }
-        } else if timeout.deadline < lowest {
-            lowest = timeout.deadline;
-        }
-        true
-    });
-
     let rt_key = event_loop::rt_key_from_ptr(rt as *mut std::ffi::c_void);
+    if !should_keep_timer_loop(state, rt_key) {
+        state.running = false;
+        return Ok(false);
+    }
+
+    // Snapshot order, not callbacks. An earlier callback, a nextTick or a
+    // promise may cancel or refresh another timer from this very batch.
+    let mut had_items = !state.timers.is_empty();
+    let mut lowest = now + FAR_FUTURE;
+    let mut first_ctx = None;
+    for (&id, timeout) in &state.timers {
+        if timeout.deadline <= now {
+            first_ctx.get_or_insert(timeout.raw_ctx);
+            call_vec.push(ExecutingTimer {
+                deadline: timeout.deadline,
+                id,
+                hook_id: timeout.hook_id,
+            });
+            if timeout.repeating {
+                lowest = lowest.min(now + Duration::from_millis(timeout.interval));
+            }
+        } else {
+            lowest = lowest.min(timeout.deadline);
+        }
+    }
+
     let std_now = std::time::Instant::now();
     let eld_next_delay = lexe_utils::perf::poll_eld_samplers(rt_key, std_now)
         .map(|dl| dl.saturating_duration_since(std_now));
@@ -1140,73 +1025,58 @@ pub fn poll_timers(
 
     drop(rt_timers);
 
-    call_vec.sort_unstable_by_key(|v| v.as_ref().map(|v| v.0));
+    call_vec.sort_unstable_by_key(|t| (t.deadline, t.id));
+    if let Some(raw) = first_ctx {
+        let ctx = unsafe { Ctx::from_raw(raw) };
+        while ctx.execute_pending_job() {}
+    }
 
-    let mut is_first_time = true;
-    for item in call_vec.iter_mut() {
-        if let Some(ExecutingTimer(_, ctx, timeout, hook_id)) = item.take() {
-            let ctx2 = unsafe { Ctx::from_raw(ctx) };
-            lexe_utils::perf::add_events(rt_key, 1);
-
-            if is_first_time {
-                while ctx2.execute_pending_job() {}
-                is_first_time = false;
+    for ExecutingTimer {
+        deadline,
+        id,
+        hook_id,
+    } in call_vec.drain(..)
+    {
+        let (raw, callback, repeating) = {
+            let mut timers = RT_TIMER_STATE.lock().unwrap();
+            let state = get_timer_state(&mut timers, rt);
+            let Some(timeout) = state.timers.get_mut(&id) else {
+                continue;
+            };
+            if timeout.hook_id != hook_id || timeout.deadline != deadline {
+                continue;
             }
-
-            {
-                let _guard = ExecutingGuard { rt };
-                // Mark this timer as executing so a self-clearInterval inside
-                // the callback defers destroy until after After.
-                {
-                    let mut rt_timers = RT_TIMER_STATE.lock().unwrap();
-                    get_timer_state(&mut rt_timers, rt).executing_hook_id = hook_id;
-                }
-
-                if let Ok(timeout) = timeout.restore(&ctx2) {
-                    invoke_async_hook(&ctx2, HookType::Before, ProviderType::None, hook_id)?;
-
-                    // User callback errors must not leave async context dirty.
-                    let call_result = timeout.call::<_, ()>(());
-
-                    invoke_async_hook(&ctx2, HookType::After, ProviderType::None, hook_id)?;
-
-                    call_result?;
-
-                    // Run microtasks scheduled synchronously from the callback
-                    // (e.g. Promise reactions) before destroy so async_hooks/ALS
-                    // can inherit from this timer's executionAsyncId.
-                    while ctx2.execute_pending_job() {}
-                    lexe_utils::perf::flush_pending_gc(&ctx2);
-
-                    // Destroy after After when the timer left the list
-                    // (one-shot completed) or was cleared inside its own
-                    // callback (pending_destroy). Intervals that persist keep
-                    // their id_map entry across fires.
-                    let destroy_now = {
-                        let mut rt_timers = RT_TIMER_STATE.lock().unwrap();
-                        let state = get_timer_state(&mut rt_timers, rt);
-                        match state.timers.iter().find(|t| t.hook_id == hook_id) {
-                            None => true,
-                            Some(t) => t.pending_destroy,
-                        }
-                    };
-                    if destroy_now {
-                        if let Ok(Some(func)) = ctx2
-                            .globals()
-                            .get_optional::<_, Function>("invokeAsyncHook")
-                        {
-                            let _ = func.call::<_, ()>(("destroy", "Timeout", hook_id));
-                        }
-                        let mut rt_timers = RT_TIMER_STATE.lock().unwrap();
-                        let state = get_timer_state(&mut rt_timers, rt);
-                        state.timers.retain(|t| t.hook_id != hook_id);
-                    }
-                }
+            state.executing_hook_id = hook_id;
+            if timeout.repeating {
+                timeout.deadline = now + Duration::from_millis(timeout.interval);
+                (timeout.raw_ctx, timeout.callback.clone(), true)
+            } else {
+                let timeout = state.timers.remove(&id).unwrap();
+                timeout.loop_ref.unreference();
+                (timeout.raw_ctx, timeout.callback, false)
             }
-            // _guard dropped: executing_hook_id cleared before pending jobs.
+        };
+        let _guard = ExecutingGuard { rt };
+        let ctx = unsafe { Ctx::from_raw(raw) };
+        let callback = callback.restore(&ctx)?;
+        lexe_utils::perf::add_events(rt_key, 1);
+        invoke_async_hook(&ctx, HookType::Before, ProviderType::None, hook_id)?;
+        let result = callback.call::<_, ()>(()).catch(&ctx);
+        invoke_async_hook(&ctx, HookType::After, ProviderType::None, hook_id)?;
+        if let Err(err) = result {
+            lexe_context::report_callback_error(&ctx, err);
+        }
+        while ctx.execute_pending_job() {}
+        lexe_utils::perf::flush_pending_gc(&ctx);
+        let destroy = !repeating || {
+            let mut timers = RT_TIMER_STATE.lock().unwrap();
+            let state = get_timer_state(&mut timers, rt);
+            !state.timers.contains_key(&id)
+        };
+        if destroy {
+            destroy_timer_hook(&ctx, hook_id);
         }
     }
-    call_vec.clear();
 
     // Whether the loop may exit must be decided from the state that exists
     // *after* every callback above has run. A callback - or the microtasks its
@@ -1251,7 +1121,7 @@ pub fn has_pending_timer_callbacks(rt: *mut qjs::JSRuntime) -> bool {
     guard
         .iter()
         .find(|s| s.rt == rt)
-        .is_some_and(|state| state.timers.iter().any(|t| t.callback.is_some()))
+        .is_some_and(|state| !state.timers.is_empty())
 }
 
 /// Drop every pending timer callback for this runtime before a natural exit.
@@ -1267,18 +1137,14 @@ pub fn discard_all_timers_on_process_exit<'js>(
     let destroy_ids: Vec<usize> = {
         let mut rt_timers = RT_TIMER_STATE.lock().unwrap();
         let state = get_timer_state(&mut rt_timers, rt);
-        let ids: Vec<usize> = state
+        let ids: Vec<_> = state
             .timers
-            .iter()
-            .filter(|t| t.callback.is_some())
-            .map(|t| t.hook_id)
+            .drain()
+            .map(|(_, timeout)| {
+                timeout.loop_ref.unreference();
+                timeout.hook_id
+            })
             .collect();
-        for timeout in state.timers.iter_mut() {
-            timeout.callback.take();
-            timeout.repeating = false;
-            timeout.loop_ref.unreference();
-        }
-        state.timers.clear();
         state.running = false;
         state.notify.notify_one();
         ids

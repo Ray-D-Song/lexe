@@ -483,16 +483,7 @@ impl ModuleDef for DnsPromisesModule {
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
         let (promises, _) = shared_dns_objects(ctx)?;
-
-        export_default(ctx, exports, |default| {
-            for key in promises.keys::<String>() {
-                let key = key?;
-                default.set(&key, promises.get::<_, Value>(&key)?)?;
-            }
-            Ok(())
-        })?;
-
-        Ok(())
+        lexe_utils::module::export_object(exports, promises)
     }
 }
 

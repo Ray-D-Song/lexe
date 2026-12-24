@@ -2314,6 +2314,7 @@ dependencies = [
  "sha2 0.11.0",
  "tokio",
  "tracing",
+ "url",
  "wiremock",
 ]
 
@@ -2348,6 +2349,7 @@ dependencies = [
  "notify",
  "rand 0.10.1",
  "rquickjs",
+ "same-file",
  "tokio",
  "windows-sys 0.61.2",
 ]
@@ -2405,6 +2407,7 @@ dependencies = [
  "h2",
  "http",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
  "lexe_async_hooks",

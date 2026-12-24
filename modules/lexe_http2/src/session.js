@@ -54,6 +54,31 @@
       local: merge(defaults, unpack(initial)),
       remote: { ...defaults, maxConcurrentStreams: options?.peerMaxConcurrentStreams ?? 100 },
     };
+    // Native client connections are driven by h2, outside net.Socket.
+    // Expose their lifetime without handing out a second transport reader.
+    if (!isServer && typeof require === "function" && !options?.createConnection) {
+      const socket = new (require("node:events").EventEmitter)();
+      this.socket = socket;
+      socket.encrypted = this.encrypted;
+      socket.destroyed = false;
+      socket.connecting = true;
+      socket.address = () => socket.localAddress === undefined ? {} :
+        { address: socket.localAddress, family: socket.localFamily, port: socket.localPort };
+      for (const method of ["ref", "unref", "setTimeout"])
+        socket[method] = (...args) => { this[method](...args); return socket; };
+      for (const method of ["read", "write", "pause", "resume", "end", "destroy"])
+        socket[method] = () => fail(Error, "ERR_HTTP2_NO_SOCKET_MANIPULATION",
+          "HTTP/2 sockets should not be directly manipulated");
+      this.once("connect", () => {
+        socket.connecting = false;
+        socket.emit("connect");
+      });
+      this.once("close", () => {
+        socket.connecting = false;
+        socket.destroyed = true;
+        socket.emit("close");
+      });
+    }
     let firstRemote = true;
     this.once("close", () => {
       for (const item of pings.splice(0)) finishPing(item);

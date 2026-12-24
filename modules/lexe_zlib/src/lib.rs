@@ -21,6 +21,77 @@ use self::zlib::{
 };
 use self::zstd::{zstd_comp, zstd_comp_sync, zstd_decomp, zstd_decomp_sync};
 
+/// Options shared by the synchronous and callback convenience methods.
+/// Streaming transforms do not materialize a single output Buffer.
+struct OutputOptions {
+    limit: usize,
+    info: bool,
+}
+
+impl OutputOptions {
+    fn parse<'js>(ctx: &Ctx<'js>, options: &rquickjs::function::Opt<Value<'js>>) -> Result<Self> {
+        let mut output = Self {
+            limit: usize::MAX,
+            info: false,
+        };
+        if let Some(options) = options.0.as_ref().and_then(Value::as_object) {
+            let info: Value = options.get("info")?;
+            output.info = info.get::<rquickjs::Coerced<bool>>()?.0;
+            let max: Value = options.get("maxOutputLength")?;
+            if !max.is_undefined() {
+                let limit = max.as_number().ok_or_else(|| {
+                    zlib::throw_coded(
+                        ctx,
+                        "TypeError",
+                        "ERR_INVALID_ARG_TYPE",
+                        "The \"options.maxOutputLength\" property must be of type number.",
+                    )
+                })?;
+                if !limit.is_nan() {
+                    if !(1.0..=9_007_199_254_740_991.0).contains(&limit) {
+                        return Err(zlib::throw_coded(
+                            ctx,
+                            "RangeError",
+                            "ERR_OUT_OF_RANGE",
+                            "The value of \"options.maxOutputLength\" is out of range.",
+                        ));
+                    }
+                    output.limit = limit as usize;
+                }
+            }
+        }
+        Ok(output)
+    }
+
+    fn finish<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        result: std::io::Result<(Vec<u8>, u64)>,
+    ) -> Result<Value<'js>> {
+        use rquickjs::IntoJs;
+        let (bytes, consumed) = result.map_err(|err| match err.kind() {
+            std::io::ErrorKind::FileTooLarge => zlib::throw_coded(
+                ctx,
+                "RangeError",
+                "ERR_BUFFER_TOO_LARGE",
+                &format!("Cannot create a Buffer larger than {} bytes", self.limit),
+            ),
+            std::io::ErrorKind::UnexpectedEof => {
+                zlib::throw_coded(ctx, "Error", "Z_BUF_ERROR", &err.to_string())
+            },
+            _ => zlib::throw_coded(ctx, "Error", "Z_DATA_ERROR", &err.to_string()),
+        })?;
+        let buffer = lexe_buffer::Buffer(bytes).into_js(ctx)?;
+        if !self.info {
+            return Ok(buffer);
+        }
+        let result = Object::new(ctx.clone())?;
+        result.set("buffer", buffer)?;
+        result.set("bytesWritten", consumed)?;
+        Ok(result.into_value())
+    }
+}
+
 #[macro_export]
 macro_rules! define_sync_function {
     ($fn_name:ident, $converter:expr, $command:expr) => {
@@ -59,7 +130,12 @@ macro_rules! define_cb_function {
                         Ok::<_, Error>(())
                     },
                     Err(err) => {
-                        () = cb.call((Exception::from_message(ctx, &err.to_string()),))?;
+                        let cause = if err.is_exception() {
+                            ctx.catch()
+                        } else {
+                            Exception::from_message(ctx, &err.to_string())?.into_value()
+                        };
+                        () = cb.call((cause,))?;
                         Ok(())
                     },
                 }
@@ -220,22 +296,23 @@ const STREAM_GLUE_JS: &str = r#"(function () {
     return c;
   }
 
-  function build(createEncoder, createDecoder) {
+  function build(createEncoder, createDecoder, api) {
     const { Transform } = require("node:stream");
 
+    const completed = Symbol();
     function makeTransform(encoding, decompress) {
       return class extends Transform {
-        constructor(options) {
+        constructor(options, state, consumed) {
           super(options || {});
           this._encoding = encoding;
           this._decompress = decompress;
           this._options = options || {};
-          this._handle = decompress
+          this._handle = state === completed ? null : decompress
             ? createDecoder(encoding, this._options)
             : createEncoder(encoding, this._options);
-          this._finished = false;
+          this._finished = state === completed;
           this._closed = false;
-          this._bytesWritten = 0;
+          this._bytesWritten = state === completed ? consumed : 0;
         }
 
         get bytesWritten() {
@@ -388,6 +465,24 @@ const STREAM_GLUE_JS: &str = r#"(function () {
       createZstdDecompress: (options) => new classes.ZstdDecompress(options),
     };
 
+    // Reuse the actual Transform class for info.engine, without allocating a
+    // second native codec or running the input through it a second time.
+    for (const [name, Engine] of Object.entries(classes)) {
+      Object.defineProperty(Engine, "name", { value: name, configurable: true });
+      const key = name[0].toLowerCase() + name.slice(1);
+      const sync = api[key + "Sync"], asyncFn = api[key];
+      const finish = result => Buffer.isBuffer(result) ? result : {
+        buffer: result.buffer,
+        engine: new Engine(undefined, completed, result.bytesWritten),
+      };
+      api[key + "Sync"] = (input, opts) => finish(sync(input, opts));
+      api[key] = (input, opts, callback) => {
+        if (typeof opts === "function") return asyncFn(input, opts);
+        if (typeof callback !== "function") return asyncFn(input, opts, callback);
+        return asyncFn(input, opts, (err, result) =>
+          err ? callback(err) : callback(null, finish(result)));
+      };
+    }
     return Object.assign({}, classes, factories);
   }
 
@@ -495,7 +590,7 @@ impl ModuleDef for ZlibModule {
             let create_decoder = Function::new(ctx.clone(), create_decoder_js)?;
             let glue: Object = ctx.eval(STREAM_GLUE_JS)?;
             let build = glue.get::<_, Function>("build")?;
-            let api: Object = build.call((create_class, create_decoder))?;
+            let api: Object = build.call((create_class, create_decoder, default.clone()))?;
             for &name in STREAM_FACTORIES {
                 let factory: Function = api.get(name)?;
                 default.set(name, factory)?;

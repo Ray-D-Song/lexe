@@ -1,8 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::io::Read;
-
-use lexe_buffer::Buffer;
+use lexe_compression::raw_zlib::read_limited;
 use lexe_context::CtxExtension;
 use lexe_utils::{bytes::ObjectBytes, object::ObjectExt, result::ResultExt};
 use rquickjs::{
@@ -23,7 +21,7 @@ fn zstd_converter<'js>(
     options: Opt<Value<'js>>,
     command: ZstdCommand,
 ) -> Result<Value<'js>> {
-    let src = bytes.as_bytes(&ctx)?;
+    let output = super::OutputOptions::parse(&ctx, &options)?;
 
     let mut level = lexe_compression::zstd::DEFAULT_COMPRESSION_LEVEL;
     if let Some(options) = options.0 {
@@ -32,16 +30,16 @@ fn zstd_converter<'js>(
         }
     }
 
-    let mut dst: Vec<u8> = Vec::with_capacity(src.len());
-
-    let _ = match command {
+    let src = bytes.as_bytes(&ctx)?;
+    let result = match command {
         ZstdCommand::Compress => {
-            lexe_compression::zstd::encoder(src, level)?.read_to_end(&mut dst)?
+            read_limited(lexe_compression::zstd::encoder(src, level)?, output.limit)
         },
-        ZstdCommand::Decompress => lexe_compression::zstd::decoder(src)?.read_to_end(&mut dst)?,
+        ZstdCommand::Decompress => {
+            read_limited(lexe_compression::zstd::decoder(src)?, output.limit)
+        },
     };
-
-    Buffer(dst).into_js(&ctx)
+    output.finish(&ctx, result.map(|bytes| (bytes, src.len() as u64)))
 }
 
 define_cb_function!(zstd_comp, zstd_converter, ZstdCommand::Compress);

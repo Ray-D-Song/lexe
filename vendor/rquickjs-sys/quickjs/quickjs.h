@@ -1166,8 +1166,11 @@ JS_EXTERN void JS_SetHostPromiseRejectionTracker(JSRuntime *rt, JSHostPromiseRej
 /* return != 0 if the JS code needs to be interrupted */
 typedef int JSInterruptHandler(JSRuntime *rt, void *opaque);
 JS_EXTERN void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, void *opaque);
+JS_EXTERN void JS_SetVMInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb);
 /* if can_block is true, Atomics.wait() can be used */
 JS_EXTERN void JS_SetCanBlock(JSRuntime *rt, bool can_block);
+JS_EXTERN void JS_SetWorkerId(JSRuntime *rt, uint64_t id);
+JS_EXTERN void JS_WakeWorker(uint64_t id);
 /* set the [IsHTMLDDA] internal slot */
 JS_EXTERN void JS_SetIsHTMLDDA(JSContext *ctx, JSValueConst obj);
 
@@ -1235,6 +1238,8 @@ JS_EXTERN JSValue JS_VmEvaluateModule(JSContext *ctx, JSModuleDef *m);
 JS_EXTERN int JS_GetModuleStatus(JSModuleDef *m);
 JS_EXTERN JSValue JS_GetModuleEvalException(JSContext *ctx, JSModuleDef *m);
 JS_EXTERN bool JS_ModuleHasTLA(JSModuleDef *m);
+JS_EXTERN JSValue JS_RequireModule(JSContext *ctx, const char *base,
+                                  const char *name, JSValueConst declared_meta);
 
 /* JS Job support */
 

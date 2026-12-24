@@ -386,41 +386,28 @@ fn install_create_require_factory(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
-fn normalize_create_require_filename(filename: String) -> Result<String> {
-    let filename = if filename.starts_with("file://") {
-        super::resolver::file_url_to_path_and_query(&filename)
-            .map(|(p, _)| p)
-            .unwrap_or_else(|| filename.trim_start_matches("file://").to_string())
-    } else {
-        filename
-    };
-
-    if path::is_absolute(&filename) {
-        Ok(path::replace_backslash(filename))
-    } else {
-        resolve_path([filename.as_str()].iter())
-    }
-}
-
 fn create_require_filename_from_value(ctx: &Ctx<'_>, filename: Value<'_>) -> Result<String> {
-    if let Some(url) = filename.as_string() {
-        return normalize_create_require_filename(url.to_string()?);
-    }
-
-    if let Some(obj) = filename.as_object() {
-        if let Ok(href) = obj.get::<_, String>("href") {
-            return normalize_create_require_filename(href);
+    let raw = if let Some(s) = filename.as_string() {
+        Some(s.to_string()?)
+    } else if let Some(obj) = filename.as_object() {
+        obj.get::<_, Option<String>>("href")?
+    } else {
+        None
+    };
+    if let Some(name) = raw {
+        if let Some((path, _)) = super::resolver::file_url_to_path_and_query(&name) {
+            return Ok(path);
         }
-        if let Ok(to_string) = obj.get::<_, Function>("toString") {
-            let href = to_string.call::<_, String>(())?;
-            return normalize_create_require_filename(href);
+        if path::is_absolute(&name) {
+            return Ok(path::replace_backslash(name));
         }
     }
-
-    Err(Exception::throw_type(
-        ctx,
+    let ctor: Constructor = ctx.globals().get("TypeError")?;
+    let err: Object = ctor.construct((
         "The argument 'filename' must be a file URL object, file URL string, or absolute path string",
-    ))
+    ))?;
+    err.set("code", "ERR_INVALID_ARG_VALUE")?;
+    Err(ctx.throw(err.into_value()))
 }
 
 fn create_require_impl<'js>(ctx: Ctx<'js>, filename: Value<'js>) -> Result<Value<'js>> {

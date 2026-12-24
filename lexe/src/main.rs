@@ -241,11 +241,8 @@ async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
 
     drain::run_until_process_exit(&vm).await?;
 
-    // Worker handles keep their channel senders alive process-wide; release
-    // them so worker read loops finish and drop the JS values they captured.
-    // Then give the loop one more turn to observe the closed channels: a task
-    // still parked here would keep its JS roots alive and abort teardown with
-    // QuickJS's `gc_obj_list` assertion.
+    // Stop direct children and let this isolate's event pumps drop their JS
+    // callbacks before QuickJS checks the heap during teardown.
     lexe_worker_threads::shutdown_workers();
     {
         let idle = vm.idle();

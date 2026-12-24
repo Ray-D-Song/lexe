@@ -12,6 +12,7 @@ import http2, {
   sensitiveHeaders,
 } from "node:http2";
 import net from "node:net";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Readable, Stream } from "node:stream";
 
 function requestText(
@@ -105,6 +106,7 @@ describe("node:http2 parity", () => {
       sawStream = res instanceof Stream;
 
       res.statusCode = 201;
+      res.sendDate = false;
       res.setHeader("x-lexe-h2", "one");
       res.appendHeader("x-lexe-h2", "two");
       expect(res.getHeader("X-Lexe-H2")).toEqual(["one", "two"]);
@@ -128,6 +130,7 @@ describe("node:http2 parity", () => {
           let header: unknown;
           const chunks: Buffer[] = [];
           req.on("response", (headers) => {
+            expect(headers.date).toBeUndefined();
             status = headers[":status"];
             header = headers["x-lexe-h2"];
           });
@@ -236,7 +239,8 @@ describe("node:http2 parity", () => {
     }
   });
 
-  it("multiplexes concurrent streams without head-of-line JS blocking", async () => {
+  it("multiplexes concurrent streams with independent async contexts and no head-of-line blocking", async () => {
+    const storage = new AsyncLocalStorage<string>();
     const order: string[] = [];
     let releaseSlow: (() => void) | null = null;
 
@@ -259,13 +263,22 @@ describe("node:http2 parity", () => {
     try {
       const client = connect(`http://127.0.0.1:${addr.port}`);
       const readStream = (path: string) =>
-        new Promise<string>((resolve, reject) => {
+        storage.run(path, () => new Promise<string>((resolve, reject) => {
           const req = client.request({ ":path": path });
           const out: Buffer[] = [];
-          req.on("data", (c: Buffer) => out.push(c));
-          req.on("end", () => resolve(Buffer.concat(out).toString("utf8")));
+          const seen: string[] = [];
+          req.on("response", () => seen.push("response-" + storage.getStore()));
+          req.on("data", (c: Buffer) => {
+            seen.push("data-" + storage.getStore());
+            out.push(c);
+          });
+          req.on("end", () => {
+            seen.push("end-" + storage.getStore());
+            expect(seen).toEqual(["response-" + path, "data-" + path, "end-" + path]);
+            resolve(Buffer.concat(out).toString("utf8"));
+          });
           req.on("error", reject);
-        });
+        }));
 
       const slowPromise = readStream("/slow");
       const fastBody = await readStream("/fast");
@@ -274,6 +287,8 @@ describe("node:http2 parity", () => {
       releaseSlow!();
       const slowBody = await slowPromise;
       expect(slowBody).toBe("slow");
+      expect(storage.getStore()).toBeUndefined();
+      storage.disable();
       expect(order).toEqual(["start-slow", "fast", "end-slow"]);
       await new Promise<void>((resolve) => client.close(resolve));
     } finally {

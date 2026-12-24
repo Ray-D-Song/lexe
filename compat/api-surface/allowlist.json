@@ -138,14 +138,6 @@
         "removeListener"
       ]
     },
-    "test": {
-      "missingExports": [
-        "assert",
-        "mock",
-        "snapshot"
-      ],
-      "isBuiltinBareMismatch": true
-    },
     "v8": {
       "missingExports": [
         "GCProfiler",

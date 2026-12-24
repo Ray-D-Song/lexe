@@ -26,6 +26,11 @@ const CURATED_SUITES = [
   { suite: "querystring", prefixes: ["test-querystring"] },
   { suite: "string_decoder", prefixes: ["test-string-decoder"] },
   { suite: "url", prefixes: ["test-url-"] },
+  { suite: "sqlite", prefixes: ["test-sqlite-data-types.js", "test-sqlite-timeout.js"] },
+  { suite: "stream", prefixes: ["test-stream-compose.js"] },
+  { suite: "test_runner", prefixes: ["test-runner-plan.mjs"] },
+  { suite: "worker_threads", prefixes: ["test-worker-message-port-receive-message.js", "test-worker-messaging.js"] },
+  { suite: "zlib", prefixes: ["test-zlib-maxOutputLength.js"] },
 ];
 
 const UNSUPPORTED_FLAGS = new Set([

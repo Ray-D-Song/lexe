@@ -1,11 +1,12 @@
 import { spawnCapture } from "./test-utils";
 
 describe("event loop ref/unref", () => {
-  it("unref timer allows process to exit before callback", async () => {
+  it("unref timeout and immediate do not keep the loop alive", async () => {
     const { code, stdout } = await spawnCapture(process.argv[0], [
       "-e",
       `
         setTimeout(() => console.log("late"), 500).unref();
+        setImmediate(() => console.log("immediate")).unref();
         console.log("done");
       `,
     ]);

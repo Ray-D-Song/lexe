@@ -740,6 +740,7 @@ impl FileHandle {
             &path,
             &write.bytes,
             write.signal.as_ref(),
+            write.flush,
         )
         .await
     }
