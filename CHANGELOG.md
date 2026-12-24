@@ -4,6 +4,8 @@ All notable changes to Lexe are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.17] - 2026-12-24
+
 - Preserve file contents, open flags and cursor positions across FileHandle writes and transfers. Honor cancellation before opening a path and between I/O chunks.
 - Isolate worker exit codes and prevent workers from changing the process working directory.
 - Restore JSON conversion callbacks, indentation and special numeric and string values across parser paths.
