@@ -7,6 +7,14 @@ it("node:string_decoder should be the same as string_decoder", () => {
 
 const { StringDecoder } = defaultImport;
 
+it("decodes only the exposed range of a DataView or clamped array", () => {
+  const data = new Uint8Array([0x58, 0x61, 0x62, 0x59]);
+  for (const View of [DataView, Uint8ClampedArray]) {
+    const view = new View(data.buffer, 1, 2);
+    expect(new StringDecoder().write(view as any)).toBe("ab");
+  }
+});
+
 // Taken from https://github.com/nodejs/node/blob/ea9be1787203c3186c35a1a90d7d1109aa5ea1c3/test/parallel/test-string-decoder.js
 describe("basic", () => {
   // testDecode verifies that StringDecoder will correctly decode the given input
@@ -156,8 +164,7 @@ describe("basic", () => {
   });
 
   it("utf16le", () => {
-    // BUG: See https://github.com/quickjs-ng/quickjs/issues/992
-    // testDecode("ucs2", Buffer.from("ababc", "utf16le"), "ababc");
+    testDecode("ucs2", Buffer.from("ababc", "utf16le"), "ababc");
     testDecode("utf16le", Buffer.from("3DD84DDC", "hex"), "\ud83d\udc4d"); // thumbs up
   });
 
@@ -170,16 +177,22 @@ describe("basic", () => {
 
     decoder = new StringDecoder("utf16le");
     expect(decoder.write(Buffer.from("3DD8", "hex"))).toEqual("");
-    expect(decoder.end()).toEqual("\uFFFD");
+    expect(decoder.end()).toEqual("\ud83d");
 
     decoder = new StringDecoder("utf16le");
     expect(decoder.write(Buffer.from("3DD8", "hex"))).toEqual("");
     expect(decoder.write(Buffer.from("4D", "hex"))).toEqual("");
-    expect(decoder.end()).toEqual("\uFFFD");
+    expect(decoder.end()).toEqual("\ud83d");
 
     decoder = new StringDecoder("utf16le");
-    expect(decoder.write(Buffer.from("3DD84D", "hex"))).toEqual("");
-    expect(decoder.end()).toEqual("\ufffd");
+    expect(decoder.write(Buffer.from("3DD84D", "hex"))).toEqual("\ud83d");
+    expect(decoder.end()).toEqual("");
+  });
+
+  it("carries incomplete base64url groups without padding", () => {
+    const decoder = new StringDecoder("base64url");
+    expect(decoder.write(Buffer.of(0xff, 0xff))).toBe("");
+    expect(decoder.end(Buffer.of(0xfe, 0xff))).toBe("___-_w");
   });
 
   it("utf16le regression", () => {
@@ -196,6 +209,7 @@ describe("basic", () => {
     expect(() => new StringDecoder("test" as any)).toThrow(
       expect.objectContaining({
         name: "TypeError",
+        code: "ERR_UNKNOWN_ENCODING",
         message: "Unknown encoding: test",
       })
     );
@@ -270,22 +284,22 @@ describe("end", () => {
   it("utf16le", () => {
     testEnd("utf16le", Buffer.of(0x3d), Buffer.of(0x61, 0x00), "a");
     testEnd("utf16le", Buffer.of(0x3d), Buffer.of(0xd8, 0x4d, 0xdc), "\u4DD8");
-    testEnd("utf16le", Buffer.of(0x3d, 0xd8), Buffer.of(), "\uFFFD");
-    testEnd("utf16le", Buffer.of(0x3d, 0xd8), Buffer.of(0x61, 0x00), "\uFFFDa");
+    testEnd("utf16le", Buffer.of(0x3d, 0xd8), Buffer.of(), "\uD83D");
+    testEnd("utf16le", Buffer.of(0x3d, 0xd8), Buffer.of(0x61, 0x00), "\uD83Da");
     testEnd(
       "utf16le",
       Buffer.of(0x3d, 0xd8),
       Buffer.of(0x4d, 0xdc),
-      "\uFFFD\uFFFD"
+      "\uD83D\uDC4D"
     );
-    testEnd("utf16le", Buffer.of(0x3d, 0xd8, 0x4d), Buffer.of(), "\uFFFD");
+    testEnd("utf16le", Buffer.of(0x3d, 0xd8, 0x4d), Buffer.of(), "\uD83D");
     testEnd(
       "utf16le",
       Buffer.of(0x3d, 0xd8, 0x4d),
       Buffer.of(0x61, 0x00),
-      "\uFFFDa"
+      "\uD83Da"
     );
-    testEnd("utf16le", Buffer.of(0x3d, 0xd8, 0x4d), Buffer.of(0xdc), "\uFFFD");
+    testEnd("utf16le", Buffer.of(0x3d, 0xd8, 0x4d), Buffer.of(0xdc), "\uD83D");
     testEnd(
       "utf16le",
       Buffer.of(0x3d, 0xd8, 0x4d, 0xdc),

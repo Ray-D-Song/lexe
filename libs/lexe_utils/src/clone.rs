@@ -13,6 +13,7 @@ use rquickjs::{
 use super::{
     clone_wire::{
         is_native_transferable, throw_data_clone_error, try_clone_native, try_transfer_native,
+        PendingTransfer,
     },
     object::ObjectExt,
     primordials::{BasePrimordials, Primordial},
@@ -32,6 +33,7 @@ struct CloneGraph<'a, 'js> {
     // and an address can be reused as soon as a temporary JS object is dropped.
     copies: HashMap<Value<'js>, Value<'js>>,
     pending: Vec<Pending<'js>>,
+    native_transfers: Vec<PendingTransfer<'js>>,
 }
 
 pub fn structured_clone<'js>(
@@ -68,19 +70,26 @@ pub fn structured_clone<'js>(
         transfer,
         copies: HashMap::new(),
         pending: Vec::new(),
+        native_transfers: Vec::new(),
     };
     let result = graph.copy(value)?;
     graph.populate()?;
 
     // A view can occur before or after its backing buffer. Don't detach the
     // source until all offsets, lengths and contents have been read.
+    for item in &graph.transfer {
+        if !unsafe { qjs::JS_IsArrayBuffer(item.as_raw()) } && !graph.copies.contains_key(item) {
+            try_transfer_native(ctx, item, &mut graph.native_transfers)?;
+        }
+    }
+    for transfer in graph.native_transfers {
+        (transfer.commit)(ctx, &transfer.source, &transfer.target)?;
+    }
     for item in graph.transfer {
         if unsafe { qjs::JS_IsArrayBuffer(item.as_raw()) } {
             if let Some(mut ab) = ArrayBuffer::from_value(item) {
                 ab.detach();
             }
-        } else if !graph.copies.contains_key(&item) {
-            try_transfer_native(ctx, &item)?;
         }
     }
     Ok(result)
@@ -110,7 +119,9 @@ impl<'js> CloneGraph<'_, 'js> {
         }
         let source = Object::from_value(value.clone())?;
         let result = if self.transfer.contains(&value) {
-            if let Some(transferred) = try_transfer_native(self.ctx, &value)? {
+            if let Some(transferred) =
+                try_transfer_native(self.ctx, &value, &mut self.native_transfers)?
+            {
                 transferred
             } else {
                 self.allocate(&source)?

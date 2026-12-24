@@ -1,5 +1,8 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
+mod idle;
+pub use idle::IdleTimeout;
+
 use std::{
     collections::VecDeque,
     pin::{pin, Pin},
@@ -627,7 +630,7 @@ fn clear_timeout_interval<'js>(ctx: Ctx<'js>, id: Opt<Value<'js>>) -> Result<()>
 
 /// Install public timer globals with Node-compatible rest-arg forwarding and
 /// `util.promisify.custom` on `setImmediate`.
-const INSTALL_TIMER_WRAPPERS_JS: &str = r#"(function (nativeSetTimeout, nativeSetInterval, nativeSetImmediate, nativeClear, queueMicrotask) {
+const INSTALL_TIMER_WRAPPERS_JS: &str = r#"(function (nativeSetTimeout, nativeSetInterval, nativeSetImmediate, nativeClear, queueMicrotask, getPromises) {
   function setTimeout(callback, delay, ...args) {
     if (typeof callback !== "function") {
       throw new TypeError('The "callback" argument must be of type function. Received type ' + typeof callback);
@@ -661,57 +664,14 @@ const INSTALL_TIMER_WRAPPERS_JS: &str = r#"(function (nativeSetTimeout, nativeSe
   }
 
   const kCustom = Symbol.for("nodejs.util.promisify.custom");
-  setTimeout[kCustom] = function setTimeoutPromisify(delay, value, options) {
-    if (options !== undefined && options !== null) {
-      if (typeof options !== "object") {
-        return Promise.reject(
-          new TypeError('The "options" argument must be of type object. Received type ' + typeof options)
-        );
-      }
-      if (options.signal !== undefined && options.signal !== null) {
-        if (typeof options.signal !== "object" || typeof options.signal.aborted !== "boolean") {
-          return Promise.reject(new TypeError('The "options.signal" property must be an AbortSignal.'));
-        }
-        if (options.signal.aborted) {
-          return Promise.reject(options.signal.reason);
-        }
-      }
-      if (options.ref !== undefined && typeof options.ref !== "boolean") {
-        return Promise.reject(new TypeError('The "options.ref" property must be of type boolean.'));
-      }
-    }
-    const opts = options || {};
-    const signal = opts.signal;
-    const ms = delay === undefined || delay === null ? 0 : Number(delay);
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        nativeClear(id);
-        signal.removeEventListener("abort", onAbort);
-        reject(signal.reason);
-      };
-      const id = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        if (signal) signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      }, ms);
-      if (opts.ref === false && typeof id.unref === "function") {
-        id.unref();
-      }
-      if (signal && typeof signal.addEventListener === "function") {
-        signal.addEventListener("abort", onAbort);
-      }
+  // Load the promise API only when promisify is used, sharing cancellation,
+  // validation and unref behavior with node:timers/promises.
+  for (const fn of [setTimeout, setImmediate]) {
+    Object.defineProperty(fn, kCustom, {
+      configurable: true,
+      get() { return getPromises()[fn.name]; },
     });
-  };
-
-  setImmediate[kCustom] = function setImmediatePromisify(value) {
-    return new Promise((resolve) => {
-      setImmediate(resolve, value);
-    });
-  };
+  }
 
   const clearTimeout = nativeClear;
   const clearInterval = nativeClear;
@@ -737,247 +697,99 @@ const INSTALL_TIMER_WRAPPERS_JS: &str = r#"(function (nativeSetTimeout, nativeSe
 })"#;
 
 const TIMERS_PROMISES_FACTORY_JS: &str = r#"(function () {
-  function validateOptions(options, name) {
-    if (options === undefined || options === null) {
-      return {};
-    }
-    if (typeof options !== "object") {
-      throw new TypeError(
-        'The "' + name + '" argument must be of type object. Received type ' + typeof options
-      );
-    }
-    if (options.signal !== undefined && options.signal !== null) {
-      const signal = options.signal;
-      if (typeof signal !== "object" || typeof signal.aborted !== "boolean") {
-        throw new TypeError('The "options.signal" property must be an AbortSignal.');
-      }
-    }
-    if (options.ref !== undefined && typeof options.ref !== "boolean") {
-      throw new TypeError('The "options.ref" property must be of type boolean.');
-    }
-    return options;
+  function invalidType(message) {
+    return Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
   }
 
-  function setTimeout(delay, value, options) {
-    try {
-      options = validateOptions(options, "options");
-    } catch (err) {
-      return Promise.reject(err);
+  function validateOptions(options) {
+    if (options === undefined) return {};
+    if (options === null || typeof options !== "object" || Array.isArray(options)) {
+      throw invalidType('The "options" argument must be an object.');
     }
-    const signal = options.signal;
-    if (signal && signal.aborted) {
-      return Promise.reject(signal.reason);
+    const { signal, ref = true } = options;
+    if (signal !== undefined &&
+        (signal === null || typeof signal !== "object" || typeof signal.aborted !== "boolean")) {
+      throw invalidType('The "options.signal" property must be an AbortSignal.');
     }
-    const ms = delay === undefined || delay === null ? 0 : Number(delay);
+    if (typeof ref !== "boolean") {
+      throw invalidType('The "options.ref" property must be of type boolean.');
+    }
+    return { signal, ref };
+  }
+
+  function abortError(signal) {
+    return Object.assign(new Error("The operation was aborted", { cause: signal.reason }),
+      { name: "AbortError", code: "ABORT_ERR" });
+  }
+
+  function schedule(immediate, delay, value, options) {
     return new Promise((resolve, reject) => {
-      let settled = false;
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(id);
-        signal.removeEventListener("abort", onAbort);
-        reject(signal.reason);
-      };
-      const id = globalThis.setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        if (signal) {
-          signal.removeEventListener("abort", onAbort);
-        }
+      const { signal, ref } = validateOptions(options);
+      if (signal?.aborted) return reject(abortError(signal));
+      function onAbort() {
+        if (immediate) globalThis.clearImmediate(id);
+        else globalThis.clearTimeout(id);
+        reject(abortError(signal));
+      }
+      function done() {
+        signal?.removeEventListener("abort", onAbort);
         resolve(value);
-      }, ms);
-      if (options.ref === false && typeof id.unref === "function") {
-        id.unref();
       }
-      if (signal) {
-        signal.addEventListener("abort", onAbort);
-      }
+      const id = immediate ? globalThis.setImmediate(done) : globalThis.setTimeout(done, delay);
+      if (ref === false) id.unref();
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
+  }
+
+  function setTimeout(delay = 1, value, options) {
+    return schedule(false, delay, value, options);
   }
 
   function setImmediate(value, options) {
+    return schedule(true, 0, value, options);
+  }
+
+  async function* setInterval(delay = 1, value, options) {
+    const { signal, ref } = validateOptions(options);
+    if (signal?.aborted) throw abortError(signal);
+    let ticks = 0;
+    let wake;
+    function notify() {
+      const resolve = wake;
+      wake = undefined;
+      resolve?.();
+    }
+    const id = globalThis.setInterval(() => { ticks++; notify(); }, delay);
     try {
-      options = validateOptions(options, "options");
-    } catch (err) {
-      return Promise.reject(err);
-    }
-    const signal = options.signal;
-    if (signal && signal.aborted) {
-      return Promise.reject(signal.reason);
-    }
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        clearImmediate(id);
-        signal.removeEventListener("abort", onAbort);
-        reject(signal.reason);
-      };
-      const id = globalThis.setImmediate(() => {
-        if (settled) return;
-        settled = true;
-        if (signal) {
-          signal.removeEventListener("abort", onAbort);
-        }
-        resolve(value);
-      });
-      if (options.ref === false && typeof id.unref === "function") {
-        id.unref();
+      if (ref === false) id.unref();
+      signal?.addEventListener("abort", notify, { once: true });
+      for (;;) {
+        if (signal?.aborted) throw abortError(signal);
+        if (!ticks) await new Promise(resolve => { wake = resolve; });
+        if (signal?.aborted) throw abortError(signal);
+        ticks--;
+        yield value;
       }
-      if (signal) {
-        signal.addEventListener("abort", onAbort);
-      }
-    });
+    } finally {
+      globalThis.clearInterval(id);
+      signal?.removeEventListener("abort", notify);
+    }
   }
 
-  // Node's `timers/promises.setInterval` returns an async iterator that yields
-  // `value` once per tick until it is aborted or the consumer stops iterating.
-  // Ticks never overlap: the next timer starts only after the consumer asks for
-  // the following value.
-  function setInterval(delay, value, options) {
-    try {
-      options = validateOptions(options, "options");
-    } catch (err) {
-      // Node surfaces this at call time, not on first iteration.
-      throw err;
-    }
-    const signal = options.signal;
-    const ms = delay === undefined || delay === null ? 1 : Number(delay);
-    let active = true;
-    let pending = null;
-    let resolveTick = null;
-    let rejectTick = null;
-
-    const stop = (reason) => {
-      if (!active) return;
-      active = false;
-      if (pending) {
-        clearInterval(pending);
-        pending = null;
-      }
-      if (signal) signal.removeEventListener("abort", onAbort);
-      if (rejectTick) {
-        const reject = rejectTick;
-        resolveTick = null;
-        rejectTick = null;
-        reject(reason);
-      }
-    };
-    const finish = () => {
-      active = false;
-      if (pending) {
-        clearInterval(pending);
-        pending = null;
-      }
-      if (signal) signal.removeEventListener("abort", onAbort);
-      // Resolve, don't reject: returning from `for await` must end the loop
-      // instead of surfacing an error.
-      if (resolveTick) {
-        const resolve = resolveTick;
-        resolveTick = null;
-        rejectTick = null;
-        resolve({ value: undefined, done: true });
-      }
-    };
-    const onAbort = () => stop(signal.reason);
-
-    if (signal && signal.aborted) {
-      active = false;
-    } else if (signal) {
-      signal.addEventListener("abort", onAbort);
+  class Scheduler {
+    constructor() {
+      throw Object.assign(new TypeError("Illegal constructor"), { code: "ERR_ILLEGAL_CONSTRUCTOR" });
     }
 
-    const iterator = {
-      next() {
-        if (!active) {
-          return Promise.resolve({ value: undefined, done: true });
-        }
-        return new Promise((resolve, reject) => {
-          resolveTick = resolve;
-          rejectTick = reject;
-          pending = globalThis.setInterval(() => {
-            clearInterval(pending);
-            pending = null;
-            resolveTick = null;
-            rejectTick = null;
-            resolve({ value, done: false });
-          }, ms);
-          if (options.ref === false && typeof pending.unref === "function") {
-            pending.unref();
-          }
-        });
-      },
-      return() {
-        finish();
-        return Promise.resolve({ value: undefined, done: true });
-      },
-      throw(err) {
-        stop(err);
-        return Promise.reject(err);
-      },
-      [Symbol.asyncIterator]() {
-        return iterator;
-      },
-      // Node exposes the async iterator symbol under this well-known key too.
-      [Symbol.for("nodejs.rejection")]: undefined,
-    };
-    delete iterator[Symbol.for("nodejs.rejection")];
-    return iterator;
-  }
-
-  function schedulerWait(delay) {
-    const ms = delay === undefined || delay === null ? 1 : Number(delay);
-    return new Promise((resolve) => {
-      globalThis.setTimeout(resolve, ms);
-    });
-  }
-
-  function schedulerYield() {
-    return new Promise((resolve) => {
-      globalThis.setImmediate(resolve);
-    });
-  }
-
-  const scheduler = {
     wait(delay, options) {
-      try {
-        options = validateOptions(options, "options");
-      } catch (err) {
-        return Promise.reject(err);
-      }
-      const signal = options.signal;
-      if (signal && signal.aborted) {
-        return Promise.reject(signal.reason);
-      }
-      if (!signal) {
-        return schedulerWait(delay);
-      }
-      return new Promise((resolve, reject) => {
-        let settled = false;
-        const onAbort = () => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(id);
-          signal.removeEventListener("abort", onAbort);
-          reject(signal.reason);
-        };
-        const id = globalThis.setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          signal.removeEventListener("abort", onAbort);
-          resolve(undefined);
-        }, delay === undefined || delay === null ? 1 : Number(delay));
-        if (options.ref === false && typeof id.unref === "function") {
-          id.unref();
-        }
-        signal.addEventListener("abort", onAbort);
-      });
-    },
+      return setTimeout(delay, undefined, options);
+    }
+
     yield() {
-      return schedulerYield();
-    },
-  };
+      return setImmediate();
+    }
+  }
+  const scheduler = Object.create(Scheduler.prototype);
 
   // Extensible CJS export object so Next can assign patched setImmediate.
   return {
@@ -1092,7 +904,7 @@ impl From<TimersPromisesModule> for ModuleInfo<TimersPromisesModule> {
     }
 }
 
-pub fn init(ctx: &Ctx<'_>) -> Result<()> {
+pub fn init<'js>(ctx: &Ctx<'js>) -> Result<()> {
     let rt_ptr = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
 
     let mut rt_timers = RT_TIMER_STATE.lock().unwrap();
@@ -1122,6 +934,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         native_set_immediate,
         native_clear,
         native_queue_microtask,
+        Func::from(|ctx: Ctx<'js>| get_or_create_timers_promises(&ctx)),
     ))?;
 
     ctx.globals().set(

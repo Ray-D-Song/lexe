@@ -34,8 +34,9 @@ const ASSERT_EXPORTS: &[&str] = &[
 
 /// Build the `assert` object (a callable function with the full method set).
 fn build_assert<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-    let assert: Object<'js> = ctx.eval(ASSERT_JS)?;
-    Ok(assert)
+    let mut options = rquickjs::context::EvalOptions::default();
+    options.filename = Some("node:assert".into());
+    ctx.eval_with_options(ASSERT_JS, options)
 }
 
 fn declare_assert_exports(declare: &Declarations) -> Result<()> {

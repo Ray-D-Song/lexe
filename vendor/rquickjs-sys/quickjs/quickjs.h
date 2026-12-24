@@ -591,6 +591,10 @@ typedef struct JSMemoryUsage {
 } JSMemoryUsage;
 
 JS_EXTERN void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s);
+typedef void JSBufferVisitor(void *opaque, const uint8_t *data, int64_t length,
+                             bool shared, bool managed);
+JS_EXTERN void JS_ComputeMemoryUsageWithBuffers(JSRuntime *rt, JSMemoryUsage *s,
+                                               JSBufferVisitor *visitor, void *opaque);
 JS_EXTERN void JS_DumpMemoryUsage(FILE *fp, const JSMemoryUsage *s, JSRuntime *rt);
 
 /* atom support */
@@ -1059,6 +1063,7 @@ JS_EXTERN JSValue JS_NewArrayBufferCopy(JSContext *ctx, const uint8_t *buf, size
 JS_EXTERN void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj);
 JS_EXTERN uint8_t *JS_GetArrayBuffer(JSContext *ctx, size_t *psize, JSValueConst obj);
 JS_EXTERN bool JS_IsArrayBuffer(JSValueConst obj);
+JS_EXTERN bool JS_GetBufferRange(JSValueConst obj, uint8_t **data, size_t *size);
 // returns true or false if obj is an ArrayBuffer, -1 otherwise
 JS_EXTERN int JS_IsImmutableArrayBuffer(JSValueConst obj);
 // returns 0 if obj is an ArrayBuffer, -1 otherwise
@@ -1116,6 +1121,8 @@ typedef enum JSPromiseStateEnum {
 JS_EXTERN JSValue JS_NewPromiseCapability(JSContext *ctx, JSValue *resolving_funcs);
 JS_EXTERN JSPromiseStateEnum JS_PromiseState(JSContext *ctx,
                                              JSValueConst promise);
+JS_EXTERN void JS_SetDynamicImportTrace(JSContext *ctx, JSValueConst observer);
+JS_EXTERN void JS_MarkPromiseHandled(JSContext *ctx, JSValueConst promise);
 JS_EXTERN JSValue JS_PromiseResult(JSContext *ctx, JSValueConst promise);
 JS_EXTERN bool JS_IsPromise(JSValueConst val);
 JS_EXTERN JSValue JS_NewSettledPromise(JSContext *ctx, bool is_reject, JSValueConst value);
@@ -1235,6 +1242,9 @@ typedef JSValue JSJobFunc(JSContext *ctx, int argc, JSValueConst *argv);
 JS_EXTERN int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
                             int argc, JSValueConst *argv);
 
+JS_EXTERN JSValue JS_GetPendingModuleName(JSContext *ctx, int *line);
+JS_EXTERN int JS_EnqueueHostJob(JSContext *ctx, JSValueConst callback, bool checkpoint);
+JS_EXTERN void JS_EndHostCallback(JSContext *ctx);
 JS_EXTERN bool JS_IsJobPending(JSRuntime *rt);
 JS_EXTERN JSContext *JS_GetPendingJobContext(JSRuntime *rt);
 JS_EXTERN int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx);

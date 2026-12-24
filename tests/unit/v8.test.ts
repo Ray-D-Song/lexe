@@ -65,6 +65,35 @@ it("getHeapStatistics returns finite non-negative fields", () => {
   expect(stats.heap_size_limit).toBeGreaterThan(0);
 });
 
+it("accounts for live backing stores once across views, transfer and detach", () => {
+  const size = 2 ** 20;
+  const before = process.memoryUsage();
+  const initial = getHeapStatistics().external_memory;
+  const source = new ArrayBuffer(size);
+  const view = new Uint8Array(source);
+  view[10] = 42;
+  const after = process.memoryUsage();
+  expect(after.arrayBuffers - before.arrayBuffers).toBe(size);
+  expect(after.external - before.external).toBe(size);
+  expect(after.heapUsed - before.heapUsed).toBeLessThan(size);
+  expect(getHeapStatistics().external_memory - initial).toBe(size);
+  const moved = source.transfer();
+  expect(view.byteLength).toBe(0);
+  expect(new Uint8Array(moved)[10]).toBe(42);
+  expect(process.memoryUsage().arrayBuffers - before.arrayBuffers).toBe(size);
+  moved.transfer(0);
+  expect(process.memoryUsage().arrayBuffers).toBe(before.arrayBuffers);
+});
+
+it("counts a shared backing store once across cloned wrappers", () => {
+  const before = process.memoryUsage().arrayBuffers;
+  const shared = new SharedArrayBuffer(65536);
+  const clone = structuredClone(shared);
+  expect(process.memoryUsage().arrayBuffers - before).toBe(65536);
+  new Uint8Array(shared)[0] = 42;
+  expect(new Uint8Array(clone)[0]).toBe(42);
+});
+
 it("getHeapSpaceStatistics returns a single quickjs space", () => {
   const spaces = getHeapSpaceStatistics();
   expect(Array.isArray(spaces)).toBeTruthy();

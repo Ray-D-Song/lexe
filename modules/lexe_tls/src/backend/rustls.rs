@@ -540,6 +540,10 @@ pub fn inspect_client_connection<IO>(
     }
 }
 
+pub fn server_alpn<IO>(stream: &ServerTlsStream<IO>) -> Option<&[u8]> {
+    stream.get_ref().1.alpn_protocol()
+}
+
 pub fn inspect_server_connection<IO>(
     stream: &ServerTlsStream<IO>,
     request_cert: bool,

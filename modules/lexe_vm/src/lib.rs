@@ -68,7 +68,14 @@ impl ModuleDef for VmModule {
             default.set("isContext", Func::from(context::is_context_js))?;
             default.set("measureMemory", Func::from(context::measure_memory_js))?;
             default.set("runInContext", Func::from(script::run_in_context_js))?;
-            default.set("runInNewContext", Func::from(script::run_in_new_context_js))?;
+            // Like node:vm, expose a normal JS function. Invoking it with
+            // `new` returns the evaluated object in the new context.
+            let wrap: rquickjs::Function = ctx.eval(
+                "(native => function runInNewContext(code, context, options) { return native.apply(undefined, arguments); })",
+            )?;
+            let run: rquickjs::Function =
+                wrap.call((Func::from(script::run_in_new_context_js),))?;
+            default.set("runInNewContext", run)?;
             default.set(
                 "runInThisContext",
                 Func::from(script::run_in_this_context_js),

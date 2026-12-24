@@ -110,6 +110,26 @@ it("https.get defaults to https: and reads the response body", async () => {
   }
 }, 30000);
 
+it("hands off a request-specific TLS connection after the verified handshake", async () => {
+  const { port, close } = await startTlsServer();
+  let calls = 0;
+  try {
+    const result = await new Promise<string>((resolve, reject) => {
+      https.get({
+        host: "127.0.0.1", port, ca: fs.readFileSync(path.join(DATA_DIR, "root.pem")),
+        createConnection(opts: any) {
+          calls++;
+          return tls.connect({ ...opts, servername: "localhost" });
+        },
+      }, async (res) => resolve(await readBody(res))).on("error", reject);
+    });
+    expect(calls).toBe(1);
+    expect(result).toBe("got:");
+  } finally {
+    await close();
+  }
+});
+
 it("https.request sends a request body and reads the response body", async () => {
   const { port, close } = await startTlsServer();
   try {

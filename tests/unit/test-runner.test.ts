@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnCapture } from "./test-utils";
@@ -103,7 +103,7 @@ describe("test runner timeout and exit regressions", () => {
     expect(output).not.toContain("JS_FreeRuntime");
   });
 
-  it("empty test directory exits cleanly", async () => {
+  it("rejects an empty test directory without a teardown crash", async () => {
     const emptyDir = await mkdtemp(join(tmpdir(), "lexe-empty-tests-"));
     try {
       const { code, stdout, stderr } = await spawnCapture(process.argv0, [
@@ -112,11 +112,27 @@ describe("test runner timeout and exit regressions", () => {
         emptyDir,
       ]);
       const output = stdout + stderr;
-      expect(code).toBe(0);
+      expect(code).toBe(1);
+      expect(output).toContain("No matching tests");
       expect(output).not.toContain("gc_obj_list");
       expect(output).not.toContain("JS_FreeRuntime");
     } finally {
       await rm(emptyDir, { recursive: true, force: true });
+    }
+  });
+  it("reports a premature worker exit once, even for a zero exit code", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lexe-early-exit-"));
+    try {
+      await writeFile(join(dir, "early.test.js"), "process.exit(0)");
+      const { code, stdout, stderr } = await runTestDir(dir);
+      const output = stdout + stderr;
+      expect(code).toBe(1);
+      expect(output).toContain("exited before reporting completion");
+      expect(output).toContain("1 file error");
+      expect(output).not.toContain("did not exit");
+      expect(output).not.toContain("ALL PASS");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

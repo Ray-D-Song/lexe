@@ -273,6 +273,8 @@ describe("TracingChannel", () => {
     };
     tc.subscribe(handlers);
     tc.start.bindStore(als, (c: any) => ({ req: c.req }));
+    let asyncStoreRuns = 0;
+    tc.asyncStart.bindStore(als, () => { asyncStoreRuns++; return { req: "unexpected" }; });
 
     let storeInside: unknown;
     let storeAfterAwait: unknown;
@@ -288,6 +290,7 @@ describe("TracingChannel", () => {
       7
     );
     expect(res).toBe(21);
+    expect(asyncStoreRuns).toBe(0);
     expect(storeInside).toEqual({ req: "ok" });
     expect(storeAfterAwait).toEqual({ req: "ok" });
     expect(log).toEqual([

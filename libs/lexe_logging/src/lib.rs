@@ -744,85 +744,6 @@ fn format_raw_inner<'js>(
 
             let obj = unsafe { value.as_object().unwrap_unchecked() };
 
-            if value.is_error() {
-                let name: String = obj.get(PredefinedAtom::Name)?;
-                let message: String = obj.get(PredefinedAtom::Message)?;
-                let stack: Result<String> = obj.get(PredefinedAtom::Stack);
-                result.push_str(&name);
-                result.push_str(": ");
-                result.push_str(&message);
-                if color_enabled {
-                    Color::BLACK.push(result);
-                }
-
-                if let Ok(stack) = stack {
-                    for line in stack.trim().split('\n') {
-                        // A stack is always laid out one frame per line, whatever
-                        // the surrounding separator mode is.
-                        result.push(NEWLINE);
-                        push_indentation(result, depth + 1);
-                        result.push_str(line);
-                    }
-                }
-                if color_enabled {
-                    Color::reset(result);
-                }
-                return Ok(());
-            }
-
-            let mut class_name: Option<String> = None;
-            let mut is_object = false;
-            if value_type == Type::Object {
-                is_object = true;
-                class_name = get_class_name(&value)?;
-                match class_name.as_deref() {
-                    Some("Date") => {
-                        if color_enabled {
-                            Color::MAGENTA.push(result);
-                        }
-                        let iso_fn: Function = obj.get("toISOString").unwrap();
-                        let str: String = iso_fn.call((This(value),))?;
-                        result.push_str(&str);
-                        if color_enabled {
-                            Color::reset(result);
-                        }
-                        return Ok(());
-                    },
-                    Some("RegExp") => {
-                        if color_enabled {
-                            Color::RED.push(result);
-                        }
-                        let source: String = obj.get("source")?;
-                        let flags: String = obj.get("flags")?;
-                        result.push('/');
-                        result.push_str(&source);
-                        result.push('/');
-                        result.push_str(&flags);
-                        if color_enabled {
-                            Color::reset(result);
-                        }
-                        return Ok(());
-                    },
-                    None | Some("") | Some("Object") => {
-                        class_name = None;
-                    },
-                    _ => {},
-                }
-            }
-
-            // `Buffer` has its own inspect form in Node: `<Buffer 00 01 ff>`
-            // with hex bytes, hard-truncated at 50 bytes. It is not the
-            // generic typed-array form, and it does not consult
-            // `maxArrayLength` or `depth` — Node's Buffer inspect is a
-            // custom implementation with those values baked in.
-            if let Some(class_name) = class_name.as_deref() {
-                if class_name == "Buffer" {
-                    let bytes = bytes_of_buffer(obj)?;
-                    result.push_str(&format_buffer_inspect(&bytes, inspect_max_bytes(obj.ctx())));
-                    return Ok(());
-                }
-            }
-
             let within_depth = options.max_depth.is_none_or(|max| (depth as i64) <= max);
             if within_depth {
                 // `util.inspect.custom` in function form (Node's protocol) must run
@@ -898,7 +819,96 @@ fn format_raw_inner<'js>(
                         }
                     }
                 }
+            }
 
+            if value.is_error() {
+                let name: String = obj.get(PredefinedAtom::Name)?;
+                let message: String = obj.get(PredefinedAtom::Message)?;
+                let stack: Result<String> = obj.get(PredefinedAtom::Stack);
+                result.push_str(&name);
+                result.push_str(": ");
+                result.push_str(&message);
+                if color_enabled {
+                    Color::BLACK.push(result);
+                }
+
+                if let Ok(stack) = stack {
+                    for line in stack.trim().split('\n') {
+                        // A stack is always laid out one frame per line, whatever
+                        // the surrounding separator mode is.
+                        result.push(NEWLINE);
+                        push_indentation(result, depth + 1);
+                        result.push_str(line);
+                    }
+                }
+                if color_enabled {
+                    Color::reset(result);
+                }
+                return Ok(());
+            }
+
+            let mut class_name: Option<String> = None;
+            let mut is_object = false;
+            if value_type == Type::Object {
+                is_object = true;
+                class_name = get_class_name(&value)?;
+                match class_name.as_deref() {
+                    Some("Date") if unsafe { qjs::JS_IsDate(value.as_raw()) } => {
+                        if color_enabled {
+                            Color::MAGENTA.push(result);
+                        }
+                        let date: Object = value.ctx().globals().get("Date")?;
+                        let proto: Object = date.get("prototype")?;
+                        let get_time: Function = proto.get("getTime")?;
+                        let time: f64 = get_time.call((This(value.clone()),))?;
+                        if time.is_nan() {
+                            result.push_str("Invalid Date");
+                        } else {
+                            let iso_fn: Function = proto.get("toISOString")?;
+                            let iso: String = iso_fn.call((This(value),))?;
+                            result.push_str(&iso);
+                        }
+                        if color_enabled {
+                            Color::reset(result);
+                        }
+                        return Ok(());
+                    },
+                    Some("RegExp") if unsafe { qjs::JS_IsRegExp(value.as_raw()) } => {
+                        if color_enabled {
+                            Color::RED.push(result);
+                        }
+                        let source: String = obj.get("source")?;
+                        let flags: String = obj.get("flags")?;
+                        result.push('/');
+                        result.push_str(&source);
+                        result.push('/');
+                        result.push_str(&flags);
+                        if color_enabled {
+                            Color::reset(result);
+                        }
+                        return Ok(());
+                    },
+                    None | Some("") | Some("Object") => {
+                        class_name = None;
+                    },
+                    _ => {},
+                }
+            }
+
+            // `Buffer` has its own inspect form in Node: `<Buffer 00 01 ff>`
+            // with hex bytes, hard-truncated at 50 bytes. It is not the
+            // generic typed-array form, and it does not consult
+            // `maxArrayLength` or `depth` — Node's Buffer inspect is a
+            // custom implementation with those values baked in.
+            if let Some(class_name) = class_name.as_deref() {
+                if class_name == "Buffer" {
+                    let bytes = bytes_of_buffer(obj)?;
+                    result.push_str(&format_buffer_inspect(&bytes, inspect_max_bytes(obj.ctx())));
+                    return Ok(());
+                }
+            }
+
+            if within_depth {
                 let mut is_typed_array = false;
                 if let Some(class_name) = class_name {
                     result.push_str(&class_name);

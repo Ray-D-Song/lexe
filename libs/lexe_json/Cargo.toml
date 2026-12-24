@@ -11,6 +11,7 @@ name = "lexe_json"
 path = "src/lib.rs"
 
 [dependencies]
+memchr = { version = "2", default-features = false }
 itoa = { version = "1", default-features = false }
 lexe_utils = { version = "0.1.16", path = "../lexe_utils", default-features = false }
 rquickjs = { version = "=0.12.1", default-features = false }

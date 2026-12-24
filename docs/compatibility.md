@@ -19,8 +19,8 @@
 | node:dns/promises | ✔︎ | ✔︎ | — |
 | node:events | ✔︎ | ✔︎ | — |
 | node:fs | ✔︎ | ✔︎ | `lchmod`/`lchmodSync` return `ENOTSUP` on Linux |
-| node:fs/promises | ✔︎ | ✔︎ | — |
-| node:http | ✔︎ | ✔︎ | — |
+| node:fs/promises | ✔︎ | ✔︎ | [File handles and cancellation](#nodefspromises) |
+| node:http | ✔︎ | ✔︎\* | [Streaming, connection pooling and limits](#nodehttp) |
 | node:http2 | ✔︎ | ✔︎ | Native HTTP/2 (`createServer`, `createSecureServer`, `connect`, `performServerHandshake`, streaming request/response bodies & trailers, multiplexed streams, server push) ([notes](#nodehttp2)) |
 | node:https | ✔︎ | — | Requires TLS feature build; follows `node:tls` security policy ([notes](#nodehttps)) |
 | node:inspector | ✔︎ | ✔︎⚠️ | `url()` returns `undefined`; `Session` supports in-process memory profiling; no remote server ([details](#nodeinspector)) |
@@ -37,11 +37,11 @@
 | node:repl | ✔︎ | ✔︎\* | JS implementation (`REPLServer`, `start()`, `writer`, `Recoverable`, `REPL_MODE_*`, dot commands, completion, and history) |
 | node:sea | ✔︎ | ✔︎ | Asset APIs supported; Lexe uses its own compiled SEA container format ([notes](#nodesea)) |
 | node:sqlite | ✔︎ | ✔︎ | — |
-| node:stream | ✔︎ | ✔︎\* | JS polyfill (not native) |
-| node:stream/promises | ✔︎ | ✔︎\* | JS polyfill (not native) |
+| node:stream | ✔︎ | ✔︎\* | JavaScript stream implementation |
+| node:stream/promises | ✔︎ | ✔︎\* | JavaScript stream implementation |
 | node:stream/web | ✔︎ | ✔︎ | — |
 | node:string_decoder | ✔︎ | ✔︎ | — |
-| node:test | ✔︎ | ✔︎\* | JS polyfill (not native) |
+| node:test | ✔︎ | ✔︎\* | [JavaScript test runner](#nodetest) |
 | node:timers | ✔︎ | ✔︎ | — |
 | node:timers/promises | ✔︎ | ✔︎ | — |
 | node:tls | ✔︎ | ✔︎ | Supports `pfx`/encrypted PEMs, async `SNICallback`, `ALPNCallback`, soft mTLS (`requestCert: true, rejectUnauthorized: false`), TLS session resumption, `rootCertificates`/`getCACertificates()`, and write backpressure; intentionally disables TLS < 1.2, weak `ciphers`/`sigalgs`/`dhparam`/`crl`/`psk`/`ocsp`, and `renegotiate()` ([notes](#nodetls)) |
@@ -169,8 +169,15 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 - Asset APIs (`isSea`, `getAsset`, `getAssetAsBlob`, `getRawAsset`) are supported; Lexe compiles into its own self-contained SEA executable container format rather than Node's postject ELF/Mach-O/PE resource layout.
 
+### `node:fs/promises`
+
+- `FileHandle.writeFile` and `appendFile` respect the open descriptor's position and flags. Open with `"a"` for append-only writes. Opening a path with `"w"` truncates it.
+- Reads and writes check `AbortSignal` before starting and between chunks. Cancellation can leave bytes that have already been written in the file.
+- A transferred file handle keeps its open descriptor and position. The sender loses access once the transfer succeeds.
+
 ### `node:worker_threads`
 
+- A worker's `process.exit()`, `process.exitCode` and uncaught failures affect that worker. The parent receives the worker's `exit` event. Workers cannot change the process working directory. Worker-owned listeners are released before the parent receives the exit code.
 - Uses **OS-thread worker isolates** (QuickJS per thread) with structured-clone `postMessage`, in-process `MessageChannel`, environment data sync, `SHARE_ENV`, `postMessageToThread()`, `moveMessagePortToContext()`, piped worker stdio (`stdin`, `stdout`, `stderr`), QuickJS-backed `resourceLimits` (`stackSizeMb` via QuickJS max stack size, `maxOldGenerationSizeMb` via `JS_SetMemoryLimit`), and **SharedArrayBuffer** hooks for shared memory within the process.
 - `Worker.prototype.getHeapSnapshot()` requests a QuickJS snapshot on the worker thread and returns a file-backed Readable; see [Memory diagnostics](memory-diagnostics.md).
 
@@ -193,6 +200,12 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 - Implements `AsyncLocalStorage`, `AsyncResource`, `createHook()`, `executionAsyncId()`, `executionAsyncResource()`, `triggerAsyncId()`, and `asyncWrapProviders`.
 - Async lifecycle tracking stays on a zero-overhead fast path when no `AsyncLocalStorage` instance or enabled `createHook()` hook is active, and activates dynamically on demand as soon as any `createHook().enable()` (or `AsyncLocalStorage`) is enabled without requiring `LEXE_ASYNC_HOOKS=1`.
+
+### `node:http`
+
+- `ClientRequest` streams responses as data arrives. When `write()` returns `false`, wait for `drain` before writing more data. Continuing to write queues additional bytes.
+- HTTP/1 agents enforce per-origin and total socket limits. A keep-alive agent can reuse a socket after the response has been consumed. Request-specific TLS verification options prevent reuse. Custom connection factories can supply TCP or TLS sockets. Arbitrary JS transports and Node's private agent internals have limited support.
+- Request callbacks preserve `AsyncLocalStorage` context, including when a request waits for an agent slot. The global `WebSocket` constructor loads on first access.
 
 ### `node:https`
 
@@ -217,20 +230,30 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:http2`
 
-- Implemented natively: `createServer`, `createSecureServer`, `connect`, `performServerHandshake`, `ServerHttp2Session`, `ClientHttp2Session`, `Http2ServerRequest`, `Http2ServerResponse`, streaming full-duplex server request/response bodies & trailers, multiplexed concurrent streams, server push (`stream.pushStream`, `res.createPushResponse`, and client `"stream"` / `"push"` reception with `enablePush` setting), `getDefaultSettings`, 6-byte `getPackedSettings`/`getUnpackedSettings`, `sensitiveHeaders`, and full `constants` (253 entries).
+- `session.request()` defaults to `GET /` using the connected authority. Stream and session timeouts measure inactivity. Setting the duration to zero disables the timer.
+- Both session types support ping payloads, local and remote settings, custom settings, and peer acknowledgements. The client and server can use a JavaScript `Duplex` transport. HTTP/2 uses the configured TLS backend. Rustls rejects legacy X.509 v1 certificates.
+- `session.state` reports stream IDs and connection windows. HPACK table sizes are unavailable and reported as zero. The queue count covers pending control frames. Configure frame and header limits at connection creation. Later updates are sent to the peer, but the underlying `h2` decoder keeps the initial local limits.
+- The native module provides `createServer`, `createSecureServer`, `connect`, `performServerHandshake`, `ServerHttp2Session`, `ClientHttp2Session`, `Http2ServerRequest`, `Http2ServerResponse`, streaming full-duplex server request/response bodies & trailers, multiplexed concurrent streams, server push (`stream.pushStream`, `res.createPushResponse`, and client `"stream"` / `"push"` reception with `enablePush` setting), `getDefaultSettings`, 6-byte `getPackedSettings`/`getUnpackedSettings`, `sensitiveHeaders`, and full `constants` (253 entries).
 - Browser builds may still use the embedded load-time stub when the native module is unavailable.
 
 ### `node:module`
 
+- Package resolution follows the declaration order of matching `exports` and `imports` conditions. Explicitly blocked and unexported subpaths stay inaccessible. `import.meta.resolve()` returns public URLs for CommonJS files.
 - Provides CommonJS and ESM module loading (`Module`, `createRequire`, `require.resolve`, `require.cache`, `require.extensions`, writable `_resolveFilename`/`_nodeModulePaths`, `Module._load`, `Module._compile`, and internal compatibility helpers `_resolveLookupPaths`, `_findPath`, `_stat`, `_initPaths`, `_pathCache`, `_preloadModules`, `_readPackage`, `globalPaths`, `runMain`, `wrap`, `wrapper`).
-- Supports `stripTypeScriptTypes(code[, options])` (`'strip'` and `'transform'` modes, inline/URL source maps, `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX` on non-erasable TypeScript syntax) and executing `.ts` / `.mts` / `.cts` files directly.
+- Supports `stripTypeScriptTypes(code[, options])` (`'strip'` and `'transform'` modes, inline/URL source maps, `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX` on non-erasable TypeScript syntax) and [direct TypeScript execution](typescript.md).
 - Supports on-disk QuickJS bytecode compile cache (`enableCompileCache`, `flushCompileCache`, `getCompileCacheDir`, `NODE_COMPILE_CACHE`, `NODE_DISABLE_COMPILE_CACHE`) for both CommonJS and ESM modules.
 - Supports synchronous `registerHooks()` and OS worker-thread `module.register(specifier[, parentURL][, options])` (`initialize`, `transferList` / `MessagePort`, async `resolve` and `load` hook chaining).
 - `findSourceMap` reads file source maps on demand when source map support is enabled without rewriting `Error.prepareStackTrace`; CJS `require.extensions` hooks apply to CommonJS loads only.
 - Native `.node` addon loading requires building with `--features napi` or `--features v8-compat` (see [Native addons](#native-addons)).
 
+### `node:test`
+
+- The JavaScript runner supports standalone tests and nested suites. Importing `test` or `it` from `node:test` also registers cases with `lexe test`. The CLI reports a failure when no test files match or a selected file registers no tests. A worker exiting before completion is a file-level failure, even if the child exits with code zero.
+
 ### `node:process`
 
+- The CLI drains `nextTick` callbacks at host callback boundaries and reports unhandled promise rejections before the next timer turn. Referenced work started in `beforeExit` can cause a later `beforeExit` event. An otherwise idle entry module with an unsettled top-level `await` exits with code 13.
+- For process RSS and live buffer accounting, see [Memory diagnostics](memory-diagnostics.md#process-memory).
 - `process.version` (`v24.3.0`) and `process.versions.node` (`24.3.0`) advertise Node 24.3 compatibility while `process.release.name` is `"lexe"` and V8/libuv/OpenSSL-specific keys (`v8`, `uv`, `openssl`) are replaced by Lexe runtime keys (`lexe`, `node`, `sqlite`).
 
 ### Native addons

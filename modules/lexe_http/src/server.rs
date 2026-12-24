@@ -3,12 +3,13 @@
 //! This mirrors Bun's architecture: `node:http` is an HTTP server, not a
 //! parser bolted onto the public `node:net` server.
 use std::{
-    cell::Cell,
+    cell::RefCell,
     collections::HashMap,
     convert::Infallible,
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, LazyLock,
+        Arc,
     },
     time::Duration,
 };
@@ -23,7 +24,7 @@ use hyper::{
     HeaderMap, Request as HyperRequest, Response as HyperResponse, StatusCode,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use lexe_async_hooks::begin_http_incoming_message_scope;
+use lexe_async_hooks::{NativeAsyncResource, NativeAsyncScope};
 use lexe_buffer::Buffer;
 use lexe_context::CtxExtension;
 use lexe_events::{Emitter, EventEmitter, EventList};
@@ -110,43 +111,32 @@ pub const HTTP_METHODS: [&str; 35] = [
     "UNSUBSCRIBE",
 ];
 
-/// QuickJS `Ctx` is not re-entrant across concurrent Hyper handlers on the same runtime.
-static HTTP_JS_ROOTS: LazyLock<std::sync::Mutex<HashMap<usize, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-
-fn http_js_root_for(rt_key: usize) -> Arc<tokio::sync::Mutex<()>> {
-    let mut map = HTTP_JS_ROOTS.lock().unwrap();
-    map.entry(rt_key)
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
+/// The JS runtime serializes callbacks. Never hold a per-runtime lock or an
+/// active async context while waiting for another request or network I/O.
+pub(crate) struct IncomingContext<'js> {
+    ctx: Ctx<'js>,
+    request: Object<'js>,
+    resource: NativeAsyncResource,
 }
 
-tokio::task_local! {
-    pub(crate) static HTTP_DISPATCH_NEST: Cell<usize>;
-}
+impl<'js> IncomingContext<'js> {
+    pub(crate) fn new(ctx: &Ctx<'js>, request: Object<'js>) -> Result<Self> {
+        let resource = NativeAsyncResource::new(ctx, request.clone(), "HTTPINCOMINGMESSAGE")?;
+        Ok(Self {
+            ctx: ctx.clone(),
+            request,
+            resource,
+        })
+    }
 
-pub(crate) struct HttpJsSerialGuard {
-    _root: Option<tokio::sync::OwnedMutexGuard<()>>,
-}
-
-impl HttpJsSerialGuard {
-    pub(crate) async fn acquire(rt_key: usize) -> Self {
-        let nested = HTTP_DISPATCH_NEST.try_with(|cell| cell.get()).unwrap_or(0);
-        let root = if nested == 0 {
-            Some(http_js_root_for(rt_key).lock_owned().await)
-        } else {
-            None
-        };
-        let _ = HTTP_DISPATCH_NEST.try_with(|cell| cell.set(nested + 1));
-        Self { _root: root }
+    pub(crate) fn enter(&self) -> Result<NativeAsyncScope<'js>> {
+        self.resource.enter(&self.ctx, self.request.clone())
     }
 }
 
-impl Drop for HttpJsSerialGuard {
+impl Drop for IncomingContext<'_> {
     fn drop(&mut self) {
-        let _ = HTTP_DISPATCH_NEST.try_with(|cell| {
-            cell.set(cell.get().saturating_sub(1));
-        });
+        self.resource.destroy(&self.ctx);
     }
 }
 
@@ -249,6 +239,10 @@ pub(crate) enum ResponseSink {
     Raw(oneshot::Sender<RawResponseHead>),
 }
 
+// Hyper owns at most one unfinished HTTP/1 response per connection. Keep
+// its JS owner reachable until we can notify an interrupted pipeline.
+type PendingResponse<'js> = Rc<RefCell<Option<Class<'js, ServerResponse<'js>>>>>;
+
 struct ActiveResponseGuard {
     active_requests: Arc<AtomicUsize>,
     activity_tx: mpsc::UnboundedSender<()>,
@@ -323,6 +317,7 @@ pub struct IncomingMessage<'js> {
     complete: bool,
     end_emitted: bool,
     paused: bool,
+    pub(crate) flow_changed: Arc<tokio::sync::Notify>,
     flowing: Option<bool>,
     destroyed: bool,
     closed: bool,
@@ -372,6 +367,7 @@ impl<'js> IncomingMessage<'js> {
             complete: false,
             end_emitted: false,
             paused: false,
+            flow_changed: Arc::default(),
             flowing: None,
             destroyed: false,
             closed: false,
@@ -460,6 +456,7 @@ impl<'js> IncomingMessage<'js> {
                 return Ok(Null.into_value(ctx));
             }
             m.did_read = true;
+            m.flow_changed.notify_one();
             match size {
                 Some(n) if n < m.body.len() => m.body.drain(..n).collect(),
                 _ => std::mem::take(&mut m.body),
@@ -471,6 +468,7 @@ impl<'js> IncomingMessage<'js> {
         {
             let mut m = this.borrow_mut();
             m.paused = true;
+            m.flow_changed.notify_one();
             m.flowing = Some(false);
         }
         this.0
@@ -479,6 +477,7 @@ impl<'js> IncomingMessage<'js> {
         {
             let mut m = this.borrow_mut();
             m.paused = false;
+            m.flow_changed.notify_one();
             m.flowing = Some(true);
         }
         this.0
@@ -492,9 +491,12 @@ impl<'js> IncomingMessage<'js> {
         ctx: Ctx<'js>,
         error: Opt<Value<'js>>,
     ) -> Result<Class<'js, Self>> {
-        let should_emit = {
+        let (should_emit, aborted) = {
             let mut m = this.borrow_mut();
             let already_closed = m.closed;
+            m.flow_changed.notify_one();
+            let aborted = m.response_status_code.is_some() && !m.complete && !m.aborted;
+            m.aborted |= aborted;
             m.destroyed = true;
             m.closed = true;
             let err = error.0.filter(|v| !v.is_undefined() && !v.is_null());
@@ -503,8 +505,11 @@ impl<'js> IncomingMessage<'js> {
                     m.errored = e.clone();
                 }
             }
-            (!already_closed).then_some(err)
+            ((!already_closed).then_some(err), aborted)
         };
+        if aborted {
+            Self::emit_str(this.0.clone(), &ctx, "aborted", vec![], false)?;
+        }
         if let Some(err_to_emit) = should_emit {
             if let Some(err) = err_to_emit {
                 let _ = Self::emit_str(this.0.clone(), &ctx, "error", vec![err], false);
@@ -562,6 +567,7 @@ impl<'js> IncomingMessage<'js> {
             complete: false,
             end_emitted: false,
             paused: false,
+            flow_changed: Arc::default(),
             flowing: None,
             destroyed: false,
             closed: false,
@@ -595,6 +601,7 @@ impl<'js> IncomingMessage<'js> {
             complete: false,
             end_emitted: false,
             paused: false,
+            flow_changed: Arc::default(),
             flowing: None,
             destroyed: false,
             closed: false,
@@ -704,6 +711,7 @@ impl<'js> IncomingMessage<'js> {
                 let can_flow = m.flowing == Some(true) || m.has_listener_str("data");
                 if can_flow && !m.body.is_empty() {
                     m.did_read = true;
+                    m.flow_changed.notify_one();
                     Some(std::mem::take(&mut m.body))
                 } else {
                     None
@@ -1058,7 +1066,7 @@ impl<'js> IncomingMessage<'js> {
         fn();
       }
     };
-    const onData = (chunk) => { queue.push(chunk); wake(); };
+    const onData = (chunk) => { this.pause(); queue.push(chunk); wake(); };
     const onEnd = () => { ended = true; wake(); };
     const onClose = () => { ended = true; wake(); };
     const onError = (e) => { err = e; ended = true; wake(); };
@@ -1070,6 +1078,7 @@ impl<'js> IncomingMessage<'js> {
       while (true) {
         while (queue.length > 0) {
           yield queue.shift();
+          this.resume();
         }
         if (err !== null && err !== undefined) throw err;
         if (ended) return;
@@ -1080,12 +1089,23 @@ impl<'js> IncomingMessage<'js> {
       this.off("end", onEnd);
       this.off("close", onClose);
       this.off("error", onError);
+      if (!ended && !this.destroyed) this.destroy();
     }
   };
 })"#,
         )?;
         install.call::<_, ()>((proto, state_fn, drain_fn, flowing_fn))?;
         Ok(())
+    }
+
+    pub(crate) fn client_can_read(&self) -> bool {
+        !self.paused && self.body.len() < 16 * 1024
+    }
+
+    pub(crate) fn discard_unread(&mut self) {
+        // Without a response handler nobody can call resume(). Likewise an
+        // end-only consumer doesn't need a copy of the entire body.
+        self.flowing = Some(true);
     }
 
     pub(crate) fn is_paused(&self) -> bool {
@@ -1994,6 +2014,10 @@ impl<'js> ServerResponse<'js> {
             }
         };
         if !already {
+            let socket = this.borrow().socket_value.clone();
+            if let Ok(socket) = socket_class(&ctx, &socket) {
+                Socket::destroy(This(socket), Opt(None));
+            }
             let _ = ServerResponse::emit_str(this.0.clone(), &ctx, "close", vec![], false);
         }
         Ok(this.0)
@@ -2917,6 +2941,7 @@ where
         let request_socket_for_timeout = socket.clone();
         let mut keep_alive_armed = false;
 
+        let pending: PendingResponse<'js> = Rc::default();
         let outcome = if *destroy_rx.borrow() {
             drop(server_io);
             ConnectionOutcome::ClosedByServer
@@ -2989,6 +3014,7 @@ where
             let service_activity_tx = activity_tx;
             let service_write_tx = write_tx;
             let service_requests_on_socket = requests_on_socket;
+            let service_pending = pending.clone();
             let service_destroy_rx = destroy_rx.clone();
             let service_hyper_upgraded = hyper_upgraded.clone();
             let service = service_fn(move |request: HyperRequest<Incoming>| {
@@ -2999,11 +3025,10 @@ where
                 let activity_tx = service_activity_tx.clone();
                 let write_tx = service_write_tx.clone();
                 let requests_on_socket = service_requests_on_socket.clone();
+                let current_response = service_pending.clone();
                 let destroy_rx = service_destroy_rx.clone();
                 let hyper_upgraded = service_hyper_upgraded.clone();
                 async move {
-                    HTTP_DISPATCH_NEST
-                        .scope(Cell::new(0), async {
                             active_requests.fetch_add(1, Ordering::Relaxed);
                             let response_guard = ActiveResponseGuard {
                                 active_requests,
@@ -3020,8 +3045,8 @@ where
                                 keep_alive_timeout,
                                 write_tx,
                                 requests_on_socket,
-                                http_rt_key,
                                 destroy_rx,
+                                current_response,
                                 hyper_upgraded,
                             )
                             .await;
@@ -3038,8 +3063,6 @@ where
                                     .boxed()
                                 })
                             })
-                        })
-                        .await
                 }
             });
             let mut builder = http1::Builder::new();
@@ -3057,20 +3080,28 @@ where
             tokio::pin!(connection);
             loop {
                 tokio::select! {
-                    _ = wait_destroy(&mut destroy_rx) => break ConnectionOutcome::ClosedByServer,
+                    changed = destroy_rx.changed() => {
+                        if changed.is_err() || *destroy_rx.borrow_and_update() {
+                            break ConnectionOutcome::ClosedByServer;
+                        }
+                        connection.as_mut().graceful_shutdown();
+                    },
                     _ = connection_close.recv() => break ConnectionOutcome::ClosedByServer,
                     _ = idle_close.recv() => {
-                        if active_requests.load(Ordering::Relaxed) == 0 {
-                            break ConnectionOutcome::ClosedByServer;
+                        // Dropping the connection here also drops any bytes
+                        // Hyper has buffered after polling the final body frame.
+                        if !timeout_server.borrow().listening() || active_requests.load(Ordering::Relaxed) == 0 {
+                            connection.as_mut().graceful_shutdown();
                         }
                     },
                     _ = &mut idle_timeout, if keep_alive_armed && keep_alive_timeout > 0 => {
                         if active_requests.load(Ordering::Relaxed) == 0 {
-                            break ConnectionOutcome::ClosedByServer;
+                            connection.as_mut().graceful_shutdown();
                         }
                         idle_timeout.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(keep_alive_timeout));
                     },
                     _ = activity_rx.recv() => {
+                        pending.borrow_mut().take_if(|res| res.borrow().writable_finished);
                         keep_alive_armed = true;
                         if keep_alive_timeout > 0 {
                             idle_timeout.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(keep_alive_timeout));
@@ -3097,6 +3128,11 @@ where
             }
         };
 
+        if let Some(res) = pending.take() {
+            if !res.borrow().writable_finished {
+                ServerResponse::destroy(This(res), ctx.clone(), Opt(None))?;
+            }
+        }
         match outcome {
             ConnectionOutcome::ClosedByServer => {
                 // Ensure the connection socket's raw handles and writer task are released
@@ -3220,11 +3256,10 @@ async fn dispatch<'js>(
     keep_alive_timeout: u64,
     write_tx: mpsc::UnboundedSender<WriteCmd>,
     requests_on_socket: Arc<AtomicUsize>,
-    http_rt_key: usize,
     destroy_rx: watch::Receiver<bool>,
+    pending: PendingResponse<'js>,
     hyper_upgraded: Arc<AtomicBool>,
 ) -> std::result::Result<HyperResponse<BoxBody<Bytes, Infallible>>, Infallible> {
-    let _js_serial = HttpJsSerialGuard::acquire(http_rt_key).await;
     let empty = || {
         HyperResponse::builder()
             .status(500)
@@ -3279,7 +3314,7 @@ async fn dispatch<'js>(
             .unwrap_or_else(|_| HyperResponse::new(Full::new(Bytes::new()).boxed())));
     }
     let on_upgrade = (is_connect || is_upgrade).then(|| hyper::upgrade::on(&mut request));
-    let (parts, mut body) = request.into_parts();
+    let (parts, body) = request.into_parts();
     let mut js_pump = JsEventLoopPump::new(&ctx);
     let _ = resume_timer_loop_if_idle(&ctx);
 
@@ -3312,9 +3347,11 @@ async fn dispatch<'js>(
         Some(object) => object.clone(),
         None => return Ok(empty()),
     };
-    let _http_scope = match begin_http_incoming_message_scope(ctx.clone(), req_object) {
-        Ok(scope) => scope,
-        Err(_) => return Ok(empty()),
+    let Ok(incoming) = IncomingContext::new(&ctx, req_object) else {
+        return Ok(empty());
+    };
+    let Ok(http_scope) = incoming.enter() else {
+        return Ok(empty());
     };
     if let Some(on_upgrade) = on_upgrade {
         let socket_value = connection_socket.clone();
@@ -3478,6 +3515,7 @@ async fn dispatch<'js>(
         Ok(v) => v,
         Err(_) => return Ok(empty()),
     };
+    pending.replace(Some(res.clone()));
     let check_continue = event_name == "checkContinue";
     let res_value = res.clone().into_value();
     let _ = lexe_utils::diagnostics::publish(&ctx, "http.server.response.created", |ctx| {
@@ -3502,10 +3540,8 @@ async fn dispatch<'js>(
             return Ok(empty());
         }
     }
-    for _ in 0..512 {
-        if res.borrow().headers_sent {
-            break;
-        }
+    drop(http_scope);
+    if !res.borrow().headers_sent {
         js_pump.tick(&ctx);
     }
 
@@ -3516,99 +3552,112 @@ async fn dispatch<'js>(
         response.unwrap_or_else(empty)
     };
 
-    // A synchronous handler may have already committed a final response.
-    // Return it now instead of waiting for an abandoned or slow request body.
-    if res.borrow().headers_sent {
-        return Ok(finish_hyper(
-            await_oneshot_pumping(&ctx, &mut js_pump, rx).await,
+    // Polling the request body sends 100 Continue. Respect handlers that
+    // explicitly choose a final response instead of calling writeContinue().
+    let consume = !check_continue || res.borrow().has_continue_requested();
+    let interested = {
+        let request = req.borrow();
+        request.has_listener_str("data")
+            || request.has_listener_str("end")
+            || request.has_listener_str("readable")
+            || request.flowing == Some(true)
+    };
+    if consume && (!res.borrow().writable_finished || interested) {
+        let mut reader = Box::pin(read_request_body(
+            incoming,
+            req,
+            body,
+            request_timeout,
+            max_request_body_size,
         ));
-    }
-
-    // Hyper owns the HTTP/1 encoder and deliberately sends `100 Continue`
-    // when the body is first polled. This precisely matches Node's default
-    // path. With a `checkContinue` listener Node lets userland decide; only
-    // poll after `writeContinue()` so a final response is sent without 100.
-    let consume_body = !check_continue || res.borrow().has_continue_requested();
-    if consume_body {
-        use tokio::time::{interval, MissedTickBehavior};
-        let mut pump_tick = interval(Duration::from_millis(1));
-        pump_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let request_deadline = (request_timeout > 0)
-            .then(|| tokio::time::Instant::now() + Duration::from_millis(request_timeout));
+        let mut tick = tokio::time::interval(Duration::from_millis(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            while req.borrow().is_paused() && !req.borrow().is_destroyed() {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(1)) => js_pump.tick(&ctx),
-                    _ = pump_tick.tick() => js_pump.tick(&ctx),
+            tokio::select! {
+                biased;
+                response = &mut rx => {
+                    // A streaming response may start before the upload finishes.
+                    // Return its head to Hyper while continuing to deliver the
+                    // request's data, trailers and end to the same async scope.
+                    if !res.borrow().writable_finished || interested {
+                        ctx.spawn_exit_simple(async move {
+                            let _ = reader.await;
+                            Ok(())
+                        });
+                    }
+                    return Ok(finish_hyper(response.ok()));
                 }
-            }
-            if req.borrow().is_destroyed() {
-                break;
-            }
-            // Do not make a response wait for a client that is still (or no
-            // longer) sending its request body. This is especially important
-            // for async handlers which call `end()` after the first body poll.
-            let next_frame = if let Some(dl) = request_deadline {
-                tokio::select! {
-                    response = &mut rx => return Ok(finish_hyper(response.ok())),
-                    result = tokio::time::timeout_at(dl, body.frame()) => match result {
-                        Ok(frame) => frame,
-                        Err(_) => return Ok(HyperResponse::builder()
-                            .status(StatusCode::REQUEST_TIMEOUT)
+                result = &mut reader => {
+                    if let Err(status) = result {
+                        return Ok(HyperResponse::builder().status(status)
                             .header(hyper::header::CONNECTION, "close")
-                            .body(Full::new(Bytes::new()).boxed())
-                            .unwrap_or_else(|_| empty())),
-                    },
-                    _ = pump_tick.tick() => {
-                        js_pump.tick(&ctx);
-                        continue;
+                            .body(Full::new(Bytes::new()).boxed()).unwrap_or_else(|_| empty()));
                     }
+                    break;
                 }
-            } else {
-                tokio::select! {
-                    response = &mut rx => return Ok(finish_hyper(response.ok())),
-                    frame = body.frame() => frame,
-                    _ = pump_tick.tick() => {
-                        js_pump.tick(&ctx);
-                        continue;
-                    }
-                }
-            };
-            let Some(frame) = next_frame else {
-                break;
-            };
-            let Ok(frame) = frame else {
-                break;
-            };
-            match frame.into_data() {
-                Ok(data) => {
-                    if req.borrow().body_len().saturating_add(data.len()) > max_request_body_size {
-                        return Ok(HyperResponse::builder()
-                            .status(StatusCode::PAYLOAD_TOO_LARGE)
-                            .header(hyper::header::CONNECTION, "close")
-                            .body(Full::new(Bytes::new()).boxed())
-                            .unwrap_or_else(|_| empty()));
-                    }
-                    IncomingMessage::push_body_chunk(&req, &ctx, &data);
-                },
-                Err(frame) => {
-                    if let Ok(trailers) = frame.into_trailers() {
-                        let mut message = req.borrow_mut();
-                        for (name, value) in &trailers {
-                            let value = value.to_str().unwrap_or("").to_string();
-                            message.push_trailer(name.as_str(), value);
-                        }
-                    }
-                },
+                _ = tick.tick() => js_pump.tick(&ctx),
             }
         }
-    }
-    if consume_body {
-        IncomingMessage::finish_body(&req, &ctx);
     }
     Ok(finish_hyper(
         await_oneshot_pumping(&ctx, &mut js_pump, rx).await,
     ))
+}
+
+async fn read_request_body<'js>(
+    incoming: IncomingContext<'js>,
+    req: Class<'js, IncomingMessage<'js>>,
+    mut body: Incoming,
+    request_timeout: u64,
+    max_size: usize,
+) -> std::result::Result<(), StatusCode> {
+    let ctx = &incoming.ctx;
+    let flow = req.borrow().flow_changed.clone();
+    let read = async {
+        loop {
+            while req.borrow().is_paused() && !req.borrow().is_destroyed() {
+                flow.notified().await;
+            }
+            if req.borrow().is_destroyed() {
+                return Ok(());
+            }
+            let frame = tokio::select! {
+                _ = flow.notified() => continue,
+                next = body.frame() => next,
+            };
+            let _scope = incoming
+                .enter()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let Some(frame) = frame else {
+                IncomingMessage::finish_body(&req, ctx);
+                return Ok(());
+            };
+            let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
+            if let Some(data) = frame.data_ref() {
+                if req.borrow().body_len().saturating_add(data.len()) > max_size {
+                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                IncomingMessage::push_body_chunk(&req, ctx, data);
+            } else if let Some(trailers) = frame.trailers_ref() {
+                let mut message = req.borrow_mut();
+                for (name, value) in trailers {
+                    message.push_trailer(name.as_str(), value.to_str().unwrap_or_default().into());
+                }
+            }
+        }
+    };
+    let result = if request_timeout > 0 {
+        tokio::time::timeout(Duration::from_millis(request_timeout), read)
+            .await
+            .unwrap_or(Err(StatusCode::REQUEST_TIMEOUT))
+    } else {
+        read.await
+    };
+    if result.is_err() {
+        let _scope = incoming.enter().ok();
+        let _ = IncomingMessage::destroy(This(req), ctx.clone(), Opt(None));
+    }
+    result
 }
 
 #[cfg(any(
@@ -3632,42 +3681,9 @@ pub(crate) fn handoff_tls_to_http_server<'js>(
     spawn_connection(ctx.clone(), http, tls_socket.clone().into_js(&ctx)?, stream)
 }
 
-/// Minimal `http.Agent` exposing Node agent properties for ecosystem compatibility.
 fn create_http_agent_constructor<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
-    ctx.eval(
-        r#"(function () {
-  function Agent(options) {
-    if (!(this instanceof Agent)) {
-      return new Agent(options);
-    }
-    this.options = options && typeof options === "object" ? options : {};
-    this.protocol = "http:";
-    this.defaultPort = 80;
-    this.keepAlive = Boolean(this.options.keepAlive);
-    this.keepAliveMsecs = typeof this.options.keepAliveMsecs === "number" ? this.options.keepAliveMsecs : 1000;
-    this.maxSockets = this.options.maxSockets !== undefined ? this.options.maxSockets : Infinity;
-    this.maxFreeSockets = this.options.maxFreeSockets !== undefined ? this.options.maxFreeSockets : 256;
-    this.maxTotalSockets = this.options.maxTotalSockets !== undefined ? this.options.maxTotalSockets : Infinity;
-    this.sockets = {};
-    this.freeSockets = {};
-    this.requests = {};
-  }
-  Agent.prototype.getName = function (options) {
-    options = options || {};
-    let name = (options.host || options.hostname || "localhost") + ":";
-    if (options.port) name += options.port;
-    name += ":";
-    if (options.localAddress) name += options.localAddress;
-    return name;
-  };
-  Agent.prototype.destroy = function () {
-    this.sockets = {};
-    this.freeSockets = {};
-    this.requests = {};
-  };
-  return Agent;
-})()"#,
-    )
+    let factory: Function = ctx.eval(include_str!("http_agent.js"))?;
+    factory.call((EventEmitter::add_event_emitter_prototype(ctx)?,))
 }
 
 fn set_max_idle_http_parsers(_max: Opt<Value<'_>>) {}
@@ -3715,9 +3731,7 @@ impl ModuleDef for HttpModule {
             // Socket is an implementation detail of upgrade/connect events;
             // Node exposes it from `node:net`, not `node:http`.
             Class::<Socket>::define(&ctx.globals())?;
-            // `http.WebSocket` (Node 22+). Also published globally, as Node does.
-            Class::<crate::websocket::WebSocket>::define(default)?;
-            Class::<crate::websocket::WebSocket>::define(&ctx.globals())?;
+            // The lazy global reads this exact constructor, including its constants.
             if let Some(proto) = Class::<crate::websocket::WebSocket>::prototype(ctx)? {
                 proto.set("CONNECTING", crate::websocket::CONNECTING)?;
                 proto.set("OPEN", crate::websocket::OPEN)?;
@@ -3752,7 +3766,8 @@ impl ModuleDef for HttpModule {
   return WebSocketClass;
 })"#,
                 )?;
-                let _: Value = install.call((ctor,))?;
+                let ctor: Value = install.call((ctor,))?;
+                default.set("WebSocket", ctor)?;
             }
             Server::add_event_emitter_prototype(ctx)?;
             IncomingMessage::init_prototype(ctx)?;
@@ -3763,6 +3778,7 @@ impl ModuleDef for HttpModule {
             let agent_ctor = create_http_agent_constructor(ctx)?;
             let global_opts = Object::new(ctx.clone())?;
             global_opts.set("keepAlive", true)?;
+            global_opts.set("timeout", 5000)?;
             let global_agent: Value = agent_ctor.call((global_opts,))?;
             default.set("Agent", agent_ctor)?;
             default.set("globalAgent", global_agent)?;
@@ -3808,6 +3824,7 @@ impl ModuleDef for HttpModule {
                 use crate::client_request::{http_get, http_request, ClientRequest};
                 Class::<ClientRequest>::define(default)?;
                 ClientRequest::add_event_emitter_prototype(ctx)?;
+                crate::agent::install_queue(ctx, default, false)?;
                 default.set("request", Func::from(http_request))?;
                 default.set("get", Func::from(http_get))?;
 

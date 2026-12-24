@@ -88,6 +88,7 @@ rquickjs = { version = "=0.12.1", features = [
   "std",
 ], default-features = false }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"], default-features = false }
+tower-service = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"], default-features = false }
 rustls = { version = "0.23", features = [
   "tls12",

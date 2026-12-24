@@ -26,17 +26,17 @@ it("rejects immediately when signal is already aborted", async () => {
   ac.abort("already");
   await expect(
     defaultImport.setTimeout(1000, "x", { signal: ac.signal })
-  ).rejects.toBe("already");
+  ).rejects.toMatchObject({ name: "AbortError", code: "ABORT_ERR", cause: "already" });
   await expect(
     defaultImport.setImmediate("y", { signal: ac.signal })
-  ).rejects.toBe("already");
+  ).rejects.toMatchObject({ name: "AbortError", code: "ABORT_ERR", cause: "already" });
 });
 
 it("rejects when signal aborts while waiting", async () => {
   const ac = new AbortController();
   const p = defaultImport.setTimeout(5000, "late", { signal: ac.signal });
   setTimeout(() => ac.abort("canceled"), 5);
-  await expect(p).rejects.toBe("canceled");
+  await expect(p).rejects.toMatchObject({ name: "AbortError", code: "ABORT_ERR", cause: "canceled" });
 });
 
 it("settles only once when abort and timer race", async () => {
@@ -49,7 +49,7 @@ it("settles only once when abort and timer race", async () => {
     expect(v).toBe("done");
   } catch (e) {
     // abort won
-    expect(e).toBe("race");
+    expect(e).toMatchObject({ code: "ABORT_ERR", cause: "race" });
   }
 });
 
@@ -99,12 +99,13 @@ describe("setInterval (async iterator)", () => {
   it("yields the value once per tick until the signal aborts", async () => {
     const ac = new AbortController();
     const seen: string[] = [];
-    for await (const tick of defaultImport.setInterval(5, "tick", {
-      signal: ac.signal,
-    })) {
-      seen.push(tick);
-      if (seen.length === 3) ac.abort();
-    }
+    const consume = async () => {
+      for await (const tick of defaultImport.setInterval(5, "tick", { signal: ac.signal })) {
+        seen.push(tick);
+        if (seen.length === 3) ac.abort();
+      }
+    };
+    await expect(consume()).rejects.toMatchObject({ code: "ABORT_ERR", name: "AbortError" });
     expect(seen).toEqual(["tick", "tick", "tick"]);
   });
 
@@ -120,22 +121,11 @@ describe("setInterval (async iterator)", () => {
     expect(Date.now() - start).toBeLessThan(1500);
   });
 
-  it("throws synchronously for an invalid options argument", () => {
-    expect(() =>
-      defaultImport.setInterval(1, "x", 5 as unknown as never)
-    ).toThrow(TypeError);
-  });
-
-  it("ends immediately when the signal is already aborted", async () => {
-    const ac = new AbortController();
-    ac.abort();
-    const seen: unknown[] = [];
-    for await (const v of defaultImport.setInterval(5, "x", {
-      signal: ac.signal,
-    })) {
-      seen.push(v);
-    }
-    expect(seen).toEqual([]);
+  it("rejects invalid options and pre-aborted signals on the first iteration", async () => {
+    const invalid = defaultImport.setInterval(1, "x", 5 as never);
+    await expect(invalid.next()).rejects.toMatchObject({ code: "ERR_INVALID_ARG_TYPE" });
+    const aborted = defaultImport.setInterval(5, "x", { signal: AbortSignal.abort("stop") });
+    await expect(aborted.next()).rejects.toMatchObject({ code: "ABORT_ERR", cause: "stop" });
   });
 });
 
@@ -158,6 +148,6 @@ describe("scheduler", () => {
     const ac = new AbortController();
     const p = defaultImport.scheduler.wait(5000, { signal: ac.signal });
     setTimeout(() => ac.abort("stopped"), 5);
-    await expect(p).rejects.toBe("stopped");
+    await expect(p).rejects.toMatchObject({ name: "AbortError", code: "ABORT_ERR", cause: "stopped" });
   });
 });

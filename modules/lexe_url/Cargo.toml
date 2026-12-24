@@ -12,6 +12,7 @@ name = "lexe_url"
 path = "src/lib.rs"
 
 [dependencies]
+lexe_path = { version = "0.1.16", path = "../lexe_path", default-features = false }
 idna = { version = "1", features = ["std", "compiled_data"], default-features = false }
 lexe_utils = { version = "0.1.16", path = "../../libs/lexe_utils", default-features = false }
 rquickjs = { version = "=0.12.1", default-features = false }

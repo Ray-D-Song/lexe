@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -204,6 +205,218 @@ describe("ClientRequest parity", () => {
       expect(seenHeaders["x-one"]).toContain("a");
       expect(seenHeaders["x-one"]).toContain("b");
     } finally {
+      await close();
+    }
+  });
+
+  it("streams before EOF and restores the right context across queued requests", async () => {
+    const store = new AsyncLocalStorage<string>();
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    const waiting = new Map<string, () => void>();
+    let peak = 0;
+    const server = http.createServer((req, res) => {
+      const path = req.url!;
+      waiting.set(path, () => {
+        waiting.delete(path);
+        res.end("last");
+      });
+      peak = Math.max(peak, waiting.size);
+      res.write("first");
+    });
+    const { port, close } = await listenServer(server);
+    const request = (path: string) =>
+      store.run(path, () =>
+        new Promise<string[]>((resolve, reject) => {
+          const seen: string[] = [];
+          const record = (event: string) => seen.push(`${store.getStore()}:${event}`);
+          const req = http.get({ host: "127.0.0.1", port, path, agent }, (res) => {
+            record("headers");
+            res.on("data", (chunk) => {
+              record(chunk.toString());
+              if (waiting.has(path)) {
+                res.pause();
+                waiting.get(path)!();
+                setImmediate(() => res.resume());
+              }
+            });
+            res.on("end", () => {
+              record("end");
+              resolve(seen);
+            });
+            res.on("error", reject);
+          });
+          req.on("error", reject);
+        })
+      );
+    try {
+      const paths = ["/one", "/two"];
+      const results = await Promise.all(paths.map(request));
+      expect(peak).toBe(1);
+      expect(results).toEqual(paths.map((path) =>
+        ["headers", "first", "last", "end"].map((event) => `${path}:${event}`)
+      ));
+      expect(store.getStore()).toBeUndefined();
+      expect(Object.keys(agent.requests)).toHaveLength(0);
+    } finally {
+      agent.destroy();
+      await close();
+    }
+  });
+
+  it("uses the Agent's TCP factory and releases a failed slot to the next request", async () => {
+    const server = http.createServer((_req, res) => res.end("connected"));
+    const { port, close } = await listenServer(server);
+    const agent = new http.Agent({ maxSockets: 1 });
+    const refused = new Error("custom factory failed");
+    let calls = 0;
+    agent.createConnection = (options: any, cb: any) => {
+      if (++calls === 1) {
+        process.nextTick(cb, refused);
+        return undefined;
+      }
+      return net.createConnection({ host: "127.0.0.1", port: options.port });
+    };
+    const request = () =>
+      new Promise<string>((resolve, reject) => {
+        http.get({ host: "test.invalid", port, agent }, (res) => {
+          readBody(res).then(resolve, reject);
+        }).on("error", reject);
+      });
+    try {
+      const failed = request().catch((err) => err);
+      const next = request();
+      expect(await failed).toBe(refused);
+      expect(await next).toBe("connected");
+      expect(calls).toBe(2);
+    } finally {
+      agent.destroy();
+      await close();
+    }
+  });
+
+  it("keeps live connections private to each Agent and retires them on destroy", async () => {
+    const server = http.createServer((req, res) => res.end(String(req.socket.remotePort)));
+    const { port, close } = await listenServer(server);
+    const a = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    const b = new http.Agent({ keepAlive: true });
+    const get = (agent: http.Agent) =>
+      new Promise<{ port: string; reused: boolean }>((resolve, reject) => {
+        const req = http.get({ agent, port, host: "127.0.0.1" }, (res) => {
+          readBody(res).then(
+            (port) => resolve({ port, reused: req.reusedSocket }),
+            reject
+          );
+        });
+        req.on("error", reject);
+      });
+    try {
+      const first = await get(a);
+      expect(first.reused).toBe(false);
+      expect(Number(first.port)).toBeGreaterThan(0);
+      expect(await get(a)).toEqual({ port: first.port, reused: true });
+      expect((await get(b)).port).not.toBe(first.port);
+      a.destroy();
+      const after = await get(a);
+      expect(after.reused).toBe(false);
+      expect(after.port).not.toBe(first.port);
+    } finally {
+      a.destroy();
+      b.destroy();
+      await close();
+    }
+  });
+
+  it("reads concurrent request bodies after starting responses in their own contexts", async () => {
+    const context = new AsyncLocalStorage<string>();
+    const pending: Array<() => void> = [];
+    const server = http.createServer((req, res) => {
+      context.enterWith(req.url!);
+      req.once("data", () => {
+        pending.push(() => res.write("ready"));
+        if (pending.length === 2) pending.forEach((start) => start());
+      });
+      req.on("end", () => res.end(":" + context.getStore()));
+    });
+    const { port, close } = await listenServer(server);
+    const post = (path: string) =>
+      new Promise<string>((resolve, reject) => {
+        const req = http.request({ host: "127.0.0.1", port, path, method: "POST" }, (res) => {
+          res.once("data", () => req.end("last"));
+          readBody(res).then(resolve, reject);
+        });
+        req.on("error", reject);
+        req.write("first");
+      });
+    try {
+      expect(await Promise.all([post("/a"), post("/b")])).toEqual(["ready:/a", "ready:/b"]);
+      expect(context.getStore()).toBeUndefined();
+    } finally {
+      await close();
+    }
+  });
+
+  it("opens the socket before the first write and removes abort listeners on completion", async () => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const { getEventListeners } = await import("node:events");
+    const server = http.createServer((req, res) => {
+      readBody(req).then((data) => res.end(data));
+    });
+    const { port, close } = await listenServer(server);
+    const options = { host: "127.0.0.1", port, method: "POST", signal };
+    try {
+      const body = await new Promise<string>((resolve, reject) => {
+        const req = http.request(options, (res) => readBody(res).then(resolve, reject));
+        req.once("socket", (socket) => socket.once("connect", () => req.end("connected")));
+        req.on("error", reject);
+      });
+      expect(body).toBe("connected");
+      expect(getEventListeners(signal, "abort")).toHaveLength(0);
+      controller.abort("cancelled");
+      const failure = await new Promise<NodeJS.ErrnoException>((resolve, reject) => {
+        const req = http.request(options, () => reject(new Error("unexpected request")));
+        req.on("error", resolve);
+        req.end();
+      });
+      expect(failure.code).toBe("ABORT_ERR");
+      expect(failure.cause).toBe("cancelled");
+    } finally {
+      await close();
+    }
+  });
+
+  it("applies upload backpressure and releases a queued request on cancellation", async () => {
+    const agent = new http.Agent({ maxTotalSockets: 1 });
+    const received: string[] = [];
+    const server = http.createServer((req, res) => {
+      received.push(req.url!);
+      let size = 0;
+      req.on("data", (b) => (size += b.length));
+      req.on("end", () => res.end(String(size)));
+    });
+    const { port, close } = await listenServer(server);
+    const options = { host: "127.0.0.1", port, agent };
+    try {
+      const req = http.request({ ...options, method: "POST" });
+      const body = new Promise<string>((resolve, reject) => {
+        req.on("error", reject);
+        req.on("response", (res) => readBody(res).then(resolve, reject));
+      });
+      const cancelled = http.get({ ...options, path: "/cancelled" });
+      cancelled.on("error", () => {});
+      cancelled.destroy();
+      const block = Buffer.alloc(req.writableHighWaterMark, 1);
+      expect(req.write(block)).toBe(false);
+      expect(req.writableNeedDrain).toBe(true);
+      await new Promise<void>((resolve) => req.once("drain", resolve));
+      expect(req.writableLength).toBe(0);
+      expect(req.writableNeedDrain).toBe(false);
+      req.end("!");
+      expect(await body).toBe(String(block.length + 1));
+      expect(received).toEqual(["/"]);
+      expect(Object.keys(agent.requests)).toHaveLength(0);
+    } finally {
+      agent.destroy();
       await close();
     }
   });

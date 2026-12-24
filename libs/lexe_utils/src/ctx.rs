@@ -15,3 +15,23 @@ impl CtxExt for Ctx<'_> {
         }
     }
 }
+
+/// Queue a callback on the runtime's host queues. QuickJS takes a reference
+/// to the callback and discards it with its owning context on interruption.
+pub fn enqueue_host_job<'js>(
+    ctx: Ctx<'js>,
+    callback: rquickjs::Function<'js>,
+    checkpoint: bool,
+) -> Result<()> {
+    let rc = unsafe {
+        rquickjs::qjs::JS_EnqueueHostJob(
+            ctx.as_raw().as_ptr(),
+            callback.as_value().as_raw(),
+            checkpoint,
+        )
+    };
+    if rc < 0 {
+        return Err(rquickjs::Error::Exception);
+    }
+    Ok(())
+}

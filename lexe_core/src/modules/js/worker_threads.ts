@@ -621,6 +621,8 @@ export class Worker extends EventEmitter {
     });
     this.threadId = handle.threadId;
     this.#handle = handle;
+    const dc = (globalThis as any).__diagnosticsChannelState;
+    if (dc?.hasSubscribers("worker_threads")) dc.publish("worker_threads", { worker: this });
   }
 
   postMessage(value: unknown, transfer?: unknown[]): void {

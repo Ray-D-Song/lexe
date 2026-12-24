@@ -25,8 +25,8 @@ mod rustls_client {
     #[cfg(feature = "http2")]
     use crate::HttpVersion;
 
-    pub type HyperClient =
-        Client<HttpsConnector<HttpConnector<CachedDnsResolver>>, BoxBody<Bytes, HyperBodyError>>;
+    pub(crate) type RequestConnector = HttpsConnector<HttpConnector<CachedDnsResolver>>;
+    pub type HyperClient = Client<RequestConnector, BoxBody<Bytes, HyperBodyError>>;
 
     pub static HTTP_CLIENT: Lazy<Result<HyperClient, Box<dyn std::error::Error + Send + Sync>>> =
         Lazy::new(|| build_client(None));
@@ -52,8 +52,15 @@ mod rustls_client {
         tls_config: Option<ClientConfig>,
         allow_h2: bool,
     ) -> Result<HyperClient, Box<dyn std::error::Error + Send + Sync>> {
-        let pool_idle_timeout = get_pool_idle_timeout();
+        Ok(client_from_connector(build_connector(
+            tls_config, allow_h2,
+        )?))
+    }
 
+    pub(crate) fn build_connector(
+        tls_config: Option<ClientConfig>,
+        allow_h2: bool,
+    ) -> Result<RequestConnector, HyperBodyError> {
         let config = if let Some(tls_config) = tls_config {
             tls_config
         } else {
@@ -85,10 +92,7 @@ mod rustls_client {
             builder.enable_http1().wrap_connector(cache_dns_connector)
         };
 
-        Ok(Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(pool_idle_timeout)
-            .pool_timer(TokioTimer::new())
-            .build(https))
+        Ok(https)
     }
 }
 
@@ -100,8 +104,8 @@ mod openssl_client {
     use lexe_tls::TLS_CONFIG;
     use openssl::ssl::SslConnectorBuilder;
 
-    pub type HyperClient =
-        Client<HttpsConnector<HttpConnector<CachedDnsResolver>>, BoxBody<Bytes, HyperBodyError>>;
+    pub(crate) type RequestConnector = HttpsConnector<HttpConnector<CachedDnsResolver>>;
+    pub type HyperClient = Client<RequestConnector, BoxBody<Bytes, HyperBodyError>>;
 
     pub static HTTP_CLIENT: Lazy<Result<HyperClient, Box<dyn std::error::Error + Send + Sync>>> =
         Lazy::new(|| build_client(None));
@@ -113,8 +117,16 @@ mod openssl_client {
     pub fn build_client(
         tls_config: Option<SslConnectorBuilder>,
     ) -> Result<HyperClient, Box<dyn std::error::Error + Send + Sync>> {
-        let pool_idle_timeout = get_pool_idle_timeout();
+        Ok(client_from_connector(build_connector(
+            tls_config,
+            cfg!(feature = "http2"),
+        )?))
+    }
 
+    pub(crate) fn build_connector(
+        tls_config: Option<SslConnectorBuilder>,
+        allow_h2: bool,
+    ) -> Result<RequestConnector, HyperBodyError> {
         let connector = if let Some(tls_config) = tls_config {
             tls_config
         } else {
@@ -134,18 +146,16 @@ mod openssl_client {
         cache_dns_connector.enforce_http(false);
 
         let mut https = HttpsConnector::with_connector(cache_dns_connector, connector)?;
-        https.set_callback(|ssl, _| {
-            #[cfg(feature = "http2")]
-            ssl.set_alpn_protos(b"\x02h2\x08http/1.1")?;
-            #[cfg(not(feature = "http2"))]
-            ssl.set_alpn_protos(b"\x08http/1.1")?;
+        https.set_callback(move |ssl, _| {
+            if allow_h2 {
+                ssl.set_alpn_protos(b"\x02h2\x08http/1.1")?;
+            } else {
+                ssl.set_alpn_protos(b"\x08http/1.1")?;
+            }
             Ok(())
         });
 
-        Ok(Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(pool_idle_timeout)
-            .pool_timer(TokioTimer::new())
-            .build(https))
+        Ok(https)
     }
 }
 
@@ -156,40 +166,36 @@ pub use rustls_client::*;
 #[cfg(feature = "tls-openssl")]
 pub use openssl_client::*;
 
-/// Build a client for one request that supplied its own TLS verification
-/// options.
-///
-/// `https.get`/`https.request` in Node read `rejectUnauthorized` and `ca` from
-/// the request options; the shared pooled client cannot, because it is built
-/// once from the process-wide `TLS_CONFIG`. Requests that pass neither keep
-/// using the pool.
+pub(crate) fn client_from_connector(connector: RequestConnector) -> HyperClient {
+    Client::builder(TokioExecutor::new())
+        .pool_idle_timeout(get_pool_idle_timeout())
+        .pool_timer(TokioTimer::new())
+        .build(connector)
+}
+
+pub(crate) static HTTPS_CONNECTOR: Lazy<Result<RequestConnector, HyperBodyError>> =
+    Lazy::new(|| build_connector(None, false));
+
+pub(crate) fn connector_for_request(
+    ctx: &rquickjs::Ctx<'_>,
+    options: crate::client_request::RequestTlsOptions,
+    allow_h2: bool,
+) -> rquickjs::Result<RequestConnector> {
+    let config = lexe_tls::build_client_config(lexe_tls::BuildClientConfigOptions {
+        reject_unauthorized: options.reject_unauthorized.unwrap_or(true),
+        ca: options.ca,
+    })
+    .map_err(|err| rquickjs::Exception::throw_message(ctx, &err.to_string()))?;
+    build_connector(Some(config), allow_h2)
+        .map_err(|err| rquickjs::Exception::throw_message(ctx, &err.to_string()))
+}
+
 pub fn build_client_for_request(
     ctx: &rquickjs::Ctx<'_>,
     options: crate::client_request::RequestTlsOptions,
 ) -> rquickjs::Result<HyperClient> {
-    #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
-    {
-        let reject_unauthorized = options.reject_unauthorized.unwrap_or(true);
-        let config = lexe_tls::build_client_config(lexe_tls::BuildClientConfigOptions {
-            reject_unauthorized,
-            ca: options.ca,
-        })
-        .map_err(|err| rquickjs::Exception::throw_message(ctx, &err.to_string()))?;
-        build_client(Some(config))
-            .map_err(|err| rquickjs::Exception::throw_message(ctx, &err.to_string()))
-    }
-    #[cfg(feature = "tls-openssl")]
-    {
-        let reject_unauthorized = options.reject_unauthorized.unwrap_or(true);
-        // The openssl builder has no per-request `ca` slot in this back-end;
-        // honour verification, which is what requests actually depend on.
-        let _ = options.ca;
-        let builder = lexe_tls::build_client_config(lexe_tls::BuildClientConfigOptions {
-            reject_unauthorized,
-            ca: None,
-        })
-        .map_err(|err| rquickjs::Exception::throw_message(ctx, &err.to_string()))?;
-        build_client(Some(builder))
-            .map_err(|err| rquickjs::Exception::throw_message(ctx, &err.to_string()))
-    }
+    let allow_h2 = matches!(crate::get_http_version(), crate::HttpVersion::Http2);
+    Ok(client_from_connector(connector_for_request(
+        ctx, options, allow_h2,
+    )?))
 }

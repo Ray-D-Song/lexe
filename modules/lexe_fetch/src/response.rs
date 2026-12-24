@@ -15,7 +15,7 @@ use lexe_abort::AbortSignal;
 use lexe_buffer::File;
 use lexe_compression::streaming::StreamingDecoder;
 use lexe_context::CtxExtension;
-use lexe_json::{parse::json_parse, stringify::json_stringify};
+use lexe_json::parse::json_parse;
 use lexe_stream_web::{
     readable_stream_default_controller_close_stream,
     readable_stream_default_controller_enqueue_value,
@@ -723,7 +723,7 @@ impl<'js> Response<'js> {
 
         let headers = Class::instance(ctx.clone(), headers)?;
 
-        let body = if let Ok(Some(v)) = json_stringify(&ctx, body) {
+        let body = if let Some(v) = ctx.json_stringify(body)? {
             BodyVariant::Provided(Some(v.into_js(&ctx)?))
         } else {
             return Err(Exception::throw_type(&ctx, "Failed to convert JSON string"));

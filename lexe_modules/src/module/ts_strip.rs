@@ -730,9 +730,26 @@ impl<'a> Stripper<'a> {
         let mut bracket = 0usize;
         let mut brace = 0usize;
         let mut angle = 0usize;
+        let mut templates = 0usize;
 
         while i < self.toks.len() {
-            let at_top = paren == 0 && bracket == 0 && brace == 0 && angle == 0;
+            // An interpolation's closing brace belongs to the next template
+            // token, not to the type. Also allow nested template literal types.
+            match self.toks[i].kind {
+                TokKind::TemplateHead => templates += 1,
+                TokKind::TemplateMiddle | TokKind::TemplateTail
+                    if self.text(i).starts_with('}') =>
+                {
+                    if templates == 0 {
+                        break;
+                    }
+                    if self.toks[i].kind == TokKind::TemplateTail {
+                        templates -= 1;
+                    }
+                },
+                _ => {},
+            }
+            let at_top = paren == 0 && bracket == 0 && brace == 0 && angle == 0 && templates == 0;
             if at_top && i > start && self.toks[i].line_break_before {
                 let prev = self.text(i - 1);
                 let curr = self.text(i);
@@ -2054,6 +2071,16 @@ mod tests {
         assert!(out.contains("x .value;"));
         assert!(out.contains("ok ? a : b;"));
         assert!(out.contains("/foo: bar/"));
+    }
+
+    #[test]
+    fn preserves_template_delimiters_after_type_assertions() {
+        let src = "const n: number = 7; const out = `x${n as number} ${`${n satisfies number}`}`;";
+        let out = strip_ts(src, &StripOptions::default()).unwrap();
+        assert_eq!(
+            out.split_whitespace().collect::<String>(),
+            "constn=7;constout=`x${n}${`${n}`}`;"
+        );
     }
 
     #[test]

@@ -101,6 +101,8 @@ fn wait_for_import_promise<'js>(
     ctx: &Ctx<'js>,
     import_promise: rquickjs::Promise<'js>,
 ) -> Result<()> {
+    // This synchronous consumer propagates the rejection via Result.
+    unsafe { qjs::JS_MarkPromiseHandled(ctx.as_raw().as_ptr(), import_promise.as_raw()) };
     let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
     let mut deadline = Instant::now();
     let mut executing_timers = Vec::new();
@@ -168,6 +170,8 @@ pub fn load_file_via_import<'js>(
     invoke_async_hook(&ctx, HookType::Init, ProviderType::TimerWrap, uid)?;
 
     let import_promise = Module::import(&ctx, import_specifier.as_bytes())?;
+    // This synchronous consumer propagates the rejection via Result.
+    unsafe { qjs::JS_MarkPromiseHandled(ctx.as_raw().as_ptr(), import_promise.as_raw()) };
     let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
 
     let mut deadline = Instant::now();

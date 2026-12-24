@@ -21,3 +21,54 @@ impl<'js> ErrorExtensions<'js> for CaughtError<'js> {
         })
     }
 }
+
+// Use the intrinsic error classes even if the application has replaced the
+// global constructors. Preserve any exception raised while adding the code.
+pub fn with_code(ctx: &Ctx<'_>, thrown: Error, code: &str) -> Error {
+    if !thrown.is_exception() {
+        return thrown;
+    }
+    let value = ctx.catch();
+    if let Some(error) = value.as_object() {
+        if let Err(err) = error.set("code", code) {
+            return err;
+        }
+    }
+    ctx.throw(value)
+}
+
+pub fn out_of_range(ctx: &Ctx<'_>, message: &str) -> Error {
+    with_code(
+        ctx,
+        rquickjs::Exception::throw_range(ctx, message),
+        "ERR_OUT_OF_RANGE",
+    )
+}
+
+pub fn invalid_arg(
+    ctx: &Ctx<'_>,
+    name: &str,
+    expected: &str,
+    value: Option<&Value<'_>>,
+) -> rquickjs::Error {
+    let received = match value {
+        None => "undefined".into(),
+        Some(v) if v.is_undefined() => "undefined".into(),
+        Some(v) if v.is_null() => "null".into(),
+        Some(v) if v.is_array() => "an instance of Array".into(),
+        Some(v) if v.is_string() => format!(
+            "type string ('{}')",
+            v.as_string().unwrap().to_string().unwrap_or_default()
+        ),
+        Some(v) if v.is_object() => "an instance of Object".into(),
+        Some(v) if v.is_number() => format!("type number ({})", v.as_number().unwrap()),
+        Some(v) if v.is_bool() => format!("type boolean ({})", v.as_bool().unwrap()),
+        Some(v) => format!("type {}", v.type_of().as_str()),
+    };
+    let msg = format!("The \"{name}\" argument must be of type {expected}. Received {received}");
+    with_code(
+        ctx,
+        rquickjs::Exception::throw_type(ctx, &msg),
+        "ERR_INVALID_ARG_TYPE",
+    )
+}

@@ -58,8 +58,9 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
 
     if (stream && typeof stream.on === "function") {
       stream.on("data", (chunk) => {
-        if (typeof this.push === "function") this.push(chunk);
-        else if (typeof this.emit === "function") this.emit("data", chunk);
+        if (typeof this.push === "function") {
+          if (!this.push(chunk)) stream.pause();
+        } else if (typeof this.emit === "function") this.emit("data", chunk);
       });
       stream.on("end", () => {
         this._complete = true;
@@ -199,12 +200,26 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
     }
   };
 
-  Http2ServerRequest.prototype.setTimeout = function setTimeout(msecs, callback) {
-    if (this._stream && typeof this._stream.setTimeout === "function") {
-      this._stream.setTimeout(msecs, callback);
+  function setTimeout(msecs, callback) {
+    const stream = this._stream;
+    if (!stream || stream.closed || stream.destroyed || this._writableEnded || stream.writableEnded) {
+      return this;
+    }
+    if (callback !== undefined && typeof callback !== "function") {
+      throw Object.assign(new TypeError('The "callback" argument must be of type function'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+    stream.setTimeout(msecs);
+    if (callback) this.once("timeout", callback);
+    if (!this._forwardTimeout) {
+      this._forwardTimeout = () => this.emit("timeout");
+      stream.on("timeout", this._forwardTimeout);
     }
     return this;
-  };
+  }
+
+  Http2ServerRequest.prototype.setTimeout = setTimeout;
 
   function Http2ServerResponse(stream, options) {
     if (StreamBase) {
@@ -221,7 +236,7 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
     this._writableEnded = false;
     this._writableFinished = false;
     this._writableCorked = 0;
-    this._chunks = [];
+    if (stream) stream.on("drain", () => this.emit("drain"));
   }
 
   if (StreamBase) {
@@ -265,15 +280,13 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
     writableHighWaterMark: {
       configurable: true,
       get() {
-        return 16384;
+        return this._stream?.writableHighWaterMark ?? 16384;
       },
     },
     writableLength: {
       configurable: true,
       get() {
-        let len = 0;
-        for (const c of this._chunks) len += c.length || 0;
-        return len;
+        return this._stream?.writableLength ?? 0;
       },
     },
     socket: {
@@ -493,7 +506,6 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
       this.flushHeaders();
     }
 
-    this._chunks.length = 0;
     this._writableEnded = true;
     this._writableFinished = true;
 
@@ -528,12 +540,7 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
     return this;
   };
 
-  Http2ServerResponse.prototype.setTimeout = function setTimeout(msecs, callback) {
-    if (this._stream && typeof this._stream.setTimeout === "function") {
-      this._stream.setTimeout(msecs, callback);
-    }
-    return this;
-  };
+  Http2ServerResponse.prototype.setTimeout = setTimeout;
 
   Http2ServerResponse.prototype.createPushResponse = function createPushResponse(headers, callback) {
     if (typeof callback !== "function") {
@@ -577,6 +584,10 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
 pub fn init_compat_classes<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result<()> {
     let factory: Function = ctx.eval(COMPAT_CLASSES_SCRIPT)?;
     let stream_ctor: Value = default.get("Http2Stream")?;
+    let init: Function = ctx.eval(include_str!("stream_lifecycle.js"))?;
+    let proto = Class::<Http2Stream>::prototype(ctx)?
+        .ok_or_else(|| Exception::throw_type(ctx, "Http2Stream prototype missing"))?;
+    init.call::<_, ()>((proto,))?;
     let helper: Object = factory.call((default.clone(), stream_ctor))?;
     let wrap_fn: Function = helper.get("wrapRequestResponse")?;
     if let Some(proto) = Class::<Http2Server>::prototype(ctx)? {

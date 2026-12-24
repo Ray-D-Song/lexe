@@ -14,6 +14,7 @@ use rquickjs::{
 pub use self::array_buffer_view::*;
 pub use self::blob::*;
 pub use self::buffer::*;
+pub use self::codec::decode_to_js;
 pub use self::file::*;
 pub use self::file_list::*;
 pub use self::file_reader::*;
@@ -43,7 +44,12 @@ const EXTRA_EXPORTS: [&str; 10] = [
 
 /// Largest `ArrayBuffer` QuickJS allows (`INT32_MAX`), which bounds every Buffer.
 const MAX_LENGTH: u32 = i32::MAX as u32;
-const MAX_STRING_LENGTH: u32 = (1 << 30) - 1;
+// Node's Buffer and StringDecoder limit is measured in UTF-16 code units.
+const MAX_STRING_LENGTH: u32 = if cfg!(target_pointer_width = "32") {
+    (1 << 28) - 16
+} else {
+    (1 << 29) - 24
+};
 
 pub struct BufferModule;
 
@@ -66,7 +72,7 @@ impl ModuleDef for BufferModule {
 
         let constants = Object::new(ctx.clone())?;
         constants.set("MAX_LENGTH", MAX_LENGTH)?; // For QuickJS
-        constants.set("MAX_STRING_LENGTH", MAX_STRING_LENGTH)?; // For QuickJS
+        constants.set("MAX_STRING_LENGTH", MAX_STRING_LENGTH)?;
 
         let atob: Function = ctx.globals().get("atob")?;
         let btoa: Function = ctx.globals().get("btoa")?;

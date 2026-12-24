@@ -160,7 +160,9 @@ impl ModuleBuilder {
         }
         #[cfg(feature = "http")]
         {
-            builder = builder.with_module(crate::modules::http::HttpModule);
+            builder = builder
+                .with_global(crate::modules::http::init)
+                .with_module(crate::modules::http::HttpModule);
         }
         #[cfg(feature = "https")]
         {

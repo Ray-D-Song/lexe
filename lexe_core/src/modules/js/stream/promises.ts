@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-// @ts-ignore
-import { finished, pipeline } from "readable-stream/lib/stream/promises.js";
+// Keep the identity of the functions used by util.promisify.custom.
+import { promises } from "node:stream";
 
-export { finished, pipeline };
-export default { finished, pipeline };
+export const { finished, pipeline } = promises;
+export default promises;

@@ -1802,6 +1802,120 @@ describe("fd sync family", () => {
     cleanup();
   });
 
+  it("FileHandle writes respect append mode and the current cursor", async () => {
+    const { file, cleanup } = tmp("ABCDE");
+    try {
+      const append = await promises.open(file, "a");
+      try {
+        await append.writeFile("Z");
+        await promises.writeFile(append, "!");
+      } finally {
+        await append.close();
+      }
+      expect(readFileSync(file, "utf8")).toBe("ABCDEZ!");
+
+      const handle = await promises.open(file, "r+");
+      try {
+        await handle.read(Buffer.alloc(2), 0, 2, null);
+        await handle.writeFile("x");
+        await handle.appendFile("y");
+      } finally {
+        await handle.close();
+      }
+      expect(readFileSync(file, "utf8")).toBe("ABxyEZ!");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("transfers ownership and the current cursor only after cloning succeeds", async () => {
+    const { file, cleanup } = tmp("abcdef");
+    const handle = await promises.open(file);
+    try {
+      await handle.read(Buffer.alloc(2));
+      expect(() => structuredClone({ handle, bad() {} }, { transfer: [handle] })).toThrow();
+      expect(handle.fd).toBeGreaterThanOrEqual(0);
+      const moved = structuredClone(handle, { transfer: [handle] });
+      try {
+        expect(handle.fd).toBe(-1);
+        expect(await moved.readFile("utf8")).toBe("cdef");
+      } finally {
+        await moved.close();
+      }
+    } finally {
+      if (handle.fd !== -1) await handle.close();
+      cleanup();
+    }
+  });
+
+  it("waits for pending writes and emits close exactly once", async () => {
+    const { file, cleanup } = tmp("prior:");
+    const handle = await promises.open(file, "a");
+    let closed = 0;
+    handle.on("close", () => { closed++; });
+    try {
+      const write = handle.writeFile(Buffer.alloc(1024 * 1024, 97));
+      await Promise.all([write, handle.close(), handle.close()]);
+      await handle[Symbol.asyncDispose]();
+      expect(handle.fd).toBe(-1);
+      expect(closed).toBe(1);
+      expect(readFileSync(file).length).toBe(6 + 1024 * 1024);
+      await expect(handle.writeFile("late")).rejects.toMatchObject({ code: "EBADF" });
+    } finally {
+      await handle.close();
+      cleanup();
+    }
+  });
+
+  it("writes iterable chunks at the handle cursor and stops on cancellation", async () => {
+    const { file, cleanup } = tmp("abcde");
+    const handle = await promises.open(file, "r+");
+    try {
+      const controller = new AbortController();
+      async function* pieces() {
+        yield "A";
+        yield Buffer.from("B");
+        controller.abort();
+        yield "C";
+      }
+      await expect(handle.writeFile(pieces(), { signal: controller.signal })).rejects.toMatchObject({
+        name: "AbortError", code: "ABORT_ERR",
+      });
+      expect(readFileSync(file, "utf8")).toBe("ABcde");
+      const signal = new Proxy(controller.signal, {});
+      await expect(handle.readFile({ signal })).rejects.toMatchObject({ code: "ABORT_ERR" });
+    } finally {
+      await handle.close();
+      cleanup();
+    }
+  });
+
+  it("failed validation and already aborted I/O leave the file intact", async () => {
+    const { file, cleanup } = tmp("original");
+    try {
+      const signal = AbortSignal.abort();
+      const handle = await promises.open(file, "r+");
+      try {
+        await expect(handle.writeFile("bad", { encoding: "invalid" as BufferEncoding })).rejects.toMatchObject({
+          code: "ERR_INVALID_ARG_VALUE",
+        });
+        for (const operation of [
+          () => handle.writeFile("bad", { signal }),
+          () => promises.writeFile(file, "bad", { signal }),
+          () => handle.readFile({ signal }),
+          () => promises.readFile(file, { signal }),
+        ]) {
+          await expect(operation()).rejects.toMatchObject({ name: "AbortError", code: "ABORT_ERR" });
+        }
+      } finally {
+        await handle.close();
+      }
+      expect(readFileSync(file, "utf8")).toBe("original");
+    } finally {
+      cleanup();
+    }
+  });
+
   it("sync and async access to one descriptor share the cursor", async () => {
     const { file, cleanup } = tmp("0123456789");
     const handle: any = await (defaultImport as any).promises.open(file, "r");

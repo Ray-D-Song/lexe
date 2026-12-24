@@ -24,6 +24,15 @@ it("require('stream/promises') and node: alias share one cache object", () => {
   expect(bare).toBeDefined();
 });
 
+it("shares the promise functions with util.promisify", async () => {
+  const { promisify } = await import("node:util");
+  const { finished, pipeline, promises } = await import("node:stream");
+  const api = await import("node:stream/promises");
+  expect(promisify(finished)).toBe(api.finished);
+  expect(promisify(pipeline)).toBe(api.pipeline);
+  expect(promises.pipeline).toBe(api.pipeline);
+});
+
 it("Module.isBuiltin recognizes stream and stream/promises", () => {
   expect(Module.isBuiltin("stream")).toBe(true);
   expect(Module.isBuiltin("node:stream")).toBe(true);

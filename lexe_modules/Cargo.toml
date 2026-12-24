@@ -19,15 +19,22 @@ tls-ring = [
 ]
 tls-aws-lc = [
   "lexe_http?/tls-aws-lc",
+  "lexe_http2?/tls-aws-lc",
   "lexe_tls?/tls-aws-lc",
   "lexe_fetch?/tls-aws-lc",
 ]
 tls-graviola = [
   "lexe_http?/tls-graviola",
+  "lexe_http2?/tls-graviola",
   "lexe_tls?/tls-graviola",
   "lexe_fetch?/tls-graviola",
 ]
-tls-openssl = ["lexe_http?/tls-openssl", "lexe_tls?/tls-openssl"]
+tls-openssl = [
+  "lexe_http?/tls-openssl",
+  "lexe_http2?/tls-openssl",
+  "lexe_tls?/tls-openssl",
+  "lexe_fetch?/tls-openssl",
+]
 
 # Crypto provider features
 crypto-rust = ["lexe_crypto?/crypto-rust"]
@@ -116,7 +123,6 @@ fs = ["lexe_fs"]
 http = ["lexe_http", "lexe_http?/http1"]
 http2 = [
   "lexe_http2",
-  "lexe_http2?/tls-ring",
   "tls",
 ]
 https = [

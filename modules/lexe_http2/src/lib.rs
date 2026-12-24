@@ -4,8 +4,12 @@
 mod client;
 mod compat;
 mod constants;
+mod duplex;
 mod server;
+mod session;
 mod stream;
+mod timeout;
+mod wire;
 
 pub use server::{create_secure_server, create_server, Http2Module, Http2Server};
 

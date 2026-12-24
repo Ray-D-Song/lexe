@@ -323,6 +323,7 @@ const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function () {
     if (typeof ReadStreamCtor === "function" && stream instanceof Readable) {
       Object.setPrototypeOf(stream, ReadStreamCtor.prototype);
     }
+    if (isFileHandle) fdOpt[Symbol.for("lexe.internal.fileHandleStream")]?.(stream, "end");
     return stream;
   };
 })()"#;

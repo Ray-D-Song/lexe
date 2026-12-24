@@ -5,7 +5,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use rquickjs::{
     atom::PredefinedAtom, class::Trace, function::Opt, Class, Coerced, Ctx, FromJs, IntoJs, Null,
-    Object, Result, Value,
+    Result, Value,
 };
 use url::{quirks, Url};
 
@@ -335,39 +335,4 @@ impl<'js> URL<'js> {
     pub fn inner(&self) -> std::cell::Ref<'_, Url> {
         self.url.borrow()
     }
-}
-
-pub fn url_to_http_options<'js>(ctx: Ctx<'js>, url: Class<'js, URL<'js>>) -> Result<Object<'js>> {
-    let obj = Object::new(ctx)?;
-
-    let url = url.borrow();
-
-    let port = url.port();
-    let username = url.username();
-    let search = url.search();
-    let hash = url.url.borrow().fragment().unwrap_or("").to_string();
-
-    obj.set("protocol", url.protocol())?;
-    obj.set("hostname", url.hostname())?;
-
-    if !hash.is_empty() {
-        obj.set("hash", hash)?;
-    }
-    if !search.is_empty() {
-        obj.set("search", search)?;
-    }
-
-    obj.set("pathname", url.pathname())?;
-    obj.set("path", [url.pathname(), url.search()].join(""))?;
-    obj.set("href", url.href())?;
-
-    if !username.is_empty() {
-        obj.set("auth", [username, ":".to_string(), url.password()].join(""))?;
-    }
-
-    if !port.is_empty() {
-        obj.set("port", port)?;
-    }
-
-    Ok(obj)
 }

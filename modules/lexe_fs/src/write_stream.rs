@@ -342,6 +342,7 @@ const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function () {
     if (typeof WriteStreamCtor === "function") {
       Object.setPrototypeOf(stream, WriteStreamCtor.prototype);
     }
+    if (isFileHandle) fdOpt[Symbol.for("lexe.internal.fileHandleStream")]?.(stream, "finish");
     return stream;
   };
 })()"#;

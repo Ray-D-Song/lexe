@@ -155,10 +155,10 @@ impl Vm {
         #[cfg(feature = "async-hooks")]
         runtime.set_promise_hook(Some(promise_hook_tracker())).await;
 
-        // Unhandled promise rejections must not look like a successful idle exit.
-        // Defer emit + default handling to the next macrotask so same-turn
-        // `.catch()` can cancel before `unhandledRejection` fires (Node-like).
-        // `rejectionHandled` is not emitted yet (follow-up compat item).
+        // Initialize before loading user modules: require() can hold a
+        // userdata borrow while its module creates a rejected Promise.
+        ctx.with(|ctx| rejection_tracker_cache(&ctx).map(|_| ()))
+            .await?;
         runtime
             .set_host_promise_rejection_tracker(Some(Box::new(
                 |ctx, promise, reason, is_handled| {
@@ -214,23 +214,7 @@ impl Vm {
             options.global = global;
             let res = ctx.eval_with_options::<Value, _>(source, options)?;
             if res.is_promise() {
-                let suppress = rejection_tracker_cache(ctx)?.suppress_reason;
-                if let Ok(catcher) = ctx.eval::<Function, _>(
-                    r#"(p, suppress) => {
-  if (p && typeof p.then === "function") {
-    p.then(undefined, (e) => {
-      suppress(e);
-      if (typeof process !== "undefined" && process?.[Symbol.for("lexe.invokeUncaughtCapture")]?.(e)) {
-        return;
-      }
-      console.error(e);
-      if (typeof process !== "undefined") process.exitCode = 1;
-    });
-  }
-}"#,
-                ) {
-                    let _ = catcher.call::<_, ()>((res, suppress));
-                }
+                rejection_tracker_cache(ctx)?.entry.call::<_, ()>((res,))?;
             }
             Ok::<_, Error>(())
         })
@@ -254,56 +238,45 @@ impl Vm {
         } else {
             raw.to_string()
         };
-        // Await the dynamic import so top-level evaluation errors reject this
-        // promise (handled below). Nested async work still relies on the host
-        // promise rejection tracker for unhandled rejections.
-        let source = [
-            r#"await import(""#,
-            &resolved_entry.replace('\\', "/"),
-            r#"").catch((e) => { if (typeof process !== "undefined" && process?.[Symbol.for("lexe.invokeUncaughtCapture")]?.(e)) return; console.error(e); process.exit(1); })"#,
-        ]
-        .concat();
-
+        let resolved_entry = resolved_entry.replace('\\', "/");
+        let mut source = String::from("await import(\"");
+        json::escape::escape_json_string(&mut source, resolved_entry.as_bytes());
+        source.push_str("\")");
+        self.ctx
+            .with(|ctx| {
+                let _ =
+                    ctx.store_userdata(lexe_modules::module::extensions::EntryPath(resolved_entry));
+            })
+            .await;
         self.run(source, strict, global).await;
     }
 
     pub async fn run_bytecode(&self, bytecode: &[u8], entry_path: Option<&std::path::Path>) {
         let entry_path = entry_path.map(std::path::Path::to_path_buf);
         let rt_key = self.rt_key;
-        self.ctx
-            .async_with(async move |ctx| {
-                let result = async {
-                    let promise = {
-                        let _active = lexe_utils::perf::ActiveTurnGuard::enter(rt_key);
-                        let module = EmbeddedLoader::load_bytecode_module(ctx.clone(), bytecode)
-                            .map_err(|err| {
-                                eprintln!("Failed to evaluate module: {err:?}");
-                                err
-                            })?;
-                        let resolved_path = entry_path
-                            .or_else(|| std::env::current_exe().ok())
-                            .unwrap_or_else(|| std::path::PathBuf::from("index.js"));
-                        let entry_url = lexe_modules::module::resolver::path_or_url_to_file_url(
-                            &resolved_path.to_string_lossy(),
-                        );
-                        let meta: rquickjs::Object = module.meta()?;
-                        lexe_modules::module::resolver::populate_import_meta(
-                            &ctx, &meta, &entry_url,
-                        )?;
-                        let (_module, promise) = module.eval()?;
-                        promise
-                    };
-                    promise.into_future::<()>().await?;
-                    Ok::<_, Error>(())
-                }
-                .await
-                .catch(&ctx);
+        self.run_with(|ctx| {
+            let _active = lexe_utils::perf::ActiveTurnGuard::enter(rt_key);
+            let module = EmbeddedLoader::load_bytecode_module(ctx.clone(), bytecode)?;
+            let resolved_path = entry_path
+                .or_else(|| std::env::current_exe().ok())
+                .unwrap_or_else(|| std::path::PathBuf::from("index.js"));
+            let entry_url = lexe_modules::module::resolver::path_or_url_to_file_url(
+                &resolved_path.to_string_lossy(),
+            );
+            let meta: rquickjs::Object = module.meta()?;
+            lexe_modules::module::resolver::populate_import_meta(ctx, &meta, &entry_url)?;
+            let (_module, promise) = module.eval()?;
+            rejection_tracker_cache(ctx)?
+                .entry
+                .call::<_, ()>((promise,))
+        })
+        .await;
+    }
 
-                if let Err(err) = result {
-                    handle_uncaught_error(&ctx, err);
-                }
-            })
-            .await;
+    /// Check entry evaluation only after beforeExit has had a chance to
+    /// resolve it. Ordinary unreferenced promises never affect exit status.
+    pub fn entry_pending(ctx: &Ctx<'_>) -> Result<bool> {
+        rejection_tracker_cache(ctx)?.entry_pending.call(())
     }
 
     pub async fn idle(&self) -> StdResult<(), Box<dyn std::error::Error + Sync + Send>> {
@@ -404,6 +377,10 @@ impl<F: std::future::Future<Output = ()>> std::future::Future for IdleInstrument
     }
 }
 
+fn queue_rejection_check<'js>(ctx: Ctx<'js>, callback: Function<'js>) -> Result<()> {
+    lexe_utils::ctx::enqueue_host_job(ctx, callback, true)
+}
+
 fn track_promise_rejection<'js>(
     ctx: Ctx<'js>,
     promise: Value<'js>,
@@ -421,7 +398,8 @@ fn track_promise_rejection<'js>(
 #[derive(Clone, rquickjs::JsLifetime)]
 struct RejectionTrackerCache<'js> {
     track: Function<'js>,
-    suppress_reason: Function<'js>,
+    entry: Function<'js>,
+    entry_pending: Function<'js>,
 }
 
 fn rejection_tracker_cache<'js>(ctx: &Ctx<'js>) -> Result<RejectionTrackerCache<'js>> {
@@ -429,67 +407,12 @@ fn rejection_tracker_cache<'js>(ctx: &Ctx<'js>) -> Result<RejectionTrackerCache<
         return Ok(cached.clone());
     }
 
-    // Node-like: only emit / default-log after a macrotask, so same-turn `.catch()`
-    // can cancel. `rejectionHandled` is intentionally not emitted yet.
-    let obj: rquickjs::Object = ctx.eval(
-        r#"
-(() => {
-  const pending = new Map();
-  const suppressed = new Set();
-  let scheduled = false;
-  const flush = () => {
-    scheduled = false;
-    for (const [promise, reason] of pending) {
-      pending.delete(promise);
-      if (suppressed.has(reason)) {
-        suppressed.delete(reason);
-        continue;
-      }
-      let handled = false;
-      try {
-        handled = process.emit("unhandledRejection", reason, promise) === true;
-      } catch (_) {}
-      if (handled) continue;
-      try {
-        console.error("UnhandledPromiseRejection:", reason);
-      } catch (_) {}
-      try {
-        process.exitCode = 1;
-      } catch (_) {}
-    }
-    suppressed.clear();
-  };
-  const schedule = () => {
-    if (scheduled) return;
-    scheduled = true;
-    if (typeof setImmediate === "function") setImmediate(flush);
-    else if (typeof setTimeout === "function") setTimeout(flush, 0);
-    else Promise.resolve().then(flush);
-  };
-  return {
-    track(promise, reason, isHandled) {
-      if (isHandled || suppressed.has(reason)) {
-        pending.delete(promise);
-        return;
-      }
-      pending.set(promise, reason);
-      schedule();
-    },
-    suppressReason(reason) {
-      suppressed.add(reason);
-      for (const [promise, r] of pending) {
-        if (r === reason) pending.delete(promise);
-      }
-      schedule();
-    },
-  };
-})()
-"#,
-    )?;
-
+    let factory: Function = ctx.eval(include_str!("rejections.js"))?;
+    let obj: rquickjs::Object = factory.call((Func::from(queue_rejection_check),))?;
     let cache = RejectionTrackerCache {
         track: obj.get("track")?,
-        suppress_reason: obj.get("suppressReason")?,
+        entry: obj.get("entry")?,
+        entry_pending: obj.get("entryPending")?,
     };
     let _ = ctx.store_userdata(cache.clone());
     if let Some(cached) = ctx.userdata::<RejectionTrackerCache>() {
@@ -504,6 +427,13 @@ fn handle_uncaught_error<'js>(ctx: &Ctx<'js>, err: rquickjs::CaughtError<'js>) {
         if crate::modules::process::try_invoke_uncaught_exception_capture(ctx, ex.clone().into()) {
             return;
         }
+    }
+    #[cfg(feature = "process")]
+    if let Some(worker) = crate::modules::process::lifecycle::WorkerExit::current(ctx) {
+        if !worker.requested() {
+            worker.fail(err.to_string());
+        }
+        return;
     }
     print_error_and_exit(ctx, err);
 }

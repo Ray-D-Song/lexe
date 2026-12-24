@@ -1,6 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use lexe_utils::module::{export_default, ModuleInfo};
+use lexe_utils::module::ModuleInfo;
 use rquickjs::{
     module::{Declarations, Exports, ModuleDef},
     Ctx, Object, Result, Value,
@@ -97,7 +97,7 @@ const QUERYSTRING_FACTORY: &str = r#"(function () {
           hexTable[0x80 | (c & 0x3f)];
       } else {
         if (i + 1 === len) {
-          throw new URIError("URI malformed");
+          throw Object.assign(new URIError("URI malformed"), {code: "ERR_INVALID_URI"});
         }
         i++;
         c = 0x10000 + (((c & 0x3ff) << 10) | (str.charCodeAt(i) & 0x3ff));
@@ -199,7 +199,7 @@ const QUERYSTRING_FACTORY: &str = r#"(function () {
     sep = sep || "&";
     eq = eq || "=";
 
-    let encode = qsEscape;
+    let encode = api.escape;
     if (options && typeof options.encodeURIComponent === "function") {
       encode = options.encodeURIComponent;
     }
@@ -284,7 +284,7 @@ const QUERYSTRING_FACTORY: &str = r#"(function () {
       pairs = options.maxKeys > 0 ? options.maxKeys : -1;
     }
 
-    let decode = qsUnescape;
+    let decode = api.unescape;
     if (options && typeof options.decodeURIComponent === "function") {
       decode = options.decodeURIComponent;
     }
@@ -392,7 +392,7 @@ const QUERYSTRING_FACTORY: &str = r#"(function () {
     return obj;
   }
 
-  return {
+  const api = {
     stringify,
     parse,
     escape: qsEscape,
@@ -401,15 +401,8 @@ const QUERYSTRING_FACTORY: &str = r#"(function () {
     encode: stringify,
     decode: parse,
   };
+  return api;
 })()"#;
-
-fn create_querystring<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-    let module_value: Value = ctx.eval(QUERYSTRING_FACTORY)?;
-    Ok(module_value
-        .as_object()
-        .expect("querystring module")
-        .clone())
-}
 
 pub struct QuerystringModule;
 
@@ -427,16 +420,14 @@ impl ModuleDef for QuerystringModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-        let querystring = create_querystring(ctx)?;
-
-        export_default(ctx, exports, |default| {
-            for name in querystring.keys::<String>() {
-                let name = name?;
-                let value: Value = querystring.get(&name)?;
-                default.set(name, value)?;
-            }
-            Ok(())
-        })
+        let querystring: Object = ctx.eval(QUERYSTRING_FACTORY)?;
+        for name in querystring.keys::<String>() {
+            let name = name?;
+            let value: Value = querystring.get(&name)?;
+            exports.export(name, value)?;
+        }
+        exports.export("default", querystring)?;
+        Ok(())
     }
 }
 

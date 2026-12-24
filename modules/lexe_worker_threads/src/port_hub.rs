@@ -288,6 +288,7 @@ pub fn register_codecs() {
         try_rebuild: rebuild_port_value,
     });
     register_native_transfer_codec(NativeTransferCodec {
+        commit: None,
         name: "MessagePort",
         try_transfer: transfer_port,
     });

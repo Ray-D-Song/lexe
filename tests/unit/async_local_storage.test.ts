@@ -57,6 +57,18 @@ it("restores store after synchronous throw", () => {
   expect(als.getStore()).toBeUndefined();
 });
 
+it("does not leak the first enterWith after await into its caller", async () => {
+  const local = new AsyncLocalStorage<string>();
+  await (async () => {
+    await 0;
+    local.enterWith("child");
+    await Promise.resolve();
+    expect(local.getStore()).toBe("child");
+  })();
+  expect(local.getStore()).toBeUndefined();
+  local.disable();
+});
+
 it("enterWith persists until replaced", () => {
   const als = new AsyncLocalStorage<string>();
   als.enterWith("entered");

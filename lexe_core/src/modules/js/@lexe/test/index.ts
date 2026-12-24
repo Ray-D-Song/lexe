@@ -44,6 +44,8 @@ type WorkerData = {
   stdOutBuffer: CircularBuffer;
   stdErrBuffer: CircularBuffer;
   completed: boolean;
+  exitTimeout?: Timeout;
+  exited?: boolean;
   childProc?: ChildProcess;
   lastUpdate: number;
   success: boolean;
@@ -97,7 +99,6 @@ class TestServer {
   private static CROSS = "\u2718";
   static ERROR_CODE_SOCKET_ERROR = 1;
   static ERROR_CODE_SOCKET_WRITE_ERROR = 2;
-  static ERROR_CODE_PROCESS_ERROR = 4;
   static ERROR_CODE_HANDLE_DATA = 8;
 
   private server: net.Server | null = null;
@@ -116,6 +117,7 @@ class TestServer {
   private totalSuccess: number = 0;
   private totalSkipped: number = 0;
   private totalFailed: number = 0;
+  private fileErrors = 0;
   private totalOnly: number = 0;
   private lastUpdate = 0;
   private updateInterval: Timeout | null = null;
@@ -124,7 +126,6 @@ class TestServer {
   private shutdownPending = false;
   private nextWorkerId = 0;
   private activeWorkers = 0;
-  private printFinalResults = false;
 
   constructor(
     testFiles: string[],
@@ -194,8 +195,8 @@ class TestServer {
     });
     socket.on("error", (error) => {
       const workerId = this.workerIdBySocket.get(socket);
-      if (!workerId || !this.workerData[workerId].completed) {
-        if (workerId) {
+      if (workerId === undefined || !this.workerData[workerId].completed) {
+        if (workerId !== undefined) {
           const workerData = this.workerData[workerId];
           const stdErr = workerData.stdErrBuffer.getContent().toString();
           const stdOut = workerData.stdOutBuffer.getContent().toString();
@@ -276,24 +277,15 @@ class TestServer {
     proc.stdout.on("data", (data) => {
       stdOutBuffer.append(data);
     });
-    proc.on("error", (error) => {
-      this.handleError(TestServer.ERROR_CODE_PROCESS_ERROR, error, {
-        id,
-        ended: performance.now(),
-      });
-    });
-    proc.on("exit", (code) => {
-      if (code != 0) {
-        this.handleError(
-          TestServer.ERROR_CODE_PROCESS_ERROR,
-          new Error("Worker process exited with a non-zero exit code"),
-          {
-            id,
-            ended: performance.now(),
-          }
-        );
-        this.handleWorkerCompleted(id);
+    proc.once("error", (error) => this.finishWorker(id, error));
+    proc.once("exit", (code) => {
+      let error: Error | undefined;
+      if (!workerData.completed) {
+        error = new Error(`Worker process exited before reporting completion (code ${code})`);
+      } else if (code !== 0) {
+        error = new Error("Worker process exited with a non-zero exit code");
       }
+      this.finishWorker(id, error);
     });
     workerData.connectionTimeout = setTimeout(() => {
       try {
@@ -313,11 +305,6 @@ class TestServer {
       case TestServer.ERROR_CODE_SOCKET_ERROR: {
         console.error(`Socket error,`, error);
         process.exit(1);
-      }
-      case TestServer.ERROR_CODE_PROCESS_ERROR: {
-        const { id: workerId, ended } = details;
-        this.handleTestError(workerId, error, ended);
-        break;
       }
     }
   }
@@ -414,6 +401,7 @@ class TestServer {
           const test = workerData.currentTest!;
           test.ended = ended;
           test.success = true;
+          workerData.currentTest = null;
         }
 
         workerData.currentPath.pop();
@@ -439,51 +427,39 @@ class TestServer {
     }
     return { response: null, workerId: workerId! };
   }
+  // The completion message and the process exit are distinct. Only arm
+  // the cleanup watchdog for a live child that has sent its last message.
   private handleWorkerCompleted(workerId: number) {
-    const workerData = this.workerData[workerId];
-    if (workerData.completed) {
-      return;
-    }
-    workerData.completed = true;
-    this.completedWorkers++;
+    const worker = this.workerData[workerId];
+    if (worker.completed) return;
+    worker.completed = true;
+    worker.exitTimeout = setTimeout(() => {
+      this.handleTestError(workerId, new Error(
+        "Test did not exit within 1s. It does not properly clean up created resources (servers, timeouts etc)"
+      ), performance.now());
+      worker.childProc?.kill();
+    }, 1000);
+  }
+
+  private finishWorker(id: number, error?: Error) {
+    const worker = this.workerData[id];
+    if (worker.exited) return;
+    worker.exited = true;
+    worker.completed = true;
+    if (worker.connectionTimeout) clearTimeout(worker.connectionTimeout);
+    if (worker.exitTimeout) clearTimeout(worker.exitTimeout);
+    if (error && worker.success) this.handleTestError(id, error, performance.now());
     this.activeWorkers--;
-
-    const shutdownOrPrint = () => {
-      if (
-        this.completedWorkers == this.testFiles.length &&
-        !this.printFinalResults
-      ) {
-        this.printFinalResults = true;
-        clearInterval(this.updateInterval!);
-        this.tick();
-        this.printResults();
-        if (!workerData.writeInProgress) {
-          this.shutdown();
-        } else {
-          this.shutdownPending = true;
-        }
-      }
-    };
-
-    if (workerData.childProc) {
-      const exitTimeout = setTimeout(() => {
-        const error = new Error(
-          "Test did not exit within 1s. It does not properly clean up created resources (servers, timeouts etc)"
-        );
-        this.handleTestError(workerId, error, performance.now());
-        try {
-          workerData.childProc?.kill();
-        } catch {}
-      }, 1000);
-
-      workerData.childProc?.once("exit", () => {
-        clearTimeout(exitTimeout);
-        shutdownOrPrint();
-      });
+    this.completedWorkers++;
+    if (this.completedWorkers === this.testFiles.length) {
+      clearInterval(this.updateInterval!);
+      this.tick();
+      this.printResults();
+      if (worker.writeInProgress) this.shutdownPending = true;
+      else this.shutdown();
     } else {
-      shutdownOrPrint();
+      this.spawnWorkers();
     }
-    this.spawnWorkers();
   }
 
   shutdown() {
@@ -491,19 +467,13 @@ class TestServer {
     this.server?.close(() => {
       //XXX force exit on windows
       if (IS_WINDOWS) {
-        process.exit(0);
+        process.exit(process.exitCode ?? 0);
       }
     });
   }
   handleTestError(workerId: number, error: any, ended: number) {
     const workerData = this.workerData[workerId];
-    const test = workerData.currentTest || {
-      desc: "",
-      success: false,
-      started: 0,
-      ended: 0,
-      error,
-    };
+    const test = workerData.currentTest;
     workerData.success = false;
     const results = this.results.get(workerData.file!);
     if (results) {
@@ -519,10 +489,15 @@ class TestServer {
     workerData.stdErrBuffer.clear();
     workerData.stdOutBuffer.clear();
     this.filesFailed.set(workerData.file!, testFailures);
-    this.totalFailed++;
-    test.ended = ended;
-    test.error = error;
-    test.success = false;
+    if (test) {
+      this.totalFailed++;
+      test.ended = ended;
+      test.error = error;
+      test.success = false;
+      workerData.currentTest = null;
+    } else {
+      this.fileErrors++;
+    }
     workerData.currentPath.pop();
   }
 
@@ -553,8 +528,7 @@ class TestServer {
         try {
           workerData.childProc?.kill();
         } catch {}
-        workerData.childProc = undefined;
-        this.handleWorkerCompleted(parseInt(id));
+        workerData.completed = true;
       }
     }
 
@@ -680,19 +654,20 @@ class TestServer {
       output += "\n";
     }
 
-    if (this.totalFailed == 0) {
+    if (this.filesFailed.size === 0) {
       output += Color.GREEN_BACKGROUND(
         Color.BOLD(` ${TestServer.CHECKMARK} ALL PASS `)
       );
     } else {
       output += Color.RED_BACKGROUND(
-        Color.BOLD(` ${TestServer.CHECKMARK} TESTS FAILED `)
+        Color.BOLD(` ${TestServer.CROSS} TESTS FAILED `)
       );
     }
     output += ` ${Color.DIM(TestServer.elapsed({ started: this.started, ended }))}\n`;
     output += `${this.totalSuccess} passed, ${this.totalFailed} failed, ${this.totalSkipped} skipped, ${this.totalTests} tests\n`;
+    if (this.fileErrors) output += `${this.fileErrors} file error${this.fileErrors === 1 ? "" : "s"}\n`;
     console.log(output);
-    if (this.totalFailed > 0) {
+    if (this.filesFailed.size > 0) {
       output = "";
       const sortedFilesFailed = new Map(
         Array.from(this.filesFailed.entries()).sort(([keyA], [keyB]) =>

@@ -1,6 +1,10 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
+mod flavor;
 mod glob;
+
+use flavor::{split_ext, Flavor, HOST};
+use lexe_utils::error::invalid_arg;
 
 use std::{
     borrow::Cow,
@@ -12,15 +16,10 @@ use rquickjs::{
     function::Opt,
     module::{Declarations, Exports, ModuleDef},
     prelude::{Func, Rest},
-    Ctx, Exception, IntoJs, Object, Result, Value,
+    Ctx, IntoJs, Object, Result, Value,
 };
 
 pub struct PathModule;
-
-#[cfg(windows)]
-const DELIMITER: char = ';';
-#[cfg(not(windows))]
-const DELIMITER: char = ':';
 
 #[cfg(windows)]
 pub const CURRENT_DIR_STR: &str = ".\\";
@@ -73,257 +72,15 @@ fn find_last_sep(path: &str) -> Option<usize> {
 }
 
 pub fn dirname<'a, P: Into<Cow<'a, str>>>(path: P) -> String {
-    let path = path.into();
-    let len = path.len();
-
-    if len == 0 {
-        return ".".into();
-    }
-
-    let bytes = path.as_bytes();
-
-    #[cfg(windows)]
-    {
-        if len == 1 {
-            return if is_sep(bytes[0]) {
-                path.into_owned()
-            } else {
-                ".".to_string()
-            };
-        }
-
-        // Determine root end and search offset
-        let (root_end, offset) = if is_sep(bytes[0]) {
-            if is_sep(bytes[1]) {
-                // UNC path: \\server\share
-                parse_unc_root(bytes, len).unwrap_or((1, 1))
-            } else {
-                (1, 1)
-            }
-        } else if bytes.len() > 1 && is_drive_letter(bytes[0]) && bytes[1] == b':' {
-            let r = if len > 2 && is_sep(bytes[2]) { 3 } else { 2 };
-            (r, r)
-        } else {
-            (0, 0)
-        };
-
-        // Find last separator (skipping trailing separators)
-        let end = find_dirname_end(bytes, offset);
-
-        match end {
-            Some(e) => &path[..e],
-            None if root_end > 0 => &path[..root_end],
-            None => ".",
-        }
-        .into()
-    }
-
-    #[cfg(not(windows))]
-    {
-        if len == 1 {
-            return if bytes[0] == b'/' {
-                path.into_owned()
-            } else {
-                ".".into()
-            };
-        }
-
-        let has_root = bytes[0] == b'/';
-        let end = find_dirname_end(bytes, 1);
-
-        match end {
-            Some(e) if has_root && e == 1 => "//",
-            Some(e) => &path[..e],
-            None if has_root => "/",
-            None => ".",
-        }
-        .into()
-    }
-}
-
-#[cfg(windows)]
-fn is_sep(c: u8) -> bool {
-    c == b'/' || c == b'\\'
-}
-
-#[cfg(windows)]
-fn is_drive_letter(c: u8) -> bool {
-    c.is_ascii_alphabetic()
-}
-
-#[cfg(windows)]
-fn parse_unc_root(bytes: &[u8], len: usize) -> Option<(usize, usize)> {
-    let mut j = 2;
-    // Skip server name
-    while j < len && !is_sep(bytes[j]) {
-        j += 1;
-    }
-    if j >= len || j == 2 {
-        return None;
-    }
-    // Skip separators
-    while j < len && is_sep(bytes[j]) {
-        j += 1;
-    }
-    if j >= len {
-        return None;
-    }
-    let share_start = j;
-    // Skip share name
-    while j < len && !is_sep(bytes[j]) {
-        j += 1;
-    }
-    if j == share_start {
-        return None;
-    }
-    if j == len {
-        return None;
-    } // UNC root only - caller handles this
-    Some((j + 1, j + 1))
-}
-
-fn find_dirname_end(bytes: &[u8], offset: usize) -> Option<usize> {
-    let mut matched_slash = true;
-    for i in (offset..bytes.len()).rev() {
-        #[cfg(windows)]
-        let is_separator = is_sep(bytes[i]);
-        #[cfg(not(windows))]
-        let is_separator = bytes[i] == b'/';
-
-        if is_separator {
-            if !matched_slash {
-                return Some(i);
-            }
-        } else {
-            matched_slash = false;
-        }
-    }
-    None
+    HOST.dirname(&path.into()).into()
 }
 
 pub fn name_extname(path: &str) -> (&str, &str) {
-    let path = strip_last_sep(path);
-    let sep_pos = find_last_sep(path);
-
-    let path = match sep_pos {
-        Some(idx) => &path[idx + 1..],
-        None => path,
-    };
-    if path.starts_with('.') {
-        return (path, "");
-    }
-    match path.rfind('.') {
-        Some(idx) => path.split_at(idx),
-        None => (path, ""),
-    }
-}
-
-fn strip_last_sep(path: &str) -> &str {
-    if ends_with_sep(path) {
-        &path[..path.len() - 1]
-    } else {
-        path
-    }
+    split_ext(HOST.basename(path, None))
 }
 
 pub fn basename(path: String, suffix: Opt<String>) -> String {
-    #[cfg(windows)]
-    {
-        if path.is_empty() || path == MAIN_SEPARATOR_STR || path == FORWARD_SLASH_STR {
-            return String::from("");
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if path.is_empty() || path == MAIN_SEPARATOR_STR {
-            return String::from("");
-        }
-    }
-
-    let (base, ext) = name_extname(&path);
-    let mut name = [base, ext].concat();
-    if let Some(suffix) = suffix.0 {
-        if let Some(location) = name.rfind(&suffix) {
-            name.truncate(location);
-            return name;
-        }
-    }
-    name
-}
-
-fn extname(path: String) -> String {
-    let (_, ext) = name_extname(&path);
-    ext.to_string()
-}
-
-fn format(obj: Object) -> String {
-    let dir: String = obj.get("dir").unwrap_or_default();
-    let root: String = obj.get("root").unwrap_or_default();
-    let base: String = obj.get("base").unwrap_or_default();
-    let name: String = obj.get("name").unwrap_or_default();
-    let ext: String = obj.get("ext").unwrap_or_default();
-
-    let mut path = String::new();
-    if !dir.is_empty() {
-        path.push_str(&dir);
-        if !ends_with_sep(&dir) {
-            path.push(MAIN_SEPARATOR);
-        }
-    } else if !root.is_empty() {
-        path.push_str(&root);
-        if !ends_with_sep(&root) {
-            path.push(MAIN_SEPARATOR);
-        }
-    }
-    if !base.is_empty() {
-        path.push_str(&base);
-    } else {
-        path.push_str(&name);
-        if !ext.is_empty() {
-            if !ext.starts_with('.') {
-                path.push('.');
-            }
-            path.push_str(&ext);
-        }
-    }
-    path
-}
-
-fn parse(ctx: Ctx, path_str: String) -> Result<Object> {
-    let obj = Object::new(ctx)?;
-    let path = Path::new(&path_str);
-    let parent = path
-        .parent()
-        .map(|p| p.to_str().unwrap())
-        .unwrap_or_default();
-    let filename = path
-        .file_name()
-        .map(|n| n.to_str().unwrap())
-        .unwrap_or_default();
-
-    let (name, extension) = name_extname(filename);
-
-    let root = path
-        .components()
-        .next()
-        .and_then(|c| match c {
-            Component::Prefix(prefix) => prefix.as_os_str().to_str(),
-            Component::RootDir => c.as_os_str().to_str(),
-            _ => Some(""),
-        })
-        .unwrap_or_default();
-
-    obj.set("root", root)?;
-    obj.set("dir", parent)?;
-    obj.set("base", [name, extension].concat())?;
-    obj.set("ext", extension)?;
-    obj.set("name", name)?;
-
-    Ok(obj)
-}
-
-fn join(parts: Rest<String>) -> String {
-    join_path(parts.0.iter())
+    HOST.basename(&path, suffix.0.as_deref()).into()
 }
 
 pub fn join_path<S, I>(parts: I) -> String
@@ -611,203 +368,51 @@ pub fn is_absolute(path: &str) -> bool {
     path.starts_with(MAIN_SEPARATOR)
 }
 
-fn join_posix(parts: Rest<String>) -> String {
-    join_path_with_separator(parts.0.iter(), true)
-}
-
-fn resolve_posix(path: Rest<String>) -> Result<String> {
-    resolve_path_with_separator(path.0, true)
-}
-
-fn normalize_posix(path: String) -> String {
-    join_path_with_separator([path].iter(), true)
-}
-
-fn is_absolute_posix(path: String) -> bool {
-    path.starts_with('/')
-}
-
-fn join_win32(parts: Rest<String>) -> String {
-    // Force backslash separator semantics on all platforms for win32 path API.
-    #[cfg(windows)]
-    {
-        join_path_with_separator(parts.0.iter(), false)
+fn cwd(ctx: &Ctx<'_>) -> Result<String> {
+    if let Some(process) = ctx.globals().get::<_, Option<Object>>("process")? {
+        let cwd = process.get::<_, rquickjs::Function>("cwd")?;
+        return cwd.call((rquickjs::function::This(process),));
     }
-    #[cfg(not(windows))]
-    {
-        // Approximate Node's path.win32.join on POSIX hosts: join then use `\`.
-        let joined = join_path_with_separator(parts.0.iter(), true);
-        joined.replace('/', "\\")
-    }
+    Ok(std::env::current_dir()?.to_string_lossy().into_owned())
 }
 
-fn resolve_win32_strs<S: AsRef<str>>(parts: &[S]) -> std::result::Result<String, std::io::Error> {
-    let mut resolved_device = String::new();
-    let mut resolved_tail = String::new();
-    let mut resolved_absolute = false;
-
-    // Iterate right-to-left (stopping after processing current working directory if needed).
-    for step in (0..=parts.len()).rev() {
-        let owned_cwd: String;
-        let path_str: &str = if step > 0 {
-            parts[step - 1].as_ref()
-        } else {
-            owned_cwd = std::env::current_dir()?.to_string_lossy().into_owned();
-            &owned_cwd
-        };
-
-        if path_str.is_empty() {
-            continue;
-        }
-
-        let bytes = path_str.as_bytes();
-        let len = bytes.len();
-        let mut root_end = 0usize;
-        let mut device = String::new();
-        let mut is_absolute = false;
-
-        if len == 1 {
-            if matches!(bytes[0], b'/' | b'\\') {
-                root_end = 1;
-                is_absolute = true;
-            }
-        } else if matches!(bytes[0], b'/' | b'\\') {
-            if matches!(bytes[1], b'/' | b'\\') {
-                // UNC or device root: `\\server\share`
-                let mut j = 2usize;
-                let mut last = j;
-                while j < len && !matches!(bytes[j], b'/' | b'\\') {
-                    j += 1;
-                }
-                if j < len && j != last {
-                    let first_part = &path_str[last..j];
-                    last = j;
-                    while j < len && matches!(bytes[j], b'/' | b'\\') {
-                        j += 1;
-                    }
-                    if j < len && j != last {
-                        last = j;
-                        while j < len && !matches!(bytes[j], b'/' | b'\\') {
-                            j += 1;
-                        }
-                        if j == len || j != last {
-                            let second_part = &path_str[last..j];
-                            device = format!("\\\\{first_part}\\{second_part}");
-                            root_end = if j == len { j } else { j + 1 };
-                        }
-                    }
-                } else {
-                    root_end = 1;
-                }
-            } else {
-                root_end = 1;
-            }
-            is_absolute = true;
-        } else if bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            device = path_str[..2].to_string();
-            root_end = 2;
-            if len > 2 && matches!(bytes[2], b'/' | b'\\') {
-                is_absolute = true;
-                root_end = 3;
-            }
-        }
-
-        if !device.is_empty() {
-            if !resolved_device.is_empty() {
-                if !device.eq_ignore_ascii_case(&resolved_device) {
-                    continue;
-                }
-            } else {
-                resolved_device = device;
-            }
-        }
-
-        if resolved_absolute {
-            if !resolved_device.is_empty() {
-                break;
-            }
-        } else {
-            let tail = &path_str[root_end..];
-            if !tail.is_empty() {
-                if resolved_tail.is_empty() {
-                    resolved_tail = tail.to_string();
-                } else {
-                    resolved_tail = format!("{tail}\\{resolved_tail}");
-                }
-            }
-            resolved_absolute = is_absolute;
-            if is_absolute && !resolved_device.is_empty() {
-                break;
-            }
-        }
-    }
-
-    // Normalize segments in resolved_tail (`/` -> `\`, resolve `.` and `..`).
-    let normalized_tail = normalize_win32_tail(&resolved_tail, resolved_absolute);
-    if !resolved_absolute {
-        return Ok(if normalized_tail.is_empty() {
-            format!("{resolved_device}.")
-        } else {
-            format!("{resolved_device}{normalized_tail}")
-        });
-    }
-    if resolved_device.is_empty() {
-        return Ok(format!("\\{normalized_tail}"));
-    }
-    Ok(format!("{resolved_device}\\{normalized_tail}"))
+/// Resolve a file URL's explicit platform flavor using the same rules as node:path.
+pub fn resolve_for_platform(ctx: &Ctx<'_>, path: String, windows: bool) -> Result<String> {
+    let flavor = if windows {
+        Flavor::Win32
+    } else {
+        Flavor::Posix
+    };
+    flavor.resolve(&[path], || cwd(ctx))
 }
 
-fn normalize_win32_tail(tail: &str, allow_above_root_drop: bool) -> String {
-    let mut stack: Vec<&str> = Vec::new();
-    for seg in tail.split(['/', '\\']) {
-        match seg {
-            "" | "." => {},
-            ".." => {
-                if stack.last().is_some_and(|s| *s != "..") {
-                    stack.pop();
-                } else if !allow_above_root_drop {
-                    stack.push("..");
-                }
-            },
-            _ => stack.push(seg),
-        }
-    }
-    stack.join("\\")
-}
-
-fn resolve_win32(path: Rest<String>) -> Result<String> {
-    Ok(resolve_win32_strs(&path.0)?)
-}
-
-fn to_namespaced_path_posix<'js>(path: Value<'js>) -> Value<'js> {
-    path
-}
-
-fn to_namespaced_path_win32<'js>(ctx: Ctx<'js>, path: Value<'js>) -> Result<Value<'js>> {
+fn to_namespaced_path<'js>(
+    ctx: Ctx<'js>,
+    flavor: Flavor,
+    path: Opt<Value<'js>>,
+) -> Result<Value<'js>> {
+    let path = path.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
     let Some(s_val) = path.as_string() else {
         return Ok(path);
     };
+    if flavor == Flavor::Posix {
+        return Ok(path);
+    }
     let s = s_val.to_string()?;
     if s.is_empty() {
         return Ok(path);
     }
-    let resolved = resolve_win32_strs(&[s])?;
+    let resolved = flavor.resolve(&[s], || cwd(&ctx))?;
     if resolved.len() <= 2 {
         return Ok(path);
     }
-    let bytes = resolved.as_bytes();
-    let out = if bytes.starts_with(b"\\\\") {
-        // UNC paths (excluding `\\?\` and `\\.\`) become `\\?\UNC\...`.
-        if !matches!(bytes.get(2), Some(b'?') | Some(b'.')) {
-            format!("\\\\?\\UNC\\{}", &resolved[2..])
-        } else {
+    let out = if let Some(unc) = resolved.strip_prefix("\\\\") {
+        if unc.starts_with(['?', '.']) {
             resolved
+        } else {
+            format!("\\\\?\\UNC\\{unc}")
         }
-    } else if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && bytes[2] == b'\\'
-    {
+    } else if resolved.as_bytes().get(1..3) == Some(b":\\") {
         format!("\\\\?\\{resolved}")
     } else {
         resolved
@@ -815,53 +420,62 @@ fn to_namespaced_path_win32<'js>(ctx: Ctx<'js>, path: Value<'js>) -> Result<Valu
     out.into_js(&ctx)
 }
 
-fn throw_invalid_arg_type(ctx: &Ctx<'_>, name: &str, value: &Value<'_>) -> rquickjs::Error {
-    let type_name = value.type_of().as_str();
-    let msg = format!("The \"{name}\" argument must be of type string. Received type {type_name}");
-    if let Ok(ctor) = ctx.globals().get::<_, rquickjs::Function>("TypeError") {
-        if let Ok(err) = ctor.call::<_, Object>((msg.clone(),)) {
-            let _ = err.set("code", "ERR_INVALID_ARG_TYPE");
-            return ctx.throw(err.into_value());
+fn string_arg(ctx: &Ctx<'_>, name: &str, arg: Opt<Value<'_>>) -> Result<String> {
+    arg.0
+        .as_ref()
+        .and_then(Value::as_string)
+        .ok_or_else(|| invalid_arg(ctx, name, "string", arg.0.as_ref()))?
+        .to_string()
+}
+
+fn paths(ctx: &Ctx<'_>, parts: Rest<Value<'_>>) -> Result<Vec<String>> {
+    parts
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            part.as_string()
+                .ok_or_else(|| invalid_arg(ctx, &format!("paths[{i}]"), "string", Some(part)))?
+                .to_string()
+        })
+        .collect()
+}
+
+fn format_path(ctx: Ctx<'_>, flavor: Flavor, arg: Opt<Value<'_>>) -> Result<String> {
+    let obj = arg
+        .0
+        .as_ref()
+        .and_then(Value::as_object)
+        .filter(|o| !o.is_array() && !o.is_function())
+        .ok_or_else(|| invalid_arg(&ctx, "pathObject", "object", arg.0.as_ref()))?;
+    let field = |name: &str| -> Result<String> {
+        Ok(obj
+            .get::<_, Option<rquickjs::Coerced<String>>>(name)?
+            .map(|v| v.0)
+            .unwrap_or_default())
+    };
+    let mut dir = field("dir")?;
+    let root = field("root")?;
+    if dir.is_empty() {
+        dir = root.clone();
+    }
+    let mut base = field("base")?;
+    if base.is_empty() {
+        base = field("name")?;
+        let ext = field("ext")?;
+        if !ext.is_empty() && !ext.starts_with('.') {
+            base.push('.');
         }
+        base.push_str(&ext);
     }
-    Exception::throw_type(ctx, &msg)
-}
-
-fn matches_glob_impl<'js>(
-    ctx: &Ctx<'js>,
-    path: Value<'js>,
-    pattern: Value<'js>,
-    is_windows: bool,
-) -> Result<bool> {
-    let Some(path_js) = path.as_string() else {
-        return Err(throw_invalid_arg_type(ctx, "path", &path));
-    };
-    let Some(pattern_js) = pattern.as_string() else {
-        return Err(throw_invalid_arg_type(ctx, "pattern", &pattern));
-    };
-    let path_str = path_js.to_string()?;
-    let pattern_str = pattern_js.to_string()?;
-    Ok(glob::matches_glob(&path_str, &pattern_str, is_windows))
-}
-
-fn matches_glob_posix<'js>(ctx: Ctx<'js>, path: Value<'js>, pattern: Value<'js>) -> Result<bool> {
-    matches_glob_impl(&ctx, path, pattern, false)
-}
-
-fn matches_glob_win32<'js>(ctx: Ctx<'js>, path: Value<'js>, pattern: Value<'js>) -> Result<bool> {
-    matches_glob_impl(&ctx, path, pattern, true)
-}
-
-fn is_absolute_win32(path: String) -> bool {
-    let bytes = path.as_bytes();
-    if bytes.first() == Some(&b'\\') || bytes.first() == Some(&b'/') {
-        return true;
+    if dir.is_empty() {
+        return Ok(base);
     }
-    // Drive letter paths: C:\ or C:/
-    bytes.len() >= 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes.get(2) == Some(&b'\\') || bytes.get(2) == Some(&b'/') || bytes.len() == 2)
+    if dir != root {
+        dir.push_str(flavor.sep());
+    }
+    dir.push_str(&base);
+    Ok(dir)
 }
 
 fn declare_path_exports(declare: &Declarations) -> Result<()> {
@@ -886,64 +500,131 @@ fn declare_path_exports(declare: &Declarations) -> Result<()> {
     Ok(())
 }
 
-fn build_posix_and_win32<'js>(ctx: &Ctx<'js>) -> Result<(Object<'js>, Object<'js>)> {
-    let ns_posix = Func::from(to_namespaced_path_posix).into_js(ctx)?;
-    let ns_win32 = Func::from(to_namespaced_path_win32).into_js(ctx)?;
-    let glob_posix = Func::from(matches_glob_posix).into_js(ctx)?;
-    let glob_win32 = Func::from(matches_glob_win32).into_js(ctx)?;
-
-    let posix = Object::new(ctx.clone())?;
-    posix.set("dirname", Func::from(dirname::<String>))?;
-    posix.set("basename", Func::from(basename))?;
-    posix.set("extname", Func::from(extname))?;
-    posix.set("format", Func::from(format))?;
-    posix.set("parse", Func::from(parse))?;
-    posix.set("join", Func::from(join_posix))?;
-    posix.set("relative", Func::from(relative::<String, String>))?;
-    posix.set("resolve", Func::from(resolve_posix))?;
-    posix.set("normalize", Func::from(normalize_posix))?;
-    posix.set("isAbsolute", Func::from(is_absolute_posix))?;
-    posix.set("toNamespacedPath", ns_posix.clone())?;
-    posix.set("_makeLong", ns_posix)?;
-    posix.set("matchesGlob", glob_posix)?;
-    posix.prop("delimiter", ":")?;
-    posix.prop("sep", "/")?;
-
-    let win32 = Object::new(ctx.clone())?;
-    win32.set("dirname", Func::from(dirname::<String>))?;
-    win32.set("basename", Func::from(basename))?;
-    win32.set("extname", Func::from(extname))?;
-    win32.set("format", Func::from(format))?;
-    win32.set("parse", Func::from(parse))?;
-    win32.set("join", Func::from(join_win32))?;
-    win32.set("relative", Func::from(relative::<String, String>))?;
-    win32.set("resolve", Func::from(resolve_win32))?;
-    win32.set(
-        "normalize",
-        Func::from(|path: String| {
-            #[cfg(windows)]
-            {
-                normalize::<String>(path)
-            }
-            #[cfg(not(windows))]
-            {
-                normalize_posix(path).replace('/', "\\")
-            }
+fn build_flavor<'js>(ctx: &Ctx<'js>, flavor: Flavor) -> Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    obj.set(
+        "dirname",
+        Func::from(move |ctx: Ctx<'js>, path: Opt<Value<'js>>| {
+            Ok::<String, rquickjs::Error>(
+                flavor.dirname(&string_arg(&ctx, "path", path)?).to_owned(),
+            )
         }),
     )?;
-    win32.set("isAbsolute", Func::from(is_absolute_win32))?;
-    win32.set("toNamespacedPath", ns_win32.clone())?;
-    win32.set("_makeLong", ns_win32)?;
-    win32.set("matchesGlob", glob_win32)?;
-    win32.prop("delimiter", ";")?;
-    win32.prop("sep", "\\")?;
+    obj.set(
+        "basename",
+        Func::from(
+            move |ctx: Ctx<'js>, path: Opt<Value<'js>>, suffix: Opt<Value<'js>>| {
+                let path = string_arg(&ctx, "path", path)?;
+                let suffix = suffix
+                    .0
+                    .filter(|v| !v.is_undefined())
+                    .map(|v| string_arg(&ctx, "suffix", Opt(Some(v))))
+                    .transpose()?;
+                Ok::<String, rquickjs::Error>(flavor.basename(&path, suffix.as_deref()).into())
+            },
+        ),
+    )?;
+    obj.set(
+        "extname",
+        Func::from(move |ctx: Ctx<'js>, path: Opt<Value<'js>>| {
+            let path = string_arg(&ctx, "path", path)?;
+            Ok::<String, rquickjs::Error>(split_ext(flavor.basename(&path, None)).1.into())
+        }),
+    )?;
+    obj.set(
+        "parse",
+        Func::from(move |ctx: Ctx<'js>, path: Opt<Value<'js>>| {
+            let path = string_arg(&ctx, "path", path)?;
+            let (root, dir, base) = flavor.parse(&path);
+            let (name, ext) = split_ext(base);
+            let result = Object::new(ctx)?;
+            result.set("root", root)?;
+            result.set("dir", dir)?;
+            result.set("base", base)?;
+            result.set("ext", ext)?;
+            result.set("name", name)?;
+            Ok::<_, rquickjs::Error>(result)
+        }),
+    )?;
+    obj.set(
+        "format",
+        Func::from(move |ctx: Ctx<'js>, path: Opt<Value<'js>>| format_path(ctx, flavor, path)),
+    )?;
+    obj.set(
+        "join",
+        Func::from(move |ctx: Ctx<'js>, parts: Rest<Value<'js>>| {
+            Ok::<_, rquickjs::Error>(flavor.join(&paths(&ctx, parts)?))
+        }),
+    )?;
+    obj.set(
+        "resolve",
+        Func::from(move |ctx: Ctx<'js>, parts: Rest<Value<'js>>| {
+            flavor.resolve(&paths(&ctx, parts)?, || cwd(&ctx))
+        }),
+    )?;
+    obj.set(
+        "relative",
+        Func::from(
+            move |ctx: Ctx<'js>, from: Opt<Value<'js>>, to: Opt<Value<'js>>| {
+                flavor.relative(
+                    string_arg(&ctx, "from", from)?,
+                    string_arg(&ctx, "to", to)?,
+                    || cwd(&ctx),
+                )
+            },
+        ),
+    )?;
+    obj.set(
+        "normalize",
+        Func::from(move |ctx: Ctx<'js>, path: Opt<Value<'js>>| {
+            Ok::<_, rquickjs::Error>(flavor.normalize(&string_arg(&ctx, "path", path)?))
+        }),
+    )?;
+    obj.set(
+        "isAbsolute",
+        Func::from(move |ctx: Ctx<'js>, path: Opt<Value<'js>>| {
+            Ok::<_, rquickjs::Error>(flavor.absolute(&string_arg(&ctx, "path", path)?))
+        }),
+    )?;
+    let ns = Func::from(move |ctx: Ctx<'js>, path: Opt<Value<'js>>| {
+        to_namespaced_path(ctx, flavor, path)
+    })
+    .into_js(ctx)?;
+    obj.set("toNamespacedPath", ns.clone())?;
+    obj.set("_makeLong", ns)?;
+    obj.set(
+        "matchesGlob",
+        Func::from(
+            move |ctx: Ctx<'js>, path: Opt<Value<'js>>, pattern: Opt<Value<'js>>| {
+                Ok::<_, rquickjs::Error>(glob::matches_glob(
+                    &string_arg(&ctx, "path", path)?,
+                    &string_arg(&ctx, "pattern", pattern)?,
+                    flavor == Flavor::Win32,
+                ))
+            },
+        ),
+    )?;
+    obj.prop("delimiter", if flavor == Flavor::Win32 { ";" } else { ":" })?;
+    obj.prop("sep", flavor.sep())?;
+    Ok(obj)
+}
 
+#[derive(rquickjs::JsLifetime)]
+struct PathObjects<'js>(Object<'js>, Object<'js>);
+
+fn build_posix_and_win32<'js>(ctx: &Ctx<'js>) -> Result<(Object<'js>, Object<'js>)> {
+    if let Some(pair) = ctx.userdata::<PathObjects>() {
+        return Ok((pair.0.clone(), pair.1.clone()));
+    }
+    let posix = build_flavor(ctx, Flavor::Posix)?;
+    let win32 = build_flavor(ctx, Flavor::Win32)?;
     // Cross-link like Node: path.posix.win32 === path.win32, etc.
     posix.set("posix", posix.clone())?;
     posix.set("win32", win32.clone())?;
     win32.set("posix", posix.clone())?;
     win32.set("win32", win32.clone())?;
 
+    let _ = ctx.store_userdata(PathObjects(posix.clone(), win32.clone()));
     Ok((posix, win32))
 }
 
@@ -981,36 +662,7 @@ impl ModuleDef for PathModule {
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
         let (posix, win32) = build_posix_and_win32(ctx)?;
-        let default = Object::new(ctx.clone())?;
-        #[cfg(windows)]
-        let (default_ns, default_glob) = (
-            Func::from(to_namespaced_path_win32).into_js(ctx)?,
-            Func::from(matches_glob_win32).into_js(ctx)?,
-        );
-        #[cfg(not(windows))]
-        let (default_ns, default_glob) = (
-            Func::from(to_namespaced_path_posix).into_js(ctx)?,
-            Func::from(matches_glob_posix).into_js(ctx)?,
-        );
-
-        default.set("dirname", Func::from(dirname::<String>))?;
-        default.set("basename", Func::from(basename))?;
-        default.set("extname", Func::from(extname))?;
-        default.set("format", Func::from(format))?;
-        default.set("parse", Func::from(parse))?;
-        default.set("join", Func::from(join))?;
-        default.set("relative", Func::from(relative::<String, String>))?;
-        default.set("resolve", Func::from(resolve))?;
-        default.set("normalize", Func::from(normalize::<String>))?;
-        default.set("isAbsolute", Func::from(|s: String| is_absolute(&s)))?;
-        default.set("toNamespacedPath", default_ns.clone())?;
-        default.set("_makeLong", default_ns)?;
-        default.set("matchesGlob", default_glob)?;
-        default.prop("delimiter", DELIMITER.to_string())?;
-        default.prop("sep", MAIN_SEPARATOR.to_string())?;
-        default.set("posix", posix)?;
-        default.set("win32", win32)?;
-        export_path_object(exports, default)
+        export_path_object(exports, if cfg!(windows) { win32 } else { posix })
     }
 }
 
@@ -1139,11 +791,11 @@ mod tests {
 
     #[test]
     fn test_extname() {
-        assert_eq!(extname("/usr/local/bin.txt".to_string()), ".txt");
-        assert_eq!(extname("/usr/local/bin".to_string()), "");
-        assert_eq!(extname("file.tar.gz".to_string()), ".gz");
-        assert_eq!(extname(".bashrc".to_string()), "");
-        assert_eq!(extname("".to_string()), "");
+        assert_eq!(name_extname("/usr/local/bin.txt").1, ".txt");
+        assert_eq!(name_extname("/usr/local/bin").1, "");
+        assert_eq!(name_extname("file.tar.gz").1, ".gz");
+        assert_eq!(name_extname(".bashrc").1, "");
+        assert_eq!(name_extname("").1, "");
     }
 
     #[test]

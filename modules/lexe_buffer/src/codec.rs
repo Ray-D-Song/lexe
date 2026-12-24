@@ -66,7 +66,41 @@ pub(crate) fn units_to_js<'js>(ctx: &Ctx<'js>, units: &[u16]) -> Result<Value<'j
     Ok(value)
 }
 
-pub(crate) fn decoded_to_js<'js>(ctx: &Ctx<'js>, text: DecodedText) -> Result<Value<'js>> {
+pub fn decode_to_js<'js>(
+    ctx: &Ctx<'js>,
+    encoding: NodeEncoding,
+    bytes: &[u8],
+) -> Result<Value<'js>> {
+    let max = super::MAX_STRING_LENGTH as usize;
+    let too_long = || {
+        throw_coded(
+            ctx,
+            false,
+            "ERR_STRING_TOO_LONG",
+            format!("Cannot create a string longer than 0x{max:x} characters"),
+        )
+    };
+    if matches!(encoding, NodeEncoding::Utf8) {
+        // Valid UTF-8 can be passed directly to QuickJS. In the usual case
+        // byte length already gives a cheap upper bound on the unit count.
+        let s = String::from_utf8_lossy(bytes);
+        if s.len() > max && (s.is_ascii() || s.encode_utf16().take(max + 1).count() > max) {
+            return Err(too_long());
+        }
+        return rquickjs::String::from_str(ctx.clone(), &s).map(|s| s.into_value());
+    }
+    let len = bytes.len();
+    let units = match encoding {
+        NodeEncoding::Hex => len.saturating_mul(2),
+        NodeEncoding::Base64 => len.div_ceil(3).saturating_mul(4),
+        NodeEncoding::Base64Url => (len / 3) * 4 + [0, 2, 3][len % 3],
+        NodeEncoding::Utf16le => len / 2,
+        _ => len,
+    };
+    if units > max {
+        return Err(too_long());
+    }
+    let text = encoding.decode_bytes(bytes);
     match text {
         DecodedText::Str(s) => rquickjs::String::from_str(ctx.clone(), &s).map(|s| s.into_value()),
         DecodedText::Units(u) => units_to_js(ctx, &u),

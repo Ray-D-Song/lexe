@@ -330,6 +330,26 @@ describe("relative", () => {
   });
 });
 
+it("applies the requested path flavor independently of the host OS", () => {
+  const win = require("node:path/win32");
+  const unix = require("node:path/posix");
+  expect(win).toBe(path.win32);
+  expect(unix).toBe(path.posix);
+  expect(path).toBe(IS_WINDOWS ? win : unix);
+  expect(win.basename("C:\\work\\file.txt")).toBe("file.txt");
+  expect(win.parse("C:\\work\\.env.local")).toStrictEqual({
+    root: "C:\\", dir: "C:\\work", base: ".env.local", name: ".env", ext: ".local",
+  });
+  expect(win.normalize("//server/share/a/../../file")).toBe("\\\\server\\share\\file");
+  expect(win.relative("C:/Work/a", "c:/work/b/doc")).toBe("..\\b\\doc");
+  expect(win.isAbsolute("C:")).toBe(false);
+  expect(win.normalize("tmp/../C:/dir")).toBe(".\\C:\\dir");
+  expect(unix.basename("a\\b.txt")).toBe("a\\b.txt");
+  expect(unix.normalize("x/../")).toBe("./");
+  expect(unix.join("../foo", "bar/")).toBe("../foo/bar/");
+  expect(unix.basename("file.js.txt", ".js")).toBe("file.js.txt");
+});
+
 describe("toNamespacedPath and _makeLong", () => {
   it("aliases _makeLong to toNamespacedPath on path, posix, and win32", () => {
     expect(path._makeLong).toBe(path.toNamespacedPath);

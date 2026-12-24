@@ -97,17 +97,8 @@ pub fn throw_coded<'js>(ctx: &Ctx<'js>, is_type: bool, code: &str, msg: &str) ->
     Exception::throw_message(ctx, msg)
 }
 
-fn quickjs_mem_usage(ctx: &Ctx<'_>) -> qjs::JSMemoryUsage {
-    unsafe {
-        let mut usage = std::mem::zeroed();
-        let rt = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
-        qjs::JS_ComputeMemoryUsage(rt, &mut usage);
-        usage
-    }
-}
-
 #[allow(deprecated)]
-fn os_rss_bytes(fallback: f64) -> f64 {
+fn os_rss_bytes(fallback: impl FnOnce() -> f64) -> f64 {
     #[cfg(target_os = "macos")]
     unsafe {
         let mut info: libc::mach_task_basic_info = std::mem::zeroed();
@@ -125,15 +116,17 @@ fn os_rss_bytes(fallback: f64) -> f64 {
         if libc::getrusage(libc::RUSAGE_SELF, &raw mut ru) == 0 && ru.ru_maxrss > 0 {
             return ru.ru_maxrss as f64;
         }
-        fallback
+        fallback()
     }
     #[cfg(target_os = "linux")]
     {
         if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
             if let Some(pages_str) = statm.split_whitespace().nth(1) {
                 if let Ok(pages) = pages_str.parse::<u64>() {
-                    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
-                    return (pages.saturating_mul(page_size.max(4096))) as f64;
+                    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                    if page_size > 0 {
+                        return pages.saturating_mul(page_size as u64) as f64;
+                    }
                 }
             }
         }
@@ -143,20 +136,26 @@ fn os_rss_bytes(fallback: f64) -> f64 {
                 return (ru.ru_maxrss as f64) * 1024.0;
             }
         }
-        fallback
+        fallback()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
     {
-        fallback
+        lexe_utils::sysinfo::working_set_bytes()
+            .map(|v| v as f64)
+            .unwrap_or_else(fallback)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        fallback()
     }
 }
 
 pub fn memory_usage<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
-    let usage = quickjs_mem_usage(&ctx);
+    let (usage, buffers) = lexe_utils::sysinfo::heap_usage(&ctx);
     let heap_total = usage.malloc_size.max(0) as f64;
     let heap_used = usage.memory_used_size.max(0) as f64;
-    let external = usage.binary_object_size.max(0) as f64;
-    let rss = os_rss_bytes(heap_total + external);
+    let external = buffers as f64;
+    let rss = os_rss_bytes(|| heap_total + external);
 
     let obj = Object::new(ctx)?;
     obj.set("rss", rss)?;
@@ -168,9 +167,10 @@ pub fn memory_usage<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
 }
 
 pub fn memory_usage_rss(ctx: Ctx<'_>) -> f64 {
-    let usage = quickjs_mem_usage(&ctx);
-    let fallback = usage.malloc_size.max(0) as f64 + usage.binary_object_size.max(0) as f64;
-    os_rss_bytes(fallback)
+    os_rss_bytes(|| {
+        let (usage, buffers) = lexe_utils::sysinfo::heap_usage(&ctx);
+        usage.malloc_size.max(0) as f64 + buffers as f64
+    })
 }
 
 #[cfg(unix)]
@@ -415,6 +415,9 @@ pub fn available_memory() -> f64 {
 }
 
 pub fn umask<'js>(ctx: Ctx<'js>, mask: Opt<Value<'js>>) -> Result<u32> {
+    if mask.0.as_ref().is_some_and(|v| !v.is_undefined()) {
+        crate::require_main_thread(&ctx, "umask")?;
+    }
     let parsed: Option<u32> = match mask.0 {
         None => None,
         Some(v) if v.is_undefined() => None,

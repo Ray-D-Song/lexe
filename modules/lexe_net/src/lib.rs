@@ -582,10 +582,28 @@ const NET_SOCKET_GLUE_JS: &str = r#"(function () {
 
       _onClose(hadError) {
         if (this._closeEmitted) return;
-        this._closeEmitted = true;
         this.connecting = false;
         this._clearTimeout();
-        process.nextTick(() => this.emit("close", !!hadError));
+        const close = () => {
+          if (this._closeEmitted) return;
+          this._closeEmitted = true;
+          this.emit("close", !!hadError);
+        };
+        // The transport may already be gone while push(null) and _final
+        // still have end/finish queued. An explicit destroy can preempt
+        // either wait and owns close in that case.
+        const afterEnd = () => {
+          if (!hadError && !this.destroyed && this._writableState?.ending && !this.writableFinished) {
+            this.once("finish", close);
+          } else {
+            close();
+          }
+        };
+        if (!hadError && !this.destroyed && this._readableState?.ended && !this.readableEnded) {
+          this.once("end", () => process.nextTick(afterEnd));
+        } else {
+          process.nextTick(afterEnd);
+        }
       }
 
       // --- public surface ---------------------------------------------------

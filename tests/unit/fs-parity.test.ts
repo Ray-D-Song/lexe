@@ -332,7 +332,9 @@ describe("fs and fs/promises full Node.js parity", () => {
         expect([rv1.toString(), rv2.toString()]).toEqual(["23", "45"]);
 
         await fh.appendFile("+END");
-        expect(fs.readFileSync(file, "utf8")).toBe("XY23456789+END");
+        // Positional I/O leaves the cursor at 6. A handle opened with
+        // r+ has no O_APPEND flag, so appendFile overwrites the last 4 bytes.
+        expect(fs.readFileSync(file, "utf8")).toBe("XY2345+END");
       } finally {
         await fh.close();
       }

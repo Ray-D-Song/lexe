@@ -2195,6 +2195,7 @@ dependencies = [
  "sec1",
  "sha1 0.11.0",
  "spki",
+ "subtle",
  "tokio",
  "x25519-dalek",
  "x448",
@@ -2393,6 +2394,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-stream",
+ "tower-service",
 ]
 
 [[package]]
@@ -2453,6 +2455,7 @@ dependencies = [
  "lexe_build",
  "lexe_test",
  "lexe_utils",
+ "memchr",
  "rquickjs",
  "ryu",
  "simd-json",
@@ -2832,6 +2835,7 @@ name = "lexe_url"
 version = "0.1.16"
 dependencies = [
  "idna",
+ "lexe_path",
  "lexe_test",
  "lexe_utils",
  "rquickjs",

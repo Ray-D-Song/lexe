@@ -67,11 +67,25 @@ fn spawn_exit_boxed<'js>(
     stack: Option<String>,
 ) {
     let ctx_clone = ctx.clone();
-    ctx.spawn(async move {
+    let stop = ctx
+        .userdata::<lexe_utils::event_loop::WorkerTasks>()
+        .map(|s| s.0.clone());
+    let task = async move {
         if let Err(err) = future.await.catch(&ctx_clone) {
             handle_spawn_error(&ctx_clone, err, stack);
         }
-    });
+    };
+    if let Some(mut stop) = stop {
+        ctx.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|quitting| *quitting) => {},
+                _ = task => {},
+            }
+        });
+    } else {
+        ctx.spawn(task);
+    }
 }
 
 fn handle_spawn_error<'js>(ctx: &Ctx<'js>, err: CaughtError<'js>, stack: Option<String>) {

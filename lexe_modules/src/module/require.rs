@@ -19,8 +19,7 @@ pub fn require_from_module<'js>(
     specifier: String,
     link_parent: bool,
 ) -> Result<Value<'js>> {
-    let ctx_for_names = ctx.clone();
-    let module_names = ctx_for_names.userdata::<ModuleNames>();
+    let module_names = ctx.userdata::<ModuleNames>();
 
     let record_parent = if link_parent {
         Some(parent.clone())
@@ -31,14 +30,13 @@ pub fn require_from_module<'js>(
     // Match pre-facade require: `__cjs:` is an internal loader key, not a resolve input.
     let is_cjs_import = specifier.starts_with(CJS_IMPORT_PREFIX);
 
-    // Node accepts a trailing separator on bare specifiers
-    // (`require("string_decoder/")`) and bundled CommonJS helpers emit exactly
-    // that. Normalize it away for bare names before resolving; paths keep their
-    // separator because it is meaningful there.
+    // Bundled CommonJS sometimes spells builtins as `string_decoder/`.
+    // Preserve trailing slashes on packages for exports map resolution.
     let specifier = if !is_cjs_import
-        && !specifier.starts_with('.')
-        && !specifier.starts_with('/')
-        && !specifier.starts_with("file://")
+        && specifier.ends_with('/')
+        && module_names
+            .as_ref()
+            .is_some_and(|names| names.is_builtin(&specifier))
     {
         specifier.trim_end_matches('/').to_string()
     } else {
@@ -95,6 +93,8 @@ pub fn require_from_module<'js>(
         }
     };
 
+    // A module initializer may install context-local state of its own.
+    drop(module_names);
     trace!("Require resolved: {} -> {}", specifier, import_specifier);
 
     {

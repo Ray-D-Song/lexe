@@ -1,63 +1,43 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::cmp::min;
-
-use rquickjs::{
-    atom::PredefinedAtom, function::Opt, prelude::Func, Ctx, IntoJs, Object, Result, Value,
-};
+use rquickjs::{atom::PredefinedAtom, prelude::Func, Ctx, Function, Object, Result};
 
 pub mod escape;
 pub mod parse;
 pub mod stringify;
 
-use crate::parse::json_parse_string;
-use crate::stringify::json_stringify_replacer_space;
-
 pub fn redefine_static_methods(ctx: &Ctx<'_>) -> Result<()> {
-    let globals = ctx.globals();
-    let json_module: Object = globals.get(PredefinedAtom::JSON)?;
-    json_module.set("parse", Func::from(json_parse_string))?;
-    json_module.set(
-        "stringify",
-        Func::from(|ctx, value, replacer, space| {
-            struct StringifyArgs<'js>(Ctx<'js>, Value<'js>, Opt<Value<'js>>, Opt<Value<'js>>);
-            let StringifyArgs(ctx, value, replacer, space) =
-                StringifyArgs(ctx, value, replacer, space);
-
-            let mut space_value = None;
-            let mut replacer_value = None;
-
-            if let Some(replacer) = replacer.0 {
-                if let Some(space) = space.0 {
-                    if let Some(space) = space.as_string() {
-                        let mut space = space.clone().to_string()?;
-                        space.truncate(20);
-                        space_value = Some(space);
-                    }
-                    if let Some(number) = space.as_int() {
-                        if number > 0 {
-                            space_value = Some(" ".repeat(min(10, number as usize)));
-                        }
-                    }
-                }
-                replacer_value = Some(replacer);
-            }
-
-            json_stringify_replacer_space(&ctx, value, replacer_value, space_value)
-                .map(|v| v.into_js(&ctx))?
-        }),
+    let json: Object = ctx.globals().get(PredefinedAtom::JSON)?;
+    // Let QuickJS handle revivers (including the holder, root and source)
+    // and serialization. A UTF-16 indentation gap can end inside a code point.
+    let install: Function = ctx.eval(
+        r#"(function(json, fastParse, threshold) {
+        const parseJSON = json.parse;
+        const wellFormed = Function.prototype.call.bind(String.prototype.isWellFormed);
+        json.parse = function parse(text, reviver) {
+            // Keep the original UTF-16 input for callbacks, ToString
+            // coercion, lone surrogates and the direct large-input parser.
+            if (typeof reviver === "function" || typeof text !== "string" ||
+                text.length >= threshold || !wellFormed(text)) return parseJSON(text, reviver);
+            return fastParse(text);
+        };
+    })"#,
     )?;
-    Ok(())
+    install.call((
+        json,
+        Func::from(parse::json_parse_string),
+        parse::LARGE_JSON,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use lexe_test::test_sync_with;
     use lexe_utils::primordials::{BasePrimordials, Primordial};
-    use rquickjs::{prelude::Func, Array, CatchResultExt, IntoJs, Null, Object, Undefined, Value};
+    use rquickjs::{Array, CatchResultExt, IntoJs, Null, Object, Undefined, Value};
 
     use crate::{
-        parse::{json_parse, json_parse_string},
+        parse::json_parse,
         stringify::{json_stringify, json_stringify_replacer_space},
     };
 
@@ -94,19 +74,18 @@ mod tests {
     async fn json_parse_non_string() {
         test_sync_with(|ctx| {
             BasePrimordials::init(&ctx)?;
-            ctx.globals().set("parse", Func::from(json_parse_string))?;
-
-            let result = ctx.eval::<(), _>("parse({})").catch(&ctx);
-
-            if let Err(err) = result {
-                assert_eq!(
-                   err.to_string(),
-                   "Error: \"[object Object]\" not valid JSON at index 1 ('o')\n    at <eval> (eval_script:1:1)\n"
-               );
-            } else {
-                panic!("expected error")
-            }
-
+            crate::redefine_static_methods(&ctx)?;
+            let checked: bool = ctx.eval(
+                r#"
+                (() => {
+                    const input = { toString() { return '{"n":42}' } };
+                    if (JSON.parse(input).n !== 42) return false;
+                    try { JSON.parse({}); } catch (err) { return err instanceof SyntaxError; }
+                    return false;
+                })()
+            "#,
+            )?;
+            assert!(checked);
             Ok(())
         })
         .await;

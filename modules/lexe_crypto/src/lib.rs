@@ -462,6 +462,20 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
 
     globals.set("crypto", crypto)?;
 
+    // Compare the opaque key data without exporting it to JavaScript. The
+    // assert module compares the public algorithm, usages and flags separately.
+    fn same_key_data<'js>(a: Class<'js, CryptoKey>, b: Class<'js, CryptoKey>) -> bool {
+        use constant_time::ConstantTimeEq;
+        a.borrow()
+            .handle
+            .as_ref()
+            .ct_eq(b.borrow().handle.as_ref())
+            .into()
+    }
+    globals.prop(
+        "__lexeSameKeyData",
+        Property::from(Func::from(same_key_data)).configurable(),
+    )?;
     globals.prop(
         "__lexeIsCryptoKey",
         Property::from(Func::from(is_native_class::<CryptoKey>))

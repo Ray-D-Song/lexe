@@ -5,9 +5,9 @@ use std::io::Write;
 
 use crate::errors::throw_fs_error;
 use crate::fd_sync;
-use crate::read_file::{parse_file_target, FileTarget};
+use crate::read_file::{check_abort, parse_file_target, signal_from_options, FileTarget};
 use lexe_utils::{bytes::ObjectBytes, object::ObjectExt};
-use rquickjs::{function::Opt, Ctx, Error, Exception, FromJs, Result, Value};
+use rquickjs::{function::Opt, Class, Ctx, Error, Exception, FromJs, Object, Result, Value};
 use tokio::io::AsyncWriteExt;
 
 /// Default mode for a newly created file, matching Node.
@@ -194,16 +194,37 @@ fn invalid_data_type<'js>(ctx: &Ctx<'js>, received: &str) -> rquickjs::Error {
 /// for the call sites it was written for but wrong for `writeFile`, so the type
 /// is checked before handing over.
 fn data_bytes<'js>(ctx: &Ctx<'js>, data: &Value<'js>, encoding: Option<&str>) -> Result<Vec<u8>> {
+    let encoding = encoding.unwrap_or("utf8").to_ascii_lowercase();
+    if !matches!(
+        encoding.as_str(),
+        "utf-8"
+            | "utf8"
+            | "binary"
+            | "latin1"
+            | "utf16le"
+            | "utf-16le"
+            | "ucs2"
+            | "ucs-2"
+            | "ascii"
+            | "base64"
+            | "base64url"
+            | "hex"
+    ) {
+        return Err(fd_sync::throw_invalid_arg_value(
+            ctx,
+            &format!("The argument 'encoding' is invalid. Received '{encoding}'"),
+        ));
+    }
     if let Some(s) = data.as_string() {
         let s = s.to_string()?;
-        return match encoding.unwrap_or("utf8") {
+        return match encoding.as_str() {
             "utf8" | "utf-8" => Ok(s.into_bytes()),
             "latin1" | "binary" => Ok(s.chars().map(|c| c as u8).collect()),
-            "utf16le" | "ucs2" | "ucs-2" => {
+            "utf16le" | "utf-16le" | "ucs2" | "ucs-2" => {
                 Ok(s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect())
             },
             "ascii" => Ok(s.chars().map(|c| c as u8 & 0x7f).collect()),
-            "base64" => Ok(base64_decode(&s)),
+            "base64" | "base64url" => Ok(base64_decode(&s)),
             "hex" => Ok(hex_decode(&s)),
             other => Err(Exception::throw_message(
                 ctx,
@@ -271,6 +292,8 @@ fn base64_decode(input: &str) -> Vec<u8> {
     for (i, &c) in TABLE.iter().enumerate() {
         lookup[c as usize] = i as u8;
     }
+    lookup[b'-' as usize] = 62;
+    lookup[b'_' as usize] = 63;
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut acc = 0u32;
     let mut bits = 0u32;
@@ -305,6 +328,62 @@ fn hex_decode(input: &str) -> Vec<u8> {
     out
 }
 
+// Bound each write so a signal can interrupt a long operation between chunks.
+// A handle owns its open flags and cursor. Reusing it never implies O_TRUNC.
+pub(crate) async fn write_bytes<'js>(
+    ctx: &Ctx<'js>,
+    file: &mut tokio::fs::File,
+    path: &str,
+    bytes: &[u8],
+    signal: Option<&Object<'js>>,
+) -> Result<()> {
+    for chunk in bytes.chunks(512 * 1024) {
+        check_abort(ctx, signal)?;
+        file.write_all(chunk)
+            .await
+            .map_err(|err| throw_fs_error(ctx, err, "write", path))?;
+    }
+    file.flush()
+        .await
+        .map_err(|err| throw_fs_error(ctx, err, "write", path))?;
+    check_abort(ctx, signal)
+}
+
+pub(crate) fn prepare_write<'js>(
+    ctx: &Ctx<'js>,
+    data: &Value<'js>,
+    options: Opt<Value<'js>>,
+    default_flag: &str,
+) -> Result<PreparedWrite<'js>> {
+    let signal = options
+        .0
+        .as_ref()
+        .map(|o| signal_from_options(ctx, o))
+        .transpose()?
+        .flatten();
+    let (encoding, mode, flag) = resolve_options(ctx, options, default_flag)?;
+    check_abort(ctx, signal.as_ref())?;
+    let bytes = data_bytes(ctx, data, encoding.as_deref())?;
+    Ok(PreparedWrite {
+        bytes,
+        mode,
+        flag,
+        signal,
+    })
+}
+
+pub(crate) fn validate_write_options<'js>(ctx: Ctx<'js>, options: Opt<Value<'js>>) -> Result<()> {
+    let empty = rquickjs::String::from_str(ctx.clone(), "")?.into_value();
+    prepare_write(&ctx, &empty, options, "w").map(|_| ())
+}
+
+pub(crate) struct PreparedWrite<'js> {
+    pub bytes: Vec<u8>,
+    pub signal: Option<Object<'js>>,
+    mode: Option<u32>,
+    flag: String,
+}
+
 pub async fn write_file<'js>(
     ctx: Ctx<'js>,
     path: Value<'js>,
@@ -321,8 +400,18 @@ async fn write_file_flagged<'js>(
     options: Opt<Value<'js>>,
     default_flag: &str,
 ) -> Result<()> {
-    let (encoding, mode, flag) = resolve_options(&ctx, options, default_flag)?;
-    let bytes = data_bytes(&ctx, &data, encoding.as_deref())?;
+    if let Ok(handle) = Class::<crate::FileHandle>::from_value(&path) {
+        return handle
+            .try_borrow_mut()?
+            .write_file(ctx, data, options)
+            .await;
+    }
+    let PreparedWrite {
+        bytes,
+        mode,
+        flag,
+        signal,
+    } = prepare_write(&ctx, &data, options, default_flag)?;
 
     let path = match parse_file_target(&ctx, path)? {
         FileTarget::Fd(fd) => {
@@ -349,14 +438,7 @@ async fn write_file_flagged<'js>(
         .await
         .map_err(|err| throw_fs_error(&ctx, err, "open", &path))?;
 
-    file.write_all(&bytes)
-        .await
-        .map_err(|err| throw_fs_error(&ctx, err, "write", &path))?;
-    file.flush()
-        .await
-        .map_err(|err| throw_fs_error(&ctx, err, "write", &path))?;
-
-    Ok(())
+    write_bytes(&ctx, &mut file, &path, &bytes, signal.as_ref()).await
 }
 
 pub fn write_file_sync<'js>(

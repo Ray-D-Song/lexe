@@ -5,20 +5,19 @@ use std::{
     cell::{Cell, RefCell},
     convert::Infallible,
     sync::Arc,
-    time::Duration,
 };
 
 use bytes::Bytes;
-use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
+use http_body_util::{combinators::BoxBody, BodyExt, Full};
 use hyper::{
-    body::Frame,
     header::{HeaderName, HeaderValue},
     Method, Request, Uri,
 };
+use lexe_async_hooks::{NativeAsyncResource, NativeAsyncScope};
 use lexe_context::CtxExtension;
 use lexe_events::{Emitter, EventEmitter, EventList};
 use lexe_net::Socket;
-use lexe_timers::resume_timer_loop_if_idle;
+use lexe_timers::{resume_timer_loop_if_idle, IdleTimeout};
 use lexe_utils::{
     event_loop::{self, EventLoopRef},
     object::ObjectExt,
@@ -29,10 +28,17 @@ use lexe_utils::{
 use rquickjs::{
     class::{Trace, Tracer},
     function::{Opt, Rest, This},
-    Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Result, Undefined, Value,
+    Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Result, Value,
 };
-use tokio::sync::mpsc;
-use tokio_stream::{wrappers::UnboundedReceiverStream, StreamExt};
+use tokio::sync::Notify;
+
+#[path = "connection.rs"]
+pub(crate) mod connection;
+use connection::Transport;
+
+#[path = "upload.rs"]
+mod upload;
+use upload::{Upload, UploadBody};
 
 use crate::{
     headers::{
@@ -52,11 +58,16 @@ struct ParsedRequest<'js> {
     method: Method,
     headers: HeaderStore,
     callback: Option<Function<'js>>,
-    client: HyperClient,
+    client: Transport,
     socket_path: Option<String>,
     timeout_ms: Option<f64>,
     max_headers_count: Value<'js>,
     signal: Option<Value<'js>>,
+    agent: Option<Value<'js>>,
+    connect_options: Object<'js>,
+    allow_reuse: bool,
+    high_water_mark: usize,
+    tls: bool,
 }
 
 pub(crate) fn hyper_client(ctx: &Ctx<'_>) -> Result<HyperClient> {
@@ -238,6 +249,14 @@ fn parse_request_args<'js>(
                 .and_then(|u| u.scheme_str().map(|s| format!("{s}:")))
         })
         .unwrap_or_else(|| default_protocol.to_string());
+    if protocol != default_protocol {
+        let err = Exception::from_message(
+            ctx.clone(),
+            &format!("Protocol \"{protocol}\" not supported. Expected \"{default_protocol}\""),
+        )?;
+        err.set("code", "ERR_INVALID_PROTOCOL")?;
+        return Err(ctx.throw(err.into_value()));
+    }
     let scheme = protocol.trim_end_matches(':').to_string();
     let default_port: u16 = if scheme == "https" { 443 } else { 80 };
 
@@ -337,18 +356,77 @@ fn parse_request_args<'js>(
         .and_then(|o| o.get_optional::<_, Value>("signal").ok().flatten())
         .filter(|v| !v.is_undefined() && !v.is_null());
 
-    // TLS options are per request (`https.get({ ca })`, `rejectUnauthorized`),
-    // or supplied via `options.agent`. Everything else shares the pooled client.
     let tls = parse_request_tls_options(ctx, options.as_ref())?;
-    let client = if let Some(tls) = tls {
-        crate::build_client_for_request(ctx, tls)?
-    } else if let Some(agent) = extract_agent(options.as_ref()) {
-        agent.borrow().client(ctx)?
+    let agent_tls = extract_agent(options.as_ref());
+    let multiplexed =
+        scheme == "https" && matches!(crate::get_http_version(), crate::HttpVersion::Http2);
+    // Never reuse a socket across request-specific TLS verification settings.
+    let allow_reuse = tls.is_none() && !multiplexed;
+    let client = if let Some(path) = &socket_path {
+        Transport::Unix(path.clone())
+    } else if multiplexed {
+        Transport::Multiplexed(if let Some(tls) = tls {
+            crate::build_client_for_request(ctx, tls)?
+        } else if let Some(agent) = agent_tls {
+            agent.borrow().client(ctx)?
+        } else {
+            hyper_client(ctx)?
+        })
+    } else if scheme == "https" {
+        let connector = if let Some(tls) = tls {
+            crate::connector_for_request(ctx, tls, false)?
+        } else if let Some(connector) = agent_tls.and_then(|a| a.borrow().connector()) {
+            connector
+        } else {
+            crate::HTTPS_CONNECTOR
+                .as_ref()
+                .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?
+                .clone()
+        };
+        Transport::Https(connector)
+    } else if scheme == "http" {
+        Transport::Http
     } else {
-        hyper_client(ctx)?
+        return Err(Exception::throw_type(ctx, "Unsupported URL protocol"));
     };
 
+    let agent = options.as_ref().map(|o| o.get("agent")).transpose()?;
+    let high_water_mark = options
+        .as_ref()
+        .map(|o| o.get_optional::<_, usize>("highWaterMark"))
+        .transpose()?
+        .flatten()
+        .unwrap_or(if cfg!(windows) { 16 * 1024 } else { 64 * 1024 });
+    let connect_options = Object::new(ctx.clone())?;
+    connect_options.set("host", hostname.to_ascii_lowercase())?;
+    connect_options.set("port", port)?;
+    if let Some(options) = options {
+        for key in [
+            "localAddress",
+            "localPort",
+            "family",
+            "socketPath",
+            "lookup",
+            "hints",
+            "createConnection",
+            "servername",
+            "rejectUnauthorized",
+            "ca",
+            "cert",
+            "key",
+            "ALPNProtocols",
+        ] {
+            if let Some(value) = options.get_optional::<_, Value>(key)? {
+                connect_options.set(key, value)?;
+            }
+        }
+    }
     Ok(ParsedRequest {
+        agent,
+        connect_options,
+        allow_reuse,
+        high_water_mark,
+        tls: default_protocol == "https:",
         scheme,
         authority,
         host: hostname,
@@ -426,7 +504,7 @@ pub struct ClientRequest<'js> {
     emitter: EventEmitter<'js>,
     socket: RefCell<Value<'js>>,
     max_headers_count: RefCell<Value<'js>>,
-    client: HyperClient,
+    client: Transport,
     socket_path: Option<String>,
     scheme: String,
     authority: String,
@@ -435,8 +513,12 @@ pub struct ClientRequest<'js> {
     path: RefCell<String>,
     method: RefCell<Method>,
     headers: RefCell<HeaderStore>,
-    body: RefCell<Vec<u8>>,
-    body_stream_tx: RefCell<Option<mpsc::UnboundedSender<Bytes>>>,
+    upload: Arc<Upload>,
+    high_water_mark: usize,
+    ready: Arc<Notify>,
+    release: RefCell<Option<Function<'js>>>,
+    resource: Cell<Option<NativeAsyncResource>>,
+    response: RefCell<Option<Class<'js, IncomingMessage<'js>>>>,
     dispatched: Cell<bool>,
     headers_sent: Cell<bool>,
     ended: Cell<bool>,
@@ -444,14 +526,18 @@ pub struct ClientRequest<'js> {
     /// Node exposes these as plain booleans on the request. `aborted` is only
     /// set by `abort()`; `destroy()` leaves it `false`.
     aborted: Cell<bool>,
+    cancelled: Cell<bool>,
     destroyed: Cell<bool>,
     /// Set once the response finished normally, so a late `destroy()` is a
     /// no-op like Node's.
     completed: Cell<bool>,
     reused_socket: Cell<bool>,
+    reusable: Cell<bool>,
     pending_no_delay: Cell<Option<bool>>,
     pending_keep_alive: Cell<Option<(bool, u64)>>,
-    timeout_cancel: RefCell<Option<Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>>>,
+    idle: IdleTimeout,
+    timeout_ms: Cell<Option<f64>>,
+    assigned: Cell<bool>,
     /// Fires when `destroy()`/`abort()` runs, so an in-flight hyper request is
     /// actually dropped instead of holding the loop reference until it settles.
     cancel: Arc<tokio::sync::Notify>,
@@ -467,6 +553,8 @@ impl<'js> Trace<'js> for ClientRequest<'js> {
         self.emitter.trace(t);
         self.socket.borrow().trace(t);
         self.max_headers_count.borrow().trace(t);
+        self.release.borrow().trace(t);
+        self.response.borrow().trace(t);
     }
 }
 
@@ -486,15 +574,11 @@ impl<'js> ClientRequest<'js> {
         let rt_key = lexe_utils::event_loop::rt_key_from_ptr(rt_ptr as *mut std::ffi::c_void);
         let loop_ref = EventLoopRef::new_referenced(rt_key);
 
-        let socket = Socket::new(ctx.clone(), false)?;
-        Socket::js_unref(This(socket.clone()));
-        let socket_val = socket.into_value();
-
         let instance = Class::instance(
             ctx.clone(),
             Self {
                 emitter: EventEmitter::new(),
-                socket: RefCell::new(socket_val),
+                socket: RefCell::new(Value::new_null(ctx.clone())),
                 max_headers_count: RefCell::new(parsed.max_headers_count),
                 client: parsed.client,
                 socket_path: parsed.socket_path,
@@ -505,34 +589,48 @@ impl<'js> ClientRequest<'js> {
                 path: RefCell::new(parsed.path),
                 method: RefCell::new(parsed.method),
                 headers: RefCell::new(parsed.headers),
-                body: RefCell::new(Vec::new()),
-                body_stream_tx: RefCell::new(None),
+                upload: Arc::default(),
+                high_water_mark: parsed.high_water_mark,
+                ready: Arc::default(),
+                release: RefCell::new(None),
+                resource: Cell::new(None),
+                response: RefCell::new(None),
                 dispatched: Cell::new(false),
                 headers_sent: Cell::new(false),
                 ended: Cell::new(false),
                 writable_finished: Cell::new(false),
                 aborted: Cell::new(false),
+                cancelled: Cell::new(false),
                 destroyed: Cell::new(false),
                 completed: Cell::new(false),
                 reused_socket: Cell::new(false),
+                reusable: Cell::new(false),
                 pending_no_delay: Cell::new(None),
                 pending_keep_alive: Cell::new(None),
-                timeout_cancel: RefCell::new(None),
+                idle: IdleTimeout::default(),
+                timeout_ms: Cell::new(parsed.timeout_ms),
+                assigned: Cell::new(false),
                 cancel: Arc::new(tokio::sync::Notify::new()),
                 loop_ref,
             },
         )?;
 
+        let resource =
+            NativeAsyncResource::new(ctx, instance.clone().into_inner(), "HTTPCLIENTREQUEST")?;
+        instance.borrow().resource.set(Some(resource));
+        let (wait, release) = crate::agent::queue_request(
+            ctx,
+            parsed.tls,
+            parsed.agent,
+            parsed.connect_options,
+            instance.clone().into_inner(),
+            parsed.signal,
+            parsed.allow_reuse,
+        )?;
+        *instance.borrow().release.borrow_mut() = release;
+
         if let Some(cb) = parsed.callback {
             Self::add_event_listener_str(instance.clone(), ctx, "response", cb, false, false)?;
-        }
-
-        if let Some(ms) = parsed.timeout_ms {
-            Self::arm_timeout(&instance, ctx, ms);
-        }
-
-        if let Some(signal) = parsed.signal {
-            Self::wire_abort_signal(&instance, ctx, signal)?;
         }
 
         let _ = lexe_utils::diagnostics::publish(ctx, "http.client.request.created", |ctx| {
@@ -545,9 +643,12 @@ impl<'js> ClientRequest<'js> {
         let sock_req = instance.clone();
         let sock_ctx = ctx.clone();
         ctx.spawn_exit_simple(async move {
-            tokio::task::yield_now().await;
-            Self::emit_assigned_socket(&sock_req, &sock_ctx)?;
-            Ok(())
+            if let Some(wait) = wait {
+                wait.into_future::<()>().await?;
+            } else {
+                tokio::task::yield_now().await;
+            }
+            Self::prepare_socket(&sock_req, &sock_ctx).await
         });
 
         if auto_end {
@@ -555,6 +656,144 @@ impl<'js> ClientRequest<'js> {
         }
 
         Ok(instance)
+    }
+
+    async fn prepare_socket(this: &Class<'js, Self>, ctx: &Ctx<'js>) -> Result<()> {
+        if this.borrow().destroyed.get() {
+            return Ok(());
+        }
+        {
+            let _scope = Self::enter(this, ctx)?;
+            Self::emit_assigned_socket(this, ctx)?;
+        }
+        let (client, socket, mut uri, cancel) = {
+            let req = this.borrow();
+            if req.destroyed.get() {
+                return Ok(());
+            }
+            if req.reused_socket.get() || matches!(req.client, Transport::Multiplexed(_)) {
+                req.ready.notify_one();
+                return Ok(());
+            }
+            let socket = Class::<Socket>::from_value(&req.socket.borrow())?;
+            (
+                req.client.clone(),
+                socket,
+                req.current_uri(ctx)?,
+                req.cancel.clone(),
+            )
+        };
+        // User DNS hooks and custom socket factories own the wait for their
+        // callbacks. While it is outstanding there may be no native handle.
+        let hook = rquickjs::Symbol::new_global(ctx.clone(), "lexe.http.prepare")?;
+        let mut adopted = None;
+        if let Some(prepare) = socket.get_optional::<_, Function>(hook.clone())? {
+            socket.remove(hook)?;
+            let pending: rquickjs::Promise = prepare.call(())?;
+            this.borrow().loop_ref.unreference();
+            let result = tokio::select! {
+                biased;
+                _ = cancel.notified() => return Ok(()),
+                result = pending.into_future::<Option<Value>>() => result,
+                _ = async {
+                    // Let synchronous callbacks and nextTick jobs settle before checking liveness.
+                    tokio::task::yield_now().await;
+                    let handle = this.borrow().loop_ref.clone();
+                    event_loop::wait_until_io_unref(handle).await;
+                } => {
+                    this.borrow().destroyed.set(true);
+                    this.borrow().ready.notify_one();
+                    return Self::release(this, ctx);
+                },
+            };
+            this.borrow().loop_ref.reference();
+            match result {
+                Ok(Some(value)) if value.is_object() => {
+                    adopted = Some(connection::Handoff::Tls(Class::from_value(&value)?));
+                },
+                Ok(Some(value)) => {
+                    let address = value
+                        .as_string()
+                        .ok_or_else(|| Exception::throw_type(ctx, "Invalid lookup address"))?
+                        .to_string()?;
+                    let ip = address
+                        .parse::<std::net::IpAddr>()
+                        .map_err(|_| Exception::throw_type(ctx, "Invalid lookup address"))?;
+                    let authority = std::net::SocketAddr::new(ip, uri.port_u16().unwrap_or(80));
+                    uri = Uri::builder()
+                        .scheme("http")
+                        .authority(authority.to_string())
+                        .path_and_query("/")
+                        .build()
+                        .or_throw(ctx)?;
+                },
+                Ok(None) => adopted = Some(connection::Handoff::Tcp),
+                Err(rquickjs::Error::Exception) => {
+                    return teardown(this.clone(), ctx, Some(ctx.catch()))
+                },
+                Err(err) => return Err(err),
+            }
+        }
+        let already_connected = matches!(adopted, Some(connection::Handoff::Tcp));
+        // A caller may wait for `connect` before making the first write.
+        let result = tokio::select! {
+            biased;
+            _ = cancel.notified() => return Ok(()),
+            result = client.prepare(ctx, &socket, uri, adopted) => result,
+        };
+        if let Err(err) = result {
+            let error = Exception::from_message(ctx.clone(), &err.to_string())?;
+            let mut cause = err.source();
+            while let Some(source) = cause {
+                if let Some(io) = source.downcast_ref::<std::io::Error>() {
+                    match io.kind() {
+                        std::io::ErrorKind::ConnectionRefused => {
+                            error.set("code", "ECONNREFUSED")?
+                        },
+                        std::io::ErrorKind::TimedOut => error.set("code", "ETIMEDOUT")?,
+                        std::io::ErrorKind::ConnectionReset => error.set("code", "ECONNRESET")?,
+                        _ => (),
+                    }
+                    break;
+                }
+                cause = source.source();
+            }
+            return teardown(this.clone(), ctx, Some(error.into_value()));
+        }
+        let _scope = Self::enter(this, ctx)?;
+        this.borrow().idle.touch();
+        this.borrow().ready.notify_one();
+        if already_connected {
+            return Ok(());
+        }
+        Socket::emit_str(socket, ctx, "connect", vec![], false)
+    }
+
+    fn enter(this: &Class<'js, Self>, ctx: &Ctx<'js>) -> Result<Option<NativeAsyncScope<'js>>> {
+        let resource = this.borrow().resource.get();
+        resource
+            .map(|r| r.enter(ctx, this.clone().into_inner()))
+            .transpose()
+    }
+
+    fn release(this: &Class<'js, Self>, ctx: &Ctx<'js>) -> Result<()> {
+        let (slot, resource) = {
+            let req = this.borrow();
+            req.loop_ref.unreference();
+            req.idle.cancel();
+            req.upload.finish(true);
+            req.response.borrow_mut().take();
+            let slot = req.release.borrow_mut().take();
+            (slot, req.resource.take())
+        };
+        if let Some(r) = resource {
+            r.destroy(ctx);
+        }
+        if let Some(slot) = slot {
+            let reusable = this.borrow().reusable.get();
+            slot.call::<_, ()>((reusable,))?;
+        }
+        Ok(())
     }
 
     fn emit_assigned_socket(this: &Class<'js, Self>, ctx: &Ctx<'js>) -> Result<()> {
@@ -587,142 +826,75 @@ impl<'js> ClientRequest<'js> {
                 }
             }
         }
+        this.borrow().assigned.set(true);
+        let ms = this
+            .borrow()
+            .timeout_ms
+            .get()
+            .or_else(|| socket_val.as_object()?.get::<_, f64>("timeout").ok());
+        if let Some(ms) = ms {
+            Self::arm_timeout(this, ctx, ms)?;
+        }
         Self::emit_str(this.clone(), ctx, "socket", vec![socket_val], false)?;
         Ok(())
     }
 
-    fn wire_abort_signal(
-        this: &Class<'js, Self>,
-        ctx: &Ctx<'js>,
-        signal: Value<'js>,
-    ) -> Result<()> {
-        let Some(sig_obj) = signal.as_object() else {
-            return Ok(());
+    pub(crate) fn assign_socket(
+        ctx: Ctx<'js>,
+        req: Class<'js, Self>,
+        provided: Option<Class<'js, Socket<'js>>>,
+        reused: bool,
+    ) -> Result<Class<'js, Socket<'js>>> {
+        let socket = if let Some(socket) = provided {
+            req.borrow().reused_socket.set(reused);
+            socket
+        } else {
+            let socket = Socket::new(ctx, false)?;
+            Socket::js_unref(This(socket.clone()));
+            socket
         };
-        let aborted = sig_obj.get_optional::<_, bool>("aborted")?.unwrap_or(false);
-        let reason = sig_obj
-            .get_optional::<_, Value>("reason")?
-            .filter(|v| !v.is_undefined());
-        if aborted {
-            let err = reason.unwrap_or_else(|| {
-                Exception::from_message(ctx.clone(), "The operation was aborted")
-                    .map(|e| e.into_value())
-                    .unwrap_or_else(|_| Undefined.into_value(ctx.clone()))
-            });
-            let req = this.clone();
-            let ctx2 = ctx.clone();
-            ctx.spawn_exit_simple(async move {
-                teardown(req, &ctx2, Some(err))?;
-                Ok(())
-            });
+        *req.borrow().socket.borrow_mut() = socket.clone().into_value();
+        Ok(socket)
+    }
+
+    fn arm_timeout(this: &Class<'js, Self>, ctx: &Ctx<'js>, msecs: f64) -> Result<()> {
+        let borrow = this.borrow();
+        borrow.idle.cancel();
+        borrow.timeout_ms.set(Some(msecs));
+        if !borrow.assigned.get() || borrow.destroyed.get() || borrow.completed.get() {
             return Ok(());
         }
-        if let Some(add_fn) = sig_obj.get_optional::<_, Function>("addEventListener")? {
-            let req_for_cb = this.clone();
-            let ctx_for_cb = ctx.clone();
-            let sig_for_cb = signal.clone();
-            let cb = rquickjs::Function::new(ctx.clone(), move || {
-                let err = sig_for_cb
-                    .as_object()
-                    .and_then(|o| o.get_optional::<_, Value>("reason").ok().flatten())
-                    .filter(|v| !v.is_undefined())
-                    .or_else(|| {
-                        Exception::from_message(ctx_for_cb.clone(), "The operation was aborted")
-                            .ok()
-                            .map(|e| e.into_value())
-                    });
-                let _ = teardown(req_for_cb.clone(), &ctx_for_cb, err);
-            })?;
-            let opts = Object::new(ctx.clone())?;
-            opts.set("once", true)?;
-            let _: Value = add_fn.call((This(sig_obj.clone()), "abort", cb, opts))?;
+        if let Some(socket) = borrow.socket.borrow().as_object() {
+            socket.set("timeout", msecs)?;
         }
+        if !msecs.is_finite() || msecs <= 0.0 {
+            return Ok(());
+        }
+        let req = this.clone();
+        let js = ctx.clone();
+        borrow.idle.arm(ctx, msecs as u64, move || {
+            let _scope = Self::enter(&req, &js)?;
+            let socket = Class::<Socket>::from_value(&req.borrow().socket.borrow())?;
+            Socket::emit_str(socket, &js, "timeout", vec![], false)
+        });
         Ok(())
     }
 
-    fn arm_timeout(this: &Class<'js, Self>, ctx: &Ctx<'js>, msecs: f64) {
-        this.borrow().clear_timeout_timer();
-        if !msecs.is_finite() || msecs <= 0.0 {
-            return;
-        }
-        let borrow = this.borrow();
-        if borrow.destroyed.get() || borrow.completed.get() {
-            return;
-        }
-        let pair = Arc::new((
-            std::sync::atomic::AtomicBool::new(false),
-            tokio::sync::Notify::new(),
-        ));
-        *borrow.timeout_cancel.borrow_mut() = Some(pair.clone());
-        drop(borrow);
-
-        let req = this.clone();
-        let ctx2 = ctx.clone();
-        let dur = Duration::from_millis(msecs as u64);
-        ctx.spawn_exit_simple(async move {
-            if pair.0.load(std::sync::atomic::Ordering::Acquire) {
-                return Ok(());
-            }
-            tokio::select! {
-                biased;
-                _ = pair.1.notified() => Ok(()),
-                _ = tokio::time::sleep(dur) => {
-                    if pair.0.load(std::sync::atomic::Ordering::Acquire) {
-                        return Ok(());
-                    }
-                    let active = {
-                        let b = req.borrow();
-                        !b.destroyed.get() && !b.completed.get()
-                    };
-                    if active {
-                        let _ = Self::emit_str(req, &ctx2, "timeout", vec![], false);
-                    }
-                    Ok(())
-                },
-            }
-        });
-    }
-
-    fn clear_timeout_timer(&self) {
-        if let Some(prev) = self.timeout_cancel.borrow_mut().take() {
-            prev.0.store(true, std::sync::atomic::Ordering::Release);
-            prev.1.notify_one();
-        }
-    }
-
-    fn start_dispatch(
-        this: &Class<'js, Self>,
-        ctx: &Ctx<'js>,
-        body_rx: Option<mpsc::UnboundedReceiver<Bytes>>,
-    ) {
-        if this.borrow().dispatched.replace(true) {
+    fn start_dispatch(this: &Class<'js, Self>, ctx: &Ctx<'js>, body: Option<Vec<u8>>) {
+        if this.borrow().dispatched.replace(true) || this.borrow().destroyed.get() {
             return;
         }
         this.borrow().headers_sent.set(true);
         let req = this.clone();
-        let ctx2 = ctx.clone();
-        ctx.spawn_exit_simple(async move {
-            ClientRequest::dispatch(ctx2, req, body_rx).await?;
-            Ok(())
+        let ctx = ctx.clone();
+        ctx.clone().spawn_exit_simple(async move {
+            let result = Self::dispatch(ctx.clone(), req.clone(), body).await;
+            // A cancelled request owns its slot until error/close run.
+            if !req.borrow().cancelled.get() {
+                Self::release(&req, &ctx)?;
+            }
+            result
         });
-    }
-
-    fn begin_streaming(
-        &self,
-        ctx: &Ctx<'js>,
-        this: &Class<'js, Self>,
-    ) -> mpsc::UnboundedSender<Bytes> {
-        if let Some(tx) = self.body_stream_tx.borrow().as_ref() {
-            return tx.clone();
-        }
-        let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
-        let initial = std::mem::take(&mut *self.body.borrow_mut());
-        if !initial.is_empty() {
-            let _ = tx.send(Bytes::from(initial));
-        }
-        *self.body_stream_tx.borrow_mut() = Some(tx.clone());
-        Self::start_dispatch(this, ctx, Some(rx));
-        tx
     }
 
     fn current_uri(&self, ctx: &Ctx<'_>) -> Result<Uri> {
@@ -741,18 +913,20 @@ impl<'js> ClientRequest<'js> {
     async fn dispatch(
         ctx: Ctx<'js>,
         this: Class<'js, Self>,
-        body_rx: Option<mpsc::UnboundedReceiver<Bytes>>,
+        buffered_body: Option<Vec<u8>>,
     ) -> Result<()> {
-        let (client, socket_path, uri, method, headers, buffered_body, rt_key, socket_val) = {
+        let (cancel, ready, upload) = {
+            let req = this.borrow();
+            (req.cancel.clone(), req.ready.clone(), req.upload.clone())
+        };
+        ready.notified().await;
+        if this.borrow().destroyed.get() {
+            return Ok(());
+        }
+        let (client, uri, method, headers, rt_key, socket_val) = {
             let borrow = this.borrow();
-            let request_body = if body_rx.is_some() {
-                Vec::new()
-            } else {
-                borrow.body.borrow().clone()
-            };
             let res = (
                 borrow.client.clone(),
-                borrow.socket_path.clone(),
                 borrow.current_uri(&ctx)?,
                 borrow.method.borrow().clone(),
                 borrow
@@ -761,33 +935,42 @@ impl<'js> ClientRequest<'js> {
                     .iter_pairs()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect::<Vec<_>>(),
-                request_body,
                 borrow.loop_ref.rt(),
                 borrow.socket.borrow().clone(),
             );
             res
         };
 
-        let cancel = this.borrow().cancel.clone();
         event_loop::adjust_http_inflight(rt_key, 1);
         // `destroy()`/`abort()` must actually drop the in-flight request:
         // otherwise the response future keeps the runtime referenced and the
         // process never drains.
-        let result = tokio::select! {
-            biased;
-            _ = cancel.notified() => Ok(()),
-            result = Self::dispatch_inner(
-                ctx.clone(),
-                this.clone(),
-                client,
-                socket_path,
-                uri,
-                method,
-                headers,
-                buffered_body,
-                body_rx,
-                socket_val,
-            ) => result,
+        let dispatch = Self::dispatch_inner(
+            ctx.clone(),
+            this.clone(),
+            client,
+            uri,
+            method,
+            headers,
+            buffered_body,
+            socket_val,
+        );
+        tokio::pin!(dispatch);
+        let result = loop {
+            tokio::select! {
+                biased;
+                _ = cancel.notified() => break Ok(()),
+                _ = upload.drain.notified() => {
+                    this.borrow().idle.touch();
+                    if upload.take_drain() {
+                        let _scope = Self::enter(&this, &ctx)?;
+                        if let Err(err) = Self::emit_str(this.clone(), &ctx, "drain", vec![], false) {
+                            break Err(err);
+                        }
+                    }
+                },
+                result = &mut dispatch => break result,
+            }
         };
         event_loop::adjust_http_inflight(rt_key, -1);
         result
@@ -797,13 +980,11 @@ impl<'js> ClientRequest<'js> {
     async fn dispatch_inner(
         ctx: Ctx<'js>,
         this: Class<'js, Self>,
-        client: HyperClient,
-        socket_path: Option<String>,
+        client: Transport,
         uri: Uri,
         method: Method,
         headers: Vec<(String, String)>,
-        buffered_body: Vec<u8>,
-        body_rx: Option<mpsc::UnboundedReceiver<Bytes>>,
+        buffered_body: Option<Vec<u8>>,
         socket_val: Value<'js>,
     ) -> Result<()> {
         let _ = resume_timer_loop_if_idle(&ctx);
@@ -833,19 +1014,11 @@ impl<'js> ClientRequest<'js> {
             builder = builder.header("accept", "*/*");
         }
 
-        let body: BoxBody<Bytes, HyperBodyError> = if let Some(rx) = body_rx {
-            StreamBody::new(
-                UnboundedReceiverStream::new(rx).map(|b| Ok::<_, HyperBodyError>(Frame::data(b))),
-            )
-            .boxed()
-        } else if buffered_body.is_empty() {
-            Full::new(Bytes::new())
+        let body: BoxBody<Bytes, HyperBodyError> = match buffered_body {
+            Some(data) => Full::new(Bytes::from(data))
                 .map_err(|never: Infallible| match never {})
-                .boxed()
-        } else {
-            Full::new(Bytes::from(buffered_body))
-                .map_err(|never: Infallible| match never {})
-                .boxed()
+                .boxed(),
+            None => UploadBody(this.borrow().upload.clone()).boxed(),
         };
         let request = builder.body(body).or_throw(&ctx)?;
 
@@ -858,12 +1031,32 @@ impl<'js> ClientRequest<'js> {
             Ok(msg)
         });
 
-        let response_result = send_request_via_transport(client, socket_path, request).await;
+        let keep_alive = |headers: &hyper::HeaderMap| {
+            !headers
+                .get_all(hyper::header::CONNECTION)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|s| s.split(','))
+                .any(|s| s.trim().eq_ignore_ascii_case("close"))
+        };
+        let can_reuse = keep_alive(request.headers());
+        let socket = Class::<Socket>::from_value(&socket_val)?;
+        let response_result = client.send(&ctx, socket, request).await;
         let response = match response_result {
             Ok(response) => response,
             Err(err) => {
-                this.borrow().clear_timeout_timer();
-                let error = Exception::from_message(ctx.clone(), &err)?;
+                let _scope = Self::enter(&this, &ctx)?;
+                this.borrow().destroyed.set(true);
+                let reset = err
+                    .downcast_ref::<hyper::Error>()
+                    .is_some_and(|e| e.is_incomplete_message() || e.is_closed());
+                let error = if reset {
+                    let error = Exception::from_message(ctx.clone(), "socket hang up")?;
+                    error.set("code", "ECONNRESET")?;
+                    error
+                } else {
+                    Exception::from_message(ctx.clone(), &err.to_string())?
+                };
                 let error_value = error.into_value();
                 let _ =
                     lexe_utils::diagnostics::publish(&ctx, "http.client.request.error", |ctx| {
@@ -873,12 +1066,16 @@ impl<'js> ClientRequest<'js> {
                         Ok(msg)
                     });
                 ClientRequest::emit_str(this.clone(), &ctx, "error", vec![error_value], false)?;
-                this.borrow().loop_ref.unreference();
+                Self::emit_str(this.clone(), &ctx, "close", vec![], false)?;
                 return Ok(());
             },
         };
+        this.borrow().idle.touch();
+        let can_reuse = can_reuse
+            && keep_alive(response.headers())
+            && response.version() == hyper::Version::HTTP_11;
         let status = response.status();
-        let (parts, incoming_body) = response.into_parts();
+        let (parts, mut incoming_body) = response.into_parts();
 
         let pairs: Vec<(String, String)> = parts
             .headers
@@ -900,20 +1097,84 @@ impl<'js> ClientRequest<'js> {
             )?,
         )?;
 
-        ClientRequest::emit_str(
-            this.clone(),
-            &ctx,
-            "response",
-            vec![message.clone().into_value()],
-            false,
-        )?;
-
-        let collected = incoming_body.collect().await.or_throw(&ctx)?;
-        let bytes = collected.to_bytes();
-        if !bytes.is_empty() {
-            IncomingMessage::push_body_chunk(&message, &ctx, &bytes);
+        *this.borrow().response.borrow_mut() = Some(message.clone());
+        let flow_changed = message.borrow().flow_changed.clone();
+        {
+            let _scope = Self::enter(&this, &ctx)?;
+            let handled = this.borrow().has_listener_str("response");
+            Self::emit_str(
+                this.clone(),
+                &ctx,
+                "response",
+                vec![message.clone().into_value()],
+                false,
+            )?;
+            let mut res = message.borrow_mut();
+            if !handled
+                || (!res.is_paused()
+                    && res.has_listener_str("end")
+                    && !res.has_listener_str("data")
+                    && !res.has_listener_str("readable"))
+            {
+                res.discard_unread();
+            }
         }
-        IncomingMessage::finish_body(&message, &ctx);
+        // Read at most one network frame ahead. A paused or full reader waits
+        // for resume/read/destroy, including while an SSE connection is idle.
+        loop {
+            if this.borrow().destroyed.get() {
+                return Ok(());
+            }
+            if message.borrow().is_destroyed() {
+                break;
+            }
+            if !message.borrow().client_can_read() {
+                flow_changed.notified().await;
+                continue;
+            }
+            let frame = tokio::select! {
+                biased;
+                _ = flow_changed.notified() => continue,
+                frame = incoming_body.frame() => frame,
+            };
+            let _scope = Self::enter(&this, &ctx)?;
+            match frame {
+                Some(Ok(frame)) => {
+                    this.borrow().idle.touch();
+                    if let Some(data) = frame.data_ref() {
+                        IncomingMessage::push_body_chunk(&message, &ctx, data);
+                    } else if let Some(trailers) = frame.trailers_ref() {
+                        for (name, value) in trailers {
+                            message.borrow_mut().push_trailer(
+                                name.as_str(),
+                                value.to_str().unwrap_or_default().into(),
+                            );
+                        }
+                    }
+                },
+                Some(Err(err)) => {
+                    let error = Exception::from_message(ctx.clone(), &err.to_string())?;
+                    error.set("code", "ECONNRESET")?;
+                    IncomingMessage::destroy(
+                        This(message.clone()),
+                        ctx.clone(),
+                        Opt(Some(error.into_value())),
+                    )?;
+                    break;
+                },
+                None => {
+                    IncomingMessage::finish_body(&message, &ctx);
+                    let req = this.borrow();
+                    req.reusable
+                        .set(can_reuse && req.ended.get() && req.upload.len() == 0);
+                    break;
+                },
+            }
+        }
+        if this.borrow().destroyed.get() {
+            return Ok(());
+        }
+        let _scope = Self::enter(&this, &ctx)?;
         let _ = lexe_utils::diagnostics::publish(&ctx, "http.client.response.finish", |ctx| {
             let msg = Object::new(ctx.clone())?;
             msg.set("request", this.clone().into_value())?;
@@ -953,46 +1214,13 @@ impl<'js> ClientRequest<'js> {
         // Node marks the request destroyed once the response is fully read.
         {
             let borrow = this.borrow();
-            borrow.clear_timeout_timer();
+            borrow.idle.cancel();
             borrow.completed.set(true);
             borrow.destroyed.set(true);
         }
         ClientRequest::emit_str(this.clone(), &ctx, "close", vec![], false)?;
-        this.borrow().loop_ref.unreference();
         Ok(())
     }
-}
-
-async fn send_request_via_transport(
-    client: HyperClient,
-    socket_path: Option<String>,
-    request: Request<BoxBody<Bytes, HyperBodyError>>,
-) -> std::result::Result<hyper::Response<hyper::body::Incoming>, String> {
-    if let Some(path) = socket_path {
-        #[cfg(unix)]
-        {
-            let stream = tokio::net::UnixStream::connect(&path)
-                .await
-                .map_err(|e| e.to_string())?;
-            let (mut sender, conn) =
-                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-                    .await
-                    .map_err(|e| e.to_string())?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            return sender
-                .send_request(request)
-                .await
-                .map_err(|e| e.to_string());
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            return Err("Unix socketPath is not supported on this platform".to_string());
-        }
-    }
-    client.request(request).await.map_err(|e| e.to_string())
 }
 
 #[rquickjs::methods(rename_all = "camelCase")]
@@ -1167,7 +1395,7 @@ impl<'js> ClientRequest<'js> {
         if this.borrow().headers_sent.get() || this.borrow().destroyed.get() {
             return;
         }
-        this.borrow().begin_streaming(&ctx, &this.0);
+        Self::start_dispatch(&this.0, &ctx, None);
     }
 
     pub fn set_timeout(
@@ -1176,18 +1404,19 @@ impl<'js> ClientRequest<'js> {
         msecs: f64,
         callback: Opt<Function<'js>>,
     ) -> Result<Class<'js, Self>> {
-        if this.borrow().ended.get() {
+        if this.borrow().destroyed.get() {
             return Ok(this.0);
         }
         if let Some(cb) = callback.0 {
             Self::add_event_listener_str(this.0.clone(), &ctx, "timeout", cb, true, false)?;
         }
-        Self::arm_timeout(&this.0, &ctx, msecs);
+        Self::arm_timeout(&this.0, &ctx, msecs)?;
         Ok(this.0)
     }
 
     pub fn clear_timeout(&self) {
-        self.clear_timeout_timer();
+        self.timeout_ms.set(Some(0.0));
+        self.idle.cancel();
     }
 
     pub fn set_no_delay(&self, ctx: Ctx<'js>, no_delay: Opt<Value<'js>>) -> Result<()> {
@@ -1247,18 +1476,46 @@ impl<'js> ClientRequest<'js> {
             return Err(Exception::throw_type(&ctx, "Request already ended"));
         }
         let (bytes, cb) = parse_write_or_end_args(&ctx, &args.0, false)?;
-        let bytes = bytes.unwrap_or_default();
-        {
-            let borrow = this.borrow();
-            let tx = borrow.begin_streaming(&ctx, &this.0);
-            if !bytes.is_empty() {
-                let _ = tx.send(Bytes::from(bytes));
-            }
+        if this.borrow().destroyed.get() {
+            return Ok(false);
         }
+        Self::start_dispatch(&this.0, &ctx, None);
+        let writable = {
+            let req = this.borrow();
+            req.idle.touch();
+            req.upload
+                .write(bytes.unwrap_or_default(), req.high_water_mark)
+        };
         if let Some(cb) = cb {
-            let _ = cb.defer::<()>(());
+            cb.defer::<()>(())?;
         }
-        Ok(true)
+        Ok(writable)
+    }
+
+    pub fn cork(&self) {
+        self.upload.cork();
+    }
+
+    pub fn uncork(&self) {
+        self.upload.uncork();
+    }
+
+    #[qjs(get, enumerable)]
+    pub fn writable_corked(&self) -> usize {
+        self.upload.corked()
+    }
+
+    #[qjs(get, enumerable)]
+    pub fn writable_high_water_mark(&self) -> usize {
+        self.high_water_mark
+    }
+    #[qjs(get, enumerable)]
+    pub fn writable_length(&self) -> usize {
+        self.upload.len()
+    }
+    #[qjs(get, enumerable)]
+    pub fn writable_need_drain(&self) -> bool {
+        self.upload.need_drain()
     }
 
     pub fn end(
@@ -1279,19 +1536,14 @@ impl<'js> ClientRequest<'js> {
             borrow.ended.set(true);
             borrow.writable_finished.set(true);
             borrow.headers_sent.set(true);
-            if let Some(tx) = borrow.body_stream_tx.borrow_mut().take() {
+            if borrow.dispatched.get() {
                 if let Some(b) = bytes {
-                    if !b.is_empty() {
-                        let _ = tx.send(Bytes::from(b));
-                    }
+                    borrow.upload.write(b, borrow.high_water_mark);
                 }
-                drop(tx);
+                borrow.upload.finish(false);
             } else {
-                if let Some(b) = bytes {
-                    borrow.body.borrow_mut().extend_from_slice(&b);
-                }
-                Self::start_dispatch(&this.0, &ctx, None);
-            };
+                Self::start_dispatch(&this.0, &ctx, Some(bytes.unwrap_or_default()));
+            }
         }
         let _ = Self::emit_str(this.0.clone(), &ctx, "finish", vec![], false);
         if let Some(cb) = cb {
@@ -1350,13 +1602,34 @@ fn teardown<'js>(
         let borrow = this.borrow();
         borrow.destroyed.set(true);
         borrow.ended.set(true);
-        borrow.clear_timeout_timer();
-        borrow.body_stream_tx.borrow_mut().take();
+        borrow.idle.cancel();
+        borrow.cancelled.set(true);
+        borrow.cancel.notify_one();
+        borrow.ready.notify_one();
     }
 
     if completed {
         // The response already finished; Node has emitted `close` by now.
         return Ok(());
+    }
+
+    let ctx = ctx.clone();
+    ctx.clone()
+        .spawn_exit_simple(async move { finish_teardown(this, &ctx, error) });
+    Ok(())
+}
+
+fn finish_teardown<'js>(
+    this: Class<'js, ClientRequest<'js>>,
+    ctx: &Ctx<'js>,
+    error: Option<Value<'js>>,
+) -> Result<()> {
+    if error.as_ref().is_none_or(Value::is_undefined) && this.borrow().response.borrow().is_some() {
+        let response = this.borrow().response.borrow_mut().take().unwrap();
+        let _scope = ClientRequest::enter(&this, ctx)?;
+        IncomingMessage::destroy(This(response), ctx.clone(), Opt(None))?;
+        ClientRequest::emit_str(this.clone(), ctx, "close", vec![], false)?;
+        return ClientRequest::release(&this, ctx);
     }
 
     let error_value = match error {
@@ -1377,11 +1650,17 @@ fn teardown<'js>(
         msg.set("error", error_value.clone())?;
         Ok(msg)
     });
-    ClientRequest::emit_str(this.clone(), ctx, "error", vec![error_value], false)?;
-    ClientRequest::emit_str(this.clone(), ctx, "close", vec![], false)?;
-    this.borrow().cancel.notify_waiters();
-    this.borrow().loop_ref.unreference();
-    Ok(())
+    let response = this.borrow().response.borrow_mut().take();
+    let emitted = (|| {
+        let _scope = ClientRequest::enter(&this, ctx)?;
+        if let Some(response) = response {
+            IncomingMessage::destroy(This(response), ctx.clone(), Opt(None))?;
+        }
+        ClientRequest::emit_str(this.clone(), ctx, "error", vec![error_value], false)?;
+        ClientRequest::emit_str(this.clone(), ctx, "close", vec![], false)
+    })();
+    ClientRequest::release(&this, ctx)?;
+    emitted
 }
 
 pub(crate) fn chunk_to_bytes<'js>(ctx: &Ctx<'js>, chunk: Value<'js>) -> Result<Vec<u8>> {

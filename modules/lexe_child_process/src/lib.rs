@@ -449,6 +449,11 @@ impl<'js> ChildProcess<'js> {
         };
 
         let instance = Class::instance(ctx.clone(), instance)?;
+        lexe_utils::diagnostics::publish(&ctx, "child_process", |ctx| {
+            let message = rquickjs::Object::new(ctx.clone())?;
+            message.set("process", instance.clone())?;
+            Ok(message)
+        })?;
         let instance2 = instance.clone();
         let instance3 = instance.clone();
         let instance4 = instance.clone();

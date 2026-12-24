@@ -12,11 +12,11 @@ use rquickjs::{
     function::{Constructor, Func},
     module::{Declarations, Exports, ModuleDef},
     prelude::Opt,
-    Class, Coerced, Ctx, Exception, Function, Object, Result, Value,
+    Class, Ctx, Exception, Function, Object, Result, Value,
 };
 use url::{quirks, Url};
 
-use self::url_class::{url_to_http_options, URL};
+use self::url_class::URL;
 use self::url_search_params::URLSearchParams;
 
 pub fn domain_to_unicode(domain: &str) -> String {
@@ -38,50 +38,79 @@ pub fn domain_to_ascii(domain: &str) -> String {
 // Node's `pathToFileURL`. Anything that is not absolute is resolved against the
 // current working directory first (Node does `path.resolve(path)`), so a
 // relative input never fails — it only fails if the resolved path is unusable.
-pub fn path_to_file_url<'js>(ctx: Ctx<'js>, path: String, _: Opt<Value<'js>>) -> Result<URL<'js>> {
-    let resolved = if std::path::Path::new(&path).is_absolute() {
-        std::path::PathBuf::from(&path)
-    } else {
-        match std::env::current_dir() {
-            Ok(cwd) => cwd.join(&path),
-            Err(_) => {
-                return Err(throw_coded(
+pub fn path_to_file_url<'js>(
+    ctx: Ctx<'js>,
+    path: Opt<Value<'js>>,
+    options: Opt<Value<'js>>,
+) -> Result<URL<'js>> {
+    let path = path
+        .0
+        .as_ref()
+        .and_then(Value::as_string)
+        .ok_or_else(|| lexe_utils::error::invalid_arg(&ctx, "path", "string", path.0.as_ref()))?
+        .to_string()?;
+    let windows = read_windows_option(options.0);
+    let trailing = path.ends_with('/') || (windows && path.ends_with('\\'));
+    let mut href = String::from("file://");
+    let resolved = if windows && path.starts_with(r"\\") && !path.starts_with(r"\\?\")
+        || windows && path.starts_with(r"\\?\UNC\")
+    {
+        let unc = path.strip_prefix(r"\\?\UNC\").unwrap_or(&path[2..]);
+        let (server, resource) = unc
+            .split_once('\\')
+            .filter(|(s, _)| !s.is_empty())
+            .ok_or_else(|| {
+                throw_coded(
                     &ctx,
                     CodedError::Type,
                     "ERR_INVALID_ARG_VALUE",
-                    &[
-                        "The argument 'path' must be a string or Uint8Array. Received ",
-                        &path,
-                    ]
-                    .concat(),
-                ));
-            },
+                    "Invalid UNC path",
+                )
+            })?;
+        let host = domain_to_ascii(server);
+        if host.is_empty() {
+            return Err(throw_coded(
+                &ctx,
+                CodedError::Type,
+                "ERR_INVALID_ARG_VALUE",
+                "Invalid UNC server",
+            ));
+        }
+        href.push_str(&host);
+        format!("/{}", resource.replace('\\', "/"))
+    } else {
+        let path = if windows {
+            path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+        } else {
+            path
+        };
+        let absolute = lexe_path::resolve_for_platform(&ctx, path, windows)?;
+        if windows {
+            absolute.replace('\\', "/")
+        } else {
+            absolute
         }
     };
-
-    let mut url = Url::from_file_path(&resolved).map_err(|_| {
-        throw_coded(
-            &ctx,
-            CodedError::Type,
-            "ERR_INVALID_ARG_VALUE",
-            &[
-                "The argument 'path' must be a string or Uint8Array. Received ",
-                &path,
-            ]
-            .concat(),
-        )
-    })?;
-
-    // `Url::from_file_path` normalises away a trailing separator; Node keeps it,
-    // which matters for `fileURLToPath(pathToFileURL("/tmp/a/"))`.
-    if path.ends_with('/') || path.ends_with(std::path::MAIN_SEPARATOR) {
-        let mut with_sep = url.path().to_string();
-        if !with_sep.ends_with('/') {
-            with_sep.push('/');
-            url.set_path(&with_sep);
+    if !resolved.starts_with('/') {
+        href.push('/');
+    }
+    // Url::from_file_path follows the host OS and its escape set differs
+    // from node:url. Escape UTF-8 bytes before parsing to preserve '%' and
+    // control characters (the WHATWG parser discards literal tabs/newlines).
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    for byte in resolved.bytes() {
+        if byte.is_ascii_alphanumeric() || b"!$&'()*+,-./:;=@_".contains(&byte) {
+            href.push(byte as char);
+        } else {
+            href.push('%');
+            href.push(HEX[(byte >> 4) as usize] as char);
+            href.push(HEX[(byte & 15) as usize] as char);
         }
     }
-
+    if trailing && !href.ends_with('/') {
+        href.push('/');
+    }
+    let url = Url::parse(&href).map_err(|_| throw_invalid_url(&ctx, &href))?;
     URL::from_url(ctx, url)
 }
 
@@ -194,9 +223,10 @@ fn read_windows_option(value: Option<Value<'_>>) -> bool {
 /// bare. The goal is parity with Node, not internal consistency.
 pub fn file_url_to_path<'js>(
     ctx: Ctx<'js>,
-    url: Value<'js>,
+    url: Opt<Value<'js>>,
     options: Opt<Value<'js>>,
 ) -> Result<String> {
+    let url = url.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
     let windows = read_windows_option(options.into_inner());
 
     let parsed = if let Ok(url) = Class::<URL>::from_value(&url) {
@@ -212,7 +242,17 @@ pub fn file_url_to_path<'js>(
         }
         inner.clone()
     } else {
-        let url_string = url.get::<Coerced<String>>()?.to_string();
+        let url_string = url
+            .as_string()
+            .ok_or_else(|| {
+                lexe_utils::error::invalid_arg(
+                    &ctx,
+                    "path",
+                    "string or an instance of URL",
+                    Some(&url),
+                )
+            })?
+            .to_string()?;
         match Url::parse(&url_string) {
             Ok(parsed) => {
                 if parsed.scheme() != "file" {
@@ -483,7 +523,22 @@ impl ModuleDef for UrlModule {
             default.set(stringify!(URL), url)?;
             default.set(stringify!(URLPattern), url_pattern)?;
             default.set(stringify!(URLSearchParams), url_search_params)?;
-            default.set("urlToHttpOptions", Func::from(url_to_http_options))?;
+            let options: Function = ctx.eval(r#"
+                (function urlToHttpOptions(url) {
+                    const {protocol, hostname, hash, search, pathname, href, port, username, password} = url;
+                    const result = {
+                        __proto__: null, ...url, protocol,
+                        hostname: hostname?.startsWith("[") ? hostname.slice(1, -1) : hostname,
+                        hash, search, pathname, path: (pathname || "") + (search || ""), href,
+                    };
+                    if (port !== "") result.port = Number(port);
+                    if (username || password) {
+                        result.auth = decodeURIComponent(username || "") + ":" + decodeURIComponent(password || "");
+                    }
+                    return result;
+                })
+            "#)?;
+            default.set("urlToHttpOptions", options)?;
             default.set(
                 "domainToUnicode",
                 Func::from(|domain: String| domain_to_unicode(&domain)),

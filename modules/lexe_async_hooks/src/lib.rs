@@ -80,6 +80,7 @@ struct AsyncHookIds<'js> {
     next_async_id: AsyncId,
     id_map: HashMap<usize, (AsyncId, TriggerAsyncId)>,
     current_id: (AsyncId, TriggerAsyncId),
+    temporary_promises: Vec<(usize, AsyncId)>,
     scope_stack: Vec<(AsyncId, TriggerAsyncId, Option<Object<'js>>)>,
     current_resource: Option<Object<'js>>,
     bootstrap_resource: Option<Object<'js>>,
@@ -99,6 +100,7 @@ impl AsyncHookIds<'_> {
             next_async_id: 1,
             id_map: HashMap::new(),
             current_id: BOOTSTRAP_CONTEXT,
+            temporary_promises: Vec::new(),
             scope_stack: Vec::new(),
             current_resource: None,
             bootstrap_resource: None,
@@ -513,49 +515,74 @@ fn async_resource_after(ctx: Ctx<'_>, async_id: u64) -> Result<()> {
     Ok(())
 }
 
-/// Per-request `HTTPINCOMINGMESSAGE` async context (Node `Server` request scope).
-pub struct HttpIncomingMessageScope<'js> {
-    ctx: Ctx<'js>,
+/// The identity of a native async operation. Only enter it for synchronous
+/// callbacks: keeping a scope across an await leaks context into other requests.
+#[derive(Clone, Copy)]
+pub struct NativeAsyncResource {
     async_id: AsyncId,
+    trigger_async_id: TriggerAsyncId,
     needs_destroy: bool,
+}
+
+pub struct NativeAsyncScope<'js> {
+    ctx: Ctx<'js>,
+    resource: NativeAsyncResource,
+    destroy_on_drop: bool,
+}
+
+impl NativeAsyncResource {
+    pub fn new<'js>(ctx: &Ctx<'js>, object: Object<'js>, kind: &str) -> Result<Self> {
+        let (async_id, trigger_async_id) = {
+            let bind_ids = ctx.userdata::<RefCell<AsyncHookIds>>().or_throw(ctx)?;
+            let mut ids = bind_ids.borrow_mut();
+            let trigger = ids.current_id.0 as TriggerAsyncId;
+            (allocate_async_id(&mut ids), trigger)
+        };
+        let needs_destroy =
+            async_resource_emit_init(ctx.clone(), object, kind.into(), async_id, trigger_async_id)?;
+        Ok(Self {
+            async_id,
+            trigger_async_id,
+            needs_destroy,
+        })
+    }
+
+    pub fn enter<'js>(self, ctx: &Ctx<'js>, object: Object<'js>) -> Result<NativeAsyncScope<'js>> {
+        async_resource_before(
+            ctx.clone(),
+            self.async_id,
+            self.trigger_async_id,
+            Some(object),
+        )?;
+        Ok(NativeAsyncScope {
+            ctx: ctx.clone(),
+            resource: self,
+            destroy_on_drop: false,
+        })
+    }
+
+    pub fn destroy(self, ctx: &Ctx<'_>) {
+        if self.needs_destroy {
+            let _ = async_resource_destroy(ctx.clone(), self.async_id);
+        }
+    }
 }
 
 pub fn begin_http_incoming_message_scope<'js>(
     ctx: Ctx<'js>,
     incoming: Object<'js>,
-) -> Result<HttpIncomingMessageScope<'js>> {
-    let (async_id, trigger_async_id) = {
-        let bind_ids = ctx.userdata::<RefCell<AsyncHookIds>>().or_throw(&ctx)?;
-        let mut ids = bind_ids.borrow_mut();
-        let trigger_async_id = ids.current_id.0 as TriggerAsyncId;
-        let async_id = allocate_async_id(&mut ids);
-        (async_id, trigger_async_id)
-    };
-
-    let needs_destroy = async_resource_emit_init(
-        ctx.clone(),
-        incoming.clone(),
-        "HTTPINCOMINGMESSAGE".into(),
-        async_id,
-        trigger_async_id,
-    )?;
-    async_resource_before(ctx.clone(), async_id, trigger_async_id, Some(incoming))?;
-
-    Ok(HttpIncomingMessageScope {
-        ctx,
-        async_id,
-        needs_destroy,
-    })
+) -> Result<NativeAsyncScope<'js>> {
+    let resource = NativeAsyncResource::new(&ctx, incoming.clone(), "HTTPINCOMINGMESSAGE")?;
+    let mut guard = resource.enter(&ctx, incoming)?;
+    guard.destroy_on_drop = true;
+    Ok(guard)
 }
 
-impl Drop for HttpIncomingMessageScope<'_> {
+impl Drop for NativeAsyncScope<'_> {
     fn drop(&mut self) {
-        let ctx = self.ctx.clone();
-        let async_id = self.async_id;
-        let needs_destroy = self.needs_destroy;
-        let _ = async_resource_after(ctx.clone(), async_id);
-        if needs_destroy {
-            let _ = async_resource_destroy(ctx, async_id);
+        let _ = async_resource_after(self.ctx.clone(), self.resource.async_id);
+        if self.destroy_on_drop {
+            self.resource.destroy(&self.ctx);
         }
     }
 }
@@ -608,9 +635,11 @@ const ASYNC_RESOURCE_FACTORY_JS: &str = r#"(function (
 
   function validateFunction(fn, name) {
     if (typeof fn !== "function") {
-      throw new TypeError(
+      const error = new TypeError(
         'The "' + name + '" argument must be of type function. Received type ' + typeof fn
       );
+      error.code = "ERR_INVALID_ARG_TYPE";
+      throw error;
     }
   }
 
@@ -793,9 +822,11 @@ const ASYNC_LOCAL_STORAGE_FACTORY_JS: &str = r#"(function (
 
   function validateFunction(fn, name) {
     if (typeof fn !== "function") {
-      throw new TypeError(
+      const error = new TypeError(
         'The "' + name + '" argument must be of type function. Received type ' + typeof fn
       );
+      error.code = "ERR_INVALID_ARG_TYPE";
+      throw error;
     }
   }
 
@@ -822,6 +853,9 @@ const ASYNC_LOCAL_STORAGE_FACTORY_JS: &str = r#"(function (
       this._defaultValue = options !== undefined ? options.defaultValue : undefined;
       this._name =
         options !== undefined && options.name !== undefined ? String(options.name) : "";
+      // Register the callback boundary now. Do not retain this instance
+      // or begin propagating stores until run() or enterWith().
+      ensureInternalHook();
       // asyncId -> { store, active }
       this.storeMap = new Map();
     }
@@ -832,7 +866,6 @@ const ASYNC_LOCAL_STORAGE_FACTORY_JS: &str = r#"(function (
 
     _enable() {
       if (!this.enabled) {
-        ensureInternalHook();
         this.enabled = true;
         activeSet.add(this);
         refreshConsumerCount();
@@ -1293,6 +1326,18 @@ fn invoke_async_hook<'js>(
         PromiseHookType::Before => {
             let resource_id = get_id_map(ctx, object)?;
             if resource_id.0 == 0 {
+                // A promise can predate the first enterWith(). Give its callback
+                // a temporary scope so that write cannot modify the parent.
+                if async_type == "PROMISE" && !internal_init.is_empty() {
+                    let temporary = {
+                        let ids = ctx.userdata::<RefCell<AsyncHookIds>>().or_throw(ctx)?;
+                        let mut ids = ids.borrow_mut();
+                        let id = allocate_async_id(&mut ids);
+                        ids.temporary_promises.push((object, id));
+                        (id, ids.current_id.0 as TriggerAsyncId)
+                    };
+                    push_async_context(ctx, temporary, None)?;
+                }
                 return Ok((0, 0));
             }
 
@@ -1310,6 +1355,28 @@ fn invoke_async_hook<'js>(
         PromiseHookType::After => {
             let resource_id = get_id_map(ctx, object)?;
             if resource_id.0 == 0 {
+                if async_type == "PROMISE" && !internal_init.is_empty() {
+                    let temporary = {
+                        let ids = ctx.userdata::<RefCell<AsyncHookIds>>().or_throw(ctx)?;
+                        let mut ids = ids.borrow_mut();
+                        ids.temporary_promises
+                            .pop_if(|(target, _)| *target == object)
+                    };
+                    if let Some((_, id)) = temporary {
+                        pop_async_context(ctx)?;
+                        let callbacks = {
+                            let state = bind_state.borrow();
+                            if state.internal_consumer_count == 0 {
+                                Vec::new()
+                            } else {
+                                collect_internal_hooks(&state, HookKind::Destroy)
+                            }
+                        };
+                        for func in callbacks {
+                            func.call::<_, ()>((id,))?;
+                        }
+                    }
+                }
                 return Ok((0, 0));
             }
 

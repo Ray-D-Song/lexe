@@ -363,13 +363,13 @@ describe("URL Utility Functions", () => {
     expect(options).toEqual({
       protocol: "https:",
       hostname: "example.com",
-      hash: "fragment",
+      hash: "#fragment",
       search: "?param1=value1&param2=value2",
       pathname: "/path/to/file",
       path: "/path/to/file?param1=value1&param2=value2",
       href: "https://user:password@example.com:8080/path/to/file?param1=value1&param2=value2#fragment",
       auth: "user:password",
-      port: "8080",
+      port: 8080,
     });
   });
 
@@ -380,6 +380,8 @@ describe("URL Utility Functions", () => {
     expect(options).toEqual({
       protocol: "http:",
       hostname: "example.com",
+      hash: "",
+      search: "",
       pathname: "/path/to/file",
       path: "/path/to/file",
       href: "http://example.com/path/to/file",

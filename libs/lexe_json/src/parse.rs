@@ -2,11 +2,42 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use lexe_utils::bytes::ObjectBytes;
-use rquickjs::{Array, Ctx, Error, Exception, IntoJs, Null, Object, Result, Undefined, Value};
+use rquickjs::{
+    object::Property, Array, Ctx, Error, Exception, IntoJs, Null, Object, Result, Value,
+};
 use simd_json::{Node, StaticNode};
 
 // A multi-MiB document can require tens of MiB of tape alongside the JS objects.
-const LARGE_JSON: usize = 8 * 1024 * 1024;
+pub(super) const LARGE_JSON: usize = 8 * 1024 * 1024;
+
+fn needs_engine(input: &[u8]) -> bool {
+    // An overflowing integer has at least 309 decimal digits, hence at
+    // least one full aligned 128-byte block of digits. Checking blocks
+    // lets ordinary documents skip most bytes after the first separator.
+    if input.len() >= 309
+        && input
+            .chunks_exact(128)
+            .any(|c| c.iter().all(u8::is_ascii_digit))
+    {
+        return true;
+    }
+    // Very large positive exponents are valid JSON. The engine converts
+    // them to infinity, while simd-json may reject them as out of range.
+    if memchr::memchr2_iter(b'e', b'E', input).any(|i| {
+        i > 0
+            && input[i - 1].is_ascii_digit()
+            && matches!(input.get(i + 1), Some(b'+' | b'0'..=b'9'))
+    }) {
+        return true;
+    }
+    memchr::memchr3_iter(0, b'-', b'\\', input).any(|i| match input[i] {
+        0 => true,
+        b'-' => {
+            input.get(i + 1) == Some(&b'0') && !input.get(i + 2).is_some_and(u8::is_ascii_digit)
+        },
+        _ => matches!(input.get(i + 1..i + 3), Some(b"ud" | b"uD")),
+    })
+}
 
 pub fn json_parse_string<'js>(ctx: Ctx<'js>, bytes: ObjectBytes<'js>) -> Result<Value<'js>> {
     json_parse(&ctx, bytes.into_bytes(&ctx)?)
@@ -14,7 +45,10 @@ pub fn json_parse_string<'js>(ctx: Ctx<'js>, bytes: ObjectBytes<'js>) -> Result<
 
 pub fn json_parse<'js, T: Into<Vec<u8>>>(ctx: &Ctx<'js>, json: T) -> Result<Value<'js>> {
     let mut json: Vec<u8> = json.into();
-    if json.len() >= LARGE_JSON {
+    // simd-json folds integer -0 into 0 and its strings must be valid UTF-8.
+    // Use the engine for signed zero and escaped UTF-16 surrogates. The source
+    // must still be intact here: to_tape unescapes strings in place.
+    if json.len() >= LARGE_JSON || needs_engine(&json) {
         // QuickJS builds the result directly, without an intermediate simd-json tape.
         return ctx.json_parse(json).map_err(|err| match err {
             // rquickjs checks for interior NULs before calling the parser.
@@ -42,20 +76,10 @@ pub fn json_parse<'js, T: Into<Vec<u8>>>(ctx: &Ctx<'js>, json: T) -> Result<Valu
                 error_msg.push(char);
                 error_msg.push_str("')");
             }
-            return Err(Exception::throw_message(ctx, &error_msg));
+            return Err(Exception::throw_syntax(ctx, &error_msg));
         },
     };
-    let tape = tape.0;
-
-    if let Some(first) = tape.first() {
-        return match first {
-            Node::String(value) => value.into_js(ctx),
-            Node::Static(node) => static_node_to_value(ctx, *node),
-            _ => parse_node(ctx, &tape, 0).map(|(value, _)| value),
-        };
-    }
-
-    Undefined.into_js(ctx)
+    build_value(ctx, &tape.0)
 }
 
 #[inline(always)]
@@ -69,36 +93,72 @@ fn static_node_to_value<'js>(ctx: &Ctx<'js>, node: StaticNode) -> Result<Value<'
     }
 }
 
-fn parse_node<'js>(ctx: &Ctx<'js>, tape: &[Node], index: usize) -> Result<(Value<'js>, usize)> {
-    match tape[index] {
-        Node::String(value) => Ok((value.into_js(ctx)?, index + 1)),
-        Node::Static(node) => Ok((static_node_to_value(ctx, node)?, index + 1)),
-        Node::Object { len, .. } => {
-            let js_object = Object::new(ctx.clone())?;
-            let mut current_index = index + 1;
-
-            for _ in 0..len {
-                if let Node::String(key) = tape[current_index] {
-                    current_index += 1;
-                    let (value, new_index) = parse_node(ctx, tape, current_index)?;
-                    current_index = new_index;
-                    js_object.set(key, value)?;
+// Read the tape iteratively. Valid nested JSON must not overflow the Rust
+// stack. Only unfinished containers require additional storage.
+fn build_value<'js>(ctx: &Ctx<'js>, tape: &[Node]) -> Result<Value<'js>> {
+    enum Parent<'js> {
+        Object(Object<'js>, usize),
+        Array(Array<'js>, usize, usize),
+    }
+    let invalid = || Exception::throw_syntax(ctx, "Invalid JSON");
+    let mut nodes = tape.iter();
+    let mut parents = Vec::new();
+    let mut root = None;
+    loop {
+        let key = if matches!(parents.last(), Some(Parent::Object(..))) {
+            let Some(Node::String(k)) = nodes.next() else {
+                return Err(invalid());
+            };
+            Some(*k)
+        } else {
+            None
+        };
+        let mut child = None;
+        let value = match *nodes.next().ok_or_else(invalid)? {
+            Node::String(s) => s.into_js(ctx)?,
+            Node::Static(node) => static_node_to_value(ctx, node)?,
+            Node::Object { len, .. } => {
+                let obj = Object::new(ctx.clone())?;
+                if len > 0 {
+                    child = Some(Parent::Object(obj.clone(), len));
                 }
-            }
-
-            Ok((js_object.into_value(), current_index))
-        },
-        Node::Array { len, .. } => {
-            let js_array = Array::new(ctx.clone())?;
-            let mut current_index = index + 1;
-
-            for i in 0..len {
-                let (value, new_index) = parse_node(ctx, tape, current_index)?;
-                current_index = new_index;
-                js_array.set(i, value)?;
-            }
-
-            Ok((js_array.into_value(), current_index))
-        },
+                obj.into_value()
+            },
+            Node::Array { len, .. } => {
+                let array = Array::new(ctx.clone())?;
+                if len > 0 {
+                    child = Some(Parent::Array(array.clone(), 0, len));
+                }
+                array.into_value()
+            },
+        };
+        let parent_complete = match parents.last_mut() {
+            Some(Parent::Object(object, remaining)) => {
+                object.prop(
+                    key.ok_or_else(invalid)?,
+                    Property::from(value).enumerable().writable().configurable(),
+                )?;
+                *remaining -= 1;
+                *remaining == 0
+            },
+            Some(Parent::Array(array, index, len)) => {
+                array.set(*index, value)?;
+                *index += 1;
+                *index == *len
+            },
+            None => {
+                root = Some(value);
+                false
+            },
+        };
+        if parent_complete {
+            parents.pop();
+        }
+        if let Some(container) = child {
+            parents.push(container);
+        }
+        if parents.is_empty() {
+            return root.ok_or_else(invalid);
+        }
     }
 }

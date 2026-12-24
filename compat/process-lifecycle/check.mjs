@@ -118,6 +118,137 @@ test("file workers finish naturally after timers and do not abandon live parentP
   assert.equal(run(entry), "single ready 0\nonce ready,reply 0\non ready,reply 0\nunref ready 0");
 });
 
+test("ticks run at callback boundaries while ESM finishes its microtasks first", () => {
+  const order = `
+    Promise.resolve().then(() => {
+      console.log('promise')
+      process.nextTick(() => console.log('from-promise'))
+      queueMicrotask(() => console.log('nested-micro'))
+    })
+    process.nextTick(() => {
+      console.log('tick')
+      process.nextTick(() => console.log('nested-tick'))
+    })
+  `;
+  const common = "tick\nnested-tick\npromise\nnested-micro\nfrom-promise";
+  assert.equal(run(fixture("order.cjs", order)), common);
+  assert.equal(run(fixture("order.mjs", order)), "promise\nnested-micro\ntick\nfrom-promise\nnested-tick");
+  assert.equal(run(fixture("callback.cjs", `setTimeout(() => { ${order} }, 1)`)), common);
+});
+
+test("beforeExit repeats only when callbacks create referenced work", () => {
+  const entry = fixture("before.cjs", `
+    let n = 0
+    process.on('beforeExit', () => {
+      console.log(++n)
+      if (n === 1) process.nextTick(() => setImmediate(() => console.log('task')))
+      else process.nextTick(() => console.log('tick'))
+    })
+    process.on('exit', code => console.log('exit', code))
+  `);
+  assert.equal(run(entry), "1\ntask\n2\ntick\nexit 0");
+});
+
+test("unsettled entry and unhandled rejection stop without running later effects", () => {
+  const cases = [
+    ["stalled.mjs", "await new Promise(() => {})", 13, /unsettled top-level await/],
+    ["reject.cjs", "Promise.reject(Error('rejected')); setTimeout(() => console.log('late'), 5)", 1, /rejected/],
+    ["exit.cjs", "process.exitCode = 7; try { process.exit() } catch {} console.log('late')", 7, /^$/],
+  ];
+  for (const [file, source, status, diagnostic] of cases) {
+    const result = spawnSync(runtime, [fixture(file, source)], { cwd: dir, encoding: "utf8", timeout: 5000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, status, result.stderr);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, diagnostic);
+  }
+  const handled = fixture("handled.cjs", `
+    const promise = Promise.reject(Error('handled'))
+    process.nextTick(() => promise.catch(() => console.log('caught')))
+    process.once('uncaughtException', (e, origin) => console.log(origin, e.message))
+    Promise.reject(Error('listener'))
+    setTimeout(() => console.log('done'), 5)
+  `);
+  assert.equal(run(handled), "caught\nunhandledRejection listener\ndone");
+});
+
+test("a caught module evaluation error does not also trigger unhandledRejection", () => {
+  fixture("throw.mjs", "throw Error('module error')");
+  const entry = fixture("caught-import.mjs", `
+    process.on('unhandledRejection', () => console.log('unexpected'))
+    try { await import('./throw.mjs') } catch (err) { console.log(err.message) }
+  `);
+  assert.equal(run(entry), "module error");
+});
+
+test("worker exit, exitCode and chdir never affect the parent", () => {
+  fixture("worker-exit.mjs", "process.exit(7)");
+  const parent = fixture("worker-parent.mjs", `
+    import { Worker } from 'node:worker_threads'
+    const cwd = process.cwd()
+    const run = (source, options) => new Promise((resolve, reject) => {
+      const w = new Worker(source, options)
+      w.on('message', msg => console.log(msg))
+      w.on('error', reject)
+      w.on('exit', code => {console.log('exit', code); resolve()})
+    })
+    await run(new URL('./worker-exit.mjs', import.meta.url))
+    await run('process.exitCode = 5', {eval: true})
+    await run("process.exitCode = '-2'; process.exit()", {eval: true})
+    await run('setInterval(() => {}, 1000); setTimeout(() => process.exit(3), 5)', {eval: true})
+    await run("try { process.chdir('..') } catch (e) { require('node:worker_threads').parentPort.postMessage(e.code) }", {eval:true})
+    setTimeout(() => console.log('parent', process.cwd() === cwd), 5)
+  `);
+  assert.equal(run(parent), "exit 7\nexit 5\nexit -2\nexit 3\nERR_WORKER_UNSUPPORTED_OPERATION\nexit 0\nparent true");
+});
+
+test("worker exit releases a listening socket before the parent reuses its port", () => {
+  const file = fixture("worker-port.cjs", `
+    const { Worker } = require("node:worker_threads")
+    const net = require("node:net")
+    const worker = new Worker(\`
+      const server = require('node:net').createServer()
+      server.listen(0, '127.0.0.1', () => {
+        require('node:worker_threads').parentPort.postMessage(server.address().port)
+        setImmediate(() => process.exit(6))
+      })
+    \`, { eval: true })
+    let port
+    worker.on("message", value => { port = value })
+    worker.on("exit", code => {
+      if (!port) throw Error("missing worker port")
+      const server = net.createServer()
+      server.listen(port, "127.0.0.1", () => {
+        console.log("rebound", code, server.address().port === port)
+        server.close()
+      })
+    })
+  `);
+  assert.equal(run(file), "rebound 6 true");
+});
+
+test("node:test runs standalone and nested failures exactly once and reports them", () => {
+  const file = fixture("negative.test.js", `
+    const {test, describe, it} = require("node:test")
+    const fail = name => { console.log('ran-' + name); throw Error('intentional failure') }
+    test("top", () => fail("top"))
+    describe("suite", { concurrency: false }, () => it("child", () => fail("child")))
+  `);
+  const check = (...args) => {
+    const result = spawnSync(runtime, args, { cwd: dir, encoding: "utf8", timeout: 10000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    return result.stdout + result.stderr;
+  };
+  const output = check(file);
+  for (const marker of ["ran-top", "ran-child"]) assert.equal(output.split(marker).length, 2, output);
+  if (runtime === process.execPath) return;
+  assert.match(check("test", "-d", dir, "negative.test"), /0 passed, 2 failed, 0 skipped, 2 tests/);
+  fixture("empty.test.js", "void 0");
+  assert.match(check("test", "-d", dir, "empty.test"), /No tests registered/);
+  assert.match(check("test", "-d", dir, "no-match.test"), /No matching tests/);
+});
+
 test("standard descriptors support fstat, read and write without closing the originals", () => {
   const file = fixture(
     "fd.cjs",

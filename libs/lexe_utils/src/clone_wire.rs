@@ -78,10 +78,21 @@ pub struct NativeCloneCodec {
         for<'js> fn(&Ctx<'js>, &Arc<dyn Any + Send + Sync>) -> Result<Option<Value<'js>>>,
 }
 
+pub type TransferCommit = for<'js> fn(&Ctx<'js>, &Value<'js>, &Value<'js>) -> Result<()>;
+
+pub(crate) struct PendingTransfer<'js> {
+    pub commit: TransferCommit,
+    pub source: Value<'js>,
+    pub target: Value<'js>,
+}
+
 #[derive(Clone, Copy)]
 pub struct NativeTransferCodec {
     pub name: &'static str,
     pub try_transfer: for<'js> fn(&Ctx<'js>, &Value<'js>) -> Result<Option<Value<'js>>>,
+    /// Resource owners can return an empty destination from try_transfer and
+    /// move ownership only after the rest of the graph was cloned successfully.
+    pub commit: Option<TransferCommit>,
 }
 
 static NATIVE_CLONE_CODECS: OnceLock<Mutex<Vec<NativeCloneCodec>>> = OnceLock::new();
@@ -110,7 +121,7 @@ fn clone_codecs_snapshot() -> Vec<NativeCloneCodec> {
         .unwrap_or_default()
 }
 
-pub(crate) fn throw_data_clone_error<'js>(ctx: &Ctx<'js>, msg: &str) -> rquickjs::Error {
+pub fn throw_data_clone_error<'js>(ctx: &Ctx<'js>, msg: &str) -> rquickjs::Error {
     if let Ok(dom_ctor) = ctx
         .globals()
         .get::<_, rquickjs::function::Constructor>("DOMException")
@@ -154,6 +165,7 @@ pub(crate) fn try_clone_native<'js>(
 pub(crate) fn try_transfer_native<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
+    pending: &mut Vec<PendingTransfer<'js>>,
 ) -> Result<Option<Value<'js>>> {
     let codecs = NATIVE_TRANSFER_CODECS
         .get()
@@ -161,6 +173,13 @@ pub(crate) fn try_transfer_native<'js>(
         .unwrap_or_default();
     for codec in codecs {
         if let Some(transferred) = (codec.try_transfer)(ctx, value)? {
+            if let Some(commit) = codec.commit {
+                pending.push(PendingTransfer {
+                    commit,
+                    source: value.clone(),
+                    target: transferred.clone(),
+                });
+            }
             return Ok(Some(transferred));
         }
     }

@@ -8,7 +8,7 @@ use rquickjs::{
 
 const STATE_KEY: &str = "__diagnosticsChannelState";
 
-const FACTORY_JS: &str = r#"(function () {
+const FACTORY_JS: &str = r#"(function (setImportTrace) {
   const channels = new Map();
   const activeChannels = new Map();
   const channelRegistry = new FinalizationRegistry(({ name, ref }) => {
@@ -57,11 +57,39 @@ const FACTORY_JS: &str = r#"(function () {
     }
   }
 
+  // Only install import instrumentation when a subscriber needs it.
+  // The observer runs before import() returns, while resolution itself is
+  // still queued on the engine's job queue.
+  let importTrace;
+  function updateTracing(name) {
+    if (typeof name !== "string") return;
+    if (name.startsWith("tracing:module.require:")) {
+      const trace = state.requireTrace ?? new TracingChannel("module.require");
+      state.requireTrace = trace.hasSubscribers ? trace : undefined;
+    } else if (name.startsWith("tracing:module.import:")) {
+      const trace = importTrace ?? new TracingChannel("module.import");
+      if (!trace.hasSubscribers) {
+        importTrace = undefined;
+        setImportTrace(undefined);
+      } else if (!importTrace) {
+        importTrace = trace;
+        const {pathToFileURL} = require("node:url");
+        setImportTrace((parent, url, promise) => {
+          const filename = parent?.replace(/^__cjsm?:/, "");
+          const parentURL = filename && /^(\/|[A-Za-z]:[\\/])/.test(filename)
+            ? pathToFileURL(filename).href : filename;
+          return trace.tracePromise(() => promise, {parentURL, url});
+        });
+      }
+    }
+  }
+
   function markActive(channel) {
     Object.setPrototypeOf(channel, ActiveChannel.prototype);
     channel._subscribers = [];
     channel._stores = new Map();
     activeChannels.set(channel.name, channel);
+    updateTracing(channel.name);
   }
 
   function maybeMarkInactive(channel) {
@@ -70,6 +98,7 @@ const FACTORY_JS: &str = r#"(function () {
       channel._subscribers = undefined;
       channel._stores = undefined;
       activeChannels.delete(channel.name);
+      updateTracing(channel.name);
     }
   }
 
@@ -207,6 +236,7 @@ const FACTORY_JS: &str = r#"(function () {
         'The "channel" argument must be of type string or symbol'
       );
       err.code = "ERR_INVALID_ARG_TYPE";
+      err.toString = function() { return `${this.name} [${this.code}]: ${this.message}`; };
       throw err;
     }
 
@@ -263,9 +293,7 @@ const FACTORY_JS: &str = r#"(function () {
         const ch = nameOrChannels[key];
         if (!(ch instanceof Channel)) {
           if (ch === undefined) {
-            throw new TypeError(
-              `Channel "${key}" must be an instance of Channel`
-            );
+            throw new TypeError("Cannot convert undefined or null to object");
           }
           const err = new TypeError(
             `The "nameOrChannels.${key}" property must be an instance of Channel. Received type ${typeof ch} (${String(ch)})`
@@ -344,27 +372,21 @@ const FACTORY_JS: &str = r#"(function () {
       }
       const { start, end, asyncStart, asyncEnd, error } = this;
 
+      // The promise continuation has its own async context. Publishing its
+      // lifecycle must not run the asyncStart store transformations a second time.
       function reject(err) {
         context.error = err;
         error.publish(context);
-        return asyncStart.runStores(context, () => {
-          try {
-            throw err;
-          } finally {
-            asyncEnd.publish(context);
-          }
-        });
+        asyncStart.publish(context);
+        asyncEnd.publish(context);
+        throw err;
       }
 
       function resolve(result) {
         context.result = result;
-        return asyncStart.runStores(context, () => {
-          try {
-            return result;
-          } finally {
-            asyncEnd.publish(context);
-          }
-        });
+        asyncStart.publish(context);
+        asyncEnd.publish(context);
+        return result;
       }
 
       const promise = start.runStores(context, () => {
@@ -428,7 +450,7 @@ const FACTORY_JS: &str = r#"(function () {
     return new TracingChannel(nameOrChannels);
   }
 
-  return {
+  const state = {
     Channel,
     channel,
     subscribe,
@@ -437,6 +459,7 @@ const FACTORY_JS: &str = r#"(function () {
     tracingChannel,
     publish,
   };
+  return state;
 })"#;
 
 fn install_module<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
@@ -446,7 +469,16 @@ fn install_module<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     }
 
     let factory: Function = ctx.eval(FACTORY_JS)?;
-    let state_value: Value = factory.call(())?;
+    let observe = Function::new(ctx.clone(), |callback: Value| {
+        // QuickJS retains and traces a copy until the last subscription is removed.
+        unsafe {
+            rquickjs::qjs::JS_SetDynamicImportTrace(
+                callback.ctx().as_raw().as_ptr(),
+                callback.as_raw(),
+            )
+        };
+    })?;
+    let state_value: Value = factory.call((observe,))?;
     let state = state_value
         .as_object()
         .expect("diagnostics channel state")

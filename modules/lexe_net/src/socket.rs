@@ -365,6 +365,15 @@ impl<'js> Socket<'js> {
             this.borrow_mut().raw_writer.take();
             return Ok(());
         }
+        // A raw HTTP transport owns its writer. An end notification
+        // (false) lets it flush the current response before closing, while
+        // destroy (true) interrupts it immediately.
+        if value.is_none() {
+            if let Some(close) = &this.borrow().raw_destroy {
+                let _ = close.send(false);
+                return Ok(());
+            }
+        }
         if let Some(value) = value {
             WritableStream::write_flushed(This(this.0.clone()), ctx.clone(), value, Opt(None))?;
         }
@@ -1039,6 +1048,7 @@ impl<'js> Socket<'js> {
 
         let fail_handoff = |this: &Class<'js, Socket<'js>>| {
             let mut borrow = this.borrow_mut();
+            borrow.loop_ref.unreference();
             borrow.transport_state = TransportState::Closed;
             borrow.destroyed = true;
         };
@@ -1079,6 +1089,8 @@ impl<'js> Socket<'js> {
         {
             let mut borrow = this.borrow_mut();
             borrow.handoff_prefix = Some(prefix.clone());
+            // The transport owner now tracks liveness for both halves.
+            borrow.loop_ref.unreference();
             // Full handoff succeeded: drop the TCP control handle so detached
             // sockets only update local option state.
             borrow.tcp_control = None;
@@ -1251,16 +1263,23 @@ impl<'js> Socket<'js> {
         ctx: &Ctx<'js>,
         stream: &TcpStream,
     ) -> Result<()> {
+        Self::set_address_pair(this, ctx, stream.peer_addr(), stream.local_addr())
+    }
+
+    pub fn set_address_pair(
+        this: &Class<'js, Self>,
+        ctx: &Ctx<'js>,
+        peer: std::io::Result<SocketAddr>,
+        local: std::io::Result<SocketAddr>,
+    ) -> Result<()> {
         let mut borrow = this.borrow_mut();
 
-        let (remote_address, remote_port, remote_family) =
-            get_address_parts(ctx, stream.peer_addr())?;
+        let (remote_address, remote_port, remote_family) = get_address_parts(ctx, peer)?;
         borrow.remote_address = Some(remote_address);
         borrow.remote_port = Some(remote_port);
         borrow.remote_family = Some(remote_family);
 
-        let (local_address, local_port, local_family) =
-            get_address_parts(ctx, stream.local_addr())?;
+        let (local_address, local_port, local_family) = get_address_parts(ctx, local)?;
         borrow.local_address = Some(local_address);
         borrow.local_port = Some(local_port);
         borrow.local_family = Some(local_family);

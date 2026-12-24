@@ -4,6 +4,17 @@ All notable changes to Lexe are documented in this file.
 
 ## [Unreleased]
 
+- Preserve file contents, open flags and cursor positions across FileHandle writes and transfers. Honor cancellation before opening a path and between I/O chunks.
+- Isolate worker exit codes and prevent workers from changing the process working directory.
+- Restore JSON conversion callbacks, indentation and special numeric and string values across parser paths.
+- Run `node:test` cases in the CLI test runner and fail empty selections and standalone assertion failures.
+- Stream HTTP response bodies, apply upload backpressure and enforce Agent connection limits while preserving request context.
+- Honor HTTP/2 idle timeouts, support `session.request()` with no arguments, and deliver session settings, ping acknowledgements and graceful shutdown events over TCP, TLS and custom Duplex streams.
+- Align assertion matching, buffer views, incremental string decoding, diagnostic events and timer cancellation with Node.js 24.3.
+- Respect package export conditions, private subpaths and imports patterns. Return public URLs for CommonJS resolution.
+- Correct next-tick and rejection ordering, `beforeExit` re-entry and the exit code for unsettled top-level await.
+- Measure RSS without a heap walk and report live ArrayBuffer memory separately from heap usage.
+- Fix Windows path handling on other platforms, expose the global WebSocket constructor on demand and strip TypeScript assertions inside template expressions.
 - Load single-executable bytecode, asset names and stored assets directly from the executable image. Writable asset buffers still get independent copies.
 - Package assets one at a time and use faster compression for bytecode of 8 MiB or more.
 - Release large bytecode decompression buffers immediately after loading on platforms with anonymous memory mappings.

@@ -148,6 +148,17 @@ extern "C" {
     );
     pub fn JS_SetCodegenFromStrings(ctx: *mut JSContext, allow: bool);
     pub fn JS_SetGlobalObject(ctx: *mut JSContext, global_obj: JSValue);
+    pub fn JS_GetPendingModuleName(ctx: *mut JSContext, line: *mut c_int) -> JSValue;
+    pub fn JS_SetDynamicImportTrace(ctx: *mut JSContext, observer: JSValueConst);
+    pub fn JS_MarkPromiseHandled(ctx: *mut JSContext, promise: JSValueConst);
+    pub fn JS_EnqueueHostJob(ctx: *mut JSContext, callback: JSValueConst, checkpoint: bool) -> c_int;
+    pub fn JS_EndHostCallback(ctx: *mut JSContext);
+    pub fn JS_ComputeMemoryUsageWithBuffers(
+        rt: *mut JSRuntime,
+        usage: *mut JSMemoryUsage,
+        visitor: Option<unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, i64, bool, bool)>,
+        opaque: *mut core::ffi::c_void,
+    );
     pub fn JS_ExecutePendingJobForContext(rt: *mut JSRuntime, target_ctx: *mut JSContext) -> c_int;
     pub fn JS_DiscardPendingJobsForContext(target_ctx: *mut JSContext);
     pub fn JS_ValueToModule(val: JSValueConst) -> *mut JSModuleDef;
@@ -173,4 +184,5 @@ extern "C" {
     pub fn JS_IsNonDetachableArrayBuffer(obj: JSValueConst) -> c_int;
     pub fn JS_SetNonDetachableArrayBuffer(obj: JSValueConst, non_detachable: bool) -> c_int;
     pub fn JS_IsSharedArrayBuffer(obj: JSValueConst) -> bool;
+    pub fn JS_GetBufferRange(obj: JSValueConst, data: *mut *mut u8, size: *mut usize) -> bool;
 }

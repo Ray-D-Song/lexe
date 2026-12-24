@@ -37,17 +37,6 @@ fn safe_number_i64(value: i64) -> f64 {
     }
 }
 
-// SAFETY:
-// - The associated QuickJS runtime must stay alive for the duration of this call.
-// - QuickJS runtimes must not be accessed concurrently.
-// - The runtime is not destroyed while this function runs.
-unsafe fn compute_memory_usage(ctx: &Ctx<'_>) -> qjs::JSMemoryUsage {
-    let mut usage = std::mem::zeroed();
-    let runtime = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
-    qjs::JS_ComputeMemoryUsage(runtime, &mut usage);
-    usage
-}
-
 fn heap_limit(usage: &qjs::JSMemoryUsage) -> f64 {
     // QuickJS uses malloc_limit == 0 when no limit is configured.
     if usage.malloc_limit > 0 {
@@ -58,7 +47,7 @@ fn heap_limit(usage: &qjs::JSMemoryUsage) -> f64 {
 }
 
 fn get_heap_statistics(ctx: Ctx<'_>) -> Result<Object<'_>> {
-    let usage = unsafe { compute_memory_usage(&ctx) };
+    let (usage, buffers) = lexe_utils::sysinfo::heap_usage(&ctx);
     let malloc_size = safe_number_i64(usage.malloc_size);
     let used = safe_number_i64(usage.memory_used_size);
     let limit = heap_limit(&usage);
@@ -81,13 +70,13 @@ fn get_heap_statistics(ctx: Ctx<'_>) -> Result<Object<'_>> {
     obj.set("number_of_detached_contexts", 0)?;
     obj.set("total_global_handles_size", 0)?;
     obj.set("used_global_handles_size", 0)?;
-    obj.set("external_memory", safe_number_i64(usage.binary_object_size))?;
+    obj.set("external_memory", safe_number_i64(buffers))?;
     obj.set("total_allocated_bytes", malloc_size)?;
     Ok(obj)
 }
 
 fn get_heap_space_statistics(ctx: Ctx<'_>) -> Result<Array<'_>> {
-    let usage = unsafe { compute_memory_usage(&ctx) };
+    let (usage, _) = lexe_utils::sysinfo::heap_usage(&ctx);
     let malloc_size = safe_number_i64(usage.malloc_size);
     let used = safe_number_i64(usage.memory_used_size);
     let limit = heap_limit(&usage);
@@ -106,7 +95,7 @@ fn get_heap_space_statistics(ctx: Ctx<'_>) -> Result<Array<'_>> {
 }
 
 fn get_heap_code_statistics(ctx: Ctx<'_>) -> Result<Object<'_>> {
-    let usage = unsafe { compute_memory_usage(&ctx) };
+    let (usage, _) = lexe_utils::sysinfo::heap_usage(&ctx);
     let bytecode = usage
         .js_func_code_size
         .saturating_add(usage.js_func_pc2line_size);

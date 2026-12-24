@@ -6,7 +6,7 @@ use lexe_encoding::NodeEncoding;
 use lexe_utils::bytes::ObjectBytes;
 use rquickjs::{prelude::Func, Ctx, Exception, Object, Result, Value};
 
-use crate::codec::{decoded_to_js, string_units, throw_coded};
+use crate::codec::{decode_to_js, string_units, throw_coded};
 
 fn view<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<(*mut u8, usize)> {
     let bytes = ObjectBytes::from(ctx, value)?;
@@ -296,7 +296,7 @@ fn slice<'js>(
 ) -> Result<Value<'js>> {
     let data = bytes(&ctx, &buf)?;
     let enc = NodeEncoding::parse(&encoding).unwrap_or(NodeEncoding::Utf8);
-    decoded_to_js(&ctx, enc.decode_bytes(&data[start as usize..end as usize]))
+    decode_to_js(&ctx, enc, &data[start as usize..end as usize])
 }
 
 fn write<'js>(

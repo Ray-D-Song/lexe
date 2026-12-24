@@ -17,7 +17,10 @@ use rquickjs::{
 use tracing::trace;
 use url::Url;
 
-use crate::{modules::path, package::resolver::require_resolve_with_options, CJS_IMPORT_PREFIX};
+use crate::{
+    modules::path, package::resolver::require_resolve_with_options, CJS_IMPORT_PREFIX,
+    CJS_LOADER_PREFIX,
+};
 
 use super::{facade::unknown_builtin_module, Hook, ModuleHookState, ModuleNames};
 
@@ -43,7 +46,10 @@ impl Resolver for ModuleResolver {
         _attr: Option<ImportAttributes<'_>>,
     ) -> Result<String> {
         let name = name.trim_start_matches(CJS_IMPORT_PREFIX);
-        let name = if name.len() >= 5 && name[..5].eq_ignore_ascii_case("data:") {
+        let name = if name
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+        {
             name
         } else {
             name.trim_end_matches('/')
@@ -89,6 +95,10 @@ impl Resolver for ModuleResolver {
 }
 
 pub fn path_or_url_to_file_url(input: &str) -> String {
+    let input = input
+        .strip_prefix(CJS_LOADER_PREFIX)
+        .or_else(|| input.strip_prefix(CJS_IMPORT_PREFIX))
+        .unwrap_or(input);
     if input.contains("://")
         || input.starts_with("node:")
         || input.starts_with("data:")
@@ -201,13 +211,17 @@ pub fn default_esm_resolve(ctx: &Ctx<'_>, spec: &str, parent_url_or_path: &str) 
     }
 
     match require_resolve_with_options(ctx, spec, &parent_fs, None, true, None) {
-        Ok(resolved) => Ok(path_or_url_to_file_url(&resolved)),
-        Err(_) => {
-            if ctx.has_exception() {
-                let _ = ctx.catch();
+        Ok(resolved) => {
+            if ctx
+                .userdata::<ModuleNames>()
+                .is_some_and(|names| names.resolve_builtin(&resolved).is_some())
+            {
+                return Ok(format!("node:{}", resolved.trim_start_matches("node:")));
             }
-            module_not_found_esm(ctx, spec, parent_url_or_path)
+            Ok(path_or_url_to_file_url(&resolved))
         },
+        Err(err) if err.is_resolving() => module_not_found_esm(ctx, spec, parent_url_or_path),
+        Err(err) => Err(err),
     }
 }
 

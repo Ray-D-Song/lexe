@@ -41,6 +41,13 @@ describe("JSON Parsing", () => {
     });
   });
 
+  it("parses deep arrays and objects without native recursion", () => {
+    const depth = 4096;
+    let parsed = JSON.parse('{"v":['.repeat(depth) + "7" + "]}".repeat(depth));
+    for (let i = 0; i < depth; i++) parsed = parsed.v[0];
+    expect(parsed).toBe(7);
+  });
+
   it("should parse JSON with arrays", () => {
     const parsedData = JSON.parse('[1, 2, 3, {"key": "value"}]');
     expect(parsedData).toStrictEqual([1, 2, 3, { key: "value" }]);
@@ -61,19 +68,45 @@ describe("JSON Parsing", () => {
     expect(parsedData).toStrictEqual({ bigInt: 888888888888888888 });
   });
 
-  it("parses large documents with JSON property and number semantics", () => {
-    const padding = " ".repeat(8 * 1024 * 1024);
-    const result = JSON.parse(
-      padding +
-        '{"__proto__":{"id":1},"v":0,"v":[-0,9007199254740993,"\\uD83D\\uDE80","\\u0000"]}'
-    );
-    expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
-    expect(Object.hasOwn(result, "__proto__")).toBe(true);
-    expect(result.__proto__.id).toBe(1);
-    expect(Object.is(result.v[0], -0)).toBe(true);
-    expect(result.v.slice(1)).toEqual([9007199254740992, "🚀", "\u0000"]);
-    expect(() => JSON.parse(padding + "[1,]")).toThrow(SyntaxError);
-    expect(() => JSON.parse(padding + "1\u0000")).toThrow(SyntaxError);
+  it("preserves JSON semantics across the large input boundary", () => {
+    for (const padding of ["", " ".repeat(8 * 1024 * 1024)]) {
+      const result = JSON.parse(
+        padding +
+          '{"__proto__":{"id":1},"v":0,"v":[-0,9007199254740993,"\\uD83D\\uDE80","\\u0000"]}'
+      );
+      expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
+      expect(Object.hasOwn(result, "__proto__")).toBe(true);
+      expect(result.__proto__.id).toBe(1);
+      expect(Object.is(result.v[0], -0)).toBe(true);
+      expect(result.v.slice(1)).toEqual([9007199254740992, "🚀", "\u0000"]);
+      expect(() => JSON.parse(padding + "[1,]")).toThrow(SyntaxError);
+      expect(() => JSON.parse(padding + "1\u0000")).toThrow(SyntaxError);
+      const keys: string[] = [];
+      const revived = JSON.parse(padding + '{"id":1,"drop":0}', function (key, value) {
+        keys.push(key);
+        if (key === "id") return String(value);
+        if (key === "drop") return undefined;
+        return this[key] === value ? value.id : null;
+      });
+      expect(keys).toEqual(["id", "drop", ""]);
+      expect(revived).toBe("1");
+    }
+    expect(Object.hasOwn(JSON.parse('{"__proto__":2}'), "__proto__")).toBe(true);
+  });
+
+  it("coerces views and preserves raw UTF-16 and overflowing numbers", async () => {
+    expect(JSON.parse(new Uint8Array([49]) as any)).toBe(49);
+    expect(JSON.parse(Buffer.from("1") as any)).toBe(1);
+    expect(JSON.parse('"\ud800"')).toBe("\ud800");
+    const text = '["a\\nb",1' + "0".repeat(400) + ']';
+    expect(JSON.parse(text)).toEqual(["a\nb", Infinity]);
+    expect(await new Response(text).json()).toEqual(["a\nb", Infinity]);
+  });
+
+  it("limits the indentation string to ten UTF-16 code units", () => {
+    for (const gap of ["\u3000".repeat(9), "12345678901234", "🚀".repeat(6)]) {
+      expect(JSON.stringify({ a: 1 }, null, gap)).toBe('{\n' + gap.slice(0, 10) + '"a": 1\n}');
+    }
   });
 
   it("should parse JSON with special characters", () => {
@@ -126,7 +159,24 @@ describe("JSON Stringified", () => {
     const jsonString = JSON.stringify({
       value: 999999999999999999999999999999,
     });
-    expect(jsonString).toEqual('{"value":1e30}');
+    expect(jsonString).toEqual('{"value":1e+30}');
+  });
+
+  it("honors numeric, boxed and toJSON values without a replacer", () => {
+    const keys: string[] = [];
+    const value = {
+      n: -0,
+      toJSON(key: string) {
+        keys.push(key);
+        return this;
+      },
+    };
+    expect(JSON.stringify({ value, list: [value, new String("ok")] })).toBe(
+      '{"value":{"n":0},"list":[{"n":0},"ok"]}'
+    );
+    expect(keys).toEqual(["value", "0"]);
+    expect(JSON.stringify({ toJSON: () => undefined })).toBeUndefined();
+    expect(JSON.parse("[1e309,-1E+500]")).toEqual([Infinity, -Infinity]);
   });
 
   it("should stringify and parse recursive JSON with self-referencing structures", () => {
@@ -395,6 +445,7 @@ describe("JSON Stringified", () => {
       "[A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u02b8\u0300-\u0590\u0900-\u1fff\u200e\u2c00-\ud801\ud804-\ud839\ud83c-\udbff\uf900-\ufb1c\ufe00-\ufe6f\ufefd-\uffff]";
 
     const json = JSON.stringify(text);
-    expect(json).toEqual(`"${text}"`);
+    expect(json).toContain("\\ud801\\ud804-\\ud839\\ud83c-\\udbff");
+    expect(JSON.parse(json)).toBe(text);
   });
 });

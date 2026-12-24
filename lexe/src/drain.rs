@@ -40,9 +40,22 @@ pub async fn run_until_process_exit(
         }
 
         vm.ctx
-            .with(|ctx| emit_before_exit(&ctx))
+            .with(|ctx| {
+                emit_before_exit(&ctx)?;
+                // A tick or Promise reaction can schedule a referenced handle.
+                // A checkpoint alone must not emit beforeExit a second time.
+                while ctx.execute_pending_job() {}
+                Ok::<_, rquickjs::Error>(())
+            })
             .await
             .map_err(|e: rquickjs::Error| e.to_string())?;
+
+        // Observe work scheduled by beforeExit before draining it. A
+        // referenced timer can finish in one turn, leaving no evidence by
+        // the time run_event_loop returns.
+        if stay_alive(vm, rt_key).await {
+            continue;
+        }
 
         run_event_loop(vm, rt_key).await?;
 
@@ -69,6 +82,35 @@ pub async fn run_until_process_exit(
         vm.ctx
             .with(|ctx| {
                 let _active = lexe_utils::perf::ActiveTurnGuard::enter(rt_key);
+                if Vm::entry_pending(&ctx)? {
+                    let process: rquickjs::Object = ctx.globals().get("process")?;
+                    if process
+                        .get::<_, Option<rquickjs::Value>>("exitCode")?
+                        .is_none()
+                    {
+                        process.set("exitCode", 13)?;
+                        let mut line = 0;
+                        let ptr = ctx.as_raw().as_ptr();
+                        let name = unsafe {
+                            rquickjs::Value::from_raw(
+                                ctx.clone(),
+                                qjs::JS_GetPendingModuleName(ptr, &mut line),
+                            )
+                        };
+                        let location = name
+                            .as_string()
+                            .and_then(|s| s.to_string().ok())
+                            .map(|file| {
+                                let url =
+                                    lexe_core::modules::module::resolver::path_or_url_to_file_url(
+                                        &file,
+                                    );
+                                format!(" at {url}:{line}")
+                            })
+                            .unwrap_or_default();
+                        eprintln!("Warning: Detected unsettled top-level await{location}");
+                    }
+                }
                 emit_process_exit(&ctx)
             })
             .await

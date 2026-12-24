@@ -92,14 +92,15 @@ export class TestContext {
       kind: "test",
       ...options,
     };
-    await runTestCase(child, []);
+    const outcome = await runTestCase(child, []);
+    if (outcome.status === "fail") throw outcome.error;
   }
 
   get skipped(): boolean {
     return this.#skipped;
   }
 
-  get todo(): boolean {
+  get markedTodo(): boolean {
     return this.#todo;
   }
 }
@@ -108,9 +109,45 @@ const DEFAULT_TIMEOUT_MS =
   parseInt((process.env as { TEST_TIMEOUT?: string }).TEST_TIMEOUT || "", 10) ||
   5000;
 
-const root: Suite = createSuite("root", "suite");
+let root: Suite = createSuite("root", "suite");
 let currentSuite: Suite = root;
-let insideDescribe = false;
+// During "lexe test" collection use the worker's existing suite tree so
+// imports from node:test and globals share counts, timeouts and failures.
+const collector = () => (globalThis as any)[Symbol.for("lexe.test.collector")];
+let scheduled: {
+  timer: ReturnType<typeof setImmediate>;
+  completed: Promise<void>;
+  finish: () => void;
+} | undefined;
+
+// Standalone scripts do not call run(). Schedule one run for the current
+// registration turn. An explicit run() takes ownership of the same plan.
+function schedule(): Promise<void> {
+  if (!scheduled) {
+    let finish!: () => void;
+    const completed = new Promise<void>((resolve) => { finish = resolve; });
+    const timer = setImmediate(async () => {
+      try {
+        const result = await run();
+        for (const { name, error } of result.failed) console.error(name, error);
+      } catch (error) {
+        process.exitCode = 1;
+        console.error(error);
+      }
+    });
+    scheduled = {timer, completed, finish};
+  }
+  return scheduled.completed;
+}
+
+function takePlan() {
+  const task = scheduled;
+  if (task) clearImmediate(task.timer);
+  scheduled = undefined;
+  const plan = root;
+  currentSuite = root = createSuite("root", "suite");
+  return {plan, task};
+}
 
 function createSuite(name: string, kind: Suite["kind"]): Suite {
   return {
@@ -161,63 +198,48 @@ function registerTest(
   if (options.skip) entry.kind = "skip";
   if (options.todo) entry.kind = "todo";
   if (options.only) entry.kind = "only";
+  const target = collector();
+  if (target) {
+    const register = entry.kind === "only" ? target.test.only
+      : entry.kind === "skip" || entry.kind === "todo" || !fn ? target.test.skip : target.test;
+    register(name, async () => {
+      const outcome = await runTestCase(entry, []);
+      if (outcome.status === "fail") throw outcome.error;
+    }, entry.timeout);
+    return Promise.resolve();
+  }
   currentSuite.tests.push(entry);
-
-  if (insideDescribe) {
-    return Promise.resolve();
-  }
-  if (!fn) {
-    return Promise.resolve();
-  }
-  return runTestCase(entry, beforeEachHooksFor(currentSuite));
+  return currentSuite === root ? schedule() : Promise.resolve();
 }
 
 function registerSuite(
   name: string,
-  fn: () => void,
+  fnOrOptions?: (() => void) | TestOptions,
+  callback?: () => void,
   kind: Suite["kind"] = "suite"
 ): void {
+  const options = typeof fnOrOptions === "object" ? fnOrOptions : {};
+  const fn = typeof fnOrOptions === "function" ? fnOrOptions : callback ?? (() => {});
+  if (options?.skip) kind = "skip";
+  else if (options?.todo) kind = "todo";
+  else if (options?.only) kind = "only";
+  const target = collector();
+  if (target) {
+    const register = kind === "only" ? target.describe.only
+      : kind === "skip" || kind === "todo" ? target.describe.skip : target.describe;
+    register(name, fn);
+    return;
+  }
   const suite = createSuite(name, kind);
   currentSuite.suites.push(suite);
   const prev = currentSuite;
   currentSuite = suite;
-  insideDescribe = true;
   try {
     fn();
   } finally {
-    insideDescribe = false;
     currentSuite = prev;
   }
-}
-
-function beforeEachHooksFor(suite: Suite): HookFn[] {
-  const chain: Suite[] = [];
-  let cur: Suite | undefined = suite;
-  while (cur && cur.name !== "root") {
-    chain.unshift(cur);
-    cur = findParentSuite(cur);
-  }
-  const hooks: HookFn[] = [];
-  for (const s of chain) {
-    hooks.push(...s.beforeEach);
-  }
-  return hooks;
-}
-
-function findParentSuite(target: Suite): Suite | undefined {
-  return findParentSuiteInner(root, target);
-}
-
-function findParentSuiteInner(
-  node: Suite,
-  target: Suite
-): Suite | undefined {
-  for (const child of node.suites) {
-    if (child === target) return node;
-    const found = findParentSuiteInner(child, target);
-    if (found) return found;
-  }
-  return undefined;
+  if (prev === root) schedule();
 }
 
 function suiteHasOnly(suite: Suite): boolean {
@@ -249,8 +271,8 @@ async function runFn(
   ctx?: TestContext,
   hook = false
 ): Promise<void> {
-  const fnText = Function.prototype.toString.call(fn);
-  const usesDone = /\(\s*t\s*,\s*done\s*\)|\(\s*done\s*\)/.test(fnText);
+  // Node passes TestContext first. Parameter names do not survive minification.
+  const usesDone = fn.length >= 2;
 
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<never>((_, reject) => {
@@ -301,7 +323,8 @@ async function runFn(
 
 async function runTestCase(
   testCase: TestCase,
-  beforeEachHooks: HookFn[]
+  beforeEachHooks: HookFn[],
+  afterEachHooks: HookFn[] = []
 ): Promise<{ status: "pass" | "fail" | "skip" | "todo"; error?: unknown }> {
   if (testCase.kind === "skip" || testCase.skip) {
     return { status: "skip" };
@@ -317,17 +340,26 @@ async function runTestCase(
   const ctx = new TestContext(testCase.name);
 
   try {
-    await runHooks(beforeEachHooks, timeout);
-    await runFn(testCase.fn, timeout, ctx);
+    try {
+      await runHooks(beforeEachHooks, timeout);
+      await runFn(testCase.fn, timeout, ctx);
+    } finally {
+      await runHooks(afterEachHooks, timeout);
+    }
     if (ctx.skipped) return { status: "skip" };
-    if (ctx.todo) return { status: "todo" };
+    if (ctx.markedTodo) return { status: "todo" };
     return { status: "pass" };
   } catch (error) {
     return { status: "fail", error };
   }
 }
 
-async function runSuite(suite: Suite, parentOnly: boolean): Promise<RunResult> {
+async function runSuite(
+  suite: Suite,
+  parentOnly: boolean,
+  beforeParent: HookFn[] = [],
+  afterParent: HookFn[] = []
+): Promise<RunResult> {
   const result: RunResult = {
     pass: 0,
     fail: 0,
@@ -335,7 +367,7 @@ async function runSuite(suite: Suite, parentOnly: boolean): Promise<RunResult> {
     todo: 0,
     failed: [],
   };
-  const onlyMode = parentOnly || suiteHasOnly(suite);
+  const onlyMode = suite.kind !== "only" && (parentOnly || suiteHasOnly(suite));
 
   if (!shouldRun(suite, parentOnly) && suite.kind !== "suite") {
     if (suite.kind === "skip") return result;
@@ -347,12 +379,12 @@ async function runSuite(suite: Suite, parentOnly: boolean): Promise<RunResult> {
 
   await runHooks(suite.before, DEFAULT_TIMEOUT_MS);
 
+  const beforeEachHooks = [...beforeParent, ...suite.beforeEach];
+  const afterEachHooks = [...suite.afterEach, ...afterParent];
   for (const child of suite.suites) {
-    const sub = await runSuite(child, onlyMode);
+    const sub = await runSuite(child, onlyMode, beforeEachHooks, afterEachHooks);
     mergeResults(result, sub);
   }
-
-  const beforeEachHooks = beforeEachHooksFor(suite);
 
   for (const testCase of suite.tests) {
     if (!shouldRun(testCase, onlyMode)) {
@@ -360,7 +392,7 @@ async function runSuite(suite: Suite, parentOnly: boolean): Promise<RunResult> {
       else if (testCase.kind === "todo" || testCase.todo) result.todo++;
       continue;
     }
-    const out = await runTestCase(testCase, beforeEachHooks);
+    const out = await runTestCase(testCase, beforeEachHooks, afterEachHooks);
     if (out.status === "pass") result.pass++;
     else if (out.status === "fail") {
       result.fail++;
@@ -384,12 +416,14 @@ function mergeResults(into: RunResult, from: RunResult): void {
 export async function run(options?: RunOptions): Promise<RunResult> {
   const timeout = options?.timeout ?? DEFAULT_TIMEOUT_MS;
   void timeout;
-  const result = await runSuite(root, false);
-  if (result.fail > 0) {
-    process.exitCode = 1;
+  const {plan, task} = takePlan();
+  try {
+    const result = await runSuite(plan, false);
+    if (result.fail > 0) process.exitCode = 1;
+    return result;
+  } finally {
+    task?.finish();
   }
-  __resetTestPlanForTests();
-  return result;
 }
 
 export function test(
@@ -400,23 +434,19 @@ export function test(
   return registerTest(name, fnOrOptions, optionsOrFn, "test");
 }
 
-export function suite(name: string, fn: () => void): void {
-  registerSuite(name, fn, "suite");
+export function suite(name: string, fnOrOptions?: (() => void) | TestOptions, callback?: () => void): void {
+  registerSuite(name, fnOrOptions, callback);
 }
 
 export const describe = suite;
 
-export function it(
-  name: string,
-  fnOrOptions?: TestFn | TestOptions,
-  optionsOrFn?: TestFn | TestOptions
-): Promise<void> {
-  return test(name, fnOrOptions, optionsOrFn);
-}
+export const it = test;
 
 function hook(name: keyof Pick<Suite, "before" | "after" | "beforeEach" | "afterEach">) {
   return (fn: HookFn) => {
-    currentSuite[name].push(fn);
+    const target = collector();
+    if (target) target[name === "before" ? "beforeAll" : name === "after" ? "afterAll" : name](fn);
+    else currentSuite[name].push(fn);
   };
 }
 
@@ -434,31 +464,21 @@ function defineTestVariant(kind: TestCase["kind"]) {
 }
 
 function defineSuiteVariant(kind: Suite["kind"]) {
-  return (name: string, fn: () => void) => registerSuite(name, fn, kind);
+  return (...args: Parameters<typeof suite>) => registerSuite(args[0], args[1], args[2], kind);
 }
 
 test.skip = defineTestVariant("skip");
 test.todo = defineTestVariant("todo");
 test.only = defineTestVariant("only");
-it.skip = test.skip;
-it.todo = test.todo;
-it.only = test.only;
-
 describe.skip = defineSuiteVariant("skip");
 describe.only = defineSuiteVariant("only");
+describe.todo = defineSuiteVariant("todo");
 suite.skip = describe.skip;
 suite.only = describe.only;
 
 /** Reset plan between programmatic `run()` calls in the same isolate (tests). */
 export function __resetTestPlanForTests(): void {
-  root.tests.length = 0;
-  root.suites.length = 0;
-  root.before.length = 0;
-  root.after.length = 0;
-  root.beforeEach.length = 0;
-  root.afterEach.length = 0;
-  currentSuite = root;
-  insideDescribe = false;
+  takePlan().task?.finish();
 }
 
 export default test;

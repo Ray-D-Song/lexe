@@ -81,7 +81,7 @@ sha2 = { version = "0.11.0", default-features = false }
 simd-json = { version = "0.17", default-features = false }
 tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "signal"], default-features = false }
 
-[target.'cfg(target_env = "musl")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

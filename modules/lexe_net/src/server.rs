@@ -2,18 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 #![allow(clippy::uninlined_format_args)]
 
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, RwLock,
 };
+use std::task::{Context, Poll, Waker};
 
 use lexe_context::CtxExtension;
 use lexe_events::{EmitError, Emitter, EventEmitter, EventList};
 use lexe_stream::{impl_stream_events, SteamEvents};
 use lexe_utils::{
     accept::{classify_accept_error, AcceptBackoff, AcceptErrorAction},
+    diagnostics,
     event_loop::EventLoopRef,
     object::ObjectExt,
     result::ResultExt,
@@ -24,7 +27,8 @@ use rquickjs::IntoJs;
 use rquickjs::{
     class::Trace,
     prelude::{Opt, Rest, This},
-    Class, Ctx, Exception, Function, JsLifetime, Null, Object, Result, Undefined, Value,
+    CatchResultExt, CaughtError, Class, Ctx, Exception, Function, JsLifetime, Null, Object, Result,
+    Undefined, Value,
 };
 use socket2::{Domain, Protocol, SockAddr, Type};
 #[cfg(windows)]
@@ -226,6 +230,7 @@ impl<'js> Server<'js> {
         ctx: Ctx<'js>,
         args: Rest<Value<'js>>,
     ) -> Result<Class<'js, Self>> {
+        let raw_options = args.0.first().and_then(Value::as_object).cloned();
         let mut args_iter = args.0.into_iter();
         let mut port = None;
         let mut path = None;
@@ -311,20 +316,77 @@ impl<'js> Server<'js> {
 
         let ret_this = this.0.clone();
 
-        ctx.spawn_exit(async move {
-            already_running.store(true, Ordering::Relaxed);
-            let mut listener =
-                match Self::bind(this.clone(), ctx2.clone(), port, host, path, backlog).await {
-                    Ok(listener) => listener,
-                    Err(e) => {
-                        already_running.store(false, Ordering::Relaxed);
-                        listening.store(false, Ordering::Relaxed);
-                        Err::<(), _>(e).emit_error("listen", &ctx2, this.clone())?;
-                        return Ok(()); // Don't stop the VM if failed to bind
-                    },
+        already_running.store(true, Ordering::Relaxed);
+        let bind_ctx = ctx.clone();
+        let server = this.0.clone();
+        let is_listening = listening.clone();
+        let mut bind = Box::pin(async move {
+            const START: &str = "tracing:net.server.listen:asyncStart";
+            const END: &str = "tracing:net.server.listen:asyncEnd";
+            const ERROR: &str = "tracing:net.server.listen:error";
+            let trace = if [START, END, ERROR]
+                .iter()
+                .any(|name| diagnostics::has_subscribers(&bind_ctx, name))
+            {
+                let message = Object::new(bind_ctx.clone())?;
+                message.set("server", server.clone())?;
+                let opts = if let Some(obj) = raw_options {
+                    obj
+                } else {
+                    let obj = Object::new(bind_ctx.clone())?;
+                    if let Some(p) = port {
+                        obj.set("port", p)?;
+                    }
+                    if let Some(h) = &host {
+                        obj.set("host", h.clone())?;
+                    }
+                    if let Some(p) = &path {
+                        obj.set("path", p.clone())?;
+                    }
+                    obj
                 };
+                message.set("options", opts)?;
+                diagnostics::publish(&bind_ctx, START, |_| Ok(message.clone()))?;
+                Some(message)
+            } else {
+                None
+            };
+            let result = Self::bind(server, bind_ctx.clone(), port, host, path, backlog)
+                .await
+                .catch(&bind_ctx);
+            is_listening.store(result.is_ok(), Ordering::Relaxed);
+            if let Some(message) = trace {
+                if let Err(CaughtError::Exception(err)) = &result {
+                    message.set("error", err.clone())?;
+                }
+                diagnostics::publish(&bind_ctx, if result.is_ok() { END } else { ERROR }, |_| {
+                    Ok(message)
+                })?;
+            }
+            result.map_err(|err| err.throw(&bind_ctx))
+        });
 
-            listening.store(true, Ordering::Relaxed);
+        // Binding an IP or pipe completes synchronously. Keep notifications
+        // asynchronous, and let the task finish any pending DNS lookup.
+        let ready = match bind.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => Some(result.catch(&ctx)),
+            Poll::Pending => None,
+        };
+        ctx.spawn_exit(async move {
+            let result = match ready {
+                Some(result) => result,
+                None => bind.await.catch(&ctx2),
+            };
+            let mut listener = match result {
+                Ok(listener) => listener,
+                Err(error) => {
+                    already_running.store(false, Ordering::Relaxed);
+                    listening.store(false, Ordering::Relaxed);
+                    listen_loop_ref.unreference();
+                    Err::<(), _>(error.throw(&ctx2)).emit_error("listen", &ctx2, this.clone())?;
+                    return Ok(());
+                },
+            };
             Self::emit_str(this.clone(), &ctx2, "listening", vec![], false)?;
 
             let notify = Arc::new(Notify::new());

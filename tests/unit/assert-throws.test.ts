@@ -43,7 +43,7 @@ describe("assert.throws matchers", () => {
     expect(passes(() => assert.throws(boom, TypeError))).toBe(false);
   });
 
-  it("matches an exact error instance by identity", () => {
+  it("matches Error fields across instances and rejects a different name or message", () => {
     const error = new Error("x");
     expect(
       passes(() =>
@@ -52,14 +52,11 @@ describe("assert.throws matchers", () => {
         }, error)
       )
     ).toBe(true);
-    // A different instance with the same message must not satisfy it.
-    expect(
-      passes(() =>
-        assert.throws(() => {
-          throw new Error("x");
-        }, error)
-      )
-    ).toBe(false);
+    const matches = (thrown: Error) =>
+      passes(() => assert.throws(() => { throw thrown; }, error));
+    expect(matches(new Error("x"))).toBe(true);
+    expect(matches(new TypeError("x"))).toBe(false);
+    expect(matches(new Error("y"))).toBe(false);
   });
 
   it("treats a plain object as a subset match on properties", () => {

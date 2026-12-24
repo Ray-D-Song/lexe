@@ -157,7 +157,10 @@ pub fn default_resolve_filename(
         search_paths,
     ) {
         Ok(resolved) => Ok(resolved.into_owned()),
-        Err(_) => module_not_found(&ctx, &request, &parent_filename).map(|_| unreachable!()),
+        Err(err) if err.is_resolving() => {
+            module_not_found(&ctx, &request, &parent_filename).map(|_| unreachable!())
+        },
+        Err(err) => Err(err),
     }
 }
 
@@ -359,7 +362,9 @@ fn install_create_require_factory(ctx: &Ctx<'_>) -> Result<()> {
         r#"
         globalThis.__lexeCreateRequire = function(filename) {
             function req(request) {
-                return __lexeRequireFrom(filename, request);
+                const trace = globalThis.__diagnosticsChannelState?.requireTrace;
+                if (!trace) return __lexeRequireFrom(filename, request);
+                return trace.traceSync(__lexeRequireFrom, { parentFilename: filename, id: request }, undefined, filename, request);
             }
             req.resolve = function(request, options) {
                 return __lexeResolveFrom(filename, request, options || {});

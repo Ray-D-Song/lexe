@@ -7,6 +7,17 @@ it("node:assert should be the same as assert", () => {
   expect(defaultImport).toStrictEqual(legacyImport);
 });
 
+it("matches error properties against regular expressions without ignoring other keys", async () => {
+  const error = Object.assign(new Error("bad mode"), { code: "ERR_INVALID_ARG_TYPE" });
+  await assert.rejects(Promise.reject(error), { code: "ERR_INVALID_ARG_TYPE", message: /mode/ });
+  assert.throws(() => { throw error; }, /^Error: bad mode$/);
+  assert.throws(() => { throw error; }, (caught) => caught === error);
+  expect(() => assert.throws(() => { throw error; }, () => false)).toThrow();
+  assert.throws(() => { throw error; }, { message: /^bad/ });
+  expect(() => assert.throws(() => { throw error; }, { message: /other/ })).toThrow();
+  expect(() => assert.throws(() => { throw error; }, { message: /mode/, code: "other" })).toThrow();
+});
+
 const { ok } = defaultImport;
 
 describe(`ok`, () => {

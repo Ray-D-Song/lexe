@@ -365,14 +365,16 @@ describe("Buffer.from", () => {
     expect(buffer.length).toEqual(0);
   });
 
-  it("should use same memory for sub arrays", () => {
+  it("shares ArrayBuffer storage and copies typed array elements", () => {
     const typedArray = new Uint8Array([65, 66, 67, 68, 69]);
 
     const a = Buffer.from(typedArray.buffer);
     const b = Buffer.from(typedArray.subarray(1, 4));
     const c = Buffer.from(a);
 
-    expect(a.buffer).toStrictEqual(b.buffer);
+    expect(a.buffer).toBe(typedArray.buffer);
+    expect(b.buffer).not.toBe(typedArray.buffer);
+    expect(Buffer.from(new Uint16Array([258, 389])).toString("hex")).toBe("0285");
     expect(a.toString()).toEqual("ABCDE");
     expect(b.toString()).toEqual("BCD");
     expect(c.toString()).toEqual("ABCDE");
@@ -380,7 +382,7 @@ describe("Buffer.from", () => {
     typedArray.set([70, 71], 1);
 
     expect(a.toString()).toEqual("AFGDE");
-    expect(b.toString()).toEqual("FGD");
+    expect(b.toString()).toEqual("BCD");
     expect(c.toString()).toEqual("ABCDE");
   });
 });

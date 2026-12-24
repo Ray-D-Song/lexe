@@ -2,16 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 use lexe_utils::result::ResultExt;
 use lexe_utils::{any_of::AnyOf4, bytes::ObjectBytes, object::ObjectExt};
-use rquickjs::{
-    prelude::{Opt, This},
-    Class, Ctx, Error, FromJs, Object, Result, Value,
-};
+use rquickjs::{prelude::Opt, Class, Ctx, Error, FromJs, Object, Result, Value};
 
 use crate::HyperClient;
 
 #[rquickjs::class]
 #[derive(rquickjs::JsLifetime, rquickjs::class::Trace)]
 pub struct Agent {
+    #[qjs(skip_trace)]
+    connector: Option<crate::RequestConnector>,
     #[qjs(skip_trace)]
     client: Option<HyperClient>,
     #[qjs(skip_trace)]
@@ -27,6 +26,10 @@ pub struct Agent {
 }
 
 impl Agent {
+    pub(crate) fn connector(&self) -> Option<crate::RequestConnector> {
+        self.connector.clone()
+    }
+
     pub fn client(&self, ctx: &Ctx<'_>) -> Result<HyperClient> {
         match &self.client {
             Some(client) => Ok(client.clone()),
@@ -37,6 +40,7 @@ impl Agent {
     pub(crate) fn new_global<'js>(ctx: &Ctx<'js>) -> Result<Class<'js, Self>> {
         let opts = Object::new(ctx.clone())?;
         opts.set("keepAlive", true)?;
+        opts.set("timeout", 5000)?;
         // Requests with globalAgent use the same lazy pool as requests
         // without an explicit agent. Importing https needs no TLS client.
         Self::create(
@@ -54,12 +58,13 @@ impl Agent {
         ctx: Ctx<'js>,
         raw_options: Object<'js>,
         options: AgentOptions,
-        client: Option<HyperClient>,
+        connector: Option<crate::RequestConnector>,
     ) -> Result<Class<'js, Self>> {
         let instance = Class::instance(
             ctx.clone(),
             Self {
-                client,
+                client: connector.clone().map(crate::client_from_connector),
+                connector,
                 keep_alive: options.keep_alive.unwrap_or(false),
                 keep_alive_msecs: options.keep_alive_msecs.unwrap_or(1000),
                 max_sockets: options.max_sockets.unwrap_or(f64::INFINITY),
@@ -68,6 +73,7 @@ impl Agent {
             },
         )?;
         instance.set("options", raw_options)?;
+        instance.set("totalSocketCount", 0)?;
         instance.set("sockets", Object::new(ctx.clone())?)?;
         instance.set("freeSockets", Object::new(ctx.clone())?)?;
         instance.set("requests", Object::new(ctx)?)?;
@@ -91,9 +97,10 @@ impl Agent {
             ca: options.ca.take(),
         })
         .or_throw_msg(&ctx, "Failed to build TLS config")?;
-        let client =
-            crate::build_client(Some(config)).or_throw_msg(&ctx, "Failed to build HTTP client")?;
-        Self::create(ctx, raw, options, Some(client))
+        let allow_h2 = matches!(crate::get_http_version(), crate::HttpVersion::Http2);
+        let connector = crate::build_connector(Some(config), allow_h2)
+            .or_throw_msg(&ctx, "Failed to build HTTPS connector")?;
+        Self::create(ctx, raw, options, Some(connector))
     }
 
     #[qjs(get, enumerable)]
@@ -175,13 +182,6 @@ impl Agent {
             .unwrap_or_default();
         Ok(format!("{host}:{port}:{local_addr}"))
     }
-
-    pub fn destroy<'js>(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> Result<()> {
-        this.set("sockets", Object::new(ctx.clone())?)?;
-        this.set("freeSockets", Object::new(ctx.clone())?)?;
-        this.set("requests", Object::new(ctx)?)?;
-        Ok(())
-    }
 }
 
 #[derive(Default)]
@@ -240,4 +240,56 @@ impl<'js> FromJs<'js> for AgentOptions {
             max_total_sockets,
         })
     }
+}
+
+fn queue_key<'js>(ctx: &Ctx<'js>, tls: bool) -> Result<rquickjs::Symbol<'js>> {
+    rquickjs::Symbol::new_global(
+        ctx.clone(),
+        if tls {
+            "lexe.https.schedule"
+        } else {
+            "lexe.http.schedule"
+        },
+    )
+}
+
+pub(crate) fn install_queue<'js>(ctx: &Ctx<'js>, module: &Object<'js>, tls: bool) -> Result<()> {
+    if tls {
+        use lexe_events::{Emitter, EventEmitter};
+        if let Some(proto) = Class::<Agent>::prototype(ctx)? {
+            proto.set_prototype(Some(&EventEmitter::add_event_emitter_prototype(ctx)?))?;
+        }
+    }
+    let factory: rquickjs::Function = ctx.eval(include_str!("agent_queue.js"))?;
+    let assign = rquickjs::Function::new(
+        ctx.clone(),
+        crate::client_request::ClientRequest::assign_socket,
+    )?;
+    let reusable =
+        rquickjs::Function::new(ctx.clone(), crate::client_request::connection::reusable)?;
+    let schedule: rquickjs::Function = factory.call((module.clone(), assign, reusable))?;
+    if let Some(proto) = Class::<crate::client_request::ClientRequest>::prototype(ctx)? {
+        proto.prop(
+            queue_key(ctx, tls)?,
+            rquickjs::object::Property::from(schedule).configurable(),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn queue_request<'js>(
+    ctx: &Ctx<'js>,
+    tls: bool,
+    agent: Option<Value<'js>>,
+    options: Object<'js>,
+    request: Object<'js>,
+    signal: Option<Value<'js>>,
+    allow_reuse: bool,
+) -> Result<(
+    Option<rquickjs::Promise<'js>>,
+    Option<rquickjs::Function<'js>>,
+)> {
+    let schedule: rquickjs::Function = request.get(queue_key(ctx, tls)?)?;
+    let slot: rquickjs::Array = schedule.call((request, agent, options, signal, allow_reuse))?;
+    Ok((slot.get(0)?, slot.get(1)?))
 }

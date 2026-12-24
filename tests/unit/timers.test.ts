@@ -171,5 +171,5 @@ it("util.promisify(setTimeout) resolves with value and supports options", async 
   const ac = new AbortController();
   const aborted = pTimeout(5000, "nope", { signal: ac.signal });
   setTimeout(() => ac.abort("stop"), 5);
-  await expect(aborted).rejects.toBe("stop");
+  await expect(aborted).rejects.toMatchObject({ name: "AbortError", code: "ABORT_ERR", cause: "stop" });
 });

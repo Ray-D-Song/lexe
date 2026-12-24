@@ -179,12 +179,38 @@ impl<'js> AbortSignal<'js> {
         Ok(new_signal_instance)
     }
 
-    #[qjs(get)]
+    // Reflect.get on a forwarding proxy calls the native accessor with the
+    // proxy as receiver. Only unwrap it here, after any user get trap ran.
+    #[qjs(skip)]
+    fn receiver(mut value: Value<'js>) -> Result<Class<'js, Self>> {
+        while unsafe { qjs::JS_IsProxy(value.as_raw()) } {
+            let ctx = value.ctx().clone();
+            value = unsafe {
+                Value::from_raw(
+                    ctx.clone(),
+                    qjs::JS_GetProxyTarget(ctx.as_raw().as_ptr(), value.as_raw()),
+                )
+            };
+        }
+        Class::from_value(&value)
+    }
+
+    #[qjs(get, rename = "aborted")]
+    fn get_aborted(this: This<Value<'js>>) -> Result<bool> {
+        Ok(Self::receiver(this.0)?.try_borrow()?.aborted())
+    }
+
+    #[qjs(get, rename = "reason")]
+    fn get_reason(this: This<Value<'js>>) -> Result<Option<Value<'js>>> {
+        Ok(Self::receiver(this.0)?.try_borrow()?.reason())
+    }
+
+    #[qjs(skip)]
     pub fn aborted(&self) -> bool {
         self.aborted
     }
 
-    #[qjs(get)]
+    #[qjs(skip)]
     pub fn reason(&self) -> Option<Value<'js>> {
         self.reason.clone()
     }
@@ -237,7 +263,9 @@ impl<'js> AbortSignal<'js> {
             }
         }
 
-        Self::emit_str(this.0, &ctx, "abort", vec![], false)?;
+        let event = lexe_events::event::Event::new(rquickjs::Coerced("abort".into()), Opt(None))?;
+        let event = Class::instance(ctx.clone(), event)?;
+        Self::evt_dispatch_event(This(this.0.into_inner()), ctx, event.into_value())?;
         Ok(())
     }
 
@@ -507,6 +535,7 @@ pub fn register_codecs() {
         try_rebuild: rebuild_abort_signal_value,
     });
     register_native_transfer_codec(NativeTransferCodec {
+        commit: None,
         name: "AbortSignal",
         try_transfer: transfer_abort_signal,
     });

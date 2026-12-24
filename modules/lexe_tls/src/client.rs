@@ -146,6 +146,13 @@ pub fn connect<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
     let resume_session = options.session.clone();
     let (session_tx, mut session_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let tls_js = build_tls_socket_object(&ctx, &tls_socket, allow_half_open)?;
+    if socket_opt.is_none() {
+        lexe_utils::diagnostics::publish(&ctx, "net.client.socket", |ctx| {
+            let message = rquickjs::Object::new(ctx.clone())?;
+            message.set("socket", tls_js.clone())?;
+            Ok(message)
+        })?;
+    }
     {
         let mut borrow = tls_socket.borrow_mut();
         borrow.servername = sni_name.clone();

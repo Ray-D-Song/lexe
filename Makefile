@@ -14,7 +14,7 @@ BUNDLE_DIR = bundle
 CARGO ?= env -u CARGO_TARGET_DIR cargo
 LEXE_BIN ?= $(shell $(CARGO) metadata --format-version 1 --no-deps 2>/dev/null | jq -r '.target_directory')/debug/lexe
 
-TS_SOURCES = $(wildcard lexe_core/src/modules/js/*.ts) $(wildcard lexe_core/src/modules/js/@lexe/test/*.ts) $(wildcard lexe_core/src/modules/js/@lexe/*.ts) $(wildcard tests/unit/*.ts)
+TS_SOURCES = build.mjs $(wildcard lexe_core/src/modules/js/*.ts) $(wildcard lexe_core/src/modules/js/@lexe/test/*.ts) $(wildcard lexe_core/src/modules/js/@lexe/*.ts) $(wildcard tests/unit/*.ts)
 STD_JS_FILE = $(BUNDLE_DIR)/js/@lexe/test/index.js
 
 RELEASE_ARCH_NAME_x64 = x86_64

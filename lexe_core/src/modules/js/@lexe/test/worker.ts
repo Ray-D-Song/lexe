@@ -387,12 +387,21 @@ class TestAgent {
         (this.currentSuite.afterAll ??= []).push(cb);
       };
 
-      await import(entry);
-      await connectAndSend;
+      const key = Symbol.for("lexe.test.collector");
+      global[key] = global;
+      try {
+        await import(entry);
+        await connectAndSend;
 
-      while (this.suiteLoadPromises.length > 0) {
-        const suitePromise = this.suiteLoadPromises.shift()!;
-        await suitePromise();
+        while (this.suiteLoadPromises.length > 0) {
+          const suitePromise = this.suiteLoadPromises.shift()!;
+          await suitePromise();
+        }
+      } finally {
+        delete global[key];
+      }
+      if (rootSuite.testCount === 0) {
+        throw new Error(`No tests registered in ${entry}`);
       }
 
       await this.sendMessage("module", {

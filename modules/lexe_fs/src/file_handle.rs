@@ -109,7 +109,7 @@ fn duplicate_as_crt_fd(file: &File, crt_flags: i32) -> io::Result<OwnedCrtFd> {
 
 #[allow(dead_code)]
 #[rquickjs::class]
-#[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
+#[derive(Default, rquickjs::class::Trace, rquickjs::JsLifetime)]
 pub struct FileHandle {
     #[qjs(skip_trace)]
     file: Option<File>,
@@ -145,7 +145,27 @@ fn try_clone_sync(file: &File) -> io::Result<std::fs::File> {
         .map(std::fs::File::from)
 }
 
+impl Drop for FileHandle {
+    fn drop(&mut self) {
+        // The synchronous descriptor table owns a duplicate of the real fd.
+        // Release it also on GC or when a queued transfer is discarded.
+        self.unregister();
+    }
+}
+
 impl FileHandle {
+    fn unregister(&self) {
+        #[cfg(unix)]
+        if let Some(ref file) = self.file {
+            use std::os::fd::AsRawFd;
+            crate::fd_sync::unregister(file.as_raw_fd());
+        }
+        #[cfg(windows)]
+        if let Some(ref crt_fd) = self.crt_fd {
+            crate::fd_sync::unregister(crt_fd.0);
+        }
+    }
+
     /// Create a FileHandle. On Windows, `crt_flags` must match open access
     /// (`crt_flags_for_node_open`); ignored on Unix.
     pub fn new(file: File, path: PathBuf) -> io::Result<Self> {
@@ -191,17 +211,33 @@ impl FileHandle {
         }
     }
 
+    fn closed(ctx: &Ctx<'_>) -> Error {
+        let Ok(err) = Exception::from_message(ctx.clone(), "file closed") else {
+            return Error::Exception;
+        };
+        let _ = err.as_object().set("code", "EBADF");
+        err.throw()
+    }
+
     fn file(&self, ctx: &Ctx<'_>) -> Result<&File> {
-        self.file.as_ref().or_throw_msg(ctx, "FileHandle is closed")
+        self.file.as_ref().ok_or_else(|| Self::closed(ctx))
     }
 
     fn file_mut(&mut self, ctx: &Ctx<'_>) -> Result<&mut File> {
-        self.file.as_mut().or_throw_msg(ctx, "FileHandle is closed")
+        self.file.as_mut().ok_or_else(|| Self::closed(ctx))
     }
 }
 
 #[rquickjs::methods(rename_all = "camelCase")]
 impl FileHandle {
+    #[qjs(constructor)]
+    fn construct(ctx: Ctx<'_>) -> Result<Self> {
+        Err(Exception::throw_type(
+            &ctx,
+            "FileHandle must be opened with fs.promises.open()",
+        ))
+    }
+
     #[allow(unused_variables)]
     async fn chmod(&self, ctx: Ctx<'_>, mode: u32) -> Result<()> {
         #[cfg(unix)]
@@ -232,15 +268,7 @@ impl FileHandle {
     }
 
     async fn close(&mut self) {
-        #[cfg(unix)]
-        if let Some(ref file) = self.file {
-            use std::os::fd::AsRawFd;
-            crate::fd_sync::unregister(file.as_raw_fd());
-        }
-        #[cfg(windows)]
-        if let Some(ref crt_fd) = self.crt_fd {
-            crate::fd_sync::unregister(crt_fd.0);
-        }
+        self.unregister();
         // Drop CRT fd first (closes the duplicated HANDLE), then the Rust File.
         #[cfg(windows)]
         {
@@ -264,7 +292,10 @@ impl FileHandle {
     /// Unix: real OS fd. Windows: real CRT fd from `_open_osfhandle` on a
     /// duplicated HANDLE (interoperable; not a truncated pointer cast).
     #[qjs(get)]
-    fn fd(&self) -> Result<i32> {
+    pub(crate) fn fd(&self) -> Result<i32> {
+        if self.file.is_none() {
+            return Ok(-1);
+        }
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -445,26 +476,14 @@ impl FileHandle {
         Ok(result)
     }
 
-    async fn read_file<'js>(
+    pub(crate) async fn read_file<'js>(
         &mut self,
         ctx: Ctx<'js>,
-        options: Opt<Option<Either<String, read_file::ReadFileOptions>>>,
+        options: read_file::ReadOptions<'js>,
     ) -> Result<Value<'js>> {
-        let size = self
-            .file(&ctx)?
-            .metadata()
-            .await
-            .map(|m| m.len() as usize)
-            .ok();
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(size.unwrap_or(0))
-            .or_throw_msg(&ctx, "Out of memory")?;
-
-        self.file_mut(&ctx)?
-            .read_to_end(&mut bytes)
-            .await
-            .or_throw_msg(&ctx, "Failed to read file")?;
+        let signal = read_file::read_signal(&options);
+        let path = self.path.to_string_lossy().into_owned();
+        let bytes = read_file::read_to_end(&ctx, self.file_mut(&ctx)?, &path, signal).await?;
         read_file::handle_read_file_bytes(&ctx, options, bytes)
     }
 
@@ -525,11 +544,20 @@ impl FileHandle {
     async fn write<'js>(
         &mut self,
         ctx: Ctx<'js>,
-        buffer_or_string: Either<ArrayBufferView<'js>, String>,
+        input: Opt<Value<'js>>,
         offset_or_options_or_position: Opt<Option<Either<Either<i64, Null>, WriteOptions>>>,
         length_or_encoding: Opt<Option<Either<usize, String>>>,
         position: Opt<Option<i64>>,
     ) -> Result<Object<'js>> {
+        let invalid = || {
+            throw_invalid_arg_type(&ctx, "The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, or DataView")
+        };
+        let input = input.0.ok_or_else(invalid)?;
+        let buffer_or_string = if let Some(s) = input.as_string() {
+            Either::Right(s.to_string()?)
+        } else {
+            Either::Left(ArrayBufferView::from_js(&ctx, input).map_err(|_| invalid())?)
+        };
         let mut pos_from_str_arg2 = None;
         let mut options = match offset_or_options_or_position.0.flatten() {
             Some(Either::Left(Either::Left(offset_or_position))) => {
@@ -579,6 +607,12 @@ impl FileHandle {
             .map(|p| p as u64);
         validate_length_offset(&ctx, length, offset, buffer.len())?;
 
+        // JS may detach or transfer this view while the write is awaiting I/O.
+        let bytes = match buffer {
+            Cow::Borrowed(view) => view[offset..offset + length].to_vec(),
+            Cow::Owned(bytes) if offset == 0 && length == bytes.len() => bytes,
+            Cow::Owned(bytes) => bytes[offset..offset + length].to_vec(),
+        };
         let file = self.file_mut(&ctx)?;
 
         let mut cursor = None;
@@ -593,7 +627,7 @@ impl FileHandle {
                 .or_throw_msg(&ctx, "Can't seek file")?;
         }
 
-        file.write_all(&buffer[offset..offset + length])
+        file.write_all(&bytes)
             .await
             .or_throw_msg(&ctx, "Failed to write to file")?;
         file.flush()
@@ -686,85 +720,28 @@ impl FileHandle {
     async fn append_file<'js>(
         &mut self,
         ctx: Ctx<'js>,
-        data: Either<ArrayBufferView<'js>, String>,
-        options_or_encoding: Opt<Option<Either<WriteFileOptions, String>>>,
+        data: Value<'js>,
+        options: Opt<Value<'js>>,
     ) -> Result<()> {
-        let encoding = match options_or_encoding.0.flatten() {
-            Some(Either::Left(options)) => options.encoding,
-            Some(Either::Right(encoding)) => Some(encoding),
-            _ => None,
-        }
-        .unwrap_or_else(|| DEFAULT_ENCODING.to_string());
-
-        let buffer = match &data {
-            Either::Left(buffer) => {
-                let buffer = buffer.as_bytes().or_throw_msg(&ctx, "Buffer is detached")?;
-                Cow::Borrowed(buffer)
-            },
-            Either::Right(string) => {
-                let buffer = Encoder::from_str(&encoding)
-                    .and_then(|enc| enc.decode_from_string(string.clone()))
-                    .or_throw(&ctx)?;
-                Cow::Owned(buffer)
-            },
-        };
-
-        let file = self.file_mut(&ctx)?;
-        file.seek(SeekFrom::End(0))
-            .await
-            .or_throw_msg(&ctx, "Failed to seek to end of file")?;
-        file.write_all(&buffer)
-            .await
-            .or_throw_msg(&ctx, "Failed to write to file")?;
-        file.flush()
-            .await
-            .or_throw_msg(&ctx, "Failed to flush file")?;
-        Ok(())
+        self.write_file(ctx, data, options).await
     }
 
-    async fn write_file<'js>(
+    pub(crate) async fn write_file<'js>(
         &mut self,
         ctx: Ctx<'js>,
-        data: Either<ArrayBufferView<'js>, String>,
-        options_or_encoding: Opt<Option<Either<WriteFileOptions, String>>>,
+        data: Value<'js>,
+        options: Opt<Value<'js>>,
     ) -> Result<()> {
-        let file = self.file_mut(&ctx)?;
-
-        // Always overwrite the whole file
-        file.set_len(0)
-            .await
-            .or_throw_msg(&ctx, "Failed to truncate file")?;
-        file.seek(SeekFrom::Start(0))
-            .await
-            .or_throw_msg(&ctx, "Failed to seek file")?;
-
-        let encoding = match options_or_encoding.0.flatten() {
-            Some(Either::Left(options)) => options.encoding,
-            Some(Either::Right(encoding)) => Some(encoding),
-            _ => None,
-        }
-        .unwrap_or_else(|| DEFAULT_ENCODING.to_string());
-
-        let buffer = match &data {
-            Either::Left(buffer) => {
-                let buffer = buffer.as_bytes().or_throw_msg(&ctx, "Buffer is detached")?;
-                Cow::Borrowed(buffer)
-            },
-            Either::Right(string) => {
-                let buffer = Encoder::from_str(&encoding)
-                    .and_then(|enc| enc.decode_from_string(string.clone()))
-                    .or_throw(&ctx)?;
-                Cow::Owned(buffer)
-            },
-        };
-
-        file.write_all(&buffer)
-            .await
-            .or_throw_msg(&ctx, "Failed to write to file")?;
-        file.flush()
-            .await
-            .or_throw_msg(&ctx, "Failed to flush file")?;
-        Ok(())
+        let write = crate::write_file::prepare_write(&ctx, &data, options, "w")?;
+        let path = self.path.to_string_lossy().into_owned();
+        crate::write_file::write_bytes(
+            &ctx,
+            self.file_mut(&ctx)?,
+            &path,
+            &write.bytes,
+            write.signal.as_ref(),
+        )
+        .await
     }
 }
 
@@ -841,24 +818,6 @@ impl<'js> FromJs<'js> for WriteOptions {
             length,
             position,
         })
-    }
-}
-
-#[derive(Default)]
-struct WriteFileOptions {
-    encoding: Option<String>,
-}
-
-impl<'js> FromJs<'js> for WriteFileOptions {
-    fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let ty_name = value.type_name();
-        let obj = value
-            .as_object()
-            .ok_or(Error::new_from_js(ty_name, "Object"))?;
-
-        let encoding = obj.get_optional::<_, String>("encoding")?;
-
-        Ok(Self { encoding })
     }
 }
 
@@ -1264,7 +1223,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_file_handle_write_file() {
+    async fn test_file_handle_write_preserves_unwritten_tail() {
         let (file, path) = given_file(
             "Other very very very very long Data",
             OpenOptions::new().write(true),
@@ -1293,7 +1252,9 @@ mod tests {
 
         let file_content = tokio::fs::read(&path).await.unwrap();
         tokio::fs::remove_file(&path).await.unwrap();
-        assert_eq!(file_content, b"Hello World");
+        let mut expected = b"Other very very very very long Data".to_vec();
+        expected[..11].copy_from_slice(b"Hello World");
+        assert_eq!(file_content, expected);
     }
 
     #[tokio::test]

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    cell::Cell,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -11,7 +10,6 @@ use std::{
 };
 
 use hyper::StatusCode;
-use lexe_async_hooks::begin_http_incoming_message_scope;
 use lexe_buffer::Buffer;
 use lexe_context::CtxExtension;
 use lexe_events::Emitter;
@@ -30,8 +28,8 @@ use crate::{
     io::WriteCmd,
     server::{
         attach_upgrade_writer, await_oneshot_pumping, build_incoming_headers_js, socket_class,
-        HttpJsSerialGuard, IncomingMessage, JsEventLoopPump, RawResponseHead, ResponseFrame,
-        ResponseSink, Server, ServerResponse, HTTP_DISPATCH_NEST,
+        IncomingContext, IncomingMessage, JsEventLoopPump, RawResponseHead, ResponseFrame,
+        ResponseSink, Server, ServerResponse,
     },
 };
 
@@ -370,6 +368,7 @@ async fn read_line_lenient<'js, R: AsyncRead + Unpin>(
 }
 
 struct BodyIo<'a, 'js, R> {
+    incoming: &'a IncomingContext<'js>,
     ctx: &'a Ctx<'js>,
     req: &'a Class<'js, IncomingMessage<'js>>,
     read_half: &'a mut R,
@@ -405,6 +404,7 @@ async fn read_exact_or_chunk_into_req<'js, R: AsyncRead + Unpin>(
             if io.req.borrow().body_len().saturating_add(data.len()) > max_body_size {
                 return Err(BodyAbort::TooLarge);
             }
+            let _scope = io.incoming.enter().ok();
             IncomingMessage::push_body_chunk(io.req, io.ctx, &data);
             remaining -= take;
             continue;
@@ -714,29 +714,26 @@ where
             },
         };
 
-        let outcome = HTTP_DISPATCH_NEST
-            .scope(Cell::new(0), async {
-                let _js_serial = HttpJsSerialGuard::acquire(http_rt_key).await;
-                active_requests.fetch_add(1, Ordering::Relaxed);
-                event_loop::adjust_http_inflight(http_rt_key, 1);
-                let close_after = dispatch_lenient_request(
-                    &ctx,
-                    &server,
-                    &connection_socket,
-                    &mut read_half,
-                    &mut buf,
-                    &write_tx,
-                    &config,
-                    &requests_on_socket,
-                    parsed,
-                )
-                .await;
-                event_loop::adjust_http_inflight(http_rt_key, -1);
-                active_requests.fetch_sub(1, Ordering::Relaxed);
-                let _ = activity_tx.send(());
-                close_after
-            })
+        let outcome = {
+            active_requests.fetch_add(1, Ordering::Relaxed);
+            event_loop::adjust_http_inflight(http_rt_key, 1);
+            let close_after = dispatch_lenient_request(
+                &ctx,
+                &server,
+                &connection_socket,
+                &mut read_half,
+                &mut buf,
+                &write_tx,
+                &config,
+                &requests_on_socket,
+                parsed,
+            )
             .await;
+            event_loop::adjust_http_inflight(http_rt_key, -1);
+            active_requests.fetch_sub(1, Ordering::Relaxed);
+            let _ = activity_tx.send(());
+            close_after
+        };
 
         match outcome {
             DispatchControl::Continue => continue,
@@ -895,7 +892,7 @@ async fn dispatch_lenient_request<'js, R: AsyncRead + Unpin>(
         Some(obj) => obj.clone(),
         None => return DispatchControl::Close,
     };
-    let Ok(_http_scope) = begin_http_incoming_message_scope(ctx.clone(), req_object) else {
+    let Ok(incoming) = IncomingContext::new(ctx, req_object) else {
         return DispatchControl::Close;
     };
 
@@ -919,6 +916,9 @@ async fn dispatch_lenient_request<'js, R: AsyncRead + Unpin>(
         "request"
     };
 
+    let Ok(scope) = incoming.enter() else {
+        return DispatchControl::Close;
+    };
     let (tx, mut rx) = oneshot::channel();
     let req_value = req.clone().into_value();
     let track_finish = diagnostics::has_subscribers(ctx, "http.server.response.finish");
@@ -958,15 +958,15 @@ async fn dispatch_lenient_request<'js, R: AsyncRead + Unpin>(
         Ok(msg)
     });
 
-    if Server::emit_str(
+    let emitted = Server::emit_str(
         server.clone(),
         ctx,
         event_name,
         vec![req_value, res_value],
         false,
-    )
-    .is_err()
-    {
+    );
+    drop(scope);
+    if emitted.is_err() {
         if ctx.has_exception() {
             let _ = ctx.catch();
         }
@@ -978,10 +978,7 @@ async fn dispatch_lenient_request<'js, R: AsyncRead + Unpin>(
 
     let mut js_pump = JsEventLoopPump::new(ctx);
     let _ = resume_timer_loop_if_idle(ctx);
-    for _ in 0..512 {
-        if res.borrow().has_continue_requested() || await_flag_headers_sent(&res) {
-            break;
-        }
+    if !await_flag_headers_sent(&res) {
         js_pump.tick(ctx);
     }
 
@@ -1032,6 +1029,7 @@ async fn dispatch_lenient_request<'js, R: AsyncRead + Unpin>(
         let deadline = (config.request_timeout > 0)
             .then(|| tokio::time::Instant::now() + Duration::from_millis(config.request_timeout));
         let mut body_io = BodyIo {
+            incoming: &incoming,
             ctx,
             req: &req,
             read_half,
@@ -1042,6 +1040,7 @@ async fn dispatch_lenient_request<'js, R: AsyncRead + Unpin>(
         };
         match consume_lenient_body(&mut body_io, is_chunked, content_length, config).await {
             Ok(()) => {
+                let _scope = incoming.enter().ok();
                 IncomingMessage::finish_body(&req, ctx);
             },
             Err(BodyAbort::TooLarge) => {
@@ -1069,6 +1068,7 @@ async fn dispatch_lenient_request<'js, R: AsyncRead + Unpin>(
                 };
             },
             Err(BodyAbort::Destroyed | BodyAbort::Eof) => {
+                let _scope = incoming.enter().ok();
                 IncomingMessage::finish_body(&req, ctx);
             },
         }

@@ -289,6 +289,10 @@ pub fn new_server_shared_state() -> Arc<ServerSharedState> {
     Arc::new(ServerSharedState)
 }
 
+pub fn server_alpn<IO>(stream: &ServerTlsStream<IO>) -> Option<&[u8]> {
+    stream.ssl().selected_alpn_protocol()
+}
+
 pub fn inspect_server_connection<IO>(
     stream: &ServerTlsStream<IO>,
     _request_cert: bool,

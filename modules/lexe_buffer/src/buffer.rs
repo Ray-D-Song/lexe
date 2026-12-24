@@ -3,7 +3,7 @@
 use std::{mem::MaybeUninit, slice};
 
 use crate::codec::{
-    decoded_to_js, is_falsy, resolve_encoding, string_units, throw_coded, unknown_encoding,
+    decode_to_js, is_falsy, resolve_encoding, string_units, throw_coded, unknown_encoding,
     validate_offset,
 };
 use lexe_encoding::{Encoder, NodeEncoding};
@@ -354,28 +354,26 @@ fn from<'js>(
     }
 
     if let Some(obj) = value.as_object() {
+        // Buffer.from(view) copies elements (including narrowing wider
+        // integers). Only the explicit ArrayBuffer overload shares storage.
+        if unsafe {
+            qjs::JS_GetTypedArrayType(value.as_raw()) >= 0 || qjs::JS_IsDataView(value.as_raw())
+        } {
+            return BufferPrimordials::get(&ctx)?
+                .constructor
+                .construct((value,));
+        }
         if let Some(ab_bytes) = ObjectBytes::from_array_buffer(obj)? {
             let bytes = ab_bytes.as_bytes(&ctx)?;
             let (start, end) = get_start_end_indexes(bytes.len(), length.0, offset);
 
-            //buffers from buffer should be copied
-            if obj
-                .get::<_, Option<String>>(PredefinedAtom::Meta)?
-                .as_deref()
-                == Some(stringify!(Buffer))
-                || encoding.is_some()
-            {
-                let bytes = bytes.into();
-                return Buffer::from_encoding(&ctx, bytes);
-            } else {
-                let (array_buffer, _, source_offset) = ab_bytes.get_array_buffer()?.unwrap(); //we know it's an array buffer
-                return Buffer::from_array_buffer_offset_length(
-                    &ctx,
-                    array_buffer,
-                    start + source_offset,
-                    end - start,
-                );
-            }
+            let (array_buffer, _, source_offset) = ab_bytes.get_array_buffer()?.unwrap();
+            return Buffer::from_array_buffer_offset_length(
+                &ctx,
+                array_buffer,
+                start + source_offset,
+                end - start,
+            );
         }
     }
 
@@ -740,7 +738,7 @@ fn to_string<'js>(
     let bytes: &[u8] = typed_array.as_ref();
     let end = (end as usize).min(bytes.len());
     let start = (start as usize).min(end);
-    decoded_to_js(&ctx, node.decode_bytes(&bytes[start..end]))
+    decode_to_js(&ctx, node, &bytes[start..end])
 }
 
 fn write<'js>(this: This<Object<'js>>, ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<usize> {

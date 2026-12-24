@@ -1,22 +1,21 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use lexe_timers::IdleTimeout;
 use std::{
-    future::poll_fn,
     io,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::Instant,
 };
 
+use crate::session::Control;
 use bytes::Bytes;
-use h2::client::{Builder as H2Builder, SendRequest};
+use h2::client::SendRequest;
 use http::{
     header::{HeaderName, HeaderValue},
     Request, Uri,
 };
-use lexe_buffer::Buffer;
 use lexe_context::CtxExtension;
 use lexe_events::{Emitter, EventEmitter, EventList};
 use lexe_net::Socket as NetSocket;
@@ -49,12 +48,12 @@ use crate::stream::{
 };
 
 enum SessionCmd {
-    Ping(oneshot::Sender<std::result::Result<f64, String>>),
     Close,
     Destroy,
 }
 
 enum HandoffTarget<'js> {
+    Duplex,
     Tls(Class<'js, TlsSocket<'js>>),
     Net(Class<'js, NetSocket<'js>>),
 }
@@ -116,13 +115,16 @@ type RequestSender = std::result::Result<SendRequest<Bytes>, String>;
 
 #[rquickjs::class]
 pub struct ClientHttp2Session<'js> {
+    idle: IdleTimeout,
     emitter: EventEmitter<'js>,
     sender_rx: oneshot::Receiver<RequestSender>,
     cmd_tx: Option<mpsc::UnboundedSender<SessionCmd>>,
     closed: bool,
     destroyed: bool,
     encrypted: bool,
+    authority: String,
     loop_ref: Arc<EventLoopRef>,
+    pub(crate) activity: crate::duplex::Activity,
 }
 
 impl<'js> Trace<'js> for ClientHttp2Session<'js> {
@@ -147,6 +149,7 @@ impl<'js> ClientHttp2Session<'js> {
     fn new_pending(
         ctx: Ctx<'js>,
         encrypted: bool,
+        authority: String,
         sender_rx: oneshot::Receiver<RequestSender>,
         cmd_tx: mpsc::UnboundedSender<SessionCmd>,
     ) -> Result<Class<'js, Self>> {
@@ -155,13 +158,16 @@ impl<'js> ClientHttp2Session<'js> {
         Class::instance(
             ctx,
             Self {
+                idle: IdleTimeout::default(),
                 emitter: EventEmitter::new(),
                 sender_rx,
                 cmd_tx: Some(cmd_tx),
                 closed: false,
                 destroyed: false,
                 encrypted,
+                authority,
                 loop_ref: EventLoopRef::new_referenced(rt_key),
+                activity: Default::default(),
             },
         )
     }
@@ -207,80 +213,21 @@ impl<'js> ClientHttp2Session<'js> {
 
     pub fn set_timeout(
         this: This<Class<'js, Self>>,
-        _msecs: Opt<Value<'js>>,
-        _cb: Opt<Function<'js>>,
-    ) -> Class<'js, Self> {
-        this.0
-    }
-
-    pub fn set_local_window_size(
-        this: This<Class<'js, Self>>,
-        _size: Opt<i32>,
-    ) -> Class<'js, Self> {
-        this.0
-    }
-
-    pub fn ping(
-        this: This<Class<'js, Self>>,
         ctx: Ctx<'js>,
-        args: Rest<Value<'js>>,
-    ) -> Result<bool> {
-        let mut payload_bytes: Option<Vec<u8>> = None;
-        let mut callback: Option<Function<'js>> = None;
-        for arg in args.0 {
-            if arg.is_function() {
-                callback = arg.into_function();
-            } else if payload_bytes.is_none() && !arg.is_undefined() && !arg.is_null() {
-                payload_bytes =
-                    Some(lexe_utils::bytes::ObjectBytes::from(&ctx, &arg)?.into_bytes(&ctx)?);
-            }
+        msecs: Opt<Value<'js>>,
+        cb: Opt<Value<'js>>,
+    ) -> Result<Class<'js, Self>> {
+        let idle = this.borrow().idle.clone();
+        if !this.borrow().closed() {
+            crate::timeout::set(&idle, &ctx, this.0.clone(), msecs.0, cb.0)?;
         }
-        let cmd_tx = {
-            let borrow = this.borrow();
-            if borrow.closed || borrow.destroyed {
-                None
-            } else {
-                borrow.cmd_tx.clone()
-            }
-        };
-        let Some(cmd_tx) = cmd_tx else {
-            return Ok(false);
-        };
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if cmd_tx.send(SessionCmd::Ping(reply_tx)).is_err() {
-            return Ok(false);
-        }
-        let payload = payload_bytes.unwrap_or_else(|| vec![0u8; 8]);
-        let ctx2 = ctx.clone();
-        ctx.spawn_exit_simple(async move {
-            let Some(cb) = callback else {
-                let _ = reply_rx.await;
-                return Ok(());
-            };
-            match reply_rx.await {
-                Ok(Ok(duration_ms)) => {
-                    let buf = Buffer(payload).into_js(&ctx2)?;
-                    let null = rquickjs::Null.into_js(&ctx2)?;
-                    let _ = cb.call::<_, ()>((null, duration_ms, buf));
-                },
-                Ok(Err(msg)) => {
-                    let err = Exception::from_message(ctx2.clone(), &msg)?;
-                    let _ = cb.call::<_, ()>((err,));
-                },
-                Err(_) => {
-                    let err = Exception::from_message(ctx2.clone(), "session closed")?;
-                    let _ = cb.call::<_, ()>((err,));
-                },
-            }
-            Ok(())
-        });
-        Ok(true)
+        Ok(this.0)
     }
 
     pub fn request(
         this: This<Class<'js, Self>>,
         ctx: Ctx<'js>,
-        headers: Object<'js>,
+        headers: Opt<Object<'js>>,
         options: Opt<Object<'js>>,
     ) -> Result<Class<'js, Http2Stream<'js>>> {
         let (is_encrypted, session_closed) = {
@@ -296,15 +243,44 @@ impl<'js> ClientHttp2Session<'js> {
             return Err(ctx.throw(err_val));
         }
 
-        let end_stream = options
-            .0
-            .and_then(|o| o.get::<_, Option<bool>>("endStream").ok().flatten())
-            .unwrap_or(false);
+        let mut end_stream = None;
+        let mut signal = None;
+        if let Some(options) = options.0 {
+            signal = options.get::<_, Option<Value>>("signal")?;
+            for (name, expected) in [
+                ("endStream", "boolean"),
+                ("parent", "number"),
+                ("exclusive", "boolean"),
+                ("silent", "boolean"),
+            ] {
+                let value: Value = options.get(name)?;
+                if value.is_undefined() {
+                    continue;
+                }
+                if (expected == "boolean" && !value.is_bool())
+                    || (expected == "number" && !value.is_number())
+                {
+                    return Err(lexe_utils::error::invalid_arg(
+                        &ctx,
+                        &format!("options.{name}"),
+                        expected,
+                        Some(&value),
+                    ));
+                }
+                if name == "endStream" {
+                    end_stream = value.as_bool();
+                }
+            }
+        }
 
         let mut method = "GET".to_string();
         let mut path = "/".to_string();
         let mut scheme = if is_encrypted { "https" } else { "http" }.to_string();
-        let mut authority = "localhost".to_string();
+        let mut authority = this.borrow().authority.clone();
+        let headers = match headers.0 {
+            Some(h) => h,
+            None => Object::new(ctx.clone())?,
+        };
         let mut extra_headers: Vec<(String, String)> = Vec::new();
         for entry in headers.props::<String, Value>() {
             let (key, val) = entry?;
@@ -328,6 +304,7 @@ impl<'js> ClientHttp2Session<'js> {
             }
         }
 
+        let end_stream = end_stream.unwrap_or(matches!(method.as_str(), "GET" | "HEAD" | "DELETE"));
         let (write_tx, mut write_rx) = mpsc::unbounded_channel::<ClientStreamMsg>();
         let (req_stream, paused, resume_notify) = Http2Stream::new_client_request(
             &ctx,
@@ -337,6 +314,14 @@ impl<'js> ClientHttp2Session<'js> {
             authority.clone(),
             write_tx,
         )?;
+
+        req_stream.borrow_mut().session_idle = this.borrow().idle.clone();
+        req_stream.borrow().activity();
+        req_stream.borrow_mut().headers = headers;
+        Http2Stream::initialize(&req_stream, &ctx, this.0.clone().into_inner(), None, signal)?;
+        if end_stream {
+            Http2Stream::finish(&req_stream, &ctx);
+        }
 
         // Chain senders here, in JS call order. Tasks waiting for the handshake
         // can be polled in any order, but h2 assigns stream IDs in send_request.
@@ -357,6 +342,10 @@ impl<'js> ClientHttp2Session<'js> {
                 Err(_) => Err("HTTP/2 session closed".to_string()),
             };
 
+            if stream.borrow().closed {
+                let _ = next_tx.send(sender);
+                return Ok(());
+            }
             let uri: Uri = format!("{scheme}://{authority}{path}")
                 .parse()
                 .unwrap_or_else(|_| Uri::from_static("/"));
@@ -383,13 +372,15 @@ impl<'js> ClientHttp2Session<'js> {
             let (mut resp_future, mut send_stream) = match opened {
                 Ok(pair) => pair,
                 Err(msg) => {
-                    emit_stream_error_and_close(&ctx2, &stream, &msg, false);
+                    emit_stream_error_and_close(&ctx2, &stream, &msg, false)?;
                     return Ok(());
                 },
             };
 
-            if !end_stream {
+            Http2Stream::ready(&stream, &ctx2, send_stream.stream_id().as_u32())?;
+            {
                 tokio::spawn(async move {
+                    let mut ended = end_stream;
                     while let Some(msg) = write_rx.recv().await {
                         match msg {
                             ClientStreamMsg::Data(bytes) => {
@@ -399,8 +390,10 @@ impl<'js> ClientHttp2Session<'js> {
                             },
                             ClientStreamMsg::End(maybe_bytes) => {
                                 let payload = maybe_bytes.unwrap_or_default();
-                                let _ = send_h2_bytes(&mut send_stream, payload, true).await;
-                                return;
+                                if !ended && !send_h2_bytes(&mut send_stream, payload, true).await {
+                                    return;
+                                }
+                                ended = true;
                             },
                             ClientStreamMsg::Reset(code) => {
                                 send_stream.send_reset(h2::Reason::from(code));
@@ -408,7 +401,9 @@ impl<'js> ClientHttp2Session<'js> {
                             },
                         }
                     }
-                    let _ = send_stream.send_data(Bytes::new(), true);
+                    if !ended {
+                        let _ = send_stream.send_data(Bytes::new(), true);
+                    }
                 });
             }
 
@@ -419,11 +414,12 @@ impl<'js> ClientHttp2Session<'js> {
             ctx2.spawn_exit_simple(async move {
                 loop {
                     let push = tokio::select! {
-                        _ = &mut push_stop_rx => break,
+                        biased;
                         res = push_promises.push_promise() => match res {
                             Some(Ok(push)) => push,
                             _ => break,
                         },
+                        _ = &mut push_stop_rx => break,
                     };
                     let (push_req, push_resp_fut) = push.into_parts();
                     let p_method = push_req.method().to_string();
@@ -450,6 +446,15 @@ impl<'js> ClientHttp2Session<'js> {
                     else {
                         continue;
                     };
+                    p_stream.borrow_mut().session_idle = push_session.borrow().idle.clone();
+                    p_stream.borrow().activity();
+                    Http2Stream::initialize(
+                        &p_stream,
+                        &push_ctx,
+                        push_session.clone().into_inner(),
+                        Some(push_resp_fut.stream_id().as_u32()),
+                        None,
+                    )?;
                     let _ = ClientHttp2Session::emit_str(
                         push_session.clone(),
                         &push_ctx,
@@ -469,7 +474,7 @@ impl<'js> ClientHttp2Session<'js> {
                                 &p_stream,
                                 "pushed stream failed",
                                 false,
-                            );
+                            )?;
                             return Ok(());
                         };
                         let (p_parts, mut p_body) = push_resp.into_parts();
@@ -478,11 +483,13 @@ impl<'js> ClientHttp2Session<'js> {
                         let p_resp_hdrs =
                             headers_to_js_object(&push_ctx2, p_status, &p_parts.headers)?;
                         p_stream.borrow_mut().headers = p_resp_hdrs.clone();
+                        let flags = if p_body.is_end_stream() { 5u32 } else { 4 };
+                        Http2Stream::received_headers(&p_stream, &push_ctx2, &p_resp_hdrs, flags)?;
                         let _ = Http2Stream::emit_str(
                             p_stream.clone(),
                             &push_ctx2,
                             "push",
-                            vec![p_resp_hdrs.into_value(), 0i32.into_js(&push_ctx2)?],
+                            vec![p_resp_hdrs.into_value(), flags.into_js(&push_ctx2)?],
                             false,
                         );
                         let (_, completed) = pump_h2_recv_stream(
@@ -494,18 +501,8 @@ impl<'js> ClientHttp2Session<'js> {
                             false,
                         )
                         .await?;
-                        if completed && !p_stream.borrow().closed {
-                            let prev = p_stream.borrow().closed;
-                            p_stream.borrow_mut().closed = true;
-                            if !prev {
-                                let _ = Http2Stream::emit_str(
-                                    p_stream,
-                                    &push_ctx2,
-                                    "close",
-                                    vec![],
-                                    false,
-                                );
-                            }
+                        if completed {
+                            Http2Stream::complete(&p_stream, &push_ctx2)?;
                         }
                         Ok(())
                     });
@@ -517,11 +514,16 @@ impl<'js> ClientHttp2Session<'js> {
                 Ok(r) => r,
                 Err(e) => {
                     let _ = push_stop_tx.send(());
-                    emit_stream_error_and_close(&ctx2, &stream, &e.to_string(), false);
+                    if let Some(reason) = e.reason() {
+                        Http2Stream::reset_by_peer(&stream, &ctx2, reason.into())?;
+                    } else {
+                        emit_stream_error_and_close(&ctx2, &stream, &e.to_string(), false)?;
+                    }
                     return Ok(());
                 },
             };
 
+            stream.borrow().activity();
             let (parts, mut body) = resp.into_parts();
             let status_u16 = parts.status.as_u16();
             {
@@ -533,11 +535,13 @@ impl<'js> ClientHttp2Session<'js> {
                 let mut borrow = stream.borrow_mut();
                 borrow.headers = header_obj.clone();
             }
+            let flags = if body.is_end_stream() { 5u32 } else { 4 };
+            Http2Stream::received_headers(&stream, &ctx2, &header_obj, flags)?;
             let _ = Http2Stream::emit_str(
                 stream.clone(),
                 &ctx2,
                 "response",
-                vec![header_obj.into_value(), 0i32.into_js(&ctx2)?],
+                vec![header_obj.into_value(), flags.into_js(&ctx2)?],
                 false,
             );
 
@@ -545,16 +549,8 @@ impl<'js> ClientHttp2Session<'js> {
                 pump_h2_recv_stream(&ctx2, &stream, &mut body, &paused, &resume_notify, false)
                     .await?;
             let _ = push_stop_tx.send(());
-            if completed && !stream.borrow().destroyed {
-                let already_closed = {
-                    let mut borrow = stream.borrow_mut();
-                    let prev = borrow.closed;
-                    borrow.closed = true;
-                    prev
-                };
-                if !already_closed {
-                    let _ = Http2Stream::emit_str(stream.clone(), &ctx2, "close", vec![], false);
-                }
+            if completed {
+                Http2Stream::complete(&stream, &ctx2)?;
             }
 
             if let Some(start_ms) = perf_start_ms {
@@ -591,21 +587,20 @@ impl<'js> ClientHttp2Session<'js> {
         ctx: Ctx<'js>,
         cb: Opt<Function<'js>>,
     ) -> Result<()> {
-        let already_closed = {
-            let mut borrow = this.borrow_mut();
-            let prev = borrow.closed;
+        if let Some(callback) = cb.0 {
+            if this.borrow().destroyed {
+                callback.defer(())?;
+                return Ok(());
+            }
+            Self::add_event_listener_str(this.0.clone(), &ctx, "close", callback, true, true)?;
+        }
+        let mut borrow = this.borrow_mut();
+        if !borrow.closed {
             borrow.closed = true;
-            if let Some(tx) = borrow.cmd_tx.take() {
+            borrow.idle.cancel();
+            if let Some(tx) = &borrow.cmd_tx {
                 let _ = tx.send(SessionCmd::Close);
             }
-            borrow.loop_ref.unreference();
-            prev
-        };
-        if let Some(cb) = cb.0 {
-            cb.defer(())?;
-        }
-        if !already_closed {
-            Self::emit_str(this.0, &ctx, "close", vec![], false)?;
         }
         Ok(())
     }
@@ -618,8 +613,9 @@ impl<'js> ClientHttp2Session<'js> {
     ) -> Result<Class<'js, Self>> {
         let already_closed = {
             let mut borrow = this.borrow_mut();
-            let prev = borrow.closed;
+            let prev = borrow.destroyed;
             borrow.destroyed = true;
+            borrow.idle.cancel();
             borrow.closed = true;
             if let Some(tx) = borrow.cmd_tx.take() {
                 let _ = tx.send(SessionCmd::Destroy);
@@ -657,6 +653,13 @@ fn parse_authority<'js>(ctx: &Ctx<'js>, authority: Value<'js>) -> Result<(String
         (true, rest)
     } else if let Some(rest) = trimmed.strip_prefix("http://") {
         (false, rest)
+    } else if let Some((protocol, _)) = trimmed.split_once("://") {
+        let error = Exception::from_message(
+            ctx.clone(),
+            &format!("protocol \"{protocol}:\" is unsupported."),
+        )?;
+        error.set("code", "ERR_HTTP2_UNSUPPORTED_PROTOCOL")?;
+        return Err(ctx.throw(error.into_value()));
     } else {
         (false, trimmed)
     };
@@ -687,13 +690,13 @@ async fn run_h2_session<'js, IO>(
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCmd>,
     socket_for_connect_event: Option<Value<'js>>,
     max_concurrent_cap: u32,
-    enable_push: bool,
-) where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    mut control: Control<'js>,
+) -> Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut builder = H2Builder::new();
-    builder.enable_push(enable_push);
-    let (send_request, mut conn) = match builder.handshake::<IO, Bytes>(io).await {
+    let builder = control.client_builder(max_concurrent_cap);
+    let (send_request, mut conn) = match builder.handshake::<_, Bytes>(control.wrap(io)).await {
         Ok(pair) => pair,
         Err(err) => {
             let msg = err.to_string();
@@ -711,7 +714,8 @@ async fn run_h2_session<'js, IO>(
             }
             let already = {
                 let mut b = session.borrow_mut();
-                let prev = b.closed;
+                let prev = b.destroyed;
+                b.idle.cancel();
                 b.closed = true;
                 b.destroyed = true;
                 b.cmd_tx = None;
@@ -721,26 +725,13 @@ async fn run_h2_session<'js, IO>(
             if !already {
                 let _ = ClientHttp2Session::emit_str(session, ctx, "close", vec![], false);
             }
-            return;
+            return Ok(());
         },
     };
 
-    let remote_max = conn
-        .max_concurrent_send_streams()
-        .min(max_concurrent_cap as usize) as u32;
+    session.borrow().idle.touch();
     let _ = handshake_tx.send(Ok(send_request));
-
-    if let Ok(settings_obj) = Object::new(ctx.clone()) {
-        let _ = settings_obj.set("maxConcurrentStreams", remote_max);
-        let _ = settings_obj.set("enablePush", enable_push);
-        let _ = ClientHttp2Session::emit_str(
-            session.clone(),
-            ctx,
-            "remoteSettings",
-            vec![settings_obj.into_value()],
-            false,
-        );
-    }
+    control.connected()?;
 
     let socket_val = socket_for_connect_event.unwrap_or_else(|| Undefined.into_value(ctx.clone()));
     let _ = ClientHttp2Session::emit_str(
@@ -752,74 +743,44 @@ async fn run_h2_session<'js, IO>(
     );
 
     let loop_ref = session.borrow().loop_ref.clone();
-    let mut ping_pong = conn.ping_pong();
-    let mut active_ping: Option<(Instant, oneshot::Sender<std::result::Result<f64, String>>)> =
-        None;
+    let activity = session.borrow().activity.clone();
     let mut closing = false;
+    let mut releasing = false;
     let mut conn_err: Option<String> = None;
 
     loop {
-        if closing && session.borrow().destroyed {
-            break;
+        control.deliver()?;
+        if let Some(window) = control.target_change() {
+            conn.set_target_window_size(window);
+        }
+        control.submit(|window| conn.set_initial_window_size(window));
+        if closing && !releasing && !control.has_update() {
+            // No new requests are allowed. Drop the tail of the sender
+            // chain, leaving already submitted streams to finish normally.
+            let mut state = session.borrow_mut();
+            state.sender_rx.close();
+            let _ = state.sender_rx.try_recv();
+            releasing = true;
         }
         tokio::select! {
-            _ = lexe_utils::event_loop::wait_until_io_unref(loop_ref.clone()) => {
-                break;
-            }
+            _ = control.ready() => {},
+            _ = activity.idle(loop_ref.clone()) => break,
             res = &mut conn => {
+                control.deliver()?;
                 if let Err(e) = res {
                     conn_err = Some(e.to_string());
                 }
                 break;
             }
-            pong_res = async {
-                if let Some(ref mut pp) = ping_pong {
-                    poll_fn(|cx| pp.poll_pong(cx)).await
-                } else {
-                    std::future::pending().await
-                }
-            }, if active_ping.is_some() => {
-                if let Some((started, reply_tx)) = active_ping.take() {
-                    match pong_res {
-                        Ok(_) => {
-                            let ms = started.elapsed().as_secs_f64() * 1000.0;
-                            let _ = reply_tx.send(Ok(ms));
-                        },
-                        Err(e) => {
-                            let _ = reply_tx.send(Err(e.to_string()));
-                        },
-                    }
-                }
-            }
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(SessionCmd::Ping(reply_tx)) => {
-                        if let Some(ref mut pp) = ping_pong {
-                            if active_ping.is_some() {
-                                let _ = reply_tx.send(Err("ping already in flight".into()));
-                            } else if let Err(e) = pp.send_ping(h2::Ping::opaque()) {
-                                let _ = reply_tx.send(Err(e.to_string()));
-                            } else {
-                                active_ping = Some((Instant::now(), reply_tx));
-                            }
-                        } else {
-                            let _ = reply_tx.send(Err("ping unavailable".into()));
-                        }
-                    },
-                    Some(SessionCmd::Close) => {
-                        closing = true;
-                    },
-                    Some(SessionCmd::Destroy) | None => {
-                        break;
-                    },
+                    Some(SessionCmd::Close) => closing = true,
+                    Some(SessionCmd::Destroy) | None => break,
                 }
             }
         }
     }
 
-    if let Some((_, reply_tx)) = active_ping.take() {
-        let _ = reply_tx.send(Err("session closed".into()));
-    }
     if let Some(msg) = conn_err {
         if session.borrow().has_listener_str("error") {
             if let Ok(err_val) = Exception::from_message(ctx.clone(), &msg) {
@@ -835,7 +796,8 @@ async fn run_h2_session<'js, IO>(
     }
     let already = {
         let mut borrow = session.borrow_mut();
-        let prev = borrow.closed;
+        let prev = borrow.destroyed;
+        borrow.idle.cancel();
         borrow.closed = true;
         borrow.destroyed = true;
         borrow.cmd_tx = None;
@@ -845,6 +807,7 @@ async fn run_h2_session<'js, IO>(
     if !already {
         let _ = ClientHttp2Session::emit_str(session, ctx, "close", vec![], false);
     }
+    Ok(())
 }
 
 pub fn connect<'js>(
@@ -865,15 +828,23 @@ pub fn connect<'js>(
                         .is_some()))
         {
             authority = Some(value);
-        } else if value.is_object() && !value.is_null() {
-            options = Some(value.as_object().unwrap().clone());
         } else if value.is_function() {
             listener = value.into_function();
+        } else if value.is_object() && !value.is_null() {
+            options = value.into_object();
         }
     }
     let authority_val =
         authority.ok_or_else(|| Exception::throw_type(&ctx, "authority required"))?;
-    let (host, port, secure) = parse_authority(&ctx, authority_val.clone())?;
+    let (mut host, mut port, secure) = parse_authority(&ctx, authority_val.clone())?;
+    if let Some(options) = &options {
+        if let Some(value) = options.get::<_, Option<String>>("host")? {
+            host = value;
+        }
+        if let Some(value) = options.get::<_, Option<u16>>("port")? {
+            port = value;
+        }
+    }
 
     let create_connection = options.as_ref().and_then(|o| {
         o.get::<_, Option<Function>>("createConnection")
@@ -888,16 +859,6 @@ pub fn connect<'js>(
                 .flatten()
         })
         .unwrap_or(100);
-    let enable_push = options
-        .as_ref()
-        .and_then(|o| {
-            o.get::<_, Option<Object>>("settings")
-                .ok()
-                .flatten()
-                .and_then(|s| s.get::<_, Option<bool>>("enablePush").ok().flatten())
-        })
-        .unwrap_or(true);
-
     let (handshake_tx, sender_rx) = oneshot::channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
@@ -929,10 +890,7 @@ pub fn connect<'js>(
             let wait = (net_cls.borrow().ready_state() != "open").then_some("connect");
             (HandoffTarget::Net(net_cls), wait)
         } else {
-            return Err(Exception::throw_type(
-                &ctx,
-                "createConnection must return a net.Socket or tls.TLSSocket",
-            ));
+            (HandoffTarget::Duplex, None)
         };
 
         if let Some(ev_name) = wait_event {
@@ -970,8 +928,15 @@ pub fn connect<'js>(
         custom_socket_val = Some(sock_val);
     }
 
-    let session =
-        ClientHttp2Session::new_pending(ctx.clone(), session_encrypted, sender_rx, cmd_tx)?;
+    let session = ClientHttp2Session::new_pending(
+        ctx.clone(),
+        session_encrypted,
+        format!("{host}:{port}"),
+        sender_rx,
+        cmd_tx,
+    )?;
+    let idle = session.borrow().idle.clone();
+    let control = Control::new(&ctx, &session, options.as_ref(), false, idle)?;
     if let Some(listener) = listener {
         ClientHttp2Session::add_event_listener_str(
             session.clone(),
@@ -1005,116 +970,179 @@ pub fn connect<'js>(
 
     let ctx2 = ctx.clone();
     ctx.spawn_exit_simple(async move {
-        if let Some(rx) = ready_rx {
-            match rx.await {
-                Ok(Ok(())) => {},
-                Ok(Err(msg)) => {
-                    let _ = handshake_tx.send(Err(msg.clone()));
-                    return Err(Exception::throw_message(&ctx2, &msg));
-                },
-                Err(_) => {
-                    let _ = handshake_tx.send(Err("createConnection aborted".into()));
-                    return Err(Exception::throw_message(&ctx2, "createConnection aborted"));
-                },
+        let pending = session.clone();
+        let result: Result<()> = async {
+            if let Some(rx) = ready_rx {
+                match rx.await {
+                    Ok(Ok(())) => {},
+                    Ok(Err(msg)) => {
+                        let _ = handshake_tx.send(Err(msg.clone()));
+                        return Err(Exception::throw_message(&ctx2, &msg));
+                    },
+                    Err(_) => {
+                        let _ = handshake_tx.send(Err("createConnection aborted".into()));
+                        return Err(Exception::throw_message(&ctx2, "createConnection aborted"));
+                    },
+                }
             }
-        }
-        match handoff_target {
-            Some(HandoffTarget::Tls(tls_cls)) => {
-                let (reader, writer, prefix) =
-                    match TlsSocket::begin_http2_handoff(&ctx2, tls_cls).await {
-                        Ok(res) => res,
-                        Err(e) => {
-                            let _ = handshake_tx.send(Err(e.to_string()));
-                            return Err(e);
-                        },
-                    };
-                let io = PrefixedSplitIo::new(prefix, reader, writer);
-                run_h2_session(
-                    io,
-                    session,
-                    &ctx2,
-                    handshake_tx,
-                    cmd_rx,
-                    custom_socket_val,
-                    max_concurrent_cap,
-                    enable_push,
-                )
-                .await;
-            },
-            Some(HandoffTarget::Net(net_cls)) => {
-                let (reader, writer, prefix) =
-                    match NetSocket::begin_tls_handoff(&ctx2, net_cls).await {
-                        Ok(res) => res,
-                        Err(e) => {
-                            let _ = handshake_tx.send(Err(e.to_string()));
-                            return Err(e);
-                        },
-                    };
-                let io = PrefixedSplitIo::new(prefix, reader, writer);
-                run_h2_session(
-                    io,
-                    session,
-                    &ctx2,
-                    handshake_tx,
-                    cmd_rx,
-                    custom_socket_val,
-                    max_concurrent_cap,
-                    enable_push,
-                )
-                .await;
-            },
-            None => {
-                let addr = format!("{host}:{port}");
-                let tcp = TcpStream::connect(&addr)
-                    .await
-                    .map_err(|e| Exception::throw_message(&ctx2, &e.to_string()))?;
-                if secure {
-                    let tls_opts = tls_opts.unwrap();
-                    let context = if let Some(sc) = tls_opts.secure_context.clone() {
-                        sc
-                    } else {
-                        SecureContext::from_options(&tls_opts)
-                            .map_err(|e| Exception::throw_message(&ctx2, &e))?
-                    };
-                    let connect_opts = ConnectOptions {
-                        context,
-                        identity_name: host.clone(),
-                        sni_name: Some(host.clone()),
-                        reject_unauthorized: tls_opts.reject_unauthorized,
-                        timeout: None,
-                        verify_record: None,
-                        session: tls_opts.session.clone(),
-                        session_slot: None,
-                        session_notify: None,
-                    };
-                    let tls = tls_connect(tcp, connect_opts)
+            match handoff_target {
+                Some(HandoffTarget::Duplex) => {
+                    let (io, listeners) = crate::duplex::DuplexIo::attach(
+                        &ctx2,
+                        custom_socket_val.as_ref().unwrap(),
+                    )?;
+                    session.borrow_mut().activity = io.activity();
+                    session.borrow().loop_ref.unreference();
+                    run_h2_session(
+                        io,
+                        session,
+                        &ctx2,
+                        handshake_tx,
+                        cmd_rx,
+                        custom_socket_val,
+                        max_concurrent_cap,
+                        control,
+                    )
+                    .await?;
+                    listeners.detach()?;
+                },
+                Some(HandoffTarget::Tls(tls_cls)) => {
+                    let (reader, writer, prefix) =
+                        match TlsSocket::begin_http2_handoff(&ctx2, tls_cls).await {
+                            Ok(res) => res,
+                            Err(e) => {
+                                let _ = handshake_tx.send(Err(e.to_string()));
+                                return Err(e);
+                            },
+                        };
+                    let io = PrefixedSplitIo::new(prefix, reader, writer);
+                    run_h2_session(
+                        io,
+                        session,
+                        &ctx2,
+                        handshake_tx,
+                        cmd_rx,
+                        custom_socket_val,
+                        max_concurrent_cap,
+                        control,
+                    )
+                    .await?;
+                },
+                Some(HandoffTarget::Net(net_cls)) => {
+                    let (reader, writer, prefix) =
+                        match NetSocket::begin_tls_handoff(&ctx2, net_cls).await {
+                            Ok(res) => res,
+                            Err(e) => {
+                                let _ = handshake_tx.send(Err(e.to_string()));
+                                return Err(e);
+                            },
+                        };
+                    let io = PrefixedSplitIo::new(prefix, reader, writer);
+                    run_h2_session(
+                        io,
+                        session,
+                        &ctx2,
+                        handshake_tx,
+                        cmd_rx,
+                        custom_socket_val,
+                        max_concurrent_cap,
+                        control,
+                    )
+                    .await?;
+                },
+                None => {
+                    let host = host
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .to_owned();
+                    let tcp = TcpStream::connect((host.as_str(), port))
                         .await
                         .map_err(|e| Exception::throw_message(&ctx2, &e.to_string()))?;
-                    run_h2_session(
-                        tls,
-                        session,
+                    if secure {
+                        let tls_opts = tls_opts.unwrap();
+                        let context = if let Some(sc) = tls_opts.secure_context.clone() {
+                            sc
+                        } else {
+                            SecureContext::from_options(&tls_opts)
+                                .map_err(|e| Exception::throw_message(&ctx2, &e))?
+                        };
+                        let connect_opts = ConnectOptions {
+                            context,
+                            identity_name: host.clone(),
+                            sni_name: Some(host.clone()),
+                            reject_unauthorized: tls_opts.reject_unauthorized,
+                            timeout: None,
+                            verify_record: (!tls_opts.reject_unauthorized).then(|| {
+                                Arc::new(std::sync::Mutex::new(lexe_tls::backend::VerifyRecord {
+                                    ok: true,
+                                    error: None,
+                                }))
+                            }),
+                            session: tls_opts.session.clone(),
+                            session_slot: None,
+                            session_notify: None,
+                        };
+                        let tls = tls_connect(tcp, connect_opts)
+                            .await
+                            .map_err(|e| Exception::throw_message(&ctx2, &e.to_string()))?;
+                        run_h2_session(
+                            tls,
+                            session,
+                            &ctx2,
+                            handshake_tx,
+                            cmd_rx,
+                            None,
+                            max_concurrent_cap,
+                            control,
+                        )
+                        .await?;
+                    } else {
+                        run_h2_session(
+                            tcp,
+                            session,
+                            &ctx2,
+                            handshake_tx,
+                            cmd_rx,
+                            None,
+                            max_concurrent_cap,
+                            control,
+                        )
+                        .await?;
+                    }
+                },
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = result {
+            let error = if err.is_exception() {
+                ctx2.catch()
+            } else {
+                Exception::from_message(ctx2.clone(), &err.to_string())?.into_value()
+            };
+            let cancelled = {
+                let mut state = pending.borrow_mut();
+                let closed = state.destroyed;
+                state.idle.cancel();
+                state.closed = true;
+                state.destroyed = true;
+                state.loop_ref.unreference();
+                state.cmd_tx = None;
+                closed
+            };
+            if !cancelled {
+                if pending.borrow().has_listener_str("error") {
+                    ClientHttp2Session::emit_str(
+                        pending.clone(),
                         &ctx2,
-                        handshake_tx,
-                        cmd_rx,
-                        None,
-                        max_concurrent_cap,
-                        enable_push,
-                    )
-                    .await;
-                } else {
-                    run_h2_session(
-                        tcp,
-                        session,
-                        &ctx2,
-                        handshake_tx,
-                        cmd_rx,
-                        None,
-                        max_concurrent_cap,
-                        enable_push,
-                    )
-                    .await;
+                        "error",
+                        vec![error],
+                        false,
+                    )?;
                 }
-            },
+                ClientHttp2Session::emit_str(pending, &ctx2, "close", vec![], false)?;
+            }
         }
         Ok(())
     });

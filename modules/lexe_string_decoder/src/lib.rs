@@ -1,7 +1,7 @@
 use lexe_utils::module::{export_default, ModuleInfo};
 use rquickjs::{
     module::{Declarations, Exports, ModuleDef},
-    Class, Ctx, Result,
+    Class, Ctx, Function, Result,
 };
 
 use self::string_decoder::StringDecoder;
@@ -21,6 +21,8 @@ impl ModuleDef for StringDecoderModule {
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
         export_default(ctx, exports, |default| {
             Class::<StringDecoder>::define(default)?;
+            let install: Function = ctx.eval(include_str!("decoder.js"))?;
+            install.call::<_, ()>((default.clone(),))?;
             Ok(())
         })?;
 
@@ -205,14 +207,14 @@ mod tests {
                             res += decoder.write(Buffer.of(0x3d, 0xd8));
                             res += decoder.write(Buffer.of(0x61, 0x00));
                             res += decoder.end();
-                            return res;
+                            return [res.charCodeAt(0), res.charCodeAt(1)];
                         }
                     "#,
                 )
                 .await
                 .unwrap();
-                let result = call_test::<String, _>(&ctx, &module, ()).await;
-                assert_eq!(result, "\u{FFFD}a");
+                let result = call_test::<Vec<u16>, _>(&ctx, &module, ()).await;
+                assert_eq!(result, [0xd83d, 0x61]);
             })
         })
         .await;

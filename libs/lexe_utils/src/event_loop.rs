@@ -18,7 +18,14 @@ pub type RuntimeLoopKey = RtKey;
 
 static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Installed only on worker contexts. Native jobs must release JS handles
+/// before a worker runtime can be destroyed, even with I/O still in flight.
+#[derive(rquickjs::JsLifetime)]
+pub struct WorkerTasks(pub tokio::sync::watch::Receiver<bool>);
+
+#[derive(Debug)]
 struct RuntimeLoopState {
+    stopping: AtomicBool,
     refs: AtomicUsize,
     /// In-flight HTTP request handlers (keeps timer loop polling unref timers).
     http_inflight: AtomicUsize,
@@ -29,8 +36,13 @@ struct RuntimeLoopState {
 }
 
 impl RuntimeLoopState {
+    fn alive(&self) -> bool {
+        !self.stopping.load(Ordering::Acquire) && self.refs.load(Ordering::Acquire) != 0
+    }
+
     fn new() -> Self {
         Self {
+            stopping: AtomicBool::new(false),
             refs: AtomicUsize::new(0),
             http_inflight: AtomicUsize::new(0),
             quiescent: Arc::new(Notify::new()),
@@ -92,8 +104,14 @@ pub unsafe fn run_runtime_cleanups(rt: *mut std::ffi::c_void) {
     }
 }
 
+pub fn stop_worker(rt: RtKey) {
+    let state = state_for(rt);
+    state.stopping.store(true, Ordering::Release);
+    state.quiescent.notify_waiters();
+}
+
 pub fn has_refed_handles(rt: RtKey) -> bool {
-    state_for(rt).refs.load(Ordering::Acquire) > 0
+    state_for(rt).alive()
 }
 
 pub fn should_keep_process_alive(rt: RtKey) -> bool {
@@ -121,28 +139,26 @@ pub fn adjust_http_inflight(rt: RtKey, delta: i32) {
 
 /// Whether a handle and the runtime as a whole still require background I/O tasks.
 pub fn keeps_event_loop_alive(loop_ref: &EventLoopRef) -> bool {
-    loop_ref.is_referenced() || has_refed_handles(loop_ref.rt())
+    loop_ref.state.alive()
 }
 
 /// Completes when [`keeps_event_loop_alive`] becomes false for this handle.
 pub async fn wait_until_io_unref(loop_ref: Arc<EventLoopRef>) {
-    let quiescence = quiescence_watch(loop_ref.rt());
     loop {
+        let changed = loop_ref.state.quiescent.notified();
         if !keeps_event_loop_alive(&loop_ref) {
             return;
         }
-        quiescence.notified().await;
+        changed.await;
     }
 }
 
-fn increment_ref(rt: RtKey, id: u64, kind: &'static str) {
-    let state = state_for(rt);
+fn increment_ref(state: &RuntimeLoopState, id: u64, kind: &'static str) {
     state.refs.fetch_add(1, Ordering::AcqRel);
     state.active.lock().unwrap().insert(id, kind);
 }
 
-fn decrement_ref(rt: RtKey, id: u64) {
-    let state = state_for(rt);
+fn decrement_ref(state: &RuntimeLoopState, rt: RtKey, id: u64) {
     state.active.lock().unwrap().remove(&id);
     let prev = state
         .refs
@@ -174,6 +190,9 @@ pub fn quiescence_watch(rt: RtKey) -> Arc<Notify> {
 /// A single ref/unref handle (timer, socket, message port, …).
 #[derive(Debug)]
 pub struct EventLoopRef {
+    // Keep the original state across teardown. A late drop must not recreate
+    // a removed runtime entry or decrement a new runtime at the same address.
+    state: Arc<RuntimeLoopState>,
     id: u64,
     rt: RtKey,
     kind: &'static str,
@@ -189,8 +208,10 @@ impl EventLoopRef {
     /// Create a named handle that starts referenced.
     pub fn new_referenced_named(rt: RtKey, kind: &'static str) -> Arc<Self> {
         let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
-        increment_ref(rt, id, kind);
+        let state = state_for(rt);
+        increment_ref(&state, id, kind);
         Arc::new(Self {
+            state,
             id,
             rt,
             kind,
@@ -207,6 +228,7 @@ impl EventLoopRef {
     pub fn new_unreferenced_named(rt: RtKey, kind: &'static str) -> Arc<Self> {
         let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
         Arc::new(Self {
+            state: state_for(rt),
             id,
             rt,
             kind,
@@ -224,13 +246,13 @@ impl EventLoopRef {
 
     pub fn reference(&self) {
         if !self.referenced.swap(true, Ordering::AcqRel) {
-            increment_ref(self.rt, self.id, self.kind);
+            increment_ref(&self.state, self.id, self.kind);
         }
     }
 
     pub fn unreference(&self) {
         if self.referenced.swap(false, Ordering::AcqRel) {
-            decrement_ref(self.rt, self.id);
+            decrement_ref(&self.state, self.rt, self.id);
         }
     }
 }
@@ -238,7 +260,7 @@ impl EventLoopRef {
 impl Drop for EventLoopRef {
     fn drop(&mut self) {
         if self.referenced.load(Ordering::Acquire) {
-            decrement_ref(self.rt, self.id);
+            decrement_ref(&self.state, self.rt, self.id);
         }
     }
 }

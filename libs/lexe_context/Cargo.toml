@@ -11,7 +11,7 @@ rquickjs = { version = "=0.12.1", features = [
     "futures",
 ], default-features = false }
 lexe_utils = { version = "0.1.16", path = "../lexe_utils", default-features = false }
-tokio = { version = "1", features = ["sync"], default-features = false }
+tokio = { version = "1", features = ["sync", "macros"], default-features = false }
 tracing = { version = "0.1", default-features = false }
 
 [dev-dependencies]

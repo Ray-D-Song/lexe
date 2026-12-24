@@ -3,17 +3,122 @@
 
 use std::{
     collections::HashSet,
-    sync::{atomic::Ordering, Arc, RwLock},
+    sync::{
+        atomic::{AtomicBool, AtomicI32, Ordering},
+        Arc, Mutex, RwLock,
+    },
+    task::{Poll, Waker},
 };
 
 use lexe_events::EventEmitter;
 
 use rquickjs::{
     function::{Args, This},
-    Class, Ctx, Function, Object, Result, Value,
+    Class, Ctx, Exception, Function, Object, Result, Value,
 };
 
 use crate::{emit_exit, EXIT_CODE};
+
+/// Per-runtime process state. The process-wide exit status belongs to the main
+/// runtime only. A worker can request termination even while its entry promise
+/// or a referenced timer is keeping its event loop alive.
+#[derive(Default, rquickjs::JsLifetime)]
+pub struct WorkerExit {
+    code: AtomicI32,
+    requested: AtomicBool,
+    wake: Mutex<Option<Waker>>,
+    error: Mutex<Option<String>>,
+}
+
+impl WorkerExit {
+    pub fn current(ctx: &Ctx<'_>) -> Option<Arc<Self>> {
+        ctx.userdata::<Arc<Self>>().map(|state| state.clone())
+    }
+
+    pub fn code(&self) -> i32 {
+        self.code.load(Ordering::Relaxed)
+    }
+    pub fn requested(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
+    }
+    pub fn take_error(&self) -> Option<String> {
+        self.error.lock().unwrap().take()
+    }
+
+    pub async fn wait(&self) {
+        std::future::poll_fn(|cx| {
+            let mut wake = self.wake.lock().unwrap();
+            if self.requested() {
+                return Poll::Ready(());
+            }
+            *wake = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+
+    fn request(&self, code: i32) -> bool {
+        if self.requested.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.code.store(code, Ordering::Relaxed);
+        if let Some(waker) = self.wake.lock().unwrap().take() {
+            waker.wake();
+        }
+        true
+    }
+
+    pub fn fail(&self, message: String) {
+        if self.request(1) {
+            *self.error.lock().unwrap() = Some(message);
+        }
+    }
+
+    pub(crate) fn terminate(&self, ctx: &Ctx<'_>, code: i32, emit: bool) -> Result<()> {
+        if self.request(code) && emit {
+            let _ = emit_process_exit(ctx);
+        }
+        // Unwind the current JS invocation without allowing user catch blocks
+        // to resume user code in an isolate that is already exiting.
+        let exception = Exception::from_message(ctx.clone(), "Worker exited")?;
+        unsafe {
+            rquickjs::qjs::JS_SetUncatchableError(
+                ctx.as_raw().as_ptr(),
+                exception.as_object().as_value().as_raw(),
+            )
+        };
+        Err(exception.throw())
+    }
+}
+
+// Node exposes a signed int32 exit code, including a distinct unset state.
+// Only the final OS exit status is reduced to eight bits.
+#[derive(Default, rquickjs::JsLifetime)]
+pub(crate) struct ExitStatus(std::cell::Cell<Option<i32>>);
+
+pub(crate) fn exit_code(ctx: &Ctx<'_>) -> Option<i32> {
+    ctx.userdata::<ExitStatus>()
+        .and_then(|status| status.0.get())
+}
+
+pub(crate) fn current_exit_code(ctx: &Ctx<'_>) -> i32 {
+    WorkerExit::current(ctx).map_or_else(
+        || exit_code(ctx).unwrap_or_default(),
+        |worker| worker.code(),
+    )
+}
+
+pub(crate) fn set_exit_code(ctx: &Ctx<'_>, code: Option<i32>) {
+    if let Some(status) = ctx.userdata::<ExitStatus>() {
+        status.0.set(code);
+    }
+    let code = code.unwrap_or_default();
+    if let Some(worker) = WorkerExit::current(ctx) {
+        worker.code.store(code, Ordering::Relaxed);
+    } else {
+        EXIT_CODE.store(code as u8, Ordering::Relaxed);
+    }
+}
 
 pub fn run_finalization_phase<'js>(ctx: &Ctx<'js>, phase: &str) -> Result<()> {
     let process: Object = ctx.globals().get("process")?;
@@ -31,7 +136,7 @@ pub fn run_finalization_phase<'js>(ctx: &Ctx<'js>, phase: &str) -> Result<()> {
 
 pub fn emit_before_exit<'js>(ctx: &Ctx<'js>) -> Result<()> {
     let process: Object = ctx.globals().get("process")?;
-    let code = EXIT_CODE.load(Ordering::Relaxed);
+    let code = current_exit_code(ctx);
     let emit: Function = process.get("emit")?;
     let mut args = Args::new(ctx.clone(), 2);
     args.this(process.clone())?;
@@ -44,7 +149,7 @@ pub fn emit_before_exit<'js>(ctx: &Ctx<'js>) -> Result<()> {
 
 pub fn emit_process_exit<'js>(ctx: &Ctx<'js>) -> Result<()> {
     let process: Object = ctx.globals().get("process")?;
-    let code = EXIT_CODE.load(Ordering::Relaxed);
+    let code = current_exit_code(ctx);
     run_finalization_phase(ctx, "exit")?;
     emit_exit(ctx, &process, code)?;
     Ok(())

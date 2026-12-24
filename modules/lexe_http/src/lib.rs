@@ -55,6 +55,27 @@ mod agent;
 ))]
 pub use self::{agent::Agent, client::*};
 
+/// Resolve on first use so a CLI that never uses WebSocket does not have to
+/// initialize the HTTP and stream modules during startup.
+pub fn init(ctx: &Ctx<'_>) -> Result<()> {
+    ctx.eval(r#"
+        (() => {
+          function set(value) {
+            Object.defineProperty(globalThis, "WebSocket", { value, configurable: true, writable: true });
+          }
+          Object.defineProperty(globalThis, "WebSocket", {
+            configurable: true,
+            get() {
+              const ctor = require("node:http").WebSocket;
+              set(ctor);
+              return ctor;
+            },
+            set,
+          });
+        })()
+    "#)
+}
+
 pub struct HttpsModule;
 
 impl ModuleDef for HttpsModule {
@@ -109,6 +130,7 @@ impl ModuleDef for HttpsModule {
                 Class::<HttpsServer>::define(default)?;
                 let global_agent = Agent::new_global(ctx)?;
                 default.set("globalAgent", global_agent)?;
+                crate::agent::install_queue(ctx, default, true)?;
                 default.set("request", Func::from(https_request))?;
                 default.set("get", Func::from(https_get))?;
                 default.set("createServer", Func::from(create_https_server))?;

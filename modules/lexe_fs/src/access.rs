@@ -67,7 +67,7 @@ fn parse_mode_value(ctx: &Ctx<'_>, value: Option<Value<'_>>) -> Result<u32> {
     } else if let Some(n) = value.as_number() {
         n
     } else {
-        return Err(Exception::throw_type(
+        return Err(crate::fd_sync::throw_invalid_arg_type(
             ctx,
             "The \"mode\" argument must be of type number",
         ));

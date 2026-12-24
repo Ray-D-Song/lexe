@@ -335,7 +335,10 @@ struct JSRuntime {
     JSHostPromiseRejectionTracker *host_promise_rejection_tracker;
     void *host_promise_rejection_tracker_opaque;
 
-    struct list_head job_list; /* list of JSJobEntry.link */
+    struct list_head job_list; /* ordinary Promise / microtask jobs */
+    struct list_head tick_list;
+    struct list_head checkpoint_list;
+    bool draining_microtasks;
     JSValue *kept_objects;
     int kept_objects_count;
     int kept_objects_size;
@@ -526,6 +529,7 @@ struct JSContext {
     JSValue error_back_trace;
     JSValue error_prepare_stack;
     JSValue error_stack_trace_limit;
+    JSValue import_trace; /* Optional per-realm dynamic import observer. */
     JSValue iterator_ctor;
     JSValue iterator_ctor_getset;
     JSValue iterator_proto;
@@ -980,6 +984,7 @@ struct JSModuleDef {
     JSValue module_ns;
     JSValue func_obj; /* only used for JS modules */
     JSModuleInitFunc *init_func; /* only used for C modules */
+    int await_line; /* last suspended top-level await, for entry diagnostics */
     bool has_tla; /* true if func_obj contains await */
     bool resolved;
     bool func_created;
@@ -1375,6 +1380,7 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
                                             uint8_t *buf,
                                             JSFreeArrayBufferDataFunc *free_func,
                                             void *opaque, bool alloc_flag);
+static JSModuleDef *js_find_loaded_module(JSContext *ctx, JSAtom name);
 static void js_array_buffer_free(JSRuntime *rt, void *opaque, void *ptr);
 static JSArrayBuffer *js_get_array_buffer(JSContext *ctx, JSValueConst obj);
 static bool array_buffer_is_resizable(const JSArrayBuffer *abuf);
@@ -2023,6 +2029,8 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     init_list_head(&rt->string_list);
 #endif
     init_list_head(&rt->job_list);
+    init_list_head(&rt->tick_list);
+    init_list_head(&rt->checkpoint_list);
 
     if (JS_InitAtoms(rt))
         goto fail;
@@ -2187,14 +2195,14 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
 }
 
 /* return 0 if OK, < 0 if exception */
-int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+static int js_enqueue_job(JSContext *ctx, struct list_head *queue,
+                          JSJobFunc *job_func,
                   int argc, JSValueConst *argv)
 {
-    JSRuntime *rt = ctx->rt;
     JSJobEntry *e;
     int i;
 
-    assert(!rt->in_free);
+    assert(!ctx->rt->in_free);
 
     e = js_malloc(ctx, sizeof(*e) + argc * sizeof(JSValue));
     if (!e)
@@ -2205,106 +2213,132 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
     for(i = 0; i < argc; i++) {
         e->argv[i] = js_dup(argv[i]);
     }
-    list_add_tail(&e->link, &rt->job_list);
+    list_add_tail(&e->link, queue);
     return 0;
+}
+
+int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+                  int argc, JSValueConst *argv)
+{
+    return js_enqueue_job(ctx, &ctx->rt->job_list, job_func, argc, argv);
+}
+
+static JSValue js_host_callback_job(JSContext *ctx, int argc, JSValueConst *argv)
+{
+    return JS_Call(ctx, argv[0], JS_UNDEFINED, 0, NULL);
+}
+
+/* Lexe host callbacks: nextTick runs before a microtask checkpoint. Once
+   the checkpoint has started, finish all its reactions before taking ticks
+   queued by those reactions. Rejection checks run only after both drain. */
+int JS_EnqueueHostJob(JSContext *ctx, JSValueConst callback, bool checkpoint)
+{
+    JSRuntime *rt = ctx->rt;
+    return js_enqueue_job(ctx, checkpoint ? &rt->checkpoint_list : &rt->tick_list,
+                          js_host_callback_job, 1, &callback);
+}
+
+void JS_EndHostCallback(JSContext *ctx)
+{
+    ctx->rt->draining_microtasks = false;
 }
 
 bool JS_IsJobPending(JSRuntime *rt)
 {
-    return !list_empty(&rt->job_list);
+    return !list_empty(&rt->job_list) || !list_empty(&rt->tick_list) ||
+           !list_empty(&rt->checkpoint_list);
 }
 
-JSContext *JS_GetPendingJobContext(JSRuntime *rt)
+static JSJobEntry *js_pending_job(JSRuntime *rt, JSContext *target_ctx,
+                                  bool *microtask)
 {
-    if (JS_IsJobPending(rt)) {
-        return list_entry(rt->job_list.next, JSJobEntry, link)->ctx;
+    struct list_head *queues[] = {
+        rt->draining_microtasks ? &rt->job_list : &rt->tick_list,
+        rt->draining_microtasks ? &rt->tick_list : &rt->job_list,
+        &rt->checkpoint_list,
+    };
+    for (int i = 0; i < 3; i++) {
+        struct list_head *el;
+        list_for_each(el, queues[i]) {
+            JSJobEntry *e = list_entry(el, JSJobEntry, link);
+            if (!target_ctx || e->ctx == target_ctx) {
+                if (microtask)
+                    *microtask = queues[i] == &rt->job_list;
+                return e;
+            }
+        }
     }
     return NULL;
 }
 
-/* return < 0 if exception, 0 if no job pending, 1 if a job was
-   executed successfully. the context of the job is stored in '*pctx' */
+JSContext *JS_GetPendingJobContext(JSRuntime *rt)
+{
+    JSJobEntry *e = js_pending_job(rt, NULL, NULL);
+    return e ? e->ctx : NULL;
+}
+
+static void js_free_job(JSRuntime *rt, JSJobEntry *e)
+{
+    for (int i = 0; i < e->argc; i++)
+        JS_FreeValueRT(rt, e->argv[i]);
+    js_free_rt(rt, e);
+}
+
+static int js_execute_pending_job(JSRuntime *rt, JSContext *target_ctx, JSContext **pctx)
+{
+    JSJobEntry *e = js_pending_job(rt, target_ctx, &rt->draining_microtasks);
+    JSValue res;
+    int ret;
+
+    *pctx = e ? e->ctx : NULL;
+    if (!e)
+        return 0;
+    list_del(&e->link);
+    res = e->job_func(e->ctx, e->argc, vc(e->argv));
+    ret = JS_IsException(res) ? -1 : 1;
+    JS_FreeValue(e->ctx, res);
+    js_free_job(rt, e);
+    if (list_empty(&rt->job_list))
+        rt->draining_microtasks = false;
+    if (!rt->current_stack_frame && !JS_IsJobPending(rt))
+        js_clear_kept_objects(rt);
+    return ret;
+}
+
 int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
 {
-    JSContext *ctx;
-    JSJobEntry *e;
-    JSValue res;
-    int i, ret;
-
-    if (list_empty(&rt->job_list)) {
-        *pctx = NULL;
-        return 0;
-    }
-
-    /* get the first pending job and execute it */
-    e = list_entry(rt->job_list.next, JSJobEntry, link);
-    list_del(&e->link);
-    ctx = e->ctx;
-    res = e->job_func(e->ctx, e->argc, vc(e->argv));
-    for(i = 0; i < e->argc; i++)
-        JS_FreeValue(ctx, e->argv[i]);
-    if (JS_IsException(res))
-        ret = -1;
-    else
-        ret = 1;
-    JS_FreeValue(ctx, res);
-    js_free(ctx, e);
-    if (!rt->current_stack_frame && list_empty(&rt->job_list))
-        js_clear_kept_objects(rt);
-    *pctx = ctx;
-    return ret;
+    return js_execute_pending_job(rt, NULL, pctx);
 }
 
 int JS_ExecutePendingJobForContext(JSRuntime *rt, JSContext *target_ctx)
 {
-    struct list_head *el;
-    JSJobEntry *e = NULL;
-    JSValue res;
-    int i, ret;
-
-    list_for_each(el, &rt->job_list) {
-        JSJobEntry *candidate = list_entry(el, JSJobEntry, link);
-        if (candidate->ctx == target_ctx) {
-            e = candidate;
-            break;
-        }
-    }
-    if (!e) {
-        return 0;
-    }
-
-    list_del(&e->link);
-    res = e->job_func(e->ctx, e->argc, vc(e->argv));
-    for (i = 0; i < e->argc; i++)
-        JS_FreeValue(target_ctx, e->argv[i]);
-    if (JS_IsException(res))
-        ret = -1;
-    else
-        ret = 1;
-    JS_FreeValue(target_ctx, res);
-    js_free(target_ctx, e);
-    if (!rt->current_stack_frame && list_empty(&rt->job_list))
-        js_clear_kept_objects(rt);
-    return ret;
+    JSContext *ctx;
+    return js_execute_pending_job(rt, target_ctx, &ctx);
 }
 
-/* Cancel the remainder of an interrupted microtask checkpoint. The runtime
-   shares one job list across contexts, so preserve every other queue. */
+/* Cancel jobs for an interrupted context without affecting other contexts. */
+static void js_discard_jobs(JSRuntime *rt, JSContext *target_ctx)
+{
+    struct list_head *queues[] = { &rt->job_list, &rt->tick_list, &rt->checkpoint_list };
+    for (int i = 0; i < 3; i++) {
+        struct list_head *el, *next;
+        list_for_each_safe(el, next, queues[i]) {
+            JSJobEntry *e = list_entry(el, JSJobEntry, link);
+            if (target_ctx && e->ctx != target_ctx)
+                continue;
+            list_del(&e->link);
+            js_free_job(rt, e);
+        }
+    }
+    if (list_empty(&rt->job_list))
+        rt->draining_microtasks = false;
+}
+
 void JS_DiscardPendingJobsForContext(JSContext *target_ctx)
 {
     JSRuntime *rt = target_ctx->rt;
-    struct list_head *el, *next;
-
-    list_for_each_safe(el, next, &rt->job_list) {
-        JSJobEntry *e = list_entry(el, JSJobEntry, link);
-        if (e->ctx != target_ctx)
-            continue;
-        list_del(&e->link);
-        for (int i = 0; i < e->argc; i++)
-            JS_FreeValueRT(rt, e->argv[i]);
-        js_free_rt(rt, e);
-    }
-    if (!rt->current_stack_frame && list_empty(&rt->job_list))
+    js_discard_jobs(rt, target_ctx);
+    if (!rt->current_stack_frame && !JS_IsJobPending(rt))
         js_clear_kept_objects(rt);
 }
 
@@ -2405,13 +2439,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     rt->in_free = true;
     JS_FreeValueRT(rt, rt->current_exception);
 
-    list_for_each_safe(el, el1, &rt->job_list) {
-        JSJobEntry *e = list_entry(el, JSJobEntry, link);
-        for(i = 0; i < e->argc; i++)
-            JS_FreeValueRT(rt, e->argv[i]);
-        js_free_rt(rt, e);
-    }
-    init_list_head(&rt->job_list);
+    js_discard_jobs(rt, NULL);
 
     js_clear_kept_objects(rt);
     JS_RunGC(rt);
@@ -2646,6 +2674,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->error_back_trace = JS_UNDEFINED;
     ctx->error_prepare_stack = JS_UNDEFINED;
     ctx->error_stack_trace_limit = js_int32(10);
+    ctx->import_trace = JS_UNDEFINED;
     init_list_head(&ctx->loaded_modules);
 
     if (JS_AddIntrinsicBasicObjects(ctx)) {
@@ -2827,6 +2856,7 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
     JS_MarkValue(rt, ctx->error_back_trace, mark_func);
     JS_MarkValue(rt, ctx->error_prepare_stack, mark_func);
     JS_MarkValue(rt, ctx->error_stack_trace_limit, mark_func);
+    JS_MarkValue(rt, ctx->import_trace, mark_func);
     for(i = 0; i < rt->class_count; i++) {
         JS_MarkValue(rt, ctx->class_proto[i], mark_func);
     }
@@ -2910,6 +2940,7 @@ void JS_FreeContext(JSContext *ctx)
     JS_FreeValue(ctx, ctx->error_back_trace);
     JS_FreeValue(ctx, ctx->error_prepare_stack);
     JS_FreeValue(ctx, ctx->error_stack_trace_limit);
+    JS_FreeValue(ctx, ctx->import_trace);
     for(i = 0; i < rt->class_count; i++) {
         JS_FreeValue(ctx, ctx->class_proto[i]);
     }
@@ -6444,7 +6475,7 @@ static JSValue js_call_c_function_data(JSContext *ctx, JSValueConst func_obj,
     sf->arg_count = argc;
     ret = s->func(ctx, this_val, argc, arg_buf, s->magic, vc(s->data));
     rt->current_stack_frame = sf->prev_frame;
-    if (!rt->current_stack_frame && list_empty(&rt->job_list))
+    if (!rt->current_stack_frame && !JS_IsJobPending(rt))
         js_clear_kept_objects(rt);
     return ret;
 }
@@ -6571,7 +6602,7 @@ static JSValue js_call_c_closure(JSContext *ctx, JSValueConst func_obj,
     sf->arg_count = argc;
     ret = s->func(ctx, this_val, argc, arg_buf, s->magic, s->opaque);
     rt->current_stack_frame = sf->prev_frame;
-    if (!rt->current_stack_frame && list_empty(&rt->job_list))
+    if (!rt->current_stack_frame && !JS_IsJobPending(rt))
         js_clear_kept_objects(rt);
 
     return ret;
@@ -7367,6 +7398,14 @@ static void compute_value_size(JSValue val, JSMemoryUsage_helper *hp)
 
 void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
 {
+    JS_ComputeMemoryUsageWithBuffers(rt, s, NULL, NULL);
+}
+
+/* Collect live backing-store bytes during the existing object walk. Keep
+   JSMemoryUsage ABI and its deserialization counters unchanged. */
+void JS_ComputeMemoryUsageWithBuffers(JSRuntime *rt, JSMemoryUsage *s,
+                                     JSBufferVisitor *visitor, void *opaque)
+{
     struct list_head *el, *el1;
     int i;
     JSMemoryUsage_helper mem = { 0 }, *hp = &mem;
@@ -7571,6 +7610,10 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
                     if (abuf->data) {
                         s->memory_used_count += 1;
                         s->memory_used_size += abuf->byte_length;
+                        if (visitor)
+                            visitor(opaque, abuf->data, abuf->byte_length, abuf->shared,
+                                    abuf->free_func == js_array_buffer_free &&
+                                    !(abuf->shared && rt->sab_funcs.sab_alloc));
                     }
                 }
             }
@@ -17730,7 +17773,7 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
     }
 
     rt->current_stack_frame = sf->prev_frame;
-    if (!rt->current_stack_frame && list_empty(&rt->job_list))
+    if (!rt->current_stack_frame && !JS_IsJobPending(rt))
         js_clear_kept_objects(rt);
     return ret_val;
 }
@@ -20509,6 +20552,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
 
         CASE(OP_await):
+            if (b->func_name == JS_ATOM__eval_ && b->filename) {
+                JSModuleDef *m = js_find_loaded_module(ctx, b->filename);
+                if (m && m->has_tla && JS_VALUE_GET_PTR(m->func_obj) == JS_VALUE_GET_PTR(sf->cur_func)) {
+                    int column;
+                    m->await_line = find_line_num(ctx, b, pc - b->byte_code_buf - 1, &column);
+                }
+            }
             ret_val = js_int32(FUNC_RET_AWAIT);
             goto done_generator;
         CASE(OP_yield):
@@ -20623,7 +20673,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         }
     }
     rt->current_stack_frame = sf->prev_frame;
-    if (!rt->current_stack_frame && list_empty(&rt->job_list))
+    if (!rt->current_stack_frame && !JS_IsJobPending(rt))
         js_clear_kept_objects(rt);
     return ret_val;
 }
@@ -30137,7 +30187,6 @@ int JS_SetModuleExport(JSContext *ctx, JSModuleDef *m, const char *export_name,
     return -1;
 }
 
-static JSModuleDef *js_find_loaded_module(JSContext *ctx, JSAtom name);
 
 /* Re-read the local exports of an evaluated module from the own properties
    of its default export (Node's `module.syncBuiltinESMExports()`): a property
@@ -30300,6 +30349,21 @@ JSValue JS_GetModuleEvalException(JSContext *ctx, JSModuleDef *m)
     (void)ctx;
     if (m->eval_has_exception)
         return js_dup(m->eval_exception);
+    return JS_UNDEFINED;
+}
+
+JSValue JS_GetPendingModuleName(JSContext *ctx, int *line)
+{
+    struct list_head *el;
+    /* Prefer the awaited module to its outer dynamic import wrapper. */
+    list_for_each_prev(el, &ctx->loaded_modules) {
+        JSModuleDef *m = list_entry(el, JSModuleDef, link);
+        if (m->status == JS_MODULE_STATUS_EVALUATING_ASYNC && m->has_tla &&
+            m->pending_async_dependencies == 0 && m->await_line > 0) {
+            *line = m->await_line;
+            return JS_AtomToString(ctx, m->module_name);
+        }
+    }
     return JS_UNDEFINED;
 }
 
@@ -31482,6 +31546,11 @@ static JSValue js_dynamic_import_job(JSContext *ctx,
     return JS_UNDEFINED;
 }
 
+void JS_SetDynamicImportTrace(JSContext *ctx, JSValueConst observer)
+{
+    set_value(ctx, &ctx->import_trace, JS_DupValue(ctx, observer));
+}
+
 static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
                                  JSValueConst options)
 {
@@ -31587,6 +31656,16 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
        cause an unexpected recursion in js_evaluate_module() */
     JS_EnqueueJob(ctx, js_dynamic_import_job, 5, vc(args));
 done:
+    /* The observer wraps the existing promise. It must see both loader
+       failures and successes, including an embedder-provided import hook. */
+    if (unlikely(!JS_IsUndefined(ctx->import_trace)) && JS_IsString(specifier_str)) {
+        JSValue observer = JS_DupValue(ctx, ctx->import_trace);
+        JSValue trace_args[] = { basename_val, specifier_str, promise };
+        ret = JS_Call(ctx, observer, JS_UNDEFINED, 3, vc(trace_args));
+        JS_FreeValue(ctx, observer);
+        JS_FreeValue(ctx, promise);
+        promise = ret;
+    }
     JS_FreeValue(ctx, basename_val);
     JS_FreeValue(ctx, resolving_funcs[0]);
     JS_FreeValue(ctx, resolving_funcs[1]);
@@ -31811,6 +31890,9 @@ static int js_execute_sync_module(JSContext *ctx, JSModuleDef *m,
         if (state == JS_PROMISE_FULFILLED) {
             JS_FreeValue(ctx, promise);
         } else if (state == JS_PROMISE_REJECTED) {
+            /* The synthetic synchronous module promise is consumed here.
+               Only the outer import promise can be unhandled. */
+            JS_MarkPromiseHandled(ctx, promise);
             *pvalue = JS_PromiseResult(ctx, promise);
             JS_FreeValue(ctx, promise);
             return -1;
@@ -50739,7 +50821,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
     JSObject *p;
     int64_t i, len;
     int cl, ret;
-    bool has_content;
+    bool has_content, pretty;
 
     indent1 = JS_UNDEFINED;
     sep = JS_UNDEFINED;
@@ -50784,10 +50866,11 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
             JS_ThrowTypeError(ctx, "circular reference");
             goto exception;
         }
-        indent1 = JS_ConcatString(ctx, js_dup(indent), js_dup(jsc->gap));
-        if (JS_IsException(indent1))
-            goto exception;
-        if (!JS_IsEmptyString(jsc->gap)) {
+        pretty = !JS_IsEmptyString(jsc->gap);
+        if (pretty) {
+            indent1 = JS_ConcatString(ctx, js_dup(indent), js_dup(jsc->gap));
+            if (JS_IsException(indent1))
+                goto exception;
             sep = JS_ConcatString3(ctx, "\n", js_dup(indent1), "");
             if (JS_IsException(sep))
                 goto exception;
@@ -50795,8 +50878,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
             if (JS_IsException(sep1))
                 goto exception;
         } else {
-            sep = js_dup(jsc->empty);
-            sep1 = js_dup(jsc->empty);
+            indent1 = js_dup(jsc->empty);
         }
         v = js_array_push(ctx, jsc->stack, 1, vc(&val), 0);
         if (check_exception_free(ctx, v))
@@ -50811,14 +50893,20 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
             for(i = 0; i < len; i++) {
                 if (i > 0)
                     string_buffer_putc8(jsc->b, ',');
-                string_buffer_concat_value(jsc->b, sep);
+                if (pretty)
+                    string_buffer_concat_value(jsc->b, sep);
                 v = JS_GetPropertyInt64(ctx, val, i);
                 if (JS_IsException(v))
                     goto exception;
-                /* XXX: could do this string conversion only when needed */
-                prop = JS_ToStringFree(ctx, js_int64(i));
-                if (JS_IsException(prop))
-                    goto exception;
+                /* Only toJSON and a callable replacer can observe the index. */
+                if (JS_IsObject(v) || JS_IsBigInt(v) ||
+                    !JS_IsUndefined(jsc->replacer_func)) {
+                    prop = JS_ToStringFree(ctx, js_int64(i));
+                    if (JS_IsException(prop)) {
+                        JS_FreeValue(ctx, v);
+                        goto exception;
+                    }
+                }
                 v = js_json_check(ctx, jsc, val, v, prop);
                 JS_FreeValue(ctx, prop);
                 prop = JS_UNDEFINED;
@@ -50865,10 +50953,12 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                         JS_FreeValue(ctx, v);
                         goto exception;
                     }
-                    string_buffer_concat_value(jsc->b, sep);
+                    if (pretty)
+                        string_buffer_concat_value(jsc->b, sep);
                     string_buffer_concat_value(jsc->b, prop);
                     string_buffer_putc8(jsc->b, ':');
-                    string_buffer_concat_value(jsc->b, sep1);
+                    if (pretty)
+                        string_buffer_concat_value(jsc->b, sep1);
                     if (js_json_to_str(ctx, jsc, val, v, indent1))
                         goto exception;
                     has_content = true;
@@ -50910,7 +51000,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
         return string_buffer_concat_value_free(jsc->b, val);
     case JS_TAG_SHORT_BIG_INT:
     case JS_TAG_BIG_INT:
-        JS_ThrowTypeError(ctx, "BigInt are forbidden in JSON.stringify");
+        JS_ThrowTypeError(ctx, "Do not know how to serialize a BigInt");
         goto exception;
     default:
         JS_FreeValue(ctx, val);
@@ -51989,7 +52079,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
                 if (!(desc_flags & JS_PROP_CONFIGURABLE) || !is_extensible) {
                     idx = find_prop_key(tab, len, tab2[i].atom);
                     if (idx < 0) {
-                        JS_ThrowTypeError(ctx, "proxy: target property must be present in proxy ownKeys");
+                        JS_ThrowTypeErrorAtom(ctx, "'ownKeys' on proxy: trap result did not include '%s'",
+                                              tab2[i].atom);
                         goto fail;
                     }
                     /* mark the property as found */
@@ -54676,6 +54767,18 @@ JSPromiseStateEnum JS_PromiseState(JSContext *ctx, JSValueConst promise)
     return s->promise_state;
 }
 
+void JS_MarkPromiseHandled(JSContext *ctx, JSValueConst promise)
+{
+    JSPromiseData *s = JS_GetOpaque(promise, JS_CLASS_PROMISE);
+    JSRuntime *rt = ctx->rt;
+    if (!s || s->is_handled)
+        return;
+    s->is_handled = true;
+    if (s->promise_state == JS_PROMISE_REJECTED && rt->host_promise_rejection_tracker)
+        rt->host_promise_rejection_tracker(ctx, promise, s->promise_result,
+                                           true, rt->host_promise_rejection_tracker_opaque);
+}
+
 JSValue JS_PromiseResult(JSContext *ctx, JSValueConst promise)
 {
     JSPromiseData *s = JS_GetOpaque(promise, JS_CLASS_PROMISE);
@@ -55682,12 +55785,6 @@ static __exception int perform_promise_then(JSContext *ctx,
             list_add_tail(&rd_array[i]->link, &s->promise_reactions[i]);
     } else {
         JSValueConst args[6];
-        if (s->promise_state == JS_PROMISE_REJECTED && !s->is_handled) {
-            JSRuntime *rt = ctx->rt;
-            if (rt->host_promise_rejection_tracker)
-                rt->host_promise_rejection_tracker(ctx, promise, s->promise_result,
-                                                   true, rt->host_promise_rejection_tracker_opaque);
-        }
         i = s->promise_state - JS_PROMISE_FULFILLED;
         rd = rd_array[i];
         args[0] = rd->hook_promise;
@@ -55700,7 +55797,7 @@ static __exception int perform_promise_then(JSContext *ctx,
         for(i = 0; i < 2; i++)
             promise_reaction_data_free(ctx->rt, rd_array[i]);
     }
-    s->is_handled = true;
+    JS_MarkPromiseHandled(ctx, promise);
     return 0;
 }
 
@@ -61137,6 +61234,44 @@ static bool dataview_is_oob(JSObject *p)
     if (ta->track_rab)
         return false;
     return (int64_t)ta->offset + ta->length > abuf->byte_length;
+}
+
+/* Borrow just the exposed bytes, without consulting user-defined properties.
+   Callers must reacquire the range after any operation that can run JS. */
+bool JS_GetBufferRange(JSValueConst value, uint8_t **data, size_t *size)
+{
+    JSObject *p;
+    JSArrayBuffer *buffer;
+    JSTypedArray *view;
+    size_t offset, len;
+    if (!JS_IsObject(value))
+        return false;
+    p = JS_VALUE_GET_OBJ(value);
+    if (p->class_id == JS_CLASS_ARRAY_BUFFER || p->class_id == JS_CLASS_SHARED_ARRAY_BUFFER) {
+        buffer = p->u.array_buffer;
+        if (buffer->detached)
+            return false;
+        offset = 0;
+        len = buffer->byte_length;
+    } else if (p->class_id == JS_CLASS_DATAVIEW || is_typed_array(p->class_id)) {
+        view = p->u.typed_array;
+        buffer = view->buffer->u.array_buffer;
+        offset = view->offset;
+        if (p->class_id == JS_CLASS_DATAVIEW) {
+            if (dataview_is_oob(p))
+                return false;
+            len = view->track_rab ? buffer->byte_length - offset : view->length;
+        } else {
+            if (typed_array_is_oob(p))
+                return false;
+            len = (size_t)p->u.array.count << typed_array_size_log2(p->class_id);
+        }
+    } else {
+        return false;
+    }
+    *data = len ? buffer->data + offset : NULL;
+    *size = len;
+    return true;
 }
 
 static JSObject *get_dataview(JSContext *ctx, JSValueConst this_val)

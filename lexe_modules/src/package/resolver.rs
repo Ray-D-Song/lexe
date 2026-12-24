@@ -10,13 +10,16 @@ use std::{
     sync::Mutex,
 };
 
-use lexe_utils::io::{is_supported_ext, JS_EXTENSIONS};
+use lexe_utils::io::is_supported_ext;
 use once_cell::sync::Lazy;
 use rquickjs::{
     loader::{ImportAttributes, Resolver},
     Ctx, Error, Exception, Function, Result,
 };
-use simd_json::{derived::ValueObjectAccessAsScalar, BorrowedValue, StaticNode};
+use simd_json::{
+    prelude::{ValueAsScalar, ValueIntoString, ValueObjectAccessAsScalar},
+    tape, Tape,
+};
 use tracing::trace;
 
 use crate::module::extensions::{resolve_extension_candidates, static_extension_candidates};
@@ -167,16 +170,6 @@ pub fn require_resolve_with_options<'a>(
     // trim schema
     let x = x.trim_start_matches("file://");
 
-    // Node tolerates a trailing separator on bare specifiers
-    // (`require("string_decoder/")`), and the bundled CommonJS helpers emit
-    // exactly that. Normalize it away for bare names only: for paths the
-    // trailing slash is meaningful (`require("./dir/")` must stay a directory).
-    let x = if !x.starts_with('.') && !x.starts_with('/') {
-        x.trim_end_matches('/')
-    } else {
-        x
-    };
-
     // resolve symlink
     let y = if let Ok(path) = Path::new(y).read_link() {
         if path.is_absolute() {
@@ -206,12 +199,12 @@ pub fn require_resolve_with_options<'a>(
     let x_starts_with_current_dir = x.starts_with("./");
     let x_starts_with_parent_dir = x.starts_with("..");
 
-    if is_supported_ext && Path::new(x).is_file() {
+    if x_is_absolute && is_supported_ext && Path::new(x).is_file() {
         return resolved_by_file_exists(x.into());
     }
 
     let x_normalized = path::normalize(x);
-    if !x_starts_with_parent_dir && is_supported_ext && Path::new(&x_normalized).is_file() {
+    if x_is_absolute && is_supported_ext && Path::new(&x_normalized).is_file() {
         return resolved_by_file_exists(x_normalized.into());
     }
 
@@ -289,12 +282,7 @@ pub fn require_resolve_with_options<'a>(
     // 4. If X begins with '#'
     if x.starts_with('#') {
         // a. LOAD_PACKAGE_IMPORTS(X, dirname(Y))
-        if let Some(path) =
-            continue_on_unresolved_option(load_package_imports(ctx, x, &dirname_y, is_esm))?
-        {
-            trace!("+- Resolved by `LOAD_PACKAGE_IMPORTS`: {}", path);
-            return Ok(path.into());
-        }
+        return load_package_imports(ctx, x, &dirname_y, is_esm).map(Cow::Owned);
     }
 
     // 5. LOAD_PACKAGE_SELF(X, dirname(Y))
@@ -302,7 +290,7 @@ pub fn require_resolve_with_options<'a>(
         continue_on_unresolved_option(load_package_self(ctx, x, &dirname_y, is_esm))?
     {
         trace!("+- Resolved by `LOAD_PACKAGE_SELF`: {}", path);
-        return to_abs_path(path.into());
+        return Ok(path.into());
     }
 
     // 6. LOAD_NODE_MODULES(X, dirname(Y))
@@ -538,7 +526,7 @@ fn load_as_directory<'a>(
         let mut package_json_buf = Vec::new();
         let package_json = parse_package_json(ctx, &file, &mut package_json_buf)?;
         // b. If "main" is a falsy value, GOTO 2.
-        if let Some(main) = get_string_field(&package_json, "main") {
+        if let Some(main) = package_json.as_value().get_str("main") {
             // c. let M = X + (json main field)
             let m = Rc::new([&x, "/", main].concat());
             // d. LOAD_AS_FILE(M)
@@ -743,434 +731,310 @@ fn load_from_search_paths<'a>(
     Ok(None)
 }
 
-// LOAD_PACKAGE_IMPORTS(X, DIR)
-fn load_package_imports(ctx: &Ctx<'_>, x: &str, dir: &str, is_esm: bool) -> Result<Option<String>> {
-    trace!("|  load_package_imports(x, dir): ({}, {})", x, dir);
-
-    // 1. Find the closest package scope SCOPE to DIR.
-    // 2. If no scope was found, return.
-    if let Some(path) = find_the_closest_package_scope(dir) {
-        let mut package_json_file = Vec::new();
-        let package_json = parse_package_json(ctx, path.as_ref(), &mut package_json_file)?;
-
-        // 3. If the SCOPE/package.json "imports" is null or undefined, return.
-        // 4. If `--experimental-require-module` is enabled
-        //   a. let CONDITIONS = ["node", "require", "module-sync"]
-        //   b. Else, let CONDITIONS = ["node", "require"]
-        // 5. let MATCH = PACKAGE_IMPORTS_RESOLVE(X, pathToFileURL(SCOPE),
-        //   CONDITIONS) <a href="esm.md#resolver-algorithm-specification">defined in the ESM resolver</a>.
-        // 6. RESOLVE_ESM_MATCH(MATCH).
-        if let Some(module_path) = package_imports_resolve(&package_json, x) {
-            trace!("|  load_package_imports(6): {}", module_path);
-            let dir = path.as_ref().trim_end_matches("package.json");
-            let module_path = to_abs_path(correct_extensions(
-                ctx,
-                [dir, module_path].concat(),
-                is_esm,
-            )?)?;
-            return Ok(Some(module_path.into()));
-        }
-    };
-
-    Ok(None)
+// simd-json's tape visits members in their original order. Conditional
+// exports depend on that order even for objects large enough to be hashed.
+#[derive(Debug)]
+enum Target<'a> {
+    Path(Cow<'a, str>),
+    Unmatched,
+    Blocked,
+    Invalid,
 }
 
-// LOAD_PACKAGE_EXPORTS(X, DIR)
+fn package_error<T>(ctx: &Ctx<'_>, code: &str, message: String) -> Result<T> {
+    let error = Exception::from_message(ctx.clone(), &message)?;
+    error.set("code", code)?;
+    Err(ctx.throw(error.into_value()))
+}
+
+fn split_package(spec: &str) -> (&str, &str) {
+    let index = usize::from(spec.starts_with('@'));
+    match spec.match_indices('/').nth(index) {
+        Some((i, _)) => (&spec[..i], &spec[i..]),
+        None => (spec, ""),
+    }
+}
+
+fn valid_package_path(target: &str) -> bool {
+    let Some(relative) = target.strip_prefix("./") else {
+        return false;
+    };
+    !relative
+        .split(['/', '\\'])
+        .any(|s| matches!(s, "." | "..") || s.eq_ignore_ascii_case("node_modules"))
+}
+
+fn resolve_target<'a>(
+    value: tape::Value<'_, 'a>,
+    is_esm: bool,
+    imports: bool,
+    capture: Option<&str>,
+    depth: usize,
+) -> Target<'a> {
+    if depth > 128 {
+        return Target::Invalid;
+    }
+    if let Some(path) = value.into_string() {
+        let path = match capture {
+            Some(star) => Cow::Owned(path.replace('*', star)),
+            None => Cow::Borrowed(path),
+        };
+        let external = imports
+            && !path.is_empty()
+            && !path.starts_with(['.', '/', '\\'])
+            && (!path.contains(':') || path.starts_with("node:"));
+        return if external || valid_package_path(&path) {
+            Target::Path(path)
+        } else {
+            Target::Invalid
+        };
+    }
+    if value.as_null().is_some() {
+        return Target::Blocked;
+    }
+    if let Some(items) = value.as_array() {
+        let mut fallback = Target::Blocked;
+        for item in items.iter() {
+            match resolve_target(item, is_esm, imports, capture, depth + 1) {
+                path @ Target::Path(_) => return path,
+                Target::Unmatched => {},
+                other => fallback = other,
+            }
+        }
+        return fallback;
+    }
+    if let Some(conditions) = value.as_object() {
+        let mode = if is_esm { "import" } else { "require" };
+        for (condition, child) in conditions.iter() {
+            if condition == LEXE_PLATFORM.as_str()
+                || condition == mode
+                || matches!(condition, "default" | "module-sync")
+            {
+                let target = resolve_target(child, is_esm, imports, capture, depth + 1);
+                if !matches!(target, Target::Unmatched) {
+                    return target;
+                }
+            }
+        }
+        return Target::Unmatched;
+    }
+    Target::Invalid
+}
+
+fn match_package_map<'a>(
+    map: tape::Value<'_, 'a>,
+    key: &str,
+    is_esm: bool,
+    imports: bool,
+) -> Target<'a> {
+    if !imports
+        && key == "."
+        && map
+            .as_object()
+            .is_none_or(|o| !o.keys().any(|k| k.starts_with('.')))
+    {
+        return resolve_target(map, is_esm, false, None, 0);
+    }
+    if key.ends_with('/') {
+        return Target::Unmatched;
+    }
+    let Some(obj) = map.as_object() else {
+        return Target::Unmatched;
+    };
+    if let Some(target) = obj.get(key) {
+        return resolve_target(target, is_esm, imports, None, 0);
+    }
+    // Pick the most specific key before resolving its target. An explicit
+    // null or unmatched condition must not fall back to a wider pattern.
+    let best = obj
+        .iter()
+        .filter_map(|(pattern, target)| {
+            let (prefix, suffix) = pattern.split_once('*')?;
+            if suffix.contains('*') {
+                return None;
+            }
+            let captured = key.strip_prefix(prefix)?.strip_suffix(suffix)?;
+            (!captured.is_empty()).then_some(((prefix.len(), suffix.len()), target, captured))
+        })
+        .max_by_key(|(specificity, _, _)| *specificity);
+    match best {
+        Some((_, target, capture)) => resolve_target(target, is_esm, imports, Some(capture), 0),
+        None => Target::Unmatched,
+    }
+}
+
+fn load_package_imports(ctx: &Ctx<'_>, x: &str, dir: &str, is_esm: bool) -> Result<String> {
+    if let Some(path) = find_the_closest_package_scope(dir) {
+        let mut buf = Vec::new();
+        let pkg = parse_package_json(ctx, &path, &mut buf)?;
+        let json = pkg.as_value();
+        if let Some(imports) = json.get("imports") {
+            let mut key = x.to_owned();
+            let mut seen = std::collections::HashSet::new();
+            while seen.insert(key.clone()) {
+                match match_package_map(imports, &key, is_esm, true) {
+                    Target::Path(target) if target.starts_with("./") => {
+                        let cjs =
+                            is_cjs_for_target(&target, json.get_str("type") != Some("module"));
+                        return package_file(ctx, &path, &target, is_esm, cjs, true);
+                    },
+                    Target::Path(target) if target.starts_with('#') => key = target.into_owned(),
+                    Target::Path(target) => {
+                        if let Some(name) = ctx
+                            .userdata::<crate::module::ModuleNames>()
+                            .and_then(|names| names.resolve_builtin(&target))
+                        {
+                            return Ok(name);
+                        }
+                        return require_resolve(ctx, &target, &path, None, is_esm)
+                            .map(Cow::into_owned);
+                    },
+                    Target::Invalid => {
+                        return package_error(
+                            ctx,
+                            "ERR_INVALID_PACKAGE_TARGET",
+                            format!("Invalid imports target for '{x}' in {path}"),
+                        )
+                    },
+                    _ => break,
+                }
+            }
+        }
+    }
+    package_error(
+        ctx,
+        "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+        format!("Package import specifier '{x}' is not defined in {dir}"),
+    )
+}
+
+fn is_cjs_for_target(target: &str, pkg_is_cjs: bool) -> bool {
+    match file_extname(target) {
+        ".mjs" | ".mts" => false,
+        ".cjs" | ".cts" => true,
+        _ => pkg_is_cjs,
+    }
+}
+
+fn package_exports_resolve<'a>(
+    package: &Tape<'a>,
+    key: &str,
+    is_esm: bool,
+) -> std::result::Result<(Cow<'a, str>, bool), &'static str> {
+    let json = package.as_value();
+    let target = if let Some(exports) = json.get("exports").filter(|v| v.as_null().is_none()) {
+        match match_package_map(exports, key, is_esm, false) {
+            Target::Path(path) => path,
+            Target::Invalid => return Err("ERR_INVALID_PACKAGE_TARGET"),
+            _ => return Err("ERR_PACKAGE_PATH_NOT_EXPORTED"),
+        }
+    } else {
+        let field = |name: &str| json.get(name).and_then(|v| v.into_string());
+        let browser = (LEXE_PLATFORM.as_str() == "browser")
+            .then(|| field("browser"))
+            .flatten();
+        let module = is_esm.then(|| field("module")).flatten();
+        Cow::Borrowed(
+            browser
+                .or(module)
+                .or_else(|| field("main"))
+                .unwrap_or("./index.js"),
+        )
+    };
+    let cjs = is_cjs_for_target(&target, json.get_str("type") != Some("module"));
+    Ok((target, cjs))
+}
+
+fn package_file(
+    ctx: &Ctx<'_>,
+    config: &str,
+    target: &str,
+    is_esm: bool,
+    is_cjs: bool,
+    mapped: bool,
+) -> Result<String> {
+    let file = [config.trim_end_matches("package.json"), target].concat();
+    let file = if mapped {
+        Cow::Owned(file)
+    } else {
+        correct_extensions(ctx, file, is_esm)?
+    };
+    let path = to_abs_path(file)?;
+    if !is_esm && mapped && !Path::new(path.as_ref()).is_file() {
+        return package_error(
+            ctx,
+            "MODULE_NOT_FOUND",
+            format!("Cannot find module '{path}'"),
+        );
+    }
+    if is_cjs && is_esm {
+        Ok([CJS_LOADER_PREFIX, path.as_ref()].concat())
+    } else {
+        Ok(path.into_owned())
+    }
+}
+
+fn resolve_package_entry(
+    ctx: &Ctx<'_>,
+    package: &Tape<'_>,
+    config: &str,
+    subpath: &str,
+    is_esm: bool,
+) -> Result<String> {
+    let key = format!(".{subpath}");
+    match package_exports_resolve(package, &key, is_esm) {
+        Ok((target, cjs)) => package_file(
+            ctx,
+            config,
+            &target,
+            is_esm,
+            cjs,
+            has_exports_field(package),
+        ),
+        Err(code) => package_error(
+            ctx,
+            code,
+            match code {
+                "ERR_INVALID_PACKAGE_TARGET" => {
+                    format!("Invalid exports target for '{key}' in {config}")
+                },
+                _ => format!("Package subpath '{key}' is not defined by \"exports\" in {config}"),
+            },
+        ),
+    }
+}
+
 fn load_package_exports<'a>(
     ctx: &Ctx<'_>,
     x: &str,
     dir: &str,
     is_esm: bool,
 ) -> Result<Cow<'a, str>> {
-    trace!("|  load_package_exports(x, dir): ({}, {})", x, dir);
-    //1. Try to interpret X as a combination of NAME and SUBPATH where the name
-    //   may have a @scope/ prefix and the subpath begins with a slash (`/`).
-    let mut n = 1;
-    let (mut name, mut scope, mut is_last) = get_name_and_scope(x, n);
-
-    //2. If X does not match this pattern or DIR/NAME/package.json is not a file,
-    //   return.
-    let mut package_json_path = String::with_capacity(dir.len() + 64);
-    package_json_path.push_str(dir);
-    package_json_path.push('/');
-    let base_path_length = package_json_path.len();
-
-    let mut package_json_exists;
-
-    loop {
-        trace!(
-            "|  split name and scope(name, scope): ({}, {})",
-            name,
-            scope
-        );
-        package_json_path.push_str(scope);
-        package_json_path.push_str("/package.json");
-
-        package_json_exists = Path::new(&package_json_path).exists();
-
-        if package_json_exists || is_last {
-            break;
-        }
-        n += 1;
-        (name, scope, is_last) = get_name_and_scope(x, n);
-        package_json_path.truncate(base_path_length);
+    let (name, subpath) = split_package(x);
+    let config = format!("{dir}/{name}/package.json");
+    if !Path::new(&config).is_file() {
+        return Err(Error::new_resolving(dir, x));
     }
-
-    let mut sub_module = None;
-
-    // Candidate DIR/NAME/package.json was missing. For multi-segment names we may
-    // still try DIR/X/package.json; for a bare last-segment miss (`name == "."`)
-    // this directory simply does not contain the package — keep searching.
-    let (scope, name) = if !package_json_exists {
-        if name == "." {
-            return Err(Error::new_resolving(dir.to_string(), x.to_string()));
-        }
-        package_json_path.truncate(base_path_length);
-        package_json_path.push_str(x);
-        package_json_path.push_str("/package.json");
-        if !Path::new(&package_json_path).exists() {
-            return Err(Error::new_resolving(dir.to_string(), x.to_string()));
-        }
-        (x, ".")
-    } else {
-        let base_path = &package_json_path[..base_path_length];
-
-        let trimmed_name = name.trim_start_matches(".");
-        let mut path =
-            String::with_capacity(base_path.len() + scope.len() + trimmed_name.len() + 4);
-        path.push_str(base_path);
-        path.push_str(scope);
-        if !trimmed_name.is_empty() {
-            path.push('/');
-        }
-
-        path.push_str(trimmed_name);
-        let base_path_length = path.len();
-
-        let mut path = Some(path);
-
-        for ext in JS_EXTENSIONS {
-            if let Some(mut current_path) = path.take() {
-                current_path.truncate(base_path_length);
-                current_path.push_str(ext);
-
-                if Path::new(&current_path).exists() {
-                    if *ext == ".mjs" {
-                        //we know its an ESM module
-                        return Ok(current_path.into());
-                    }
-                    sub_module = Some(current_path);
-                    break;
-                }
-                path = Some(current_path);
-            }
-        }
-        (scope, name)
-    };
-
-    // Final guard: never treat a missing candidate as invalid package config.
-    if !Path::new(&package_json_path).is_file() {
-        return Err(Error::new_resolving(dir.to_string(), x.to_string()));
+    let mut buf = Vec::new();
+    let package = parse_package_json(ctx, &config, &mut buf)?;
+    if !subpath.is_empty() && !has_exports_field(&package) {
+        // Only packages without exports use the legacy file/directory search.
+        return Err(Error::new_resolving(dir, x));
     }
-
-    //3. Parse DIR/NAME/package.json, and look for "exports" field.
-    //4. If "exports" is null or undefined, return.
-    //5. let MATCH = PACKAGE_EXPORTS_RESOLVE(pathToFileURL(DIR/NAME), "." + SUBPATH,
-    //   `package.json` "exports", ["node", "require"]) <a href="esm.md#resolver-algorithm-specification">defined in the ESM resolver</a>.
-    //6. RESOLVE_ESM_MATCH(MATCH)
-    let mut package_json_buf = Vec::new();
-    let package_json = parse_package_json(ctx, &package_json_path, &mut package_json_buf)?;
-
-    if let Some(sub_module) = sub_module {
-        if package_json.get_str("type") != Some("module") {
-            let sub_module = to_abs_path(sub_module.into())?;
-            if is_esm {
-                return Ok([CJS_LOADER_PREFIX, &sub_module].concat().into());
-            }
-            return Ok(sub_module);
-        }
-        return Ok(sub_module.into());
-    }
-
-    // Node LOAD_PACKAGE_EXPORTS step 4: without an "exports" map, return no
-    // match for package *subpaths* so LOAD_AS_FILE / LOAD_AS_DIRECTORY can
-    // resolve nested packages (e.g. next/dist/compiled/semver). Bare package
-    // names (`name == "."`) still use package_exports_resolve for main/browser.
-    if name != "." && !has_exports_field(&package_json) {
-        return Err(Error::new_resolving(dir.to_string(), x.to_string()));
-    }
-
-    let (module_path, resolve_path, is_cjs) = package_exports_resolve(&package_json, name, is_esm)?;
-    let module_path = resolve_path.unwrap_or_else(|| module_path.to_string());
-    let module_path = to_abs_path(correct_extensions(
-        ctx,
-        [dir, "/", scope, "/", &module_path].concat(),
-        is_esm,
-    )?)?;
-
-    if is_cjs && is_esm {
-        return Ok([CJS_LOADER_PREFIX, &module_path].concat().into());
-    }
-
-    Ok(module_path)
+    resolve_package_entry(ctx, &package, &config, subpath, is_esm).map(Cow::Owned)
 }
 
-// LOAD_PACKAGE_SELF(X, DIR)
 fn load_package_self(ctx: &Ctx<'_>, x: &str, dir: &str, is_esm: bool) -> Result<Option<String>> {
-    trace!("|  load_package_self(x, dir): ({}, {})", x, dir);
-    let mut n = 1;
-    let (mut name, mut scope, mut is_last) = get_name_and_scope(x, n);
-
-    // 1. Find the closest package scope SCOPE to DIR.
-    let mut package_json_file: Vec<u8>;
-    let package_json: BorrowedValue;
-    let package_json_path: Box<str> = match find_the_closest_package_scope(dir) {
-        // 2. If no scope was found, return.
-        None => {
-            return Ok(None);
-        },
-        Some(path) => {
-            package_json_file = Vec::new();
-            package_json = parse_package_json(ctx, path.as_ref(), &mut package_json_file)?;
-            // 3. If the SCOPE/package.json "exports" is null or undefined, return.
-            loop {
-                trace!(
-                    "|  split name and scope(name, scope): ({}, {})",
-                    name,
-                    scope
-                );
-                // 4. If the SCOPE/package.json "name" is not the first segment of X, return.
-                if is_exports_field_exists(&package_json) {
-                    if let Some(name) = get_string_field(&package_json, "name") {
-                        if name == scope {
-                            break path;
-                        }
-                    }
-                }
-                if is_last {
-                    return Ok(None);
-                }
-                n += 1;
-                (name, scope, is_last) = get_name_and_scope(x, n);
-            }
-        },
+    let Some(config) = find_the_closest_package_scope(dir) else {
+        return Ok(None);
     };
-    // 5. let MATCH = PACKAGE_EXPORTS_RESOLVE(pathToFileURL(SCOPE),
-    //    "." + X.slice("name".length), `package.json` "exports", ["node", "require"])
-    //    <a href="esm.md#resolver-algorithm-specification">defined in the ESM resolver</a>.
-    // 6. RESOLVE_ESM_MATCH(MATCH)
-    if let Ok((path, resolve_path, _)) = package_exports_resolve(&package_json, name, is_esm) {
-        let path = resolve_path.unwrap_or_else(|| path.to_string());
-        trace!("|  load_package_self(2.c): {}", path);
-        let dir = package_json_path.trim_end_matches("package.json");
-        let module_path = correct_extensions(ctx, [dir, &path].concat(), is_esm)?;
-        return Ok(Some(module_path.into()));
+    let (name, subpath) = split_package(x);
+    let mut buf = Vec::new();
+    let package = parse_package_json(ctx, &config, &mut buf)?;
+    if package.as_value().get_str("name") != Some(name) || !has_exports_field(&package) {
+        return Ok(None);
     }
-
-    Ok(None)
-}
-
-fn get_name_and_scope(x: &str, n: usize) -> (&str, &str, bool) {
-    if let Some(pos) = (0..n).try_fold(x.len(), |p, _| x[..p].rfind('/')) {
-        (&x[pos + 1..], &x[..pos], false)
-    } else {
-        (".", x, true)
-    }
-}
-
-fn resolve_exports_target<'a>(
-    target: &'a BorrowedValue<'a>,
-    conditions: &[&str],
-) -> Option<&'a str> {
-    match target {
-        BorrowedValue::String(path) => Some(path.as_ref()),
-        BorrowedValue::Array(items) => {
-            for item in items.iter() {
-                if let Some(resolved) = resolve_exports_target(item, conditions) {
-                    return Some(resolved);
-                }
-            }
-            None
-        },
-        BorrowedValue::Object(obj) => {
-            for &cond in conditions {
-                if let Some(val) = obj.get(cond) {
-                    if let Some(resolved) = resolve_exports_target(val, conditions) {
-                        return Some(resolved);
-                    }
-                }
-            }
-            None
-        },
-        _ => None,
-    }
-}
-
-fn is_cjs_for_target(target_path: &str, pkg_is_cjs: bool) -> bool {
-    if target_path.ends_with(".mjs") {
-        false
-    } else if target_path.ends_with(".cjs") {
-        true
-    } else {
-        pkg_is_cjs
-    }
-}
-
-fn match_wildcard_export<'a>(
-    exports: &'a simd_json::borrowed::Object<'a>,
-    subpath: &str,
-    conditions: &[&str],
-) -> Option<(&'a str, String)> {
-    // Prefer the longest matching prefix (and then longest suffix) per Node's
-    // PATTERN_KEY_COMPARE specification.
-    let mut best: Option<(usize, usize, &'a str, String)> = None;
-    for (pattern, value) in exports.iter() {
-        let Some(star_pos) = pattern.find('*') else {
-            continue;
-        };
-        let prefix = &pattern[..star_pos];
-        let suffix = &pattern[star_pos + 1..];
-        if subpath.len() < prefix.len() + suffix.len() {
-            continue;
-        }
-        if !subpath.starts_with(prefix) || !subpath.ends_with(suffix) {
-            continue;
-        }
-        let matched = &subpath[prefix.len()..subpath.len() - suffix.len()];
-        let Some(target) = resolve_exports_target(value, conditions) else {
-            continue;
-        };
-        let candidate_key = (prefix.len(), suffix.len());
-        if best
-            .as_ref()
-            .is_none_or(|(bp, bs, _, _)| candidate_key > (*bp, *bs))
-        {
-            best = Some((
-                prefix.len(),
-                suffix.len(),
-                target,
-                replace_star(target, matched),
-            ));
-        }
-    }
-    best.map(|(_, _, target, resolved)| (target, resolved))
-}
-
-// Implementation equivalent to PACKAGE_EXPORTS_RESOLVE including RESOLVE_ESM_MATCH
-fn package_exports_resolve<'a>(
-    package_json: &'a BorrowedValue<'a>,
-    modules_name: &str,
-    is_esm: bool,
-) -> Result<(&'a str, Option<String>, bool)> {
-    let platform = LEXE_PLATFORM.as_str();
-    let conditions: &[&str] = if is_esm {
-        &[platform, "import", "default"]
-    } else {
-        &[platform, "require", "module-sync", "default"]
-    };
-
-    let subpath_owned;
-    let modules_name = if modules_name != "." {
-        subpath_owned = ["./", modules_name].concat();
-        subpath_owned.as_str()
-    } else {
-        modules_name
-    };
-
-    if let BorrowedValue::Object(map) = package_json {
-        let pkg_is_cjs =
-            !matches!(map.get("type"), Some(BorrowedValue::String(ref _type)) if _type == "module");
-
-        if let Some(exports_val) = map.get("exports") {
-            match exports_val {
-                // Top-level string or array shorthand: "exports": "./dist/index.js"
-                BorrowedValue::String(_) | BorrowedValue::Array(_) if modules_name == "." => {
-                    if let Some(path) = resolve_exports_target(exports_val, conditions) {
-                        return Ok((path, None, is_cjs_for_target(path, pkg_is_cjs)));
-                    }
-                },
-                BorrowedValue::Object(exports) => {
-                    // 1. Exact subpath match: exports["."] or exports["./foo"]
-                    if let Some(subpath_target) = exports.get(modules_name) {
-                        if let Some(path) = resolve_exports_target(subpath_target, conditions) {
-                            return Ok((path, None, is_cjs_for_target(path, pkg_is_cjs)));
-                        }
-                    }
-                    // 2. Wildcard pattern match: exports["./*"] / exports["./sub/*.js"]
-                    if let Some((target, resolved)) =
-                        match_wildcard_export(exports, modules_name, conditions)
-                    {
-                        let is_cjs = is_cjs_for_target(&resolved, pkg_is_cjs);
-                        return Ok((target, Some(resolved), is_cjs));
-                    }
-                    // 3. Top-level condition object (when exports has no "." subpath keys,
-                    //    e.g. "exports": { "node": ..., "import": ..., "require": ..., "default": ... })
-                    if modules_name == "." && !exports.keys().any(|k| k.starts_with('.')) {
-                        if let Some(path) = resolve_exports_target(exports_val, conditions) {
-                            return Ok((path, None, is_cjs_for_target(path, pkg_is_cjs)));
-                        }
-                    }
-                },
-                _ => {},
-            }
-        }
-
-        // Only honor top-level "browser" field when explicitly running in browser platform mode.
-        if platform == "browser" {
-            if let Some(BorrowedValue::String(browser)) = map.get("browser") {
-                return Ok((
-                    browser.as_ref(),
-                    None,
-                    is_cjs_for_target(browser.as_ref(), pkg_is_cjs),
-                ));
-            }
-        }
-        // [ESM only] Check for module field
-        if is_esm {
-            if let Some(BorrowedValue::String(module)) = map.get("module") {
-                return Ok((
-                    module.as_ref(),
-                    None,
-                    is_cjs_for_target(module.as_ref(), pkg_is_cjs),
-                ));
-            }
-        }
-        // Check for main field
-        if let Some(BorrowedValue::String(main)) = map.get("main") {
-            return Ok((
-                main.as_ref(),
-                None,
-                is_cjs_for_target(main.as_ref(), pkg_is_cjs),
-            ));
-        }
-    }
-    Ok(("./index.js", None, true))
-}
-
-fn replace_star(scope: &str, name: &str) -> String {
-    scope.replace("*", name)
-}
-
-// Implementation equivalent to PACKAGE_IMPORTS_RESOLVE including RESOLVE_ESM_MATCH
-fn package_imports_resolve<'a>(
-    package_json: &'a BorrowedValue<'a>,
-    modules_name: &str,
-) -> Option<&'a str> {
-    let conditions = [
-        LEXE_PLATFORM.as_str(),
-        "require",
-        "import",
-        "module-sync",
-        "default",
-    ];
-    if let BorrowedValue::Object(map) = package_json {
-        if let Some(BorrowedValue::Object(imports)) = map.get("imports") {
-            if let Some(target) = imports.get(modules_name) {
-                return resolve_exports_target(target, &conditions);
-            }
-        }
-    }
-    None
+    resolve_package_entry(ctx, &package, &config, subpath, is_esm).map(Some)
 }
 
 /// Find the closest `package.json` scope for `start`, matching Node's
@@ -1254,7 +1118,7 @@ pub(crate) fn read_package_scope_type(
         path: path.clone(),
         source,
     })?;
-    let value = simd_json::to_borrowed_value(&mut bytes)
+    let value = simd_json::to_tape(&mut bytes)
         .map_err(|_| PackageFormatError::InvalidJson { path: path.clone() })?;
     Ok(match package_type_field(&value, &path)? {
         Some("module") => PackageScopeType::Module,
@@ -1270,26 +1134,21 @@ pub(crate) fn read_package_scope_type(
 /// - string → `Ok(Some(...))`
 /// - non-string → invalid package config (Node `node_modules.cc`)
 fn package_type_field<'a>(
-    package_json: &'a BorrowedValue<'a>,
+    package_json: &Tape<'a>,
     package_json_path: &str,
 ) -> std::result::Result<Option<&'a str>, PackageFormatError> {
-    let BorrowedValue::Object(map) = package_json else {
-        return Ok(None);
-    };
-    match map.get("type") {
+    match package_json.as_value().get("type") {
         None => Ok(None),
-        Some(BorrowedValue::String(val)) => Ok(Some(val.as_ref())),
-        Some(_) => Err(PackageFormatError::InvalidJson {
-            path: package_json_path.to_string(),
-        }),
+        Some(val) => val
+            .into_string()
+            .map(Some)
+            .ok_or_else(|| PackageFormatError::InvalidJson {
+                path: package_json_path.to_string(),
+            }),
     }
 }
 
-fn parse_package_json<'a>(
-    ctx: &Ctx<'_>,
-    path: &str,
-    buf: &'a mut Vec<u8>,
-) -> Result<BorrowedValue<'a>> {
+fn parse_package_json<'a>(ctx: &Ctx<'_>, path: &str, buf: &'a mut Vec<u8>) -> Result<Tape<'a>> {
     *buf = fs::read(path).map_err(|source| {
         PackageFormatError::Io {
             path: path.to_string(),
@@ -1297,7 +1156,7 @@ fn parse_package_json<'a>(
         }
         .throw(ctx)
     })?;
-    simd_json::to_borrowed_value(buf).map_err(|_| {
+    simd_json::to_tape(buf).map_err(|_| {
         PackageFormatError::InvalidJson {
             path: path.to_string(),
         }
@@ -1390,33 +1249,11 @@ pub(crate) fn detect_file_format(
     Ok(DetectedFormat::Esm)
 }
 
-fn get_string_field<'a>(package_json: &'a BorrowedValue<'a>, str: &str) -> Option<&'a str> {
-    if let BorrowedValue::Object(map) = package_json {
-        if let Some(BorrowedValue::String(val)) = map.get(str) {
-            return Some(val.as_ref());
-        }
-    }
-    None
-}
-
-fn is_exports_field_exists<'a>(package_json: &'a BorrowedValue<'a>) -> bool {
-    if let BorrowedValue::Object(map) = package_json {
-        if let Some(BorrowedValue::Object(_)) = map.get("exports") {
-            return true;
-        }
-    }
-    false
-}
-
-fn has_exports_field(package_json: &BorrowedValue<'_>) -> bool {
-    match package_json {
-        BorrowedValue::Object(map) => match map.get("exports") {
-            None => false,
-            Some(BorrowedValue::Static(StaticNode::Null)) => false,
-            Some(_) => true,
-        },
-        _ => false,
-    }
+fn has_exports_field(package: &Tape<'_>) -> bool {
+    package
+        .as_value()
+        .get("exports")
+        .is_some_and(|v| v.as_null().is_none())
 }
 
 fn correct_extensions<'a>(ctx: &Ctx<'_>, x: String, is_esm: bool) -> Result<Cow<'a, str>> {
@@ -1678,12 +1515,12 @@ mod tests {
             }
         }"#
         .to_vec();
-        let pkg = simd_json::to_borrowed_value(&mut raw).unwrap();
-        let (esm_path, _, esm_is_cjs) = super::package_exports_resolve(&pkg, ".", true).unwrap();
+        let pkg = simd_json::to_tape(&mut raw).unwrap();
+        let (esm_path, esm_is_cjs) = super::package_exports_resolve(&pkg, ".", true).unwrap();
         assert_eq!(esm_path, "./wrapper.mjs");
         assert!(!esm_is_cjs, ".mjs target should not be marked as CJS");
 
-        let (cjs_path, _, cjs_is_cjs) = super::package_exports_resolve(&pkg, ".", false).unwrap();
+        let (cjs_path, cjs_is_cjs) = super::package_exports_resolve(&pkg, ".", false).unwrap();
         assert_eq!(cjs_path, "./index.js");
         assert!(cjs_is_cjs);
     }
@@ -1703,12 +1540,12 @@ mod tests {
             }
         }"#
         .to_vec();
-        let pkg = simd_json::to_borrowed_value(&mut raw).unwrap();
-        let (esm_path, _, esm_is_cjs) = super::package_exports_resolve(&pkg, ".", true).unwrap();
+        let pkg = simd_json::to_tape(&mut raw).unwrap();
+        let (esm_path, esm_is_cjs) = super::package_exports_resolve(&pkg, ".", true).unwrap();
         assert_eq!(esm_path, "./dist/node.mjs");
         assert!(!esm_is_cjs);
 
-        let (cjs_path, _, cjs_is_cjs) = super::package_exports_resolve(&pkg, ".", false).unwrap();
+        let (cjs_path, cjs_is_cjs) = super::package_exports_resolve(&pkg, ".", false).unwrap();
         assert_eq!(cjs_path, "./dist/node.cjs");
         assert!(cjs_is_cjs);
     }

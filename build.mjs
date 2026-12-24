@@ -10,6 +10,7 @@ const TESTS_SUB_DIR = process.env.TEST_SUB_DIR || "unit";
 const OUT_DIR = "bundle/js";
 const MINIFY_JS = process.env.JS_MINIFY !== "0";
 const ENTRYPOINTS = [
+  "_http_agent",
   "cluster",
   "stream",
   "stream/consumers",

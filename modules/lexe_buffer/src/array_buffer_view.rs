@@ -4,24 +4,12 @@
 
 use std::ptr::NonNull;
 
-use rquickjs::{ArrayBuffer, Ctx, Error, FromJs, IntoJs, Object, Result, TypedArray, Value};
+use rquickjs::{qjs, Ctx, Error, FromJs, IntoJs, Result, Value};
 
 use crate::Buffer;
 
 pub struct ArrayBufferView<'js> {
     value: Value<'js>,
-    buffer: Option<RawArrayBuffer>,
-}
-
-struct RawArrayBuffer {
-    len: usize,
-    ptr: NonNull<u8>,
-}
-
-impl RawArrayBuffer {
-    pub fn new(len: usize, ptr: NonNull<u8>) -> Self {
-        Self { len, ptr }
-    }
 }
 
 impl<'js> IntoJs<'js> for ArrayBufferView<'js> {
@@ -32,106 +20,44 @@ impl<'js> IntoJs<'js> for ArrayBufferView<'js> {
 
 impl<'js> FromJs<'js> for ArrayBufferView<'js> {
     fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let ty_name = value.type_name();
-        let obj = Object::from_value(value.clone())
-            .map_err(|_| Error::new_from_js(ty_name, "ArrayBufferView"))?;
-
-        if let Some(array_buffer) = ArrayBuffer::from_object(obj.clone()) {
-            let buffer = array_buffer
-                .as_raw()
-                .map(|raw| RawArrayBuffer::new(raw.len, raw.ptr));
-            return Ok(ArrayBufferView { value, buffer });
+        let raw = value.as_raw();
+        let is_buffer = unsafe {
+            qjs::JS_IsArrayBuffer(raw)
+                || qjs::JS_IsSharedArrayBuffer(raw)
+                || qjs::JS_IsDataView(raw)
+                || qjs::JS_GetTypedArrayType(raw) >= 0
+        };
+        if !is_buffer {
+            return Err(Error::new_from_js(value.type_name(), "ArrayBufferView"));
         }
-
-        if let Ok(typed_array) = TypedArray::<i8>::from_object(obj.clone()) {
-            let buffer = typed_array
-                .as_raw()
-                .map(|raw| RawArrayBuffer::new(raw.len, raw.ptr));
-            return Ok(ArrayBufferView { value, buffer });
-        }
-
-        if let Ok(typed_array) = TypedArray::<u8>::from_object(obj.clone()) {
-            let buffer = typed_array
-                .as_raw()
-                .map(|raw| RawArrayBuffer::new(raw.len, raw.ptr));
-            return Ok(ArrayBufferView { value, buffer });
-        }
-
-        if let Ok(typed_array) = TypedArray::<i16>::from_object(obj.clone()) {
-            let buffer = typed_array
-                .as_raw()
-                .map(|raw| RawArrayBuffer::new(raw.len, raw.ptr));
-            return Ok(ArrayBufferView { value, buffer });
-        }
-
-        if let Ok(typed_array) = TypedArray::<u16>::from_object(obj.clone()) {
-            let buffer = typed_array
-                .as_raw()
-                .map(|raw| RawArrayBuffer::new(raw.len, raw.ptr));
-            return Ok(ArrayBufferView { value, buffer });
-        }
-
-        if let Ok(typed_array) = TypedArray::<i32>::from_object(obj.clone()) {
-            let buffer = typed_array
-                .as_raw()
-                .map(|raw| RawArrayBuffer::new(raw.len, raw.ptr));
-            return Ok(ArrayBufferView { value, buffer });
-        }
-
-        if let Ok(typed_array) = TypedArray::<u32>::from_object(obj.clone()) {
-            let buffer = typed_array
-                .as_raw()
-                .map(|raw| RawArrayBuffer::new(raw.len, raw.ptr));
-            return Ok(ArrayBufferView { value, buffer });
-        }
-
-        if let Ok(typed_array) = TypedArray::<f32>::from_object(obj.clone()) {
-            let buffer = typed_array
-                .as_raw()
-                .map(|raw| RawArrayBuffer::new(raw.len, raw.ptr));
-            return Ok(ArrayBufferView { value, buffer });
-        }
-
-        if let Ok(typed_array) = TypedArray::<f64>::from_object(obj.clone()) {
-            let buffer = typed_array
-                .as_raw()
-                .map(|raw| RawArrayBuffer::new(raw.len, raw.ptr));
-            return Ok(ArrayBufferView { value, buffer });
-        }
-
-        if let Ok(typed_array) = TypedArray::<i64>::from_object(obj.clone()) {
-            let buffer = typed_array
-                .as_raw()
-                .map(|raw| RawArrayBuffer::new(raw.len, raw.ptr));
-            return Ok(ArrayBufferView { value, buffer });
-        }
-
-        if let Ok(typed_array) = TypedArray::<u64>::from_object(obj.clone()) {
-            let buffer = typed_array
-                .as_raw()
-                .map(|raw| RawArrayBuffer::new(raw.len, raw.ptr));
-            return Ok(ArrayBufferView { value, buffer });
-        }
-
-        if let Ok(array_buffer) = obj.get::<_, ArrayBuffer>("buffer") {
-            let buffer = array_buffer
-                .as_raw()
-                .map(|raw| RawArrayBuffer::new(raw.len, raw.ptr));
-            return Ok(ArrayBufferView { value, buffer });
-        }
-
-        Err(Error::new_from_js(ty_name, "ArrayBufferView"))
+        Ok(Self { value })
     }
 }
 
 impl<'js> ArrayBufferView<'js> {
+    // A transfer or resize can invalidate an earlier pointer while an async
+    // operation yields. Keep the JS value rooted and borrow on demand.
+    fn range(&self) -> Option<(NonNull<u8>, usize)> {
+        let mut data = std::ptr::null_mut();
+        let mut len = 0;
+        if !unsafe { qjs::JS_GetBufferRange(self.value.as_raw(), &mut data, &mut len) } {
+            return None;
+        }
+        let ptr = if len == 0 {
+            NonNull::dangling()
+        } else {
+            NonNull::new(data)?
+        };
+        Some((ptr, len))
+    }
+
     pub fn from_buffer(ctx: &Ctx<'js>, buffer: Buffer) -> Result<Self> {
         let value = buffer.into_js(ctx)?;
         Self::from_js(ctx, value)
     }
 
     pub fn len(&self) -> usize {
-        self.buffer.as_ref().map(|b| b.len).unwrap_or(0)
+        self.range().map_or(0, |(_, len)| len)
     }
 
     #[allow(dead_code)]
@@ -140,9 +66,8 @@ impl<'js> ArrayBufferView<'js> {
     }
 
     pub fn as_bytes(&self) -> Option<&[u8]> {
-        self.buffer
-            .as_ref()
-            .map(|b| unsafe { std::slice::from_raw_parts(b.ptr.as_ptr(), b.len) })
+        self.range()
+            .map(|(ptr, len)| unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len) })
     }
 
     /// Mutable buffer for the view.
@@ -151,8 +76,7 @@ impl<'js> ArrayBufferView<'js> {
     /// This is only safe if you have a lock on the runtime.
     /// Do not pass it directly to other threads.
     pub fn as_bytes_mut(&mut self) -> Option<&mut [u8]> {
-        self.buffer
-            .as_ref()
-            .map(|b| unsafe { std::slice::from_raw_parts_mut(b.ptr.as_ptr(), b.len) })
+        self.range()
+            .map(|(ptr, len)| unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), len) })
     }
 }

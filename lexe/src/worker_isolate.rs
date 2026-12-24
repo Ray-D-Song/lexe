@@ -1,6 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use lexe_process::lifecycle::WorkerExit;
 use std::sync::Arc;
 
 use lexe_core::modules::module::register_worker::{
@@ -15,9 +16,7 @@ use lexe_worker_threads::{
     worker_write_stderr_hook, worker_write_stdout_hook, MainToWorker, WorkerEnvMode,
     WorkerIsolateStart, WorkerToMain,
 };
-use rquickjs::{
-    prelude::Func, CatchResultExt, CaughtError, Ctx, Function, Object, Promise, TypedArray,
-};
+use rquickjs::{prelude::Func, CatchResultExt, Ctx, Function, Object, Promise, TypedArray};
 
 use url::Url;
 
@@ -32,12 +31,22 @@ fn run_worker_isolate(start: WorkerIsolateStart) {
         .enable_all()
         .build()
         .expect("worker tokio runtime");
-    if let Err(err) = rt.block_on(run_worker_isolate_async(start)) {
-        eprintln!("worker isolate error: {err}");
+    let to_main = start.to_main.clone();
+    let (code, error) = rt
+        .block_on(run_worker_isolate_async(start))
+        .unwrap_or_else(|message| (1, Some(message)));
+    // The parent's exit listener may immediately reuse a worker-owned port.
+    // Drop the executor and its remaining transport tasks before notifying it.
+    drop(rt);
+    if let Some(message) = error {
+        let _ = to_main.send(WorkerToMain::Error(message));
     }
+    let _ = to_main.send(WorkerToMain::Exit { code, signal: None });
 }
 
-async fn run_worker_isolate_async(start: WorkerIsolateStart) -> Result<(), String> {
+async fn run_worker_isolate_async(
+    start: WorkerIsolateStart,
+) -> Result<(i32, Option<String>), String> {
     let mut vm_opts = VmOptions {
         module_builder: ModuleBuilder::with_config(ModuleBuilderConfig {
             sqlite_enabled: false,
@@ -58,6 +67,9 @@ async fn run_worker_isolate_async(start: WorkerIsolateStart) -> Result<(), Strin
     }
     let vm = Vm::from_options(vm_opts).await.map_err(|e| e.to_string())?;
 
+    let exit = Arc::new(WorkerExit::default());
+    let init_exit = Arc::clone(&exit);
+    let (stop, stopping) = tokio::sync::watch::channel(false);
     let alive_ref = vm
         .ctx
         .with(|ctx| {
@@ -68,8 +80,7 @@ async fn run_worker_isolate_async(start: WorkerIsolateStart) -> Result<(), Strin
         })
         .await;
 
-    let to_main = start.to_main.clone();
-    let to_main_init = to_main.clone();
+    let to_main_init = start.to_main.clone();
     let mut from_main = start.from_main;
     let thread_id = start.thread_id;
     let env_mode = start.env_mode;
@@ -83,6 +94,10 @@ async fn run_worker_isolate_async(start: WorkerIsolateStart) -> Result<(), Strin
         .ctx
         .async_with(async move |ctx| {
             let to_main = to_main_init;
+            ctx.store_userdata(Arc::clone(&init_exit))
+                .map_err(|_| "could not install worker process state".to_string())?;
+            ctx.store_userdata(lexe_utils::event_loop::WorkerTasks(stopping))
+                .map_err(|_| "could not install worker cancellation state".to_string())?;
             lexe_worker_threads::init(&ctx).map_err(|e| e.to_string())?;
             attach_thread_inbox(&ctx, thread_id, thread_inbox);
 
@@ -244,54 +259,19 @@ delete globalThis.__lexeWorkerBootstrapData;
 "#
             );
 
-            if let Err(err) = ctx.eval::<(), _>(bootstrap).catch(&ctx) {
-                let message = match err {
-                    CaughtError::Exception(exc) => exc.to_string(),
-                    CaughtError::Value(val) => format!("Uncaught {val:?}"),
-                    CaughtError::Error(e) => e.to_string(),
-                };
-                let _ = to_main.send(WorkerToMain::Error(message.clone()));
-                let _ = to_main.send(WorkerToMain::Exit {
-                    code: 1,
-                    signal: None,
-                });
-                return Err(message);
-            }
+            ctx.eval::<(), _>(bootstrap).catch(&ctx).map_err(|e| e.to_string())?;
 
             // Report readiness before user code can post a message or exit.
             let _ = to_main.send(WorkerToMain::Online);
             let mut opts = rquickjs::context::EvalOptions::default();
             opts.promise = true;
-            let promise = match ctx.eval_with_options::<Promise, _>(body, opts).catch(&ctx) {
-                Ok(p) => p,
-                Err(err) => {
-                    let message = match err {
-                        CaughtError::Exception(exc) => exc.to_string(),
-                        CaughtError::Value(val) => format!("Uncaught {val:?}"),
-                        CaughtError::Error(e) => e.to_string(),
-                    };
-                    let _ = to_main.send(WorkerToMain::Error(message.clone()));
-                    let _ = to_main.send(WorkerToMain::Exit {
-                        code: 1,
-                        signal: None,
-                    });
-                    return Err(message);
-                },
-            };
-            if let Err(err) = promise.into_future::<()>().await.catch(&ctx) {
-                let message = match err {
-                    CaughtError::Exception(exc) => exc.to_string(),
-                    CaughtError::Value(val) => format!("Uncaught {val:?}"),
-                    CaughtError::Error(e) => e.to_string(),
-                };
-                let _ = to_main.send(WorkerToMain::Error(message.clone()));
-                let _ = to_main.send(WorkerToMain::Exit {
-                    code: 1,
-                    signal: None,
-                });
-                return Err(message);
+            let promise = ctx.eval_with_options::<Promise, _>(body, opts)
+                .catch(&ctx).map_err(|e| e.to_string())?;
+            tokio::select! {
+                biased;
+                _ = init_exit.wait() => {},
+                result = promise.into_future::<()>() => result.catch(&ctx).map_err(|e| e.to_string())?,
             }
-
             Ok(())
         })
         .await;
@@ -300,55 +280,57 @@ delete globalThis.__lexeWorkerBootstrapData;
     // Bootstrap owns a ref only until evaluation finishes. Live timers,
     // message listeners and piped stdin now own their own references.
     alive_ref.unreference();
-    let run_result = match init_result {
-        Ok(()) => {
-            let mut has_pending_tasks = true;
-            loop {
-                if has_pending_tasks {
-                    tokio::select! {
-                        _ = vm.idle() => {
-                            if !lexe_utils::event_loop::has_refed_handles(rt_key) {
-                                let _ = to_main.send(WorkerToMain::Exit {
-                                    code: 0,
-                                    signal: None,
-                                });
-                                break;
-                            }
-                            has_pending_tasks = false;
-                        }
-                        ev = from_main.recv() => {
-                            if handle_main_event(&vm, &to_main, ev).await {
-                                break;
-                            }
-                        }
-                    }
-                } else if !lexe_utils::event_loop::has_refed_handles(rt_key) {
-                    let _ = to_main.send(WorkerToMain::Exit {
-                        code: 0,
-                        signal: None,
-                    });
+    if let Err(err) = init_result {
+        exit.fail(err);
+    }
+    let mut terminated = false;
+    let mut poll_vm = true;
+    while !exit.requested() {
+        tokio::select! {
+            biased;
+            _ = exit.wait() => break,
+            ev = from_main.recv() => {
+                if handle_main_event(&vm, ev).await {
+                    terminated = true;
                     break;
-                } else {
-                    tokio::select! {
-                        _ = lexe_utils::event_loop::wait_until_io_unref(Arc::clone(&alive_ref)) => {
-                            has_pending_tasks = true;
-                        }
-                        ev = from_main.recv() => {
-                            if handle_main_event(&vm, &to_main, ev).await {
-                                break;
-                            }
-                            has_pending_tasks = true;
-                        }
-                    }
                 }
+                poll_vm = true;
             }
-            Ok(())
-        },
-        Err(e) => Err(e),
-    };
+            _ = vm.idle(), if poll_vm => {
+                if !lexe_utils::event_loop::has_refed_handles(rt_key) {
+                    break;
+                }
+                poll_vm = false;
+            }
+            _ = lexe_utils::event_loop::wait_until_io_unref(Arc::clone(&alive_ref)), if !poll_vm => {
+                poll_vm = true;
+            }
+        }
+    }
+    if !terminated && !exit.requested() {
+        vm.ctx
+            .with(|ctx| {
+                let _ = lexe_process::lifecycle::emit_process_exit(&ctx);
+            })
+            .await;
+    }
+    let code = if terminated { 0 } else { exit.code() };
+    lexe_utils::event_loop::stop_worker(rt_key);
+    stop.send_replace(true);
     drop(alive_ref);
 
     unregister_thread_inbox(thread_id);
+    vm.ctx
+        .with(|ctx| {
+            let rt = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+            let _ = lexe_timers::discard_all_timers_on_process_exit(&ctx, rt);
+            if exit.requested() || terminated {
+                unsafe {
+                    rquickjs::qjs::JS_DiscardPendingJobsForContext(ctx.as_raw().as_ptr());
+                }
+            }
+        })
+        .await;
     let _ = vm.idle().await;
     vm.ctx
         .with(|ctx| unsafe {
@@ -357,14 +339,10 @@ delete globalThis.__lexeWorkerBootstrapData;
         })
         .await;
     vm.shutdown().await;
-    run_result
+    Ok((code, exit.take_error()))
 }
 
-async fn handle_main_event(
-    vm: &Vm,
-    to_main: &tokio::sync::mpsc::UnboundedSender<WorkerToMain>,
-    ev: Option<MainToWorker>,
-) -> bool {
+async fn handle_main_event(vm: &Vm, ev: Option<MainToWorker>) -> bool {
     match ev {
         Some(MainToWorker::HeapSnapshot { filename, response }) => {
             #[cfg(feature = "base")]
@@ -391,13 +369,7 @@ async fn handle_main_event(
             }
             false
         },
-        Some(MainToWorker::Terminate) => {
-            let _ = to_main.send(WorkerToMain::Exit {
-                code: 0,
-                signal: None,
-            });
-            true
-        },
+        Some(MainToWorker::Terminate) => true,
         Some(MainToWorker::Message(wire)) => {
             vm.ctx
                 .with(|ctx| {

@@ -578,7 +578,9 @@ where
 
                 drop(writer);
 
-                if !is_destroyed {
+                // A JS Duplex owner already emits finish from _final. A
+                // native finish here would notify the same listeners twice.
+                if !is_destroyed && this2.borrow().js_owner(&ctx3).is_none() {
                     Self::emit_str(this2, &ctx3, "finish", vec![], false)?;
                 }
 

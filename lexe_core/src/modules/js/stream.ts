@@ -14,11 +14,66 @@ import { PassThrough } from "readable-stream/lib/_stream_passthrough.js";
 // @ts-ignore
 import finished from "readable-stream/lib/internal/streams/end-of-stream.js";
 // @ts-ignore
-import { pipeline } from "readable-stream/lib/internal/streams/pipeline.js";
+import { addAbortSignal as attachAbortSignal } from "readable-stream/lib/internal/streams/add-abort-signal.js";
+// @ts-ignore
+import { pipeline as runPipeline } from "readable-stream/lib/internal/streams/pipeline.js";
 
 import { inherits } from "node:util";
 // @ts-ignore
-import * as streamPromises from "node:stream/promises";
+import streamPromises from "readable-stream/lib/stream/promises.js";
+
+// readable-stream calls back when the pipeline has *requested* destruction.
+// An asynchronous _destroy may still own a file or socket at that point.
+function afterDestroy(streams: any[], done: () => void) {
+  const parts = Array.isArray(streams[0]) ? streams[0] : streams;
+  let waiting = 0;
+  for (const stream of parts) {
+    if (!stream?.destroyed || stream.closed !== false) continue;
+    const state = stream._writableState ?? stream._readableState;
+    if (!state?.emitClose || state.closeEmitted) continue;
+    waiting++;
+    stream.once("close", () => {
+      if (--waiting === 0) done();
+    });
+  }
+  if (waiting === 0) done();
+}
+
+function validateDestinations(args: any[]) {
+  const streams = Array.isArray(args[0]) ? args[0] : args;
+  for (const dest of streams.slice(1)) {
+    if (dest?._writableState && (dest.closed || dest.destroyed)) {
+      const error = Object.assign(new Error("Cannot pipe to a closed or destroyed stream"), {
+        code: "ERR_STREAM_UNABLE_TO_PIPE",
+        toString() { return `${this.name} [${this.code}]: ${this.message}`; },
+      });
+      throw error;
+    }
+  }
+}
+
+function pipeline(...args: any[]) {
+  const callback = args[args.length - 1];
+  if (typeof callback !== "function") return runPipeline(...args);
+  args.pop();
+  validateDestinations(args);
+  return runPipeline(...args, (error: any, value: any) => {
+    if (error) afterDestroy(args, () => callback(error, value));
+    else callback(error, value);
+  });
+}
+
+const promises = {
+  finished: streamPromises.finished,
+  async pipeline(...args: any[]) {
+    validateDestinations(args);
+    return streamPromises.pipeline(...args).catch((error: any) =>
+      new Promise((_, reject) => afterDestroy(args, () => reject(error)))
+    );
+  },
+};
+const customPromisify = Symbol.for("nodejs.util.promisify.custom");
+Object.defineProperty(pipeline, customPromisify, { value: promises.pipeline });
 
 const BufferCtor = (globalThis as any).Buffer;
 const _isArrayBufferView = ArrayBuffer.isView;
@@ -27,7 +82,6 @@ const _uint8ArrayToBuffer = (chunk: Uint8Array) =>
   BufferCtor && BufferCtor.isBuffer(chunk)
     ? chunk
     : BufferCtor.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-const promises = (streamPromises as any).default ?? streamPromises;
 
 inherits(Stream, EE);
 Stream.Readable = Readable;
@@ -418,32 +472,19 @@ function setDefaultHighWaterMark(objectMode: boolean, value: number) {
 
 /** Abort every stream in `streams` when `signal` aborts. */
 function addAbortSignal(signal: AbortSignal, stream: any): any {
-  const streams =
-    Array.isArray(stream) || isNodeStream(stream) || isReadableStream(stream)
-      ? stream
-      : [stream];
-  const list = Array.isArray(streams) ? streams : [streams];
-
+  if (Array.isArray(stream)) {
+    for (const child of stream) addAbortSignal(signal, child);
+    return stream;
+  }
+  if (isNodeStream(stream)) return attachAbortSignal(signal, stream);
   const onAbort = () => {
-    for (const s of list) {
-      const err = new Error("The operation was aborted");
-      err.name = "AbortError";
-      (err as any).code = "ABORT_ERR";
-      (err as any).cause = (signal as any).reason;
-      destroy(s, err);
-    }
+    const err = new Error("The operation was aborted", { cause: signal.reason });
+    err.name = "AbortError";
+    (err as any).code = "ABORT_ERR";
+    destroy(stream, err);
   };
-
-  if (signal.aborted) {
-    onAbort();
-  } else {
-    signal.addEventListener("abort", onAbort, { once: true });
-  }
-
-  // Node attaches the signal so `pipeline` can track it.
-  if (isNodeStream(stream)) {
-    (stream as any)._abortSignal = signal;
-  }
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
   return stream;
 }
 
@@ -482,25 +523,31 @@ function compose(...streams: any[]): any {
 function duplexPair(options?: any): [Duplex, Duplex] {
   let a: Duplex;
   let b: Duplex;
+  const pending = new WeakMap<Duplex, () => void>();
 
   const make = () =>
     new Duplex({
       ...options,
       write(chunk: any, _enc: string, cb: () => void) {
         const other = this === a ? b : a;
-        if (!other.push(chunk)) {
-          // Wait for the reader to drain before acking the writer.
-          other.once("drain", cb);
-        } else {
-          cb();
-        }
+        if (chunk.length === 0) return process.nextTick(cb);
+        // The write completes when the opposite reader asks for more.
+        // Writable "drain" on that side would refer to the reverse direction.
+        other.push(chunk);
+        pending.set(other, cb);
       },
       final(cb: () => void) {
         const other = this === a ? b : a;
+        other.once("end", cb);
         other.push(null);
-        cb();
       },
-      read() {},
+      read() {
+        const resume = pending.get(this);
+        if (resume) {
+          pending.delete(this);
+          resume();
+        }
+      },
     });
 
   a = make();

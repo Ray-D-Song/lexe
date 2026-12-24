@@ -13,6 +13,12 @@ prove the absence of leaks. `capabilities()` reports those limits, and each file
 contains a `lexe.coverage` field. String display values and labels are bounded to their display buffers;
 reported allocation sizes are not limited to the displayed prefix.
 
+## Process memory
+
+Use `process.memoryUsage.rss()` to sample resident memory without traversing the QuickJS heap. RSS covers the entire process, including native allocations and worker threads.
+
+The full `process.memoryUsage()` call walks the current runtime. `arrayBuffers` reports the byte lengths of live ArrayBuffer and SharedArrayBuffer backing stores, including buffers used by typed arrays. A view adds no extra backing store. Detached buffers contribute zero. `external` and `v8.getHeapStatistics().external_memory` currently report this same buffer total. They do not account for every native allocation. Heap totals exclude buffer data charged to the QuickJS allocator. Avoid summing `external` and `arrayBuffers`, or adding these counters to RSS.
+
 ## JavaScript API
 
 ```js

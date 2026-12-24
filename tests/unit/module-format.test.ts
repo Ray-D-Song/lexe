@@ -1,4 +1,7 @@
 const CWD = process.cwd();
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { spawnCapture } from "./test-utils";
 
 const FIXTURES = `${CWD}/fixtures/module-format`;
@@ -122,5 +125,71 @@ describe("module format detection", () => {
       stdout: "commander-main\n",
       stderr: "",
     });
+  });
+
+  it("applies package maps before disk fallbacks and exposes readable CJS URLs", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-maps-"));
+    const write = (name: string, content: string) => {
+      const file = path.join(root, name);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, content);
+    };
+    try {
+      const conditions = { import: "./esm.mjs", require: "./cjs.cjs", node: "./other.mjs" };
+      const pkg = "node_modules/@demo/pkg/";
+      write("package.json", JSON.stringify({
+        imports: { "#cfg": conditions, "#lib/*": "./*.mjs" },
+      }));
+      write(pkg + "package.json", JSON.stringify({
+        name: "@demo/pkg",
+        exports: {
+          ".": conditions,
+          "./alias": "./other.mjs",
+          "./common": "./cjs.cjs",
+          "./no": null,
+          "./data/private/*": null,
+          "./data/*": "./*.mjs",
+        },
+      }));
+      for (const dir of ["", pkg]) {
+        write(dir + "esm.mjs", 'export default "esm"');
+        write(dir + "cjs.cjs", 'module.exports = "cjs"');
+        write(dir + "other.mjs", 'export default "other"');
+      }
+      for (const file of ["alias", "no", "private"]) {
+        write(pkg + file + ".mjs", 'export default "shadow"');
+      }
+      write("entry.mjs", `
+        import fs from "node:fs";
+        import { createRequire } from "node:module";
+        const require = createRequire(import.meta.url);
+        const out = [];
+        for (const name of ["@demo/pkg", "#cfg"]) {
+          out.push((await import(name)).default, require(name));
+        }
+        for (const name of ["@demo/pkg/alias", "#lib/other"]) {
+          out.push((await import(name)).default);
+        }
+        for (const name of ["no", "private", "data/private/esm", ""]) {
+          const spec = "@demo/pkg/" + name;
+          for (const resolve of [require.resolve, import.meta.resolve]) {
+            try { out.push(resolve(spec)); } catch (e) { out.push(e.code); }
+          }
+        }
+        out.push((await import("@demo/pkg/data/esm")).default);
+        const url = import.meta.resolve("@demo/pkg/common");
+        out.push(fs.readFileSync(new URL(url), "utf8"));
+        console.log(JSON.stringify(out));
+      `);
+      const { code, stderr, stdout } = await spawnCapture(process.argv0, [path.join(root, "entry.mjs")]);
+      expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+      expect(JSON.parse(stdout)).toEqual([
+        "esm", "cjs", "esm", "cjs", "other", "other",
+        ...Array(8).fill("ERR_PACKAGE_PATH_NOT_EXPORTED"),
+        "esm", 'module.exports = "cjs"',
+      ]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

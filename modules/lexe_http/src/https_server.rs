@@ -363,13 +363,18 @@ impl<'js> HttpsServer<'js> {
         }
     }
 
-    pub fn listener_count(&self, ctx: Ctx<'js>, event: Value<'js>) -> Result<usize> {
+    pub fn listener_count(
+        &self,
+        ctx: Ctx<'js>,
+        event: Value<'js>,
+        listener: Opt<Function<'js>>,
+    ) -> Result<usize> {
         if is_http_event(&event) {
             let obj = Object::from_value(self.http.clone().into_value())?;
-            <HttpServer as Emitter>::listener_count(This(obj), ctx, event)
+            <HttpServer as Emitter>::listener_count(This(obj), ctx, event, listener)
         } else {
             let obj = Object::from_value(self.tls.clone().into_value())?;
-            <TlsServer as Emitter>::listener_count(This(obj), ctx, event)
+            <TlsServer as Emitter>::listener_count(This(obj), ctx, event, listener)
         }
     }
 

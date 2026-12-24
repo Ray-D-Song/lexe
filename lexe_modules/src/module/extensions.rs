@@ -28,7 +28,11 @@ fn make_module_require<'js>(
     // module.require.bind(module) — same shape as Node's makeRequireFunction.
     ctx.eval::<Function, _>(
         r#"(function (mod, filename) {
-            function req(request) { return mod.require(request); }
+            function req(request) {
+                const trace = globalThis.__diagnosticsChannelState?.requireTrace;
+                if (!trace) return mod.require(request);
+                return trace.traceSync(mod.require, { parentFilename: filename, id: request }, mod, request);
+            }
             req.resolve = function (request, options) {
                 return __lexeResolveFrom(filename, request, options ?? {});
             };
@@ -120,6 +124,12 @@ fn strip_shebang(code: &str) -> &str {
     }
 }
 
+/// A CLI entry can be compiled from inside QuickJS's dynamic import job.
+/// A successful CommonJS wrapper still ends a host turn. ESM evaluation
+/// and nested require() calls remain in their enclosing checkpoint.
+#[derive(rquickjs::JsLifetime)]
+pub struct EntryPath(pub String);
+
 pub fn module_compile<'js>(
     ctx: Ctx<'js>,
     this: This<Object<'js>>,
@@ -157,17 +167,24 @@ pub fn module_compile<'js>(
     };
 
     let wrapped =
-        format!("(function(exports, require, module, __filename, __dirname) {{\n{code}\n}})");
+        format!("(function(exports, require, module, __filename, __dirname) {{ {code}\n}})");
 
     match compile_cjs_with_cache(&ctx, &wrapped, &filename) {
         Ok(compiled) => {
+            let entry = ctx
+                .userdata::<EntryPath>()
+                .is_some_and(|path| path.0 == filename);
             compiled.call::<_, ()>((
-                exports.clone(),
+                This(exports.clone()),
+                exports,
                 require,
                 module.clone(),
                 filename,
                 dirname,
             ))?;
+            if entry {
+                unsafe { rquickjs::qjs::JS_EndHostCallback(ctx.as_raw().as_ptr()) };
+            }
             Ok(())
         },
         Err(cjs_err) => {

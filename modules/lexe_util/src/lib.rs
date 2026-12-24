@@ -659,7 +659,9 @@ const UTIL_EXTRAS_JS: &str = r#"(function () {
     const stack = new Error().stack || "";
     Error.stackTraceLimit = previousLimit;
     const sites = [];
-    for (const line of stack.split("\n").slice(1)) {
+    const lines = stack.split("\n");
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i];
       const match = /^\s*at\s+(?:(.*?)\s+\()?(.*?):(\d+):(\d+)\)?$/.exec(line);
       if (!match) continue;
       // Skip this helper's own frame.

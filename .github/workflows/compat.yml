@@ -444,7 +444,8 @@ jobs:
         run: |
           node compat/process-lifecycle/check.mjs target/debug/lexe
           ./target/debug/lexe test -d bundle/js/__tests__/unit \
-            clone json v8 vm zlib events readline util module require dns net tls \
+            clone json v8 vm zlib events readline util module require node-test.test test-runner.test \
+            async_local_storage diagnostics-channel path dns net tls \
             http2 https-client http-parity fs sqlite worker_threads child_process executable sea.test webassembly wasi
           LEXE_PLATFORM=browser ./target/debug/lexe test -d bundle/js/__tests__/unit require-platform.test
       - uses: actions/upload-artifact@v4

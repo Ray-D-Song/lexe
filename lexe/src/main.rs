@@ -117,6 +117,19 @@ pub unsafe extern "C" fn __cxa_thread_atexit_impl(
     0
 }
 
+// QuickJS checks native stack usage, without reserving this memory. Leave
+// at least half the main thread stack to the host and native callbacks.
+// Workers and embedded VMs have separate, potentially smaller stacks.
+#[cfg(unix)]
+fn cli_stack_limit() -> usize {
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    if unsafe { libc::getrlimit(libc::RLIMIT_STACK, limit.as_mut_ptr()) } == 0 {
+        let available = unsafe { limit.assume_init() }.rlim_cur;
+        return (available / 2).clamp(1, 4 * 1024 * 1024) as usize;
+    }
+    2 * 1024 * 1024
+}
+
 #[cfg_attr(not(target_family = "wasm"), tokio::main)]
 #[cfg_attr(target_family = "wasm", tokio::main(flavor = "current_thread"))]
 async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
@@ -189,6 +202,8 @@ async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     };
 
     let vm = Vm::from_options(VmOptions {
+        #[cfg(unix)]
+        max_stack_size: cli_stack_limit(),
         sqlite_enabled,
         module_builder: ModuleBuilder::with_config(ModuleBuilderConfig { sqlite_enabled })
             .with_global(lexe_core::modules::embedded::init)
@@ -554,6 +569,10 @@ async fn start_cli(vm: &Vm, embedded_bytecode: Option<&[u8]>) {
                     exit(1);
                 }
                 let source = &args[i + 1];
+                // Node exposes built-ins as lazy globals for -e. Keep these
+                // bindings out of ordinary files and avoid eager module loads.
+                vm.run_with(|ctx| ctx.eval::<(), _>(include_str!("eval_globals.js")))
+                    .await;
                 vm.run(source.as_bytes(), false, false).await;
                 return;
             },
@@ -772,6 +791,9 @@ async fn run_tests(vm: &Vm, args: &[std::string::String]) -> Result<(), String> 
         };
     }
 
+    if entries.is_empty() {
+        return Err(format!("No matching tests found in {root}"));
+    }
     entries.sort_unstable();
 
     trace!("Found tests in {}ms", now.elapsed().as_millis());

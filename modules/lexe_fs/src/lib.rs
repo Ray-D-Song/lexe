@@ -7,6 +7,7 @@ mod errors;
 pub mod fd_async;
 pub mod fd_sync;
 mod file_handle;
+mod file_transfer;
 mod fs_extra;
 mod mkdir;
 mod open;
@@ -702,6 +703,7 @@ fn ensure_fs_base_classes_registered<'js>(ctx: &Ctx<'js>) -> Result<()> {
     let globals = ctx.globals();
 
     Class::<Dirent>::define(&globals)?;
+    file_transfer::register();
     Class::<FileHandle>::define(&globals)?;
     Class::<Stats>::define(&globals)?;
     Class::<BigIntStats>::define(&globals)?;
@@ -717,22 +719,6 @@ fn ensure_fs_base_classes_registered<'js>(ctx: &Ctx<'js>) -> Result<()> {
         let base_classes: Object = ctx.eval(FS_BASE_CLASSES_JS)?;
         let dir_ctor: Function = base_classes.get("Dir")?;
         globals.set("__lexeFsDirClass", dir_ctor)?;
-    }
-
-    if let Some(fh_proto) = Class::<FileHandle>::prototype(ctx)? {
-        if !fh_proto.contains_key("createReadStream")? {
-            let attach: Function = ctx.eval(
-                r#"(function(proto) {
-  proto.createReadStream = function(options) {
-    return require("node:fs").createReadStream(null, Object.assign({}, options, { fd: this }));
-  };
-  proto.createWriteStream = function(options) {
-    return require("node:fs").createWriteStream(null, Object.assign({}, options, { fd: this }));
-  };
-})"#,
-            )?;
-            attach.call::<_, ()>((fh_proto,))?;
-        }
     }
 
     Ok(())
@@ -1294,6 +1280,21 @@ fn export_promises<'js>(ctx: &Ctx<'js>, exports: &Object<'js>) -> Result<()> {
     exports.set("readFile", Func::from(Async(read_file)))?;
     exports.set("writeFile", Func::from(Async(write_file)))?;
     exports.set("appendFile", Func::from(Async(append_file)))?;
+    if let Some(proto) = Class::<FileHandle>::prototype(ctx)? {
+        if !proto.contains_key("createReadStream")? {
+            let events = match Class::<lexe_events::EventEmitter>::prototype(ctx)? {
+                Some(proto) if proto.contains_key("on")? => proto,
+                _ => lexe_events::EventEmitter::add_event_emitter_prototype(ctx)?,
+            };
+            proto.set_prototype(Some(&events))?;
+        }
+        let install: Function = ctx.eval(include_str!("file_handle.js"))?;
+        install.call::<_, ()>((
+            proto,
+            exports.clone(),
+            Func::from(write_file::validate_write_options),
+        ))?;
+    }
     exports.set("rename", Func::from(Async(rename)))?;
     exports.set("readdir", Func::from(Async(read_dir)))?;
     exports.set("mkdir", Func::from(Async(mkdir)))?;

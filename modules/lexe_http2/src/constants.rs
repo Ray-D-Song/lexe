@@ -1,9 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use lexe_buffer::Buffer;
-use lexe_utils::bytes::ObjectBytes;
-use rquickjs::{Ctx, Exception, Object, Result, Value};
+use rquickjs::{Ctx, Object, Result};
 
 const INT_CONSTANTS: &[(&str, i64)] = &[
     ("NGHTTP2_ERR_FRAME_SIZE_ERROR", -522),
@@ -322,90 +320,5 @@ pub fn get_default_settings<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
     settings.set("maxHeaderSize", 65535f64)?;
     settings.set("maxHeaderListSize", 65535f64)?;
     settings.set("enableConnectProtocol", false)?;
-    Ok(settings)
-}
-
-const SETTINGS_FIELDS: &[(&str, u16, bool)] = &[
-    ("headerTableSize", 1, false),
-    ("enablePush", 2, true),
-    ("maxConcurrentStreams", 3, false),
-    ("initialWindowSize", 4, false),
-    ("maxFrameSize", 5, false),
-    ("maxHeaderListSize", 6, false),
-    ("enableConnectProtocol", 8, true),
-];
-
-pub fn get_packed_settings<'js>(ctx: &Ctx<'js>, settings: Value<'js>) -> Result<Buffer> {
-    let Some(obj) = settings.into_object() else {
-        return Ok(Buffer(Vec::new()));
-    };
-    let mut out = Vec::new();
-    for &(key, id, is_bool) in SETTINGS_FIELDS {
-        let mut val: Value = obj.get(key)?;
-        if key == "maxHeaderListSize" && val.is_undefined() {
-            val = obj.get("maxHeaderSize")?;
-        }
-        if val.is_undefined() {
-            continue;
-        }
-        let encoded = if is_bool {
-            u32::from(
-                val.as_bool()
-                    .unwrap_or_else(|| val.as_number().is_some_and(|n| n != 0.0)),
-            )
-        } else if let Some(n) = val.as_number() {
-            if !n.is_finite() || n < 0.0 || n > u32::MAX as f64 {
-                return Err(Exception::throw_range(
-                    ctx,
-                    &format!("Invalid HTTP/2 setting value for {key}"),
-                ));
-            }
-            n as u32
-        } else {
-            return Err(Exception::throw_type(
-                ctx,
-                &format!("Expected number for HTTP/2 setting {key}"),
-            ));
-        };
-        out.extend_from_slice(&id.to_be_bytes());
-        out.extend_from_slice(&encoded.to_be_bytes());
-    }
-    Ok(Buffer(out))
-}
-
-pub fn get_unpacked_settings<'js>(ctx: Ctx<'js>, buf: Value<'js>) -> Result<Object<'js>> {
-    if buf.is_undefined() || buf.is_null() {
-        return Object::new(ctx);
-    }
-    let bytes = ObjectBytes::from(&ctx, &buf)?.into_bytes(&ctx)?;
-    let (chunks, remainder) = bytes.as_chunks::<6>();
-    if !remainder.is_empty() {
-        let err = Exception::from_message(
-            ctx.clone(),
-            "Packed settings length must be a multiple of six",
-        )?;
-        let _ = err
-            .as_object()
-            .set("code", "ERR_HTTP2_INVALID_PACKED_SETTINGS_LENGTH");
-        return Err(ctx.throw(err.into()));
-    }
-    let settings = Object::new(ctx.clone())?;
-    for chunk in chunks {
-        let id = u16::from_be_bytes([chunk[0], chunk[1]]);
-        let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
-        match id {
-            1 => settings.set("headerTableSize", val as f64)?,
-            2 => settings.set("enablePush", val != 0)?,
-            3 => settings.set("maxConcurrentStreams", val as f64)?,
-            4 => settings.set("initialWindowSize", val as f64)?,
-            5 => settings.set("maxFrameSize", val as f64)?,
-            6 => {
-                settings.set("maxHeaderSize", val as f64)?;
-                settings.set("maxHeaderListSize", val as f64)?;
-            },
-            8 => settings.set("enableConnectProtocol", val != 0)?,
-            _ => {},
-        }
-    }
     Ok(settings)
 }

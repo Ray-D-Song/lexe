@@ -28,8 +28,8 @@ use rquickjs::{
     function::Args,
     module::{Declarations, Exports, ModuleDef},
     object::{Accessor, Property},
-    prelude::{Func, Opt, Rest},
-    Array, BigInt, Class, Ctx, Error, Function, Object, Result, Value,
+    prelude::{Func, Opt},
+    Array, BigInt, Class, Ctx, Error, Function, IntoJs, Object, Result, Value,
 };
 
 pub static EXIT_CODE: AtomicU8 = AtomicU8::new(0);
@@ -63,27 +63,11 @@ pub fn no_warnings() -> bool {
     NO_WARNINGS.load(Ordering::Relaxed)
 }
 
-fn emit_warning<'js>(_ctx: Ctx<'js>, message: String, type_or_opts: Opt<Value<'js>>) -> Result<()> {
-    if no_warnings() {
-        return Ok(());
+fn print_warning(name: String, message: String, code: Option<String>) {
+    if !no_warnings() {
+        let code = code.map_or_else(String::new, |code| format!("[{code}] "));
+        eprintln!("(node:{pid}) {code}{name}: {message}", pid = process_id());
     }
-
-    let mut warning_type = "Warning".to_string();
-    if let Some(value) = type_or_opts.0 {
-        if let Some(s) = value.as_string() {
-            warning_type = s.to_string()?;
-        } else if let Some(obj) = value.as_object() {
-            if let Ok(t) = obj.get::<_, String>("type") {
-                warning_type = t;
-            }
-        }
-    }
-
-    eprintln!(
-        "(node:{pid}) [{warning_type}] {message}",
-        pid = process_id()
-    );
-    Ok(())
 }
 
 pub fn argv() -> Vec<String> {
@@ -209,36 +193,26 @@ fn dlopen<'js>(
     Ok(())
 }
 
-fn next_tick<'js>(ctx: Ctx<'js>, cb: Function<'js>, args: Rest<Value<'js>>) -> Result<()> {
+fn tick_id(ctx: Ctx<'_>) -> Result<usize> {
+    if !lexe_hooking::is_async_tracking_active(&ctx) {
+        return Ok(0);
+    }
     let uid = allocate_hook_resource_id();
     invoke_async_hook(&ctx, HookType::Init, ProviderType::TickObject, uid)?;
+    Ok(uid)
+}
 
-    // Wrap callback so BEFORE/AFTER/destroy run around the deferred tick job.
-    // Keep true nextTick scheduling via defer (not Promise).
-    let wrap: Function = ctx.eval(
-        r#"(function (cb, uid, argList) {
-  return function () {
-    var inv = globalThis.invokeAsyncHook;
-    if (typeof inv === "function") {
-      inv("before", "", uid);
-      try {
-        return cb.apply(null, argList);
-      } finally {
-        inv("after", "", uid);
-        inv("destroy", "TickObject", uid);
-      }
+fn queue_tick<'js>(ctx: Ctx<'js>, cb: Function<'js>) -> Result<()> {
+    lexe_utils::ctx::enqueue_host_job(ctx, cb, false)
+}
+
+fn fatal_exit(ctx: Ctx<'_>, message: String) -> Result<()> {
+    if let Some(worker) = lifecycle::WorkerExit::current(&ctx) {
+        worker.fail(message);
+        return worker.terminate(&ctx, 1, false);
     }
-    return cb.apply(null, argList);
-  };
-})"#,
-    )?;
-    let arg_arr = Array::new(ctx.clone())?;
-    for (i, arg) in args.0.into_iter().enumerate() {
-        arg_arr.set(i, arg)?;
-    }
-    let wrapped: Function = wrap.call((cb, uid as f64, arg_arr))?;
-    wrapped.defer::<()>(())?;
-    Ok(())
+    eprintln!("{message}");
+    exit(ctx.clone(), Opt(Some(Value::new_int(ctx, 1))))
 }
 
 fn cwd(ctx: Ctx<'_>) -> Result<String> {
@@ -278,6 +252,7 @@ fn create_chdir_error<'js>(
 /// Accepts a JS `Value` so missing / non-string arguments raise TypeError
 /// without implicit `String(value)` coercion (Node `ERR_INVALID_ARG_TYPE`).
 fn chdir(ctx: Ctx<'_>, path: Opt<Value<'_>>) -> Result<()> {
+    require_main_thread(&ctx, "chdir")?;
     let Some(value) = path.0 else {
         return Err(Exception::throw_type(
             &ctx,
@@ -325,24 +300,36 @@ fn hr_time(ctx: Ctx<'_>) -> Result<Array<'_>> {
     Ok(array)
 }
 
-fn to_exit_code(ctx: &Ctx<'_>, code: &Value<'_>) -> Result<Option<u8>> {
-    if let Ok(code) = code.get::<Coerced<f64>>() {
-        let code = code.0;
-        let code: u8 = if code.fract() != 0.0 {
-            return Err(Exception::throw_range(
-                ctx,
-                "The value of 'code' must be an integer",
-            ));
-        } else {
-            (code as i32).rem_euclid(256) as u8
-        };
-        return Ok(Some(code));
+fn to_exit_code(ctx: &Ctx<'_>, value: &Value<'_>) -> Result<Option<i32>> {
+    use lexe_utils::error::{invalid_arg, out_of_range};
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
     }
-    Ok(None)
+    let number = if let Some(number) = value.as_number() {
+        Some(number)
+    } else if let Some(string) = value.as_string() {
+        if string.to_string()?.is_empty() {
+            None
+        } else {
+            let number = value.get::<Coerced<f64>>()?.0;
+            (!number.is_nan()).then_some(number)
+        }
+    } else {
+        None
+    };
+    let number = number.ok_or_else(|| invalid_arg(ctx, "code", "number", Some(value)))?;
+    if number.fract() != 0.0 || number.abs() > 9_007_199_254_740_991.0 {
+        return Err(out_of_range(
+            ctx,
+            "The value of 'code' must be a safe integer",
+        ));
+    }
+    Ok(Some(number as i64 as i32))
 }
 
 /// Synchronously emit `process` `"exit"` without terminating the process.
-pub(crate) fn emit_exit<'js>(ctx: &Ctx<'js>, process: &Object<'js>, code: u8) -> Result<()> {
+pub(crate) fn emit_exit<'js>(ctx: &Ctx<'js>, process: &Object<'js>, code: i32) -> Result<()> {
+    process.set("_exiting", true)?;
     let emit: Function = process.get("emit")?;
     let mut args = Args::new(ctx.clone(), 2);
     args.this(process.clone())?;
@@ -352,21 +339,24 @@ pub(crate) fn emit_exit<'js>(ctx: &Ctx<'js>, process: &Object<'js>, code: u8) ->
     Ok(())
 }
 
-fn exit(ctx: Ctx<'_>, code: Value<'_>) -> Result<()> {
-    let code = match to_exit_code(&ctx, &code)? {
-        Some(code) => code,
-        None => EXIT_CODE.load(Ordering::Relaxed),
-    };
+fn exit(ctx: Ctx<'_>, code: Opt<Value<'_>>) -> Result<()> {
+    if let Some(value) = code.0 {
+        lifecycle::set_exit_code(&ctx, to_exit_code(&ctx, &value)?);
+    }
+    let code = lifecycle::current_exit_code(&ctx);
+    if let Some(worker) = lifecycle::WorkerExit::current(&ctx) {
+        return worker.terminate(&ctx, code, true);
+    }
 
     // Prevent recursive `process.exit()` from exit listeners re-emitting.
     if EXITING.swap(true, Ordering::SeqCst) {
-        std::process::exit(code.into());
+        std::process::exit(code);
     }
 
     let process: Object = ctx.globals().get("process")?;
     let _ = lifecycle::run_finalization_phase(&ctx, "exit");
     let _ = emit_exit(&ctx, &process, code);
-    std::process::exit(code.into())
+    std::process::exit(code)
 }
 
 fn really_exit(ctx: Ctx<'_>, code: Opt<Value<'_>>) -> Result<()> {
@@ -374,8 +364,11 @@ fn really_exit(ctx: Ctx<'_>, code: Opt<Value<'_>>) -> Result<()> {
         Some(v) => to_exit_code(&ctx, &v)?,
         None => None,
     }
-    .unwrap_or_else(|| EXIT_CODE.load(Ordering::Relaxed));
-    std::process::exit(resolved.into())
+    .unwrap_or_else(|| lifecycle::current_exit_code(&ctx));
+    if let Some(worker) = lifecycle::WorkerExit::current(&ctx) {
+        return worker.terminate(&ctx, resolved, false);
+    }
+    std::process::exit(resolved)
 }
 
 fn open_stdin(ctx: Ctx<'_>) -> Result<Value<'_>> {
@@ -388,7 +381,20 @@ fn uptime() -> f64 {
     (elapsed as f64) / 1_000_000_000.0
 }
 
-fn process_abort() {
+fn require_main_thread(ctx: &Ctx<'_>, operation: &str) -> Result<()> {
+    if lifecycle::WorkerExit::current(ctx).is_some() {
+        let error = Exception::from_message(
+            ctx.clone(),
+            &format!("process.{operation}() is not supported in workers"),
+        )?;
+        error.set("code", "ERR_WORKER_UNSUPPORTED_OPERATION")?;
+        return Err(error.throw());
+    }
+    Ok(())
+}
+
+fn process_abort(ctx: Ctx<'_>) -> Result<()> {
+    require_main_thread(&ctx, "abort")?;
     std::process::abort()
 }
 
@@ -605,6 +611,12 @@ fn initgroups<'js>(ctx: Ctx<'js>, user: Value<'js>, extra_group: Value<'js>) -> 
 }
 
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
+    if ctx.userdata::<lifecycle::ExitStatus>().is_none() {
+        ctx.store_userdata(lifecycle::ExitStatus::default())
+            .map_err(|_| {
+                Exception::throw_message(ctx, "Failed to initialize process exit state")
+            })?;
+    }
     let globals = ctx.globals();
     BasePrimordials::init(ctx)?;
 
@@ -738,15 +750,12 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
             |ctx| {
                 struct Args<'js>(Ctx<'js>);
                 let Args(ctx) = Args(ctx);
-                ctx.globals().get::<_, Value>("__exitCode")
+                lifecycle::exit_code(&ctx).into_js(&ctx)
             },
             |ctx, code| {
                 struct Args<'js>(Ctx<'js>, Value<'js>);
                 let Args(ctx, code) = Args(ctx, code);
-                if let Some(code) = to_exit_code(&ctx, &code)? {
-                    EXIT_CODE.store(code, Ordering::Relaxed);
-                }
-                ctx.globals().set("__exitCode", code)?;
+                lifecycle::set_exit_code(&ctx, to_exit_code(&ctx, &code)?);
                 Ok::<_, Error>(())
             },
         )
@@ -756,7 +765,27 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     process.set("exit", Func::from(exit))?;
     process.set("reallyExit", Func::from(really_exit))?;
     process.set("openStdin", Func::from(open_stdin))?;
-    process.set("emitWarning", Func::from(emit_warning))?;
+    let warning: Function = ctx.eval(
+        r#"
+        ((proc, print) => function emitWarning(warning, type, code) {
+            const opts = typeof type === "object" && type || {};
+            const error = warning instanceof Error ? warning : new Error(warning);
+            if (error !== warning) {
+                error.name = (typeof type === "string" ? type : opts.type) || "Warning";
+                if (typeof code === "string" || opts.code) error.code = opts.code || code;
+                if (typeof opts.detail === "string") error.detail = opts.detail;
+            }
+            proc.nextTick(() => {
+                if (proc.env.NODE_NO_WARNINGS !== "1") {
+                    print(String(error.name), String(error.message), error.code == null ? undefined : String(error.code));
+                }
+                proc.emit("warning", error);
+            });
+        })
+    "#,
+    )?;
+    let emit_warning: Function = warning.call((process.clone(), Func::from(print_warning)))?;
+    process.set("emitWarning", emit_warning)?;
     process.set(
         "kill",
         Func::from(|ctx, pid, signal| signals::kill(&ctx, pid, signal)),
@@ -777,7 +806,13 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         process.set("initgroups", Func::from(initgroups))?;
     }
 
-    process.set("nextTick", Func::from(next_tick))?;
+    let install_ticks: Function = ctx.eval(include_str!("next_tick.js"))?;
+    install_ticks.call::<_, ()>((
+        process.clone(),
+        Func::from(queue_tick),
+        Func::from(tick_id),
+        Func::from(fatal_exit),
+    ))?;
 
     #[cfg(feature = "napi")]
     {
