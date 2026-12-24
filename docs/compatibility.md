@@ -21,8 +21,8 @@
 | node:dns | ✔︎ | ✔︎⚠️ | A resolver can reject a server list containing only `::1` |
 | node:dns/promises | ✔︎ | ✔︎⚠️ | A resolver can reject a server list containing only `::1` |
 | node:events | ✔︎ | ✔︎ | `EventTarget` accepts listener objects with `handleEvent`. Aborting the registration signal removes the listener, including before the first dispatch |
-| node:fs | ✔︎ | ✔︎ | [Copy and write behavior](#nodefspromises). `lchmod`/`lchmodSync` return `ENOTSUP` on Linux |
-| node:fs/promises | ✔︎ | ✔︎ | [File handles and cancellation](#nodefspromises) |
+| node:fs | ✔︎ | ✔︎⚠️ | [Copy and write behavior](#nodefspromises). `lchmod`/`lchmodSync` return `ENOTSUP` on Linux |
+| node:fs/promises | ✔︎ | ✔︎⚠️ | [File copying, handles and cancellation](#nodefspromises) |
 | node:http | ✔︎ | ✔︎\* | [Streaming, connection pooling and limits](#nodehttp) |
 | node:http2 | ✔︎ | ✔︎⚠️ | Native HTTP/2 (`createServer`, `createSecureServer`, `connect`, `performServerHandshake`, streaming request/response bodies & trailers, multiplexed streams, server push) ([notes](#nodehttp2)) |
 | node:https | ✔︎ | — | Requires TLS feature build; follows `node:tls` security policy ([notes](#nodehttps)) |
@@ -193,7 +193,8 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:fs/promises`
 
-- `copyFile` preserves the source when both paths identify the same file, including hard links. `cp` rejects self-copies and file/directory conflicts before replacing a destination. A symbolic link cannot replace a non-empty directory. These checks also apply to the synchronous APIs.
+- `copyFile` preserves the source when both paths identify the same file, including hard links. On macOS, if `COPYFILE_FICLONE_FORCE` fails on an existing target, Lexe preserves that entry. Node 24.3 can remove it on failure.
+- `cp` rejects self-copies and file/directory conflicts before replacing a destination. With `dereference: true`, the checks follow symbolic links. When replacing an existing regular file, `cp` writes the new contents separately so other hard links keep their original bytes. These checks also apply to the synchronous APIs.
 - Invalid `flush` options fail before the file is opened. Writes with `flush: true` synchronize the descriptor before closing. Write streams report synchronization errors and still close owned descriptors. ASCII and Latin-1 writes use the same byte conversion as `Buffer.from`.
 - `FileHandle.writeFile` and `appendFile` respect the open descriptor's position and flags. Open with `"a"` for append-only writes. Opening a path with `"w"` truncates it.
 - Reads and writes check `AbortSignal` before starting and between chunks. Cancellation can leave bytes that have already been written in the file.
@@ -288,7 +289,7 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:process`
 
-- The CLI drains `nextTick` callbacks at host callback boundaries and reports unhandled promise rejections before the next timer turn. Referenced work started in `beforeExit` can cause a later `beforeExit` event. An otherwise idle entry module with an unsettled top-level `await` exits with code 13.
+- The CLI drains `nextTick` callbacks at host callback boundaries and reports unhandled promise rejections before the next timer turn. Referenced work started in `beforeExit` can cause a later `beforeExit` event. An otherwise idle entry module with an unsettled top-level `await` exits with code 13. The [process tests](../compat/process-lifecycle/check.mjs) check the exit code and absence of a terminating signal for the entry point, a static dependency and an awaited dynamic import, including macOS debug builds.
 - For process RSS and live buffer accounting, see [Memory diagnostics](memory-diagnostics.md#process-memory).
 - `process.version` (`v24.3.0`) and `process.versions.node` (`24.3.0`) advertise Node 24.3 compatibility while `process.release.name` is `"lexe"` and V8/libuv/OpenSSL-specific keys (`v8`, `uv`, `openssl`) are replaced by Lexe runtime keys (`lexe`, `node`, `sqlite`).
 

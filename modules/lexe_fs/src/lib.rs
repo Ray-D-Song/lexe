@@ -209,7 +209,7 @@ const FS_STREAM_CLASSES_JS: &str = r#"(function () {
 
 /// Full `cp` / `cpSync` JS helpers supporting `recursive`, `force`,
 /// `errorOnExist`, `preserveTimestamps`, `dereference`, `verbatimSymlinks`, and `filter`.
-const FS_CP_HELPER_JS: &str = r#"(function (api, conflict) {
+const FS_CP_HELPER_JS: &str = r#"(function (api, conflict, replaceFile) {
   "use strict";
 
   function joinPath(a, b) {
@@ -234,13 +234,29 @@ const FS_CP_HELPER_JS: &str = r#"(function (api, conflict) {
     return err;
   }
 
-  function checkTarget(src, dest, from, to) {
-    if ((to || from.isDirectory()) && conflict(src, dest, from.isDirectory())) {
-      throw makeCpError("ERR_FS_CP_EINVAL", "Cannot copy " + src + " to " + dest);
+  function shouldCopy(src, dest, from, to, opts, follow) {
+    const dir = from.isDirectory();
+    const mismatch = to && dir !== to.isDirectory();
+    if (to || dir) {
+      const links = !!to && from.isSymbolicLink() && to.isSymbolicLink();
+      const conflictCode = conflict(src, dest, dir && !mismatch, follow, links);
+      if (conflictCode) throw makeCpError(conflictCode, `Cannot copy ${src} to ${dest}`);
     }
-    if (!to || from.isDirectory() === to.isDirectory()) return;
-    const code = from.isDirectory() ? "ERR_FS_CP_DIR_TO_NON_DIR" : "ERR_FS_CP_NON_DIR_TO_DIR";
-    throw makeCpError(code, "Incompatible source and destination: " + src + " -> " + dest);
+    if (mismatch) {
+      const code = dir ? "ERR_FS_CP_DIR_TO_NON_DIR" : "ERR_FS_CP_NON_DIR_TO_DIR";
+      throw makeCpError(code, `Incompatible source and destination: ${src} -> ${dest}`);
+    }
+    if (!to || dir) return true;
+    if (!opts.force) {
+      if (opts.errorOnExist) {
+        throw makeCpError("ERR_FS_CP_EEXIST", `Destination already exists: ${dest}`);
+      }
+      return false;
+    }
+    if (from.isSymbolicLink() && !to.isSymbolicLink()) {
+      throw makeCpError("EEXIST", `Destination already exists: ${dest}`);
+    }
+    return true;
   }
 
   function normalizeCpOptions(options) {
@@ -271,9 +287,9 @@ const FS_CP_HELPER_JS: &str = r#"(function (api, conflict) {
     }
   }
 
-  async function tryLstatAsync(p) {
+  async function tryStatAsync(statFn, p) {
     try {
-      return await api.lstat(p);
+      return await statFn(p);
     } catch (e) {
       if (e && e.code === "ENOENT") return null;
       throw e;
@@ -298,23 +314,16 @@ const FS_CP_HELPER_JS: &str = r#"(function (api, conflict) {
 
     function copyEntry(curSrc, curDest, curStat, isRoot) {
       if (!runFilter(curSrc, curDest)) return;
-      const destLstat = api.lstatSync(curDest, { throwIfNoEntry: false });
+      const destStat = statFn(curDest, { throwIfNoEntry: false });
 
-      checkTarget(curSrc, curDest, curStat, destLstat);
+      // Node's synchronous equivalent-file check also follows symlinks.
+      if (!shouldCopy(curSrc, curDest, curStat, destStat, opts, true)) return;
       if (curStat.isSymbolicLink()) {
-        if (destLstat !== undefined) {
-          if (!opts.force) {
-            if (opts.errorOnExist) {
-              throw makeCpError("ERR_FS_CP_EEXIST", `Destination already exists: ${curDest}`);
-            }
-            return;
-          }
-          if (destLstat.isSymbolicLink()) api.unlinkSync(curDest);
-        }
         let linkTarget = api.readlinkSync(curSrc);
         if (!opts.verbatimSymlinks) {
           linkTarget = resolveRelative(dirname(curSrc), linkTarget);
         }
+        if (destStat) api.unlinkSync(curDest);
         api.symlinkSync(linkTarget, curDest);
         if (opts.preserveTimestamps) {
           api.lutimesSync(curDest, curStat.atime, curStat.mtime);
@@ -326,7 +335,7 @@ const FS_CP_HELPER_JS: &str = r#"(function (api, conflict) {
         if (!opts.recursive) {
           throw makeCpError("ERR_FS_EISDIR", `${curSrc} is a directory (use recursive: true)`);
         }
-        if (destLstat === undefined) {
+        if (destStat === undefined) {
           api.mkdirSync(curDest, { recursive: true });
         }
         const names = api.readdirSync(curSrc);
@@ -342,23 +351,14 @@ const FS_CP_HELPER_JS: &str = r#"(function (api, conflict) {
         return;
       }
 
-      if (destLstat !== undefined) {
-        if (!opts.force) {
-          if (opts.errorOnExist) {
-            throw makeCpError("ERR_FS_CP_EEXIST", `Destination already exists: ${curDest}`);
-          }
-          return;
-        }
-        if (destLstat.isSymbolicLink()) {
-          api.unlinkSync(curDest);
-        }
-      } else if (isRoot) {
+      if (!destStat && isRoot) {
         const parent = dirname(curDest);
         if (parent && parent !== "." && !existsSyncNoThrow(parent)) {
           api.mkdirSync(parent, { recursive: true });
         }
       }
-      api.copyFileSync(curSrc, curDest, opts.mode);
+      const copy = destStat ? replaceFile : api.copyFileSync;
+      copy(curSrc, curDest, opts.mode);
       if (opts.preserveTimestamps) {
         api.utimesSync(curDest, curStat.atime, curStat.mtime);
       }
@@ -377,23 +377,15 @@ const FS_CP_HELPER_JS: &str = r#"(function (api, conflict) {
         const keep = await opts.filter(curSrc, curDest);
         if (!keep) return;
       }
-      const destLstat = await tryLstatAsync(curDest);
+      const destStat = await tryStatAsync(statFn, curDest);
 
-      checkTarget(curSrc, curDest, curStat, destLstat);
+      if (!shouldCopy(curSrc, curDest, curStat, destStat, opts, opts.dereference)) return;
       if (curStat.isSymbolicLink()) {
-        if (destLstat !== null) {
-          if (!opts.force) {
-            if (opts.errorOnExist) {
-              throw makeCpError("ERR_FS_CP_EEXIST", `Destination already exists: ${curDest}`);
-            }
-            return;
-          }
-          if (destLstat.isSymbolicLink()) await api.unlink(curDest);
-        }
         let linkTarget = await api.readlink(curSrc);
         if (!opts.verbatimSymlinks) {
           linkTarget = resolveRelative(dirname(curSrc), linkTarget);
         }
+        if (destStat) await api.unlink(curDest);
         await api.symlink(linkTarget, curDest);
         if (opts.preserveTimestamps) {
           await api.lutimes(curDest, curStat.atime, curStat.mtime);
@@ -405,7 +397,7 @@ const FS_CP_HELPER_JS: &str = r#"(function (api, conflict) {
         if (!opts.recursive) {
           throw makeCpError("ERR_FS_EISDIR", `${curSrc} is a directory (use recursive: true)`);
         }
-        if (destLstat === null) {
+        if (destStat === null) {
           await api.mkdir(curDest, { recursive: true });
         }
         const names = await api.readdir(curSrc);
@@ -421,23 +413,14 @@ const FS_CP_HELPER_JS: &str = r#"(function (api, conflict) {
         return;
       }
 
-      if (destLstat !== null) {
-        if (!opts.force) {
-          if (opts.errorOnExist) {
-            throw makeCpError("ERR_FS_CP_EEXIST", `Destination already exists: ${curDest}`);
-          }
-          return;
-        }
-        if (destLstat.isSymbolicLink()) {
-          await api.unlink(curDest);
-        }
-      } else if (isRoot) {
+      if (!destStat && isRoot) {
         const parent = dirname(curDest);
         if (parent && parent !== "." && !(await existsAsyncNoThrow(parent))) {
           await api.mkdir(parent, { recursive: true });
         }
       }
-      await api.copyFile(curSrc, curDest, opts.mode);
+      const copy = destStat ? replaceFile : api.copyFile;
+      await copy(curSrc, curDest, opts.mode);
       if (opts.preserveTimestamps) {
         await api.utimes(curDest, curStat.atime, curStat.mtime);
       }
@@ -969,7 +952,10 @@ impl ModuleDef for FsModule {
             default.set("rmdirSync", Func::from(rmdir_sync))?;
             default.set("rmSync", Func::from(rmfile_sync))?;
             default.set("unlinkSync", Func::from(unlink_sync))?;
-            default.set("copyFileSync", Func::from(fs_extra::copy_file_sync))?;
+            default.set(
+                "copyFileSync",
+                Func::from(fs_extra::copy_file_sync::<false>),
+            )?;
             default.set("opendirSync", Func::from(opendir_sync))?;
             default.set("statfsSync", Func::from(statfs_sync))?;
             default.set("globSync", Func::from(glob_sync))?;
@@ -1040,8 +1026,11 @@ impl ModuleDef for FsModule {
             globals.set("__lexeFsWriteStreamClass", write_stream_ctor)?;
 
             let cp_factory: Function = ctx.eval(FS_CP_HELPER_JS)?;
-            let cp_fns: Object =
-                cp_factory.call((default.clone(), Func::from(fs_extra::cp_conflict)))?;
+            let cp_fns: Object = cp_factory.call((
+                default.clone(),
+                Func::from(fs_extra::cp_conflict),
+                Func::from(fs_extra::copy_file_sync::<true>),
+            ))?;
             let cp_sync_fn: Value = cp_fns.get("copySync")?;
             default.set("cpSync", cp_sync_fn)?;
 
@@ -1311,7 +1300,7 @@ fn export_promises<'js>(ctx: &Ctx<'js>, exports: &Object<'js>) -> Result<()> {
     exports.set("truncate", Func::from(Async(fs_extra::truncate)))?;
     exports.set("chown", Func::from(Async(fs_extra::chown)))?;
     exports.set("lchown", Func::from(Async(fs_extra::lchown)))?;
-    exports.set("copyFile", Func::from(Async(fs_extra::copy_file)))?;
+    exports.set("copyFile", Func::from(Async(fs_extra::copy_file::<false>)))?;
     exports.set("utimes", Func::from(Async(utimes_async)))?;
     exports.set("lutimes", Func::from(Async(lutimes_async)))?;
     exports.set("opendir", Func::from(Async(opendir)))?;
@@ -1332,7 +1321,11 @@ fn export_promises<'js>(ctx: &Ctx<'js>, exports: &Object<'js>) -> Result<()> {
         cp_api.set(key, exports.get::<_, Value>(key)?)?;
     }
     let cp_factory: Function = ctx.eval(FS_CP_HELPER_JS)?;
-    let cp_fns: Object = cp_factory.call((cp_api, Func::from(fs_extra::cp_conflict)))?;
+    let cp_fns: Object = cp_factory.call((
+        cp_api,
+        Func::from(fs_extra::cp_conflict),
+        Func::from(Async(fs_extra::copy_file::<true>)),
+    ))?;
     exports.set("cp", cp_fns.get::<_, Value>("copyAsync")?)?;
 
     Ok(())

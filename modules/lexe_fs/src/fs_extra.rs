@@ -67,9 +67,27 @@ fn macos_clonefile(src: &str, dest: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+// cp replaces a directory entry, whereas copyFile writes through an existing
+// file descriptor. Staging next to the destination keeps other hard links
+// intact, and leaves the old entry in place if the copy fails.
+fn copy_file_impl<const REPLACE: bool>(src: &str, dest: &str, flags: i32) -> std::io::Result<()> {
+    if !REPLACE {
+        return copy_to_path(src, dest, flags);
+    }
+    let staging = std::path::Path::new(dest)
+        .with_file_name(format!(".lexe-cp-{:032x}", rand::random::<u128>()));
+    let staging = staging.to_str().ok_or(std::io::ErrorKind::InvalidInput)?;
+    copy_to_path(src, staging, flags | 1)?;
+    let result = std::fs::rename(staging, dest);
+    if result.is_err() {
+        let _ = std::fs::remove_file(staging);
+    }
+    result
+}
+
 // Compare open handles before truncating. String comparisons miss hard links,
 // symlink aliases and a destination replaced between a stat and an open.
-fn copy_file_impl(src: &str, dest: &str, flags: i32) -> std::io::Result<()> {
+fn copy_to_path(src: &str, dest: &str, flags: i32) -> std::io::Result<()> {
     use same_file::Handle;
     use std::fs::{File, OpenOptions};
 
@@ -109,27 +127,32 @@ fn copy_file_impl(src: &str, dest: &str, flags: i32) -> std::io::Result<()> {
         #[cfg(not(unix))]
         return Err(std::io::ErrorKind::Unsupported.into());
     }
-    let output = Handle::from_file(
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .create_new(exclusive)
-            .truncate(false)
-            .open(dest)?,
-    )?;
-    if input == output {
-        return Ok(());
+    let output = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .create_new(exclusive)
+        .truncate(false)
+        .open(dest)?;
+    let result = (|| {
+        let output = Handle::from_file(output)?;
+        if input == output {
+            return Ok(());
+        }
+        let mut dst = output.as_file();
+        if !exclusive && dst.metadata()?.is_file() {
+            dst.set_len(0)?;
+        }
+        std::io::copy(&mut input.as_file(), &mut dst)?;
+        let _ = dst.set_permissions(metadata.permissions());
+        Ok(())
+    })();
+    if exclusive && result.is_err() {
+        let _ = std::fs::remove_file(dest);
     }
-    let mut dst = output.as_file();
-    if dst.metadata()?.is_file() {
-        dst.set_len(0)?;
-    }
-    std::io::copy(&mut input.as_file(), &mut dst)?;
-    let _ = dst.set_permissions(metadata.permissions());
-    Ok(())
+    result
 }
 
-pub fn copy_file_sync<'js>(
+pub fn copy_file_sync<'js, const REPLACE: bool>(
     ctx: Ctx<'js>,
     src: String,
     dest: String,
@@ -137,11 +160,11 @@ pub fn copy_file_sync<'js>(
 ) -> Result<()> {
     lexe_utils::permissions::ensure_fs_read(&ctx, &src)?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &dest)?;
-    copy_file_impl(&src, &dest, validate_copyfile_mode(&ctx, mode)?)
+    copy_file_impl::<REPLACE>(&src, &dest, validate_copyfile_mode(&ctx, mode)?)
         .map_err(|err| throw_copyfile_error(&ctx, err, &src, &dest))
 }
 
-pub async fn copy_file<'js>(
+pub async fn copy_file<'js, const REPLACE: bool>(
     ctx: Ctx<'js>,
     src: String,
     dest: String,
@@ -151,7 +174,7 @@ pub async fn copy_file<'js>(
     lexe_utils::permissions::ensure_fs_write(&ctx, &dest)?;
     let flags = validate_copyfile_mode(&ctx, mode)?;
     let (src, dest, result) = tokio::task::spawn_blocking(move || {
-        let result = copy_file_impl(&src, &dest, flags);
+        let result = copy_file_impl::<REPLACE>(&src, &dest, flags);
         (src, dest, result)
     })
     .await
@@ -160,46 +183,73 @@ pub async fn copy_file<'js>(
 }
 
 #[cfg(unix)]
-fn same_entry(src: &str, dest: &str) -> std::io::Result<bool> {
+fn same_entry(src: &str, dest: &str, follow: bool) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     // Compare directory entries, including dangling symlinks, without opening
     // devices, pipes or files that we may have no permission to read.
     let a = std::fs::symlink_metadata(src)?;
     let b = std::fs::symlink_metadata(dest)?;
-    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+    if a.dev() == b.dev() && a.ino() == b.ino() {
+        return Ok(true);
+    }
+    if follow && (a.is_symlink() || b.is_symlink()) {
+        let a = std::fs::metadata(src)?;
+        let b = std::fs::metadata(dest)?;
+        return Ok(a.dev() == b.dev() && a.ino() == b.ino());
+    }
+    Ok(false)
 }
 
 #[cfg(not(unix))]
-fn same_entry(src: &str, dest: &str) -> std::io::Result<bool> {
+fn same_entry(src: &str, dest: &str, _follow: bool) -> std::io::Result<bool> {
     same_file::is_same_file(src, dest)
 }
 
 /// Fail closed on aliases, including a directory copied into one of its descendants.
-pub(crate) fn cp_conflict(ctx: Ctx<'_>, src: String, dest: String, is_dir: bool) -> Result<bool> {
+pub(crate) fn cp_conflict(
+    ctx: Ctx<'_>,
+    src: String,
+    dest: String,
+    is_dir: bool,
+    follow: bool,
+    both_links: bool,
+) -> Result<Option<&'static str>> {
     use std::path::Path;
+    const INVALID: Option<&str> = Some("ERR_FS_CP_EINVAL");
     lexe_utils::permissions::ensure_fs_read(&ctx, &src)?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &dest)?;
     if src == dest {
-        return Ok(true);
+        return Ok(INVALID);
     }
-    match same_entry(&src, &dest) {
-        Ok(true) => return Ok(true),
+    match same_entry(&src, &dest, follow) {
+        Ok(true) => return Ok(INVALID),
         Ok(false) => {},
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
         Err(e) => return Err(e).or_throw(&ctx),
     }
-    if is_dir {
-        let source = std::fs::canonicalize(&src).or_throw(&ctx)?;
+    // Two links can name related directories even if neither entry itself is
+    // a directory. Never replace an ancestor link needed to resolve the source.
+    if is_dir || both_links {
+        let source = std::fs::canonicalize(&src)
+            .map_err(|e| crate::errors::throw_fs_error(&ctx, e, "realpath", &src))?;
+        if both_links && !source.is_dir() {
+            return Ok(None);
+        }
         let target = std::path::absolute(Path::new(&dest)).or_throw(&ctx)?;
         for ancestor in target.ancestors() {
             match std::fs::canonicalize(ancestor) {
-                Ok(dir) => return Ok(dir.starts_with(&source)),
+                Ok(dir) if dir.starts_with(&source) => return Ok(INVALID),
+                Ok(dir) if both_links && source.starts_with(&dir) => {
+                    return Ok(Some("ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY"))
+                },
+                Ok(_) => break,
+                Err(e) if both_links && e.kind() == std::io::ErrorKind::NotFound => break,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e).or_throw(&ctx),
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// `fs.promises.link(existingPath, newPath)`.

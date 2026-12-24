@@ -151,6 +151,13 @@ describe("fs and fs/promises full Node.js parity", () => {
       await expect(FP.copyFile(src, dst, fs.constants.COPYFILE_EXCL)).rejects.toMatchObject({
         code: "EEXIST",
       });
+      if (process.platform === "darwin") {
+        fs.writeFileSync(dst, "original");
+        await expect(FP.copyFile(src, dst, fs.constants.COPYFILE_FICLONE_FORCE)).rejects.toMatchObject({
+          code: "ENOSYS",
+        });
+        expect(fs.readFileSync(dst, "utf8")).toBe("original");
+      }
 
       const dst2 = path.join(dir, "dst2.txt");
       await call((cb) => F.copyFile(src, dst2, cb));
@@ -191,6 +198,17 @@ describe("fs and fs/promises full Node.js parity", () => {
           fs.symlinkSync(file, symlink);
           await copyFile(file, symlink);
           await expect(cp(symlink, folder)).rejects.toMatchObject({ code: "ERR_FS_CP_NON_DIR_TO_DIR" });
+          const follow = async (dest: string) => (sync ? F.cpSync : FP.cp)(file, dest, { dereference: true });
+          await expect(follow(symlink)).rejects.toMatchObject({ code: "ERR_FS_CP_EINVAL" });
+          expect(fs.lstatSync(symlink).isSymbolicLink()).toBe(true);
+          const dirLink = path.join(dir, "folder-link-" + sync);
+          const second = dirLink + "-2";
+          fs.symlinkSync(folder, dirLink);
+          fs.symlinkSync(folder, second);
+          await expect(follow(dirLink)).rejects.toMatchObject({ code: "ERR_FS_CP_NON_DIR_TO_DIR" });
+          await expect(cp(dirLink, second)).rejects.toMatchObject({ code: "ERR_FS_CP_EINVAL" });
+          expect(fs.readlinkSync(dirLink)).toBe(folder);
+          expect(fs.readlinkSync(second)).toBe(folder);
         }
         expect(fs.readFileSync(file, "utf8")).toBe("source");
         expect(fs.readFileSync(alias, "utf8")).toBe("source");
@@ -198,6 +216,29 @@ describe("fs and fs/promises full Node.js parity", () => {
         expect(fs.readdirSync(folder)).toEqual(["child"]);
         expect(fs.readFileSync(child, "utf8")).toBe("keep");
       }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("cp replaces only the requested name when the destination has other hard links", async () => {
+    const dir = makeTmpDir();
+    try {
+      const source = path.join(dir, "source");
+      const original = path.join(dir, "original");
+      fs.writeFileSync(source, "new");
+      fs.writeFileSync(original, "keep");
+      for (const sync of [true, false]) {
+        const target = path.join(dir, "target-" + sync);
+        fs.linkSync(original, target);
+        const cp = async (mode: number) => (sync ? F.cpSync : FP.cp)(source, target, { mode });
+        await expect(cp(999)).rejects.toMatchObject({ code: "ERR_OUT_OF_RANGE" });
+        expect(fs.readFileSync(target, "utf8")).toBe("keep");
+        await cp(0);
+        expect(fs.readFileSync(target, "utf8")).toBe("new");
+        expect(fs.readFileSync(original, "utf8")).toBe("keep");
+      }
+      expect(fs.readdirSync(dir).sort()).toEqual(["original", "source", "target-false", "target-true"]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
