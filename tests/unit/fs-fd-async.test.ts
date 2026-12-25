@@ -37,6 +37,29 @@ const expectBadFd = async (syscall: string, run: (cb: any) => void) => {
 };
 
 describe("async fd family", () => {
+  it("honors platform append semantics without moving the shared cursor", async () => {
+    if (process.platform !== "darwin" && process.platform !== "linux") return;
+    const { file, cleanup } = tmp("abcdef");
+    const handle = await fs.promises.open(file, "a+");
+    try {
+      const byte = Buffer.alloc(1);
+      expect(fs.readSync(handle.fd, byte, 0, 1, null)).toBe(1);
+      expect(fs.writeSync(handle.fd, "X", 2)).toBe(1);
+      const [count] = await call((cb) => fs.write(handle.fd, Buffer.from("Y"), 0, 1, 3, cb));
+      expect(count).toBe(1);
+      const result = await handle.writev([Buffer.from("Z"), Buffer.from("!")], 4);
+      expect(result.bytesWritten).toBe(2);
+      expect(fs.readSync(handle.fd, byte, 0, 1, null)).toBe(1);
+      expect(byte.toString()).toBe("b");
+      expect(fs.readFileSync(file, "utf8")).toBe(
+        process.platform === "darwin" ? "abXYZ!" : "abcdefXYZ!"
+      );
+    } finally {
+      await handle.close();
+      cleanup();
+    }
+  });
+
   it("fstat reports the descriptor's size", async () => {
     const { file, cleanup } = tmp("abcdef");
     const fd = fs.openSync(file, "r");

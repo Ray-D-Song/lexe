@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Arc, RwLock,
@@ -11,8 +11,10 @@ use std::{
 use lexe_buffer::Buffer;
 use lexe_context::CtxExtension;
 use lexe_events::{EmitError, Emitter, EventEmitter, EventKey, EventList};
+use lexe_net::BlockList;
 use lexe_utils::{
     bytes::ObjectBytes,
+    error::ErrorExtensions,
     event_loop::{self, EventLoopRef},
     latch::Latch,
     object::ObjectExt,
@@ -21,7 +23,8 @@ use lexe_utils::{
 use rquickjs::{
     class::{Trace, Tracer},
     prelude::{Opt, Rest, This},
-    Class, Ctx, Exception, FromJs, Function, IntoJs, JsLifetime, Object, Result, Value,
+    CatchResultExt, Class, Ctx, Exception, FromJs, Function, IntoJs, JsLifetime, Object, Result,
+    Value,
 };
 use tokio::{
     net::UdpSocket,
@@ -30,7 +33,7 @@ use tokio::{
 use tracing::trace;
 
 use crate::sockopts::{
-    configure_and_bind_socket, disconnect_udp_socket, make_coded_exception, resolve_socket_addr,
+    configure_and_bind_socket, disconnect_udp_socket, resolve_socket_addr,
     sock_get_recv_buffer_size, sock_get_send_buffer_size, sock_membership, sock_set_broadcast,
     sock_set_multicast_interface, sock_set_multicast_loopback, sock_set_multicast_ttl,
     sock_set_recv_buffer_size, sock_set_send_buffer_size, sock_set_ttl, sock_source_membership,
@@ -41,7 +44,11 @@ const CONNECT_DISCONNECTED: u8 = 0;
 const CONNECT_CONNECTING: u8 = 1;
 const CONNECT_CONNECTED: u8 = 2;
 
-type SendResult = std::result::Result<usize, String>;
+enum SendError {
+    Blocked(IpAddr),
+    Io(String),
+}
+type SendResult = std::result::Result<usize, SendError>;
 type SendMessage = (
     Vec<u8>,
     Option<(String, u16)>,
@@ -55,6 +62,8 @@ pub struct Socket<'js> {
     is_bound: Arc<AtomicBool>,
     is_closed: Arc<AtomicBool>,
     is_ipv6: bool,
+    send_block_list: Option<Class<'js, BlockList>>,
+    receive_block_list: Option<Class<'js, BlockList>>,
     bind_options: SocketBindOptions,
     local_address: Option<String>,
     local_port: Option<u16>,
@@ -78,6 +87,8 @@ unsafe impl<'js> JsLifetime<'js> for Socket<'js> {
 impl<'js> Trace<'js> for Socket<'js> {
     fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
         self.emitter.trace(tracer);
+        self.send_block_list.trace(tracer);
+        self.receive_block_list.trace(tracer);
     }
 }
 
@@ -270,6 +281,8 @@ impl<'js> Socket<'js> {
         callback: Opt<Function<'js>>,
     ) -> Result<Class<'js, Self>> {
         let mut bind_options = SocketBindOptions::default();
+        let mut send_block_list = None;
+        let mut receive_block_list = None;
         let mut signal_val: Option<Value<'js>> = None;
 
         let socket_type = if let Some(obj) = type_or_options.as_object() {
@@ -286,6 +299,8 @@ impl<'js> Socket<'js> {
             bind_options.ipv6_only = obj.get_optional::<_, bool>("ipv6Only")?.unwrap_or(false);
             bind_options.recv_buffer_size = obj.get_optional::<_, usize>("recvBufferSize")?;
             bind_options.send_buffer_size = obj.get_optional::<_, usize>("sendBufferSize")?;
+            send_block_list = BlockList::option(obj, "sendBlockList")?;
+            receive_block_list = BlockList::option(obj, "receiveBlockList")?;
             if let Some(sig) = obj.get_optional::<_, Value<'js>>("signal")? {
                 if !sig.is_undefined() && !sig.is_null() {
                     signal_val = Some(sig);
@@ -325,6 +340,8 @@ impl<'js> Socket<'js> {
             is_bound: Arc::new(AtomicBool::new(false)),
             is_closed: Arc::new(AtomicBool::new(false)),
             is_ipv6,
+            send_block_list,
+            receive_block_list,
             bind_options,
             local_address: None,
             local_port: None,
@@ -465,6 +482,7 @@ impl<'js> Socket<'js> {
                 if recv_started {
                     let recv_socket = socket_arc.clone();
                     let recv_class = socket_class.clone();
+                    let receive_block_list = socket_class.borrow().receive_block_list.clone();
                     let recv_closed = is_closed.clone();
                     let recv_running = receiver_running.clone();
                     let recv_ctx = ctx.clone();
@@ -490,6 +508,9 @@ impl<'js> Socket<'js> {
                                     result = recv_socket.recv_from(&mut buf) => {
                                         match result {
                                             Ok((size, peer_addr)) => {
+                                                if BlockList::denies(receive_block_list.as_ref(), peer_addr.ip())? {
+                                                    continue;
+                                                }
                                                 let data = Buffer(buf[..size].to_vec()).into_js(&recv_ctx)?;
                                                 let info = Object::new(recv_ctx.clone())?;
                                                 info.set("address", peer_addr.ip().to_string())?;
@@ -537,6 +558,7 @@ impl<'js> Socket<'js> {
                 let mut close_rx = send_close_rx;
                 let send_ctx = ctx.clone();
                 let send_loop_ref = socket_class.borrow().loop_ref.clone();
+                let send_block_list = socket_class.borrow().send_block_list.clone();
                 ctx.spawn_exit(async move {
                     let send_result: Result<()> = async {
                         loop {
@@ -561,7 +583,15 @@ impl<'js> Socket<'js> {
                                     let io_res = match dest_opt {
                                         Some((dest_host, dest_port)) => {
                                             match resolve_socket_addr(&dest_host, dest_port, is_ipv6).await {
-                                                Ok(target) => send_socket.send_to(&bytes, target).await,
+                                                Ok(target) => {
+                                                    if BlockList::denies(send_block_list.as_ref(), target.ip())? {
+                                                        if let Some(tx) = result_tx {
+                                                            let _ = tx.send(Err(SendError::Blocked(target.ip())));
+                                                        }
+                                                        continue;
+                                                    }
+                                                    send_socket.send_to(&bytes, target).await
+                                                },
                                                 Err(e) => Err(e),
                                             }
                                         },
@@ -573,7 +603,7 @@ impl<'js> Socket<'js> {
 
                                     if let Some(result_tx) = result_tx {
                                         result_tx
-                                            .send(io_res.map_err(|e| e.to_string()))
+                                            .send(io_res.map_err(|e| SendError::Io(e.to_string())))
                                             .map_err(|_| Exception::throw_message(&send_ctx, "Failed to call callback in send, channel closed!"))?;
                                         continue;
                                     }
@@ -755,20 +785,31 @@ impl<'js> Socket<'js> {
         let socket_class = this.0.clone();
         ctx.clone().spawn_exit(async move {
             ready_latch.wait().await;
-            let res: std::result::Result<SocketAddr, String> = async {
+            let res: Result<SocketAddr> = async {
                 let sock_opt = socket_class.borrow().socket.clone();
                 let Some(sock) = sock_opt else {
-                    return Err("Not running".to_string());
+                    return Err(throw_coded(
+                        &ctx,
+                        "Error",
+                        "ERR_SOCKET_DGRAM_NOT_RUNNING",
+                        "Not running",
+                    ));
                 };
                 let peer = resolve_socket_addr(&address, port, is_ipv6)
                     .await
-                    .map_err(|e| e.to_string())?;
-                sock.connect(peer).await.map_err(|e| e.to_string())?;
+                    .map_err(|e| throw_coded(&ctx, "Error", "EINVAL", e.to_string()))?;
+                let list = socket_class.borrow().send_block_list.clone();
+                if BlockList::denies(list.as_ref(), peer.ip())? {
+                    return Err(ctx.throw(BlockList::blocked_error(&ctx, peer.ip())?));
+                }
+                sock.connect(peer)
+                    .await
+                    .map_err(|e| throw_coded(&ctx, "Error", "EINVAL", e.to_string()))?;
                 Ok(peer)
             }
             .await;
 
-            match res {
+            match res.catch(&ctx) {
                 Ok(peer) => {
                     if !is_closed.load(Ordering::SeqCst) {
                         *remote_addr.write().unwrap() = Some(peer);
@@ -789,15 +830,14 @@ impl<'js> Socket<'js> {
                         Self::emit_str(socket_class, &ctx, "connect", vec![], false)?;
                     }
                 },
-                Err(err_msg) => {
+                Err(error) => {
                     connect_state.store(CONNECT_DISCONNECTED, Ordering::SeqCst);
                     *remote_addr.write().unwrap() = None;
                     connect_latch.decrement();
+                    let err = error.into_value(&ctx)?;
                     if let Some(cb) = callback {
-                        let err = Exception::from_message(ctx.clone(), &err_msg)?;
                         cb.call::<_, ()>((err,))?;
                     } else {
-                        let err = make_coded_exception(&ctx, "Error", "EINVAL", &err_msg)?;
                         Self::emit_str(socket_class, &ctx, "error", vec![err], false)?;
                     }
                 },
@@ -1004,21 +1044,20 @@ impl<'js> Socket<'js> {
                     result_rx
                 };
 
-                let Some(result_rx) = result_rx else {
+                let (Some(result_rx), Some(cb)) = (result_rx, cb) else {
                     return Ok(());
                 };
-
-                let result = result_rx.await.unwrap_or(Err("Socket closed".to_string()));
-                let Some(cb) = cb else {
-                    result.or_throw(&ctx)?;
-                    return Ok(());
-                };
-
+                let result = result_rx
+                    .await
+                    .unwrap_or_else(|_| Err(SendError::Io("Socket closed".into())));
                 match result {
                     Ok(sent) => {
                         cb.call::<_, ()>((Value::new_null(ctx.clone()), sent))?;
                     },
-                    Err(e) => {
+                    Err(SendError::Blocked(ip)) => {
+                        cb.call::<_, ()>((BlockList::blocked_error(&ctx, ip)?,))?;
+                    },
+                    Err(SendError::Io(e)) => {
                         let err = Exception::from_message(ctx.clone(), &e)?;
                         cb.call::<_, ()>((err,))?;
                     },

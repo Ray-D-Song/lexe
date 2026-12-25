@@ -2210,6 +2210,7 @@ dependencies = [
  "lexe_buffer",
  "lexe_context",
  "lexe_events",
+ "lexe_net",
  "lexe_test",
  "lexe_utils",
  "libc",

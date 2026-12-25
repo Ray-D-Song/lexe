@@ -24,6 +24,69 @@ impl<'js> ErrorExtensions<'js> for CaughtError<'js> {
     }
 }
 
+/// Owned error data is the only part of a thrown JS exception that may
+/// outlive its worker runtime. Never send a QuickJS value across threads.
+#[derive(Clone, Debug, Default)]
+pub struct WorkerError {
+    name: String,
+    message: String,
+    stack: Option<String>,
+    code: Option<String>,
+}
+
+impl From<String> for WorkerError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<CaughtError<'_>> for WorkerError {
+    fn from(error: CaughtError<'_>) -> Self {
+        match error {
+            CaughtError::Exception(error) => Self::capture(&error),
+            other => other.to_string().into(),
+        }
+    }
+}
+
+impl WorkerError {
+    pub fn capture(error: &Exception<'_>) -> Self {
+        let obj = error.as_object();
+        // User-defined accessors can throw. An error reporting a failure
+        // must not replace it or leave another pending exception.
+        let field = |key: &str| obj.get::<_, String>(key).catch(obj.ctx()).ok();
+        Self {
+            name: field("name").unwrap_or_default(),
+            message: field("message").unwrap_or_default(),
+            code: field("code"),
+            stack: field("stack"),
+        }
+    }
+
+    pub fn into_exception<'js>(self, ctx: &Ctx<'js>) -> Result<rquickjs::Object<'js>> {
+        use crate::primordials::{BasePrimordials, Primordial};
+        let ctor = match self.name.as_str() {
+            "TypeError" => BasePrimordials::get(ctx)?.constructor_type_error.clone(),
+            "RangeError" => BasePrimordials::get(ctx)?.constructor_range_error.clone(),
+            "SyntaxError" | "ReferenceError" | "EvalError" | "URIError" => {
+                ctx.globals().get(self.name)?
+            },
+            _ => BasePrimordials::get(ctx)?.constructor_error.clone(),
+        };
+        let error: rquickjs::Object = ctor.construct((self.message,))?;
+        if let Some(code) = self.code {
+            error.set("code", code)?;
+        }
+        if let Some(stack) = self.stack {
+            error.prop("stack", Property::from(stack).writable().configurable())?;
+        }
+        Ok(error)
+    }
+}
+
 /// Return a native error with the same message descriptor as new Error().
 pub fn system_error<'js>(ctx: &Ctx<'js>, message: &str) -> Result<Exception<'js>> {
     let error = Exception::from_message(ctx.clone(), message)?;

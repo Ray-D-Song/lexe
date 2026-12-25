@@ -155,7 +155,7 @@ impl<'js> TimerHandle<'js> {
                 h.loop_ref.clone(),
             )
         };
-        if cancelled.get() {
+        if cancelled.get() || loop_ref.is_stopping() {
             return Ok(this.0);
         }
 
@@ -399,12 +399,6 @@ pub fn set_timeout_interval<'js>(
     // process-wide unique hook_resource_id so it cannot collide with
     // TickObject / Microtask entries in the shared id_map.
     let id = TIMER_ID.fetch_add(1, Ordering::Relaxed);
-    let hook_id = allocate_hook_resource_id();
-    invoke_async_hook(ctx, HookType::Init, provider_type, hook_id)?;
-
-    let js_callback = cb.clone();
-    let callback = Persistent::<Function>::save(ctx, cb);
-
     let rt_ptr = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
     let rt_key = event_loop::rt_key_from_ptr(rt_ptr as *mut std::ffi::c_void);
     let loop_ref = if referenced {
@@ -413,35 +407,45 @@ pub fn set_timeout_interval<'js>(
         EventLoopRef::new_unreferenced(rt_key)
     };
 
-    let cancelled = (!is_immediate).then(|| Rc::new(Cell::new(false)));
-    let timeout = Timeout {
-        deadline,
-        callback,
-        raw_ctx: ctx.as_raw(),
-        hook_id,
-        repeating,
-        interval: delay,
-        cancelled: cancelled.clone(),
-        loop_ref: loop_ref.clone(),
-    };
-
-    let mut rt_timer = RT_TIMER_STATE.lock().unwrap();
-    let state = get_timer_state(&mut rt_timer, rt_ptr);
-    state.timers.insert(id, timeout);
-    if state.running {
-        if deadline <= state.deadline {
-            state.deadline = deadline;
-            state.notify.notify_one();
-        }
-    } else if should_keep_timer_loop(state, rt_key) {
-        let next_deadline = earliest_timer_deadline(state).unwrap_or(deadline);
-        state.running = true;
-        state.deadline = next_deadline;
-        let timer_abort = state.notify.clone();
-        drop(rt_timer);
-        create_spawn_loop(rt_ptr, ctx, timer_abort, next_deadline)?;
+    // A file operation may settle while a terminated worker drains its
+    // native tasks. Its continuation must not pin the JS runtime again.
+    let stopping = loop_ref.is_stopping();
+    let cancelled = (!is_immediate).then(|| Rc::new(Cell::new(stopping)));
+    if stopping {
+        loop_ref.unreference();
     } else {
-        drop(rt_timer);
+        let hook_id = allocate_hook_resource_id();
+        invoke_async_hook(ctx, HookType::Init, provider_type, hook_id)?;
+        let callback = Persistent::<Function>::save(ctx, cb.clone());
+        let timeout = Timeout {
+            deadline,
+            callback,
+            raw_ctx: ctx.as_raw(),
+            hook_id,
+            repeating,
+            interval: delay,
+            cancelled: cancelled.clone(),
+            loop_ref: loop_ref.clone(),
+        };
+
+        let mut rt_timer = RT_TIMER_STATE.lock().unwrap();
+        let state = get_timer_state(&mut rt_timer, rt_ptr);
+        state.timers.insert(id, timeout);
+        if state.running {
+            if deadline <= state.deadline {
+                state.deadline = deadline;
+                state.notify.notify_one();
+            }
+        } else if should_keep_timer_loop(state, rt_key) {
+            let next_deadline = earliest_timer_deadline(state).unwrap_or(deadline);
+            state.running = true;
+            state.deadline = next_deadline;
+            let timer_abort = state.notify.clone();
+            drop(rt_timer);
+            create_spawn_loop(rt_ptr, ctx, timer_abort, next_deadline)?;
+        } else {
+            drop(rt_timer);
+        }
     }
 
     if is_immediate {
@@ -461,7 +465,7 @@ pub fn set_timeout_interval<'js>(
                 id,
                 rt: rt_key,
                 loop_ref,
-                callback: Some(js_callback),
+                callback: (!stopping).then_some(cb),
                 interval: delay,
                 repeating,
                 referenced,
@@ -806,6 +810,17 @@ pub fn init<'js>(ctx: &Ctx<'js>) -> Result<()> {
     rt_timers.push(RuntimeTimerState::new(rt_ptr));
     drop(rt_timers);
 
+    event_loop::register_runtime_cleanup(event_loop::rt_key_from_ptr(rt_ptr.cast()), |rt| {
+        // Drop the state's last callback owners outside the registry lock,
+        // before QuickJS frees the runtime or reuses its address.
+        let _removed = {
+            let mut states = RT_TIMER_STATE.lock().unwrap();
+            states
+                .iter()
+                .position(|state| state.rt == rt.cast())
+                .map(|i| states.swap_remove(i))
+        };
+    });
     lexe_utils::perf::set_timer_loop_resume_hook(resume_timer_loop_if_idle);
 
     let native_set_timeout = Function::new(ctx.clone(), move |ctx, cb, delay: Opt<f64>| {

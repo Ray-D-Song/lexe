@@ -24,7 +24,7 @@
     } catch {
       message = "Uncaught exception";
     }
-    fatalExit(message);
+    fatalExit(message, error);
   }
   Object.defineProperty(proc, Symbol.for("lexe.fatalException"), { value: fatal });
   proc.nextTick = function nextTick(callback, ...args) {

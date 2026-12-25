@@ -511,6 +511,13 @@ jobs:
             git submodule sync -- refs/node
             git submodule update --init --depth 1 refs/node
             node compat/node-upstream/run.mjs target/debug/lexe --passing-only
+            failed=0
+            for lane in behavior interop upstream; do
+              node compat/audit/run.mjs target/debug/lexe --lane "$lane" --require-pass \
+                --select "compat/audit/regressions/$lane.txt" --timeout-ms 30000 --jobs 3 \
+                --out "target/audit-$lane.jsonl" || failed=1
+            done
+            exit "$failed"
           else
             node compat/run.mjs "${{ matrix.case }}" target/debug/lexe
             if [ "${{ matrix.case }}" = "api-surface" ]; then
@@ -522,6 +529,7 @@ jobs:
         with:
           name: compat-${{ matrix.case }}-ubuntu-latest-logs
           path: |
+            target/audit-*.jsonl
             compat/${{ matrix.case }}/compat.log
             compat/${{ matrix.case }}/.next
             compat/${{ matrix.case }}/dist

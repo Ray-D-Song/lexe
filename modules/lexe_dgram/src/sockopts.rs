@@ -24,17 +24,10 @@ pub fn throw_coded<'js>(
     code: &str,
     message: impl AsRef<str>,
 ) -> Error {
-    let msg = message.as_ref();
-    let ctor: Function<'js> = match ctx.eval(err_name) {
-        Ok(f) => f,
+    let val = match make_coded_exception(ctx, err_name, code, message.as_ref()) {
+        Ok(val) => val,
         Err(err) => return err,
     };
-    let Ok(val): Result<Value<'js>> = ctor.call((msg,)) else {
-        return Exception::throw_message(ctx, msg);
-    };
-    if let Some(obj) = val.as_object() {
-        let _ = obj.set("code", code);
-    }
     match Exception::from_value(val) {
         Ok(exc) => exc.throw(),
         Err(err) => err,

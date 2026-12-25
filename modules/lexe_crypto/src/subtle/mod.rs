@@ -160,6 +160,20 @@ pub fn to_name_and_maybe_object<'js, 'a>(
     Ok((name, obj))
 }
 
+pub(crate) fn dom_error(ctx: &Ctx<'_>, name: &str, message: &str) -> rquickjs::Error {
+    let ctor = match ctx
+        .globals()
+        .get::<_, rquickjs::function::Constructor>("DOMException")
+    {
+        Ok(ctor) => ctor,
+        Err(_) => return Exception::throw_message(ctx, message),
+    };
+    match ctor.construct::<_, Value>((message, name)) {
+        Ok(value) => ctx.throw(value),
+        Err(error) => error,
+    }
+}
+
 pub fn algorithm_mismatch_error<T>(ctx: &Ctx<'_>, expected_algorithm: &str) -> Result<T> {
     Err(Exception::throw_message(
         ctx,

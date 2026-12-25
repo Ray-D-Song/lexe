@@ -349,6 +349,7 @@ test("CLI smoke test runs a control pair, verifies output, and refuses to overwr
     "behavior",
     "--filter",
     "^fs/sequence/0$",
+    "--require-pass",
     "--out",
     out,
   ];
@@ -359,6 +360,30 @@ test("CLI smoke test runs a control pair, verifies output, and refuses to overwr
   assert.deepEqual(summary.priority, { pass: 1 });
   assert.ok((await stat(path.join(report, "cases.jsonl"))).size > 0);
 });
+
+test(
+  "--require-pass fails on a broken runtime and still writes the complete run",
+  {
+    skip: process.platform === "win32",
+  },
+  async (t) => {
+    const dir = await scratch(t);
+    const target = path.join(dir, "broken");
+    await writeFile(target, '#!/bin/sh\nif [ "$1" = --version ]; then echo broken; else exit 13; fi\n', {
+      mode: 0o755,
+    });
+    const args = [script("run.mjs"), target, "--lane", "behavior", "--filter", "^fs/sequence/[01]$"];
+    const { stdout } = await cli(process.execPath, args);
+    assert.equal(JSON.parse(stdout.trim().split("\n").at(-1)).count, 2);
+    await assert.rejects(cli(process.execPath, [...args, "--require-pass"]), (error) => {
+      assert.equal(error.code, 1);
+      assert.match(error.stderr, /fs\/sequence\/0/);
+      assert.match(error.stderr, /fs\/sequence\/1/);
+      assert.equal(JSON.parse(error.stdout.trim().split("\n").at(-1)).count, 2);
+      return true;
+    });
+  }
+);
 
 test("discovery and skipped controls cannot rewrite or promote a reviewed CI entry", async (t) => {
   const dir = await scratch(t);

@@ -371,6 +371,91 @@ test("terminate interrupts a blocked worker and releases its port before one exi
   assert.equal(run(entry), "ERR_WORKER_MESSAGING_TIMEOUT\n1 -1 [[1]] true");
 });
 
+test("worker stack limits produce one typed error and leave the parent usable", () => {
+  const entry = fixture(
+    "worker-overflow.mjs",
+    `
+    import { Worker } from "node:worker_threads"
+    async function run(code, resourceLimits) {
+      const worker = new Worker(code, { eval: true, resourceLimits })
+      const events = []
+      worker.on("error", error => events.push([error.constructor.name, error.message]))
+      worker.on("message", value => events.push(value))
+      worker.on("exit", code => events.push(code))
+      await new Promise(resolve => worker.once("exit", resolve))
+      await new Promise(resolve => setImmediate(resolve))
+      console.log(JSON.stringify(events))
+    }
+    for (const limits of [undefined, { stackSizeMb: 0.5 }, { stackSizeMb: 2 }]) {
+      await run("function recur() { recur() } recur()", limits)
+    }
+    await run("process.nextTick(() => { throw new TypeError('async worker') })")
+    await run("require('node:worker_threads').parentPort.postMessage('alive')")
+  `
+  );
+  const overflow = [["RangeError", "Maximum call stack size exceeded"], 1];
+  assert.deepEqual(
+    run(entry)
+      .split("\n")
+      .map((line) => JSON.parse(line)),
+    [overflow, overflow, overflow, [["TypeError", "async worker"], 1], ["alive", 0]]
+  );
+});
+
+test("worker termination between file I/O and continuation delivery releases the runtime", () => {
+  const child = fixture(
+    "worker-io.cjs",
+    `
+    const { parentPort, workerData } = require("node:worker_threads")
+    const { open } = require("node:fs/promises")
+    const { scheduler } = require("node:timers/promises")
+    function barrier(stage) {
+      if (workerData !== stage) return
+      parentPort.postMessage(stage)
+      // Hold this exact turn until terminate() interrupts it. No sleeps
+      // or assumptions about relative thread speeds.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)
+    }
+    const pending = open(__filename)
+    barrier("submitted")
+    pending.then(file => file.close()).then(() => {
+      queueMicrotask(() => {
+        scheduler.yield().then(() => parentPort.postMessage("unexpected"))
+        barrier("delivered")
+      })
+      barrier("queued")
+    })
+  `
+  );
+  const entry = fixture(
+    "terminate-io.mjs",
+    `
+    import { Worker } from "node:worker_threads"
+    import { once } from "node:events"
+    for (const stage of ["submitted", "queued", "delivered"]) {
+      const worker = new Worker(${JSON.stringify(child)}, { workerData: stage })
+      const events = []
+      worker.on("message", msg => events.push(msg))
+      worker.on("error", error => events.push(error.name))
+      worker.on("exit", code => events.push(code))
+      await once(worker, "message")
+      const statuses = await Promise.all([worker.terminate(), worker.terminate()])
+      await new Promise(resolve => setImmediate(resolve))
+      console.log(JSON.stringify([events, statuses]))
+    }
+  `
+  );
+  assert.deepEqual(
+    run(entry)
+      .split("\n")
+      .map((line) => JSON.parse(line)),
+    ["submitted", "queued", "delivered"].map((stage) => [
+      [stage, 1],
+      [1, 1],
+    ])
+  );
+});
+
 test("nested workers deliver queued port messages and release listeners on natural exit", () => {
   const entry = fixture("worker-tree.cjs", `
     const { Worker, parentPort, MessageChannel, isMainThread, workerData } = require("node:worker_threads")

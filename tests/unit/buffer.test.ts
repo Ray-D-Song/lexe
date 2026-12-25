@@ -380,6 +380,18 @@ describe("Buffer.from", () => {
     expect(b.toString()).toEqual("BCD");
     expect(c.toString()).toEqual("ABCDE");
   });
+
+  it("treats backing buffer wrappers as array-like, without exposing their storage", () => {
+    for (const buffer of [new ArrayBuffer(24), new SharedArrayBuffer(24)]) {
+      const shared = Buffer.from(buffer);
+      new Uint8Array(buffer)[1] = 42;
+      expect(shared[1]).toBe(42);
+      expect(Buffer.byteLength(buffer)).toBe(24);
+      expect(Buffer.from({ buffer } as any).length).toBe(0);
+      expect(Buffer.from({ buffer, length: 1, 0: 9 } as any)[0]).toBe(9);
+    }
+    expect(() => Buffer.from({ buffer: {} } as any)).toThrow(TypeError);
+  });
 });
 
 describe("Buffer.isBuffer", () => {

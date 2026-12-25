@@ -67,7 +67,7 @@ use crate::{
         validate_header_name_str, validate_header_value, validate_header_value_str, ErrorKind,
         HeaderStore,
     },
-    io::{wait_destroy, HttpServerIo, WriteCmd},
+    io::{wait_destroy, HttpServerIo, ResponseTrailers, WriteCmd},
     lenient_http1::{serve_lenient_connection, LenientClientError, LenientConnConfig},
 };
 
@@ -284,6 +284,8 @@ impl Drop for ActiveResponseGuard {
 
 struct TrackedResponseBody {
     inner: BoxBody<Bytes, Infallible>,
+    trailers: Option<ResponseTrailers>,
+    before_end: Option<oneshot::Receiver<()>>,
     _guard: ActiveResponseGuard,
 }
 
@@ -295,11 +297,27 @@ impl hyper::body::Body for TrackedResponseBody {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
-        std::pin::Pin::new(&mut self.inner).poll_frame(cx)
+        use std::{future::Future, pin::Pin, task::Poll};
+        if self.before_end.is_none() {
+            let item = Pin::new(&mut self.inner).poll_frame(cx);
+            if let (Some(control), Poll::Ready(Some(Ok(frame)))) = (&self.trailers, &item) {
+                if let Some(fields) = frame.trailers_ref() {
+                    self.before_end = Some(control.stage(fields));
+                }
+            }
+            if self.before_end.is_none() {
+                return item;
+            }
+        }
+        if let Some(wait) = &mut self.before_end {
+            let _ = std::task::ready!(Pin::new(wait).poll(cx));
+            self.before_end = None;
+        }
+        Poll::Ready(None)
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.before_end.is_none() && self.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
@@ -2576,11 +2594,14 @@ impl<'js> Server<'js> {
         }
         Ok(this.0)
     }
-    pub fn get_connections(&self, cb: Opt<Function<'js>>) -> Result<()> {
-        if let Some(cb) = cb.0 {
-            cb.call::<_, ()>((Undefined, self.connections.load(Ordering::Relaxed)))?;
-        }
-        Ok(())
+    pub fn get_connections(
+        this: This<Class<'js, Self>>,
+        ctx: Ctx<'js>,
+        cb: Opt<Value<'js>>,
+    ) -> Result<Class<'js, Self>> {
+        let count = this.borrow().connections.load(Ordering::Relaxed);
+        lexe_net::defer_connection_count(&ctx, cb, count)?;
+        Ok(this.0)
     }
     pub fn close(
         this: This<Class<'js, Self>>,
@@ -2604,15 +2625,17 @@ impl<'js> Server<'js> {
         }
 
         let callback = callback.0;
-        if let Some(callback) = callback.as_ref() {
-            Self::add_event_listener_str(
-                this.0.clone(),
-                &ctx,
-                "close",
-                callback.clone(),
-                true,
-                true,
-            )?;
+        if !this.borrow().closing.load(Ordering::Relaxed) {
+            if let Some(callback) = callback.as_ref() {
+                Self::add_event_listener_str(
+                    this.0.clone(),
+                    &ctx,
+                    "close",
+                    callback.clone(),
+                    false,
+                    true,
+                )?;
+            }
         }
 
         let mut server = this.borrow_mut();
@@ -3063,7 +3086,11 @@ where
             let service_pending = pending.clone();
             let service_destroy_rx = destroy_rx.clone();
             let service_hyper_upgraded = hyper_upgraded.clone();
+            let response_trailers = server_io.trailers.clone();
             let service = service_fn(move |request: HyperRequest<Incoming>| {
+                let trailers = (request.version() == hyper::Version::HTTP_11
+                    && request.method() != hyper::Method::HEAD
+                    && request.method() != hyper::Method::CONNECT).then(|| response_trailers.clone());
                 let active_requests = service_active_requests.clone();
                 let request_ctx = request_ctx.clone();
                 let server = service_server.clone();
@@ -3101,9 +3128,14 @@ where
                             // the response body so `keep_alive_timeout` cannot sever live
                             // streaming/SSE responses between chunks.
                             response.map(|res| {
+                                let trailers = trailers.filter(|_| !res.headers().contains_key(hyper::header::CONTENT_LENGTH)
+                                    && !res.status().is_informational()
+                                    && !matches!(res.status().as_u16(), 204 | 304));
                                 res.map(|inner| {
                                     TrackedResponseBody {
                                         inner,
+                                        trailers,
+                                        before_end: None,
                                         _guard: response_guard,
                                     }
                                     .boxed()

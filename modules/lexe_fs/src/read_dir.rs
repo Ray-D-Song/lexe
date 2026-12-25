@@ -9,7 +9,7 @@ use std::{fs::Metadata, path::PathBuf};
 use lexe_buffer::Buffer;
 use lexe_context::CtxExtension;
 use lexe_encoding::Encoder;
-use lexe_path::{ends_with_sep, CURRENT_DIR_STR};
+use lexe_path::join_path;
 use lexe_utils::fs::DirectoryWalker;
 use rquickjs::{
     atom::PredefinedAtom, function::Rest, prelude::Opt, Array, Class, Ctx, Exception, FromJs,
@@ -124,7 +124,7 @@ impl ReadDirEncoding {
 }
 
 struct ReadDirItem {
-    name: Vec<u8>,
+    path: PathBuf,
     metadata: Option<Metadata>,
 }
 
@@ -137,14 +137,42 @@ pub struct ReadDir {
 impl<'js> IntoJs<'js> for ReadDir {
     fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         let arr = Array::new(ctx.clone())?;
-        for (index, item) in self.items.into_iter().enumerate() {
-            let name_val = self.encoding.encode_name(ctx, item.name)?;
+        let mut items = self.items;
+        items.sort_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
+        for (index, item) in items.into_iter().enumerate() {
+            // A directory entry always comes from the walker rooted at `root`.
+            // Strip components, never a byte count (e.g. "./" vs "." or "/").
+            let relative = item
+                .path
+                .strip_prefix(&self.root)
+                .map_err(|_| Exception::throw_message(ctx, "Invalid directory entry path"))?;
+            let name = if item.metadata.is_some() {
+                relative
+                    .file_name()
+                    .ok_or_else(|| Exception::throw_message(ctx, "Invalid directory entry name"))?
+            } else {
+                relative.as_os_str()
+            };
+            #[cfg(unix)]
+            let bytes = name.as_bytes().to_vec();
+            #[cfg(not(unix))]
+            let bytes = name.to_string_lossy().as_bytes().to_vec();
+            let name_val = self.encoding.encode_name(ctx, bytes)?;
             if let Some(metadata) = item.metadata {
                 let dirent = Dirent { metadata };
 
                 let dirent = Class::instance(ctx.clone(), dirent)?;
                 dirent.set(PredefinedAtom::Name, name_val)?;
-                dirent.set("parentPath", &self.root)?;
+                // Preserve the caller's spelling for direct children. Node
+                // joins (and normalizes) each nested directory as it recurses.
+                if let Some(parent) = relative.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    dirent.set(
+                        "parentPath",
+                        join_path([self.root.as_str(), &parent.to_string_lossy()]),
+                    )?;
+                } else {
+                    dirent.set("parentPath", &self.root)?;
+                }
                 arr.set(index, dirent)?;
             } else {
                 arr.set(index, name_val)?;
@@ -156,35 +184,29 @@ impl<'js> IntoJs<'js> for ReadDir {
 
 pub async fn read_dir<'js>(
     ctx: Ctx<'js>,
-    mut path: String,
+    path: String,
     options: Opt<Value<'js>>,
 ) -> Result<ReadDir> {
-    let (with_file_types, encoding, skip_root_pos, mut directory_walker) =
-        process_options_and_create_directory_walker(&mut path, options);
+    let opts = process_options_and_create_directory_walker(&path, options);
+    read_entries(&path, opts)
+        .await
+        .map_err(|err| throw_fs_error(&ctx, err, "scandir", &path))
+}
 
+async fn read_entries(
+    root: &str,
+    (with_file_types, encoding, mut walker): OptionsAndDirectoryWalker,
+) -> std::io::Result<ReadDir> {
     let mut items = Vec::with_capacity(64);
-
-    loop {
-        match directory_walker.walk().await {
-            Ok(Some((child, metadata))) => {
-                append_directory_and_metadata_to_vec(
-                    with_file_types,
-                    skip_root_pos,
-                    &mut items,
-                    child,
-                    metadata,
-                );
-            },
-            Ok(None) => break,
-            Err(err) => return Err(throw_fs_error(&ctx, err, "scandir", &path)),
-        }
+    while let Some((path, metadata)) = walker.walk().await? {
+        items.push(ReadDirItem {
+            path,
+            metadata: with_file_types.then_some(metadata),
+        });
     }
-
-    items.sort_by(|a, b| a.name.cmp(&b.name));
-
     Ok(ReadDir {
         items,
-        root: path,
+        root: root.into(),
         encoding,
     })
 }
@@ -228,40 +250,9 @@ pub fn readdir_callback<'js>(ctx: Ctx<'js>, path: String, args: Rest<Value<'js>>
         },
     };
 
-    let mut path_mut = path.clone();
-    let (with_file_types, encoding, skip_root_pos, mut directory_walker) =
-        process_options_and_create_directory_walker(&mut path_mut, Opt(options));
-
+    let opts = process_options_and_create_directory_walker(&path, Opt(options));
     ctx.clone().spawn_exit_simple(async move {
-        // Inline the walk so callback failures can use create_fs_error without
-        // going through throw_fs_error (which is for sync Result throws).
-        let walk_result = async {
-            let mut items = Vec::with_capacity(64);
-            loop {
-                match directory_walker.walk().await {
-                    Ok(Some((child, metadata))) => {
-                        append_directory_and_metadata_to_vec(
-                            with_file_types,
-                            skip_root_pos,
-                            &mut items,
-                            child,
-                            metadata,
-                        );
-                    },
-                    Ok(None) => break,
-                    Err(err) => return Err(err),
-                }
-            }
-            items.sort_by(|a, b| a.name.cmp(&b.name));
-            Ok(ReadDir {
-                items,
-                root: path_mut,
-                encoding,
-            })
-        }
-        .await;
-
-        match walk_result {
+        match read_entries(&path, opts).await {
             Ok(entries) => {
                 let value = entries.into_js(&ctx)?;
                 defer_fs_callback(&ctx, callback, None, Some(value))?;
@@ -279,31 +270,21 @@ pub fn readdir_callback<'js>(ctx: Ctx<'js>, path: String, args: Rest<Value<'js>>
 
 pub fn read_dir_sync<'js>(
     ctx: Ctx<'js>,
-    mut path: String,
+    path: String,
     options: Opt<Value<'js>>,
 ) -> Result<ReadDir> {
-    let (with_file_types, encoding, skip_root_pos, mut directory_walker) =
-        process_options_and_create_directory_walker(&mut path, options);
-
+    let (with_file_types, encoding, mut walker) =
+        process_options_and_create_directory_walker(&path, options);
     let mut items = Vec::with_capacity(64);
-    loop {
-        match directory_walker.walk_sync() {
-            Ok(Some((child, metadata))) => {
-                append_directory_and_metadata_to_vec(
-                    with_file_types,
-                    skip_root_pos,
-                    &mut items,
-                    child,
-                    metadata,
-                );
-            },
-            Ok(None) => break,
-            Err(err) => return Err(throw_fs_error(&ctx, err, "scandir", &path)),
-        }
+    while let Some((path, metadata)) = walker
+        .walk_sync()
+        .map_err(|err| throw_fs_error(&ctx, err, "scandir", &path))?
+    {
+        items.push(ReadDirItem {
+            path,
+            metadata: with_file_types.then_some(metadata),
+        });
     }
-
-    items.sort_by(|a, b| a.name.cmp(&b.name));
-
     Ok(ReadDir {
         items,
         root: path,
@@ -311,15 +292,10 @@ pub fn read_dir_sync<'js>(
     })
 }
 
-type OptionsAndDirectoryWalker = (
-    bool,
-    ReadDirEncoding,
-    usize,
-    DirectoryWalker<fn(&str) -> bool>,
-);
+type OptionsAndDirectoryWalker = (bool, ReadDirEncoding, DirectoryWalker<fn(&str) -> bool>);
 
 fn process_options_and_create_directory_walker(
-    path: &mut String,
+    path: &str,
     options: Opt<Value<'_>>,
 ) -> OptionsAndDirectoryWalker {
     let mut with_file_types = false;
@@ -352,56 +328,11 @@ fn process_options_and_create_directory_walker(
         }
     };
 
-    if ends_with_sep(path) {
-        path.pop();
-    }
-
-    let skip_root_pos = {
-        match path.as_str() {
-            // . | ./
-            "." | CURRENT_DIR_STR => path.len(),
-            // path
-            _ => path.len() + 1,
-        }
-    };
-
     let mut directory_walker: DirectoryWalker<fn(&str) -> bool> =
-        DirectoryWalker::new(PathBuf::from(&path), |_| true);
+        DirectoryWalker::new(PathBuf::from(path), |_| true);
 
     if is_recursive {
         directory_walker.set_recursive(true);
     }
-    (with_file_types, encoding, skip_root_pos, directory_walker)
-}
-
-fn append_directory_and_metadata_to_vec(
-    with_file_types: bool,
-    skip_root_pos: usize,
-    items: &mut Vec<ReadDirItem>,
-    child: PathBuf,
-    metadata: Metadata,
-) {
-    let metadata = if with_file_types {
-        Some(metadata)
-    } else {
-        None
-    };
-
-    #[cfg(unix)]
-    let name = {
-        let os = child.into_os_string();
-        let bytes = os.as_bytes();
-        bytes.get(skip_root_pos..).unwrap_or(bytes).to_vec()
-    };
-    #[cfg(not(unix))]
-    let name = {
-        let lossy = child.into_os_string().to_string_lossy().into_owned();
-        lossy
-            .get(skip_root_pos..)
-            .unwrap_or(&lossy)
-            .as_bytes()
-            .to_vec()
-    };
-
-    items.push(ReadDirItem { name, metadata })
+    (with_file_types, encoding, directory_walker)
 }

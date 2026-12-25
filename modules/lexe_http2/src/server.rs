@@ -1291,7 +1291,7 @@ fn start_handshake<'js>(
                 serve_h2_io(ctx2, server, session, io, close_rx, control).await
             },
             HandshakeSocket::Net(net_cls) => {
-                let (reader, writer, prefix) = NetSocket::begin_tls_handoff(&ctx2, net_cls).await?;
+                let (reader, writer, prefix) = NetSocket::begin_handoff(&ctx2, net_cls).await?;
                 if !pre_buffered.is_empty() {
                     pre_buffered.extend_from_slice(&prefix);
                 } else {

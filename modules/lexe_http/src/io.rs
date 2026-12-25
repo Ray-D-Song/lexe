@@ -14,6 +14,45 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 
+// Hyper drops undeclared response trailers or requires TE: trailers. Node's
+// addTrailers can be called after headers and body data have already been sent.
+// Park the body at the trailer frame until Hyper flushes all preceding bytes.
+// The next write starts at the final chunk, even if the body itself contains
+// the bytes "0\r\n\r\n". Never scan arbitrary payload for chunk boundaries.
+type StagedTrailers = (Vec<u8>, oneshot::Sender<()>);
+
+#[derive(Clone, Default)]
+pub(crate) struct ResponseTrailers(Arc<Mutex<Option<StagedTrailers>>>);
+
+impl ResponseTrailers {
+    pub(crate) fn stage(&self, fields: &hyper::HeaderMap) -> oneshot::Receiver<()> {
+        let mut end = b"0\r\n".to_vec();
+        for (name, value) in fields {
+            // Keep framing and routing headers out of the trailer section.
+            if matches!(
+                name.as_str(),
+                "transfer-encoding"
+                    | "content-length"
+                    | "host"
+                    | "connection"
+                    | "trailer"
+                    | "te"
+                    | "upgrade"
+            ) {
+                continue;
+            }
+            end.extend_from_slice(name.as_str().as_bytes());
+            end.extend_from_slice(b": ");
+            end.extend_from_slice(value.as_bytes());
+            end.extend_from_slice(b"\r\n");
+        }
+        end.extend_from_slice(b"\r\n");
+        let (tx, rx) = oneshot::channel();
+        *self.0.lock().unwrap() = Some((end, tx));
+        rx
+    }
+}
+
 pub(crate) enum WriteCmd {
     Bytes(Vec<u8>),
     InjectCloseNextHeader,
@@ -57,10 +96,13 @@ impl SharedWriteError {
 
 pub(crate) struct HttpServerIo<T> {
     read: ReadHalf<T>,
+    eof: bool,
     write_tx: mpsc::UnboundedSender<WriteCmd>,
     write_err: SharedWriteError,
     flush_rx: Option<oneshot::Receiver<io::Result<()>>>,
     shutdown_rx: Option<oneshot::Receiver<io::Result<()>>>,
+    pub(crate) trailers: ResponseTrailers,
+    final_chunk: Option<(usize, Vec<u8>)>,
 }
 
 impl<T> HttpServerIo<T>
@@ -86,10 +128,13 @@ where
         ));
         let io = Self {
             read,
+            eof: false,
             write_tx: write_tx.clone(),
             write_err,
             flush_rx: None,
             shutdown_rx: None,
+            trailers: ResponseTrailers::default(),
+            final_chunk: None,
         };
         (io, write_tx, writer_handle)
     }
@@ -105,20 +150,52 @@ impl<T: AsyncRead + Unpin> AsyncRead for HttpServerIo<T> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.read).poll_read(cx, buf)
+        if self.eof {
+            return Poll::Ready(Ok(()));
+        }
+        let remaining = buf.remaining();
+        let result = Pin::new(&mut self.read).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(()))) && remaining > 0 && buf.remaining() == remaining {
+            // Hyper drains reads before polling the service. If a complete
+            // request and FIN arrive together, give that request its first
+            // poll before reporting EOF. A still-pending response must then
+            // see the disconnect, so do not enable permanent half-close.
+            self.eof = true;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        result
     }
 }
 
 impl<T: Unpin> AsyncWrite for HttpServerIo<T> {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if let Some(err) = self.write_err.current() {
             return Poll::Ready(Err(err));
         }
-        if self.write_tx.send(WriteCmd::Bytes(buf.to_vec())).is_err() {
+        let bytes = if let Some((matched, mut end)) = self.final_chunk.take() {
+            let expected = &b"0\r\n\r\n"[matched..];
+            let n = expected.len().min(buf.len());
+            if buf[..n] != expected[..n] {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Unexpected HTTP chunk terminator",
+                )));
+            }
+            if n < expected.len() {
+                self.final_chunk = Some((matched + n, end));
+                return Poll::Ready(Ok(n));
+            }
+            end.extend_from_slice(&buf[n..]);
+            end
+        } else {
+            buf.to_vec()
+        };
+        if self.write_tx.send(WriteCmd::Bytes(bytes)).is_err() {
             return Poll::Ready(Err(self.write_err.take_or_broken_pipe()));
         }
         Poll::Ready(Ok(buf.len()))
@@ -128,6 +205,12 @@ impl<T: Unpin> AsyncWrite for HttpServerIo<T> {
         if let Some(err) = self.write_err.current() {
             self.flush_rx = None;
             return Poll::Ready(Err(err));
+        }
+        let staged = self.trailers.0.lock().unwrap().take();
+        if let Some((end, resume)) = staged {
+            if resume.send(()).is_ok() {
+                self.final_chunk = Some((0, end));
+            }
         }
         if self.flush_rx.is_none() {
             let (tx, rx) = oneshot::channel();
@@ -412,6 +495,32 @@ async fn run_writer_loop<T: AsyncWrite + Unpin>(
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn trailers_survive_split_terminators_without_consuming_the_next_response() {
+        let (stream, mut peer) = tokio::io::duplex(4096);
+        let (_destroy, receiver) = watch::channel(false);
+        let (mut io, _tx, writer) = HttpServerIo::split_with_writer(stream, receiver);
+        let mut fields = hyper::HeaderMap::new();
+        fields.append("x-test", "one".parse().unwrap());
+        fields.append("x-test", "two".parse().unwrap());
+        fields.insert("content-length", "12".parse().unwrap());
+
+        let resume = io.trailers.stage(&fields);
+        io.write_all(b"5\r\n0\r\n\r\n\r\n").await.unwrap();
+        io.flush().await.unwrap();
+        resume.await.unwrap();
+        io.write_all(b"0\r").await.unwrap();
+        io.flush().await.unwrap();
+        io.write_all(b"\n\r\nHTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+        io.shutdown().await.unwrap();
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(bytes, b"5\r\n0\r\n\r\n\r\n0\r\nx-test: one\r\nx-test: two\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n");
+    }
 
     #[tokio::test]
     async fn upgrade_suppresses_only_internal_header_across_writes_and_flushes() {

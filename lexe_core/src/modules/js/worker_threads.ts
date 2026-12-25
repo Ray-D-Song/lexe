@@ -162,7 +162,8 @@ function normalizeResourceLimits(limits?: ResourceLimits): Required<ResourceLimi
     maxYoungGenerationSizeMb: pick(rec.maxYoungGenerationSizeMb, 16),
     maxOldGenerationSizeMb: pick(rec.maxOldGenerationSizeMb, 2048),
     codeRangeSizeMb: pick(rec.codeRangeSizeMb, 0),
-    stackSizeMb: pick(rec.stackSizeMb, 4),
+    // Node defaults zero to 4 MiB and reserves at least 192 KiB for startup.
+    stackSizeMb: Math.max(192 / 1024, pick(rec.stackSizeMb, 4) || 4),
   };
 }
 

@@ -134,6 +134,7 @@ pub type JSDynamicImportHook = ::core::option::Option<
         basename: JSValueConst,
         specifier: JSValueConst,
         attributes: JSValueConst,
+        loader_ctx: *mut *mut JSContext,
         opaque: *mut c_void,
     ) -> JSValue,
 >;

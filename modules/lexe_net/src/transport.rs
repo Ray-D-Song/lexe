@@ -6,23 +6,70 @@ use std::{
     task::{Context, Poll},
 };
 
+use lexe_stream::{
+    readable::{ReadHalf, ReadableStream},
+    writable::{WritableStream, WriteHalf},
+};
+use lexe_utils::bytes::ObjectBytes;
+use rquickjs::{prelude::This, Class, Ctx, Exception, Function, Result, Value};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::{tcp::OwnedWriteHalf, TcpStream},
+    net::TcpStream,
 };
+
+pub type TransportHalves = (ReadHalf, WriteHalf, Vec<u8>);
+
+/// Adopt whatever transport is actually driving the socket. Only the transfer
+/// pays for boxing the halves. Ordinary socket I/O stays monomorphized.
+pub async fn take_transport<'js, S>(
+    ctx: &Ctx<'js>,
+    socket: &Class<'js, S>,
+) -> Result<TransportHalves>
+where
+    S: ReadableStream<'js> + WritableStream<'js>,
+{
+    let transfer = async {
+        WritableStream::request_flush_barrier(socket.clone(), ctx)?
+            .await
+            .map_err(|_| Exception::throw_message(ctx, "Flush barrier failed"))?;
+        let read = ReadableStream::request_handoff(socket.clone(), ctx)?;
+        let write = WritableStream::request_handoff(socket.clone(), ctx)?;
+        tokio::try_join!(read, write)
+            .map_err(|_| Exception::throw_message(ctx, "Socket handoff failed"))
+    };
+    let ((read, mut prefix), write) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), transfer)
+            .await
+            .map_err(|_| Exception::throw_message(ctx, "Socket handoff timeout"))??;
+
+    // Bytes already pushed into the JS Duplex precede any unread native
+    // bytes. Both drivers are now detached, so no new chunks can race read().
+    let owner = socket.borrow().js_owner(ctx);
+    if let Some(owner) = owner {
+        if let Some(len) = owner
+            .get::<_, Option<usize>>("readableLength")?
+            .filter(|n| *n > 0)
+        {
+            let read_js: Function = owner.get("read")?;
+            let chunk: Value = read_js.call((This(owner), len))?;
+            if !chunk.is_null() && !chunk.is_undefined() {
+                let mut earlier = ObjectBytes::from(ctx, &chunk)?.into_bytes(ctx)?;
+                earlier.append(&mut prefix);
+                prefix = earlier;
+            }
+        }
+    }
+    Ok((read, write, prefix))
+}
 
 pub struct PrefixedTcpStream {
     prefix: io::Cursor<Vec<u8>>,
-    read: tokio::net::tcp::OwnedReadHalf,
-    write: OwnedWriteHalf,
+    read: ReadHalf,
+    write: WriteHalf,
 }
 
 impl PrefixedTcpStream {
-    pub fn new(
-        prefix: Vec<u8>,
-        read: tokio::net::tcp::OwnedReadHalf,
-        write: OwnedWriteHalf,
-    ) -> Self {
+    pub fn new(prefix: Vec<u8>, read: ReadHalf, write: WriteHalf) -> Self {
         Self {
             prefix: io::Cursor::new(prefix),
             read,
@@ -32,7 +79,7 @@ impl PrefixedTcpStream {
 
     pub fn from_reunited(prefix: Vec<u8>, stream: TcpStream) -> Self {
         let (read, write) = stream.into_split();
-        Self::new(prefix, read, write)
+        Self::new(prefix, Box::new(read), Box::new(write))
     }
 }
 

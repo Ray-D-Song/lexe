@@ -474,6 +474,39 @@ describe("ClientRequest parity", () => {
     }
   });
 
+  it("accepts an immediate response terminated by EOF on a fresh socket", async () => {
+    const server = net.createServer((socket) =>
+      socket.end("HTTP/1.1 200 OK\r\n\r\nHello")
+    );
+    const { port, close } = await listenServer(server);
+    try {
+      const response = await new Promise<http.IncomingMessage>((resolve, reject) =>
+        http.get({ host: "127.0.0.1", port }, resolve).on("error", reject)
+      );
+      expect(await readBody(response)).toBe("Hello");
+    } finally {
+      await close();
+    }
+  });
+
+  it("reports ECONNRESET when the peer closes before the response", async () => {
+    const server = net.createServer((socket) => socket.destroy());
+    const { port, close } = await listenServer(server);
+    try {
+      const events: string[] = [];
+      await new Promise<void>((resolve, reject) => {
+        const req = http.get({ host: "127.0.0.1", port }, () =>
+          reject(new Error("unexpected response"))
+        );
+        req.on("error", (err: NodeJS.ErrnoException) => events.push(err.code!));
+        req.on("close", resolve);
+      });
+      expect(events).toEqual(["ECONNRESET"]);
+    } finally {
+      await close();
+    }
+  });
+
   it("supports ClientRequest.setTimeout, clearTimeout, and AbortSignal", async () => {
     const server = http.createServer((_req, res) => {
       setTimeout(() => {
@@ -533,6 +566,42 @@ describe("ClientRequest parity", () => {
   });
 
   if (process.platform !== "win32") {
+    it("adopts a custom Unix connection and preserves chunked body and late trailers", async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-uds-"));
+      const socketPath = path.join(dir, "sock");
+      const server = http.createServer((_req, res) => {
+        res.write("before0\r\n\r\n");
+        setImmediate(() => {
+          res.addTrailers({ "X-After": "tail" });
+          res.end("after");
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+      try {
+        let calls = 0;
+        const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+          http
+            .get(
+              {
+                socketPath,
+                createConnection() {
+                  calls++;
+                  return net.connect(socketPath);
+                },
+              },
+              resolve
+            )
+            .on("error", reject);
+        });
+        expect(await readBody(response)).toBe("before0\r\n\r\nafter");
+        expect(response.trailers["x-after"]).toBe("tail");
+        expect(calls).toBe(1);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it("supports http.request({ socketPath }) over Unix domain sockets", async () => {
       const sockPath = path.join(
         os.tmpdir(),
@@ -563,6 +632,56 @@ describe("ClientRequest parity", () => {
 });
 
 describe("ServerResponse & http.Server parity", () => {
+  it("feeds bytes already queued on a custom socket to the HTTP parser exactly once", async () => {
+    const server = net.createServer((peer) => {
+      peer.once("data", () =>
+        peer.end("TP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+      );
+    });
+    const { port, close } = await listenServer(server);
+    try {
+      const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+        http
+          .get(
+            {
+              host: "127.0.0.1",
+              port,
+              createConnection() {
+                const socket = net.connect(port, "127.0.0.1");
+                socket.unshift(Buffer.from("HT"));
+                return socket;
+              },
+            },
+            resolve
+          )
+          .on("error", reject);
+      });
+      expect(await readBody(response)).toBe("ok");
+    } finally {
+      await close();
+    }
+  });
+
+  it("allows getConnections callbacks to close the same server once on a later tick", async () => {
+    const server = http.createServer();
+    await listenServer(server);
+    const events: string[] = [];
+    server.on("close", () => events.push("close"));
+    await new Promise<void>((resolve, reject) => {
+      const returned = server.getConnections((err, count) => {
+        if (err !== null) return reject(err);
+        events.push(`count/${count}`);
+        server.close(() => {
+          events.push("closed");
+          resolve();
+        });
+      });
+      events.push(returned === server ? "returned" : "wrong receiver");
+    });
+    expect(server.listening).toBe(false);
+    expect(events).toEqual(["returned", "count/0", "close", "closed"]);
+  });
+
   it("supports ServerResponse header APIs, instanceof OutgoingMessage, strictContentLength, and ERR_HTTP_HEADERS_SENT", async () => {
     const server = http.createServer((req, res) => {
       expect(res).toBeInstanceOf(http.OutgoingMessage);

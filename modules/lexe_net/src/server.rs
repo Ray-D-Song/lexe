@@ -45,7 +45,7 @@ use tokio::{
 };
 use tracing::trace;
 
-use super::{get_address_parts, get_hostname, socket::Socket, Listener, NetStream};
+use super::{get_address_parts, get_hostname, socket::Socket, BlockList, Listener, NetStream};
 
 impl_stream_events!(Server);
 
@@ -101,12 +101,14 @@ impl<'js> Server<'js> {
         let mut args_iter = args.0.into_iter();
 
         let mut connection_listener = None;
+        let mut block_list = None;
         let mut options = ServerOptions::default();
 
         if let Some(first) = args_iter.next() {
             if let Some(connection_listener_arg) = first.as_function() {
                 connection_listener = Some(connection_listener_arg.clone());
             } else if let Some(opts_arg) = first.as_object() {
+                block_list = BlockList::option(opts_arg, "blockList")?;
                 options.allow_half_open =
                     opts_arg.get_optional("allowHalfOpen")?.unwrap_or_default();
                 options.pause_on_connect =
@@ -163,6 +165,9 @@ impl<'js> Server<'js> {
             },
         )?;
 
+        if let Some(list) = block_list {
+            instance.set("blockList", list)?;
+        }
         if let Some(connection_listener) = connection_listener {
             Self::add_event_listener_str(
                 instance.clone(),
@@ -205,11 +210,14 @@ impl<'js> Server<'js> {
         ))
     }
 
-    pub fn get_connections(&self, ctx: Ctx<'js>, cb: Opt<Function<'js>>) -> Result<()> {
-        if let Some(cb) = cb.0 {
-            cb.call::<_, ()>((Null.into_value(ctx), self.sockets.len()))?;
-        }
-        Ok(())
+    pub fn get_connections(
+        this: This<Class<'js, Self>>,
+        ctx: Ctx<'js>,
+        cb: Opt<Value<'js>>,
+    ) -> Result<Class<'js, Self>> {
+        let count = this.borrow().sockets.len();
+        super::defer_connection_count(&ctx, cb, count)?;
+        Ok(this.0)
     }
 
     #[qjs(rename = "ref")]
@@ -476,7 +484,7 @@ impl<'js> Server<'js> {
     ) -> Result<Class<'js, Self>> {
         trace!("Closing server");
         if let Some(cb) = cb.0 {
-            Self::add_event_listener_str(this.clone(), &ctx, "close", cb, true, true)?;
+            Self::add_event_listener_str(this.clone(), &ctx, "close", cb, false, true)?;
         }
         let borrow = this.borrow_mut();
         borrow.should_close.store(true, Ordering::Relaxed);
@@ -584,22 +592,31 @@ impl<'js> Server<'js> {
     ) -> Result<()> {
         let net_stream = stream_result.or_throw(&ctx)?;
 
-        let drop_exceeded = {
-            let borrow = this.borrow();
-            if let Some(max) = borrow.max_connections.as_number() {
-                (borrow.sockets.len() as f64) >= max
-            } else {
-                false
-            }
-        };
-        if drop_exceeded {
-            let drop_info = net_stream.drop_info(&ctx)?;
-            drop(net_stream);
-            Self::emit_str(this, &ctx, "drop", vec![drop_info.into_value()], false)?;
-            return Ok(());
-        }
-
         ctx.clone().spawn_exit(async move {
+            // Check admission and register the accepted socket in the same
+            // turn. Several accepts can finish before the first task runs.
+            let drop_exceeded = {
+                let borrow = this.borrow();
+                if let Some(max) = borrow.max_connections.as_number() {
+                    (borrow.sockets.len() as f64) >= max
+                } else {
+                    false
+                }
+            };
+            if drop_exceeded {
+                let drop_info = net_stream.drop_info(&ctx)?;
+                drop(net_stream);
+                Self::emit_str(this, &ctx, "drop", vec![drop_info.into_value()], false)?;
+                return Ok(());
+            }
+
+            if let NetStream::Tcp((_, peer)) = &net_stream {
+                let list = BlockList::option(&this, "blockList")?;
+                if BlockList::denies(list.as_ref(), peer.ip())? {
+                    return Ok(());
+                }
+            }
+
             // The listener must receive the JS `net.Socket` (a Duplex), and the
             // native read/write loops must run on *that same object's* handle.
             // Building a bare handle here would give the two sides different

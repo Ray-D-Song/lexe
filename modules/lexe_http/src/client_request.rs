@@ -49,6 +49,29 @@ use crate::{
     Agent, HyperBodyError, HyperClient,
 };
 
+// A peer can close before dispatch, during the write or while Hyper is
+// waiting for the response head. All three end a request without a response.
+fn peer_closed(mut err: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind;
+    loop {
+        if let Some(http) = err.downcast_ref::<hyper::Error>() {
+            if http.is_incomplete_message() || http.is_closed() || http.is_canceled() {
+                return true;
+            }
+        }
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof
+            );
+        }
+        let Some(cause) = err.source() else {
+            return false;
+        };
+        err = cause;
+    }
+}
+
 struct ParsedRequest<'js> {
     scheme: String,
     authority: String,
@@ -727,14 +750,14 @@ impl<'js> ClientRequest<'js> {
                         .build()
                         .or_throw(ctx)?;
                 },
-                Ok(None) => adopted = Some(connection::Handoff::Tcp),
+                Ok(None) => adopted = Some(connection::Handoff::Plain),
                 Err(rquickjs::Error::Exception) => {
                     return teardown(this.clone(), ctx, Some(ctx.catch()))
                 },
                 Err(err) => return Err(err),
             }
         }
-        let already_connected = matches!(adopted, Some(connection::Handoff::Tcp));
+        let already_connected = matches!(adopted, Some(connection::Handoff::Plain));
         // A caller may wait for `connect` before making the first write.
         let result = tokio::select! {
             biased;
@@ -1047,10 +1070,7 @@ impl<'js> ClientRequest<'js> {
             Err(err) => {
                 let _scope = Self::enter(&this, &ctx)?;
                 this.borrow().destroyed.set(true);
-                let reset = err
-                    .downcast_ref::<hyper::Error>()
-                    .is_some_and(|e| e.is_incomplete_message() || e.is_closed());
-                let error = if reset {
+                let error = if peer_closed(err.as_ref()) {
                     let error = Exception::from_message(ctx.clone(), "socket hang up")?;
                     error.set("code", "ECONNRESET")?;
                     error

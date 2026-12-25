@@ -556,14 +556,18 @@ async fn reports_and_closes_connections() {
                   globalThis.server.listen(0, '127.0.0.1');
                   return new Promise(resolve => globalThis.server.once('listening', () => resolve(globalThis.server.address().port)));
                 }
-                export function connectionCount() { let count = -1; globalThis.server.getConnections((_error, value) => { count = value; }); return count; }
+                export function connectionCount() {
+                  return new Promise((resolve, reject) => {
+                    globalThis.server.getConnections((error, value) => error ? reject(error) : resolve(value));
+                  });
+                }
                 export function closeAll() { globalThis.server.closeAllConnections(); }
             "#).await.unwrap();
             let port: u16 = call_test(&ctx, &module, ()).await;
             let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             let connection_count: Function = module.get("connectionCount").unwrap();
-            let count: i32 = connection_count.call(()).unwrap();
+            let count: i32 = connection_count.call::<_, rquickjs::Promise>(()).unwrap().into_future().await.unwrap();
             assert_eq!(count, 1);
             let close_all: Function = module.get("closeAll").unwrap();
             close_all.call::<_, ()>(()).unwrap();

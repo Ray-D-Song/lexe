@@ -1093,7 +1093,7 @@ pub fn connect<'js>(
                 },
                 Some(HandoffTarget::Net(net_cls)) => {
                     let (reader, writer, prefix) =
-                        match NetSocket::begin_tls_handoff(&ctx2, net_cls).await {
+                        match NetSocket::begin_handoff(&ctx2, net_cls).await {
                             Ok(res) => res,
                             Err(e) => {
                                 let _ = handshake_tx.send(Err(e.to_string()));

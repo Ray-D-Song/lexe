@@ -206,9 +206,14 @@ fn queue_tick<'js>(ctx: Ctx<'js>, cb: Function<'js>) -> Result<()> {
     lexe_utils::ctx::enqueue_host_job(ctx, cb, false)
 }
 
-fn fatal_exit(ctx: Ctx<'_>, message: String) -> Result<()> {
+fn fatal_exit<'js>(ctx: Ctx<'js>, message: String, error: Value<'js>) -> Result<()> {
     if let Some(worker) = lifecycle::WorkerExit::current(&ctx) {
-        worker.fail(message);
+        worker.fail(
+            error
+                .as_exception()
+                .map(lexe_utils::error::WorkerError::capture)
+                .unwrap_or_else(|| message.into()),
+        );
         return worker.terminate(&ctx, 1, false);
     }
     eprintln!("{message}");

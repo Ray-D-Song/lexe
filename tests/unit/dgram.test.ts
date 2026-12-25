@@ -1,4 +1,5 @@
 import dgram from "dgram";
+import { BlockList } from "node:net";
 import defaultImport from "node:dgram";
 
 describe("dgram module", () => {
@@ -12,6 +13,36 @@ describe("dgram module", () => {
 
   it("should export Socket class", () => {
     expect(typeof dgram.Socket).toBe("function");
+  });
+
+  it("checks live UDP send rules on both send and connect without connecting on rejection", async () => {
+    const rules = new BlockList();
+    const client = dgram.createSocket({ type: "udp4", sendBlockList: rules });
+    const events: string[] = [];
+    client.on("connect", () => events.push("connected"));
+    client.on("error", () => events.push("error"));
+    try {
+      await new Promise<void>((resolve) => client.bind(0, "127.0.0.1", resolve));
+      const { address, port } = client.address();
+      rules.addSubnet("127.0.0.0", 8);
+      const blocked = (err?: NodeJS.ErrnoException | null) => events.push(err?.code ?? "sent");
+      await new Promise<void>((resolve) => {
+        client.send("blocked", port, address, (err) => {
+          blocked(err);
+          resolve();
+        });
+      });
+      await new Promise<void>((resolve) => {
+        client.connect(port, address, (err?: NodeJS.ErrnoException) => {
+          blocked(err);
+          resolve();
+        });
+      });
+      expect(() => client.remoteAddress()).toThrow();
+      expect(events).toEqual(["ERR_IP_BLOCKED", "ERR_IP_BLOCKED"]);
+    } finally {
+      client.close();
+    }
   });
 
   it("should create a UDP4 socket", () => {

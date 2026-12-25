@@ -22,12 +22,13 @@ const { values: args, positionals } = parseArgs({
     "checkout-cwd": { type: "boolean" },
     "file-stdio": { type: "boolean" },
     list: { type: "boolean" },
+    "require-pass": { type: "boolean" },
     help: { type: "boolean" },
   },
   allowPositionals: true,
 });
 const usage =
-  "node compat/audit/run.mjs <lexe> --lane upstream|behavior|surface|interop|wpt|test262 [--tree refs/node] [--out FILE] [--jobs 6] [--timeout-ms 15000] [--seed 12345] [--list] [--filter REGEXP | --select FILE] [--direct] [--checkout-cwd] [--file-stdio]";
+  "node compat/audit/run.mjs <lexe> --lane upstream|behavior|surface|interop|wpt|test262 [--tree refs/node] [--out FILE] [--jobs 6] [--timeout-ms 15000] [--seed 12345] [--list] [--require-pass] [--filter REGEXP | --select FILE] [--direct] [--checkout-cwd] [--file-stdio]";
 if (args.help) {
   console.log(usage);
   process.exit(0);
@@ -123,6 +124,10 @@ try {
       const row = await run(t, opts);
       if (row.id !== t.id || !row.status) throw Error("Invalid result for " + t.id);
       counts[row.status] = (counts[row.status] ?? 0) + 1;
+      if (args["require-pass"] && row.status !== "pass") {
+        console.error(row.status, row.id);
+        process.exitCode = 1;
+      }
       await emit(row);
       if (++n % 250 === 0) console.error(lane, n, "/", items.length, JSON.stringify(counts));
     }

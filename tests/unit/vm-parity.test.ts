@@ -1,3 +1,7 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import vm, {
   Module,
   Script,
@@ -334,6 +338,62 @@ it("implements compileFunction with params, parsingContext, contextExtensions, a
   ) as ((a: number, b: number) => number) & { cachedDataRejected?: boolean };
   expect(fnFromCache.cachedDataRejected).toBe(true);
   expect(fnFromCache(3, 4)).toBe(14);
+});
+
+it("resolves default VM imports against the script and shares the main module cache", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-vm-import-"));
+  const filename = path.join(dir, "entry.js");
+  const target = path.join(dir, "choice.mjs");
+  const options = { filename, importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER };
+  fs.writeFileSync(target, "export const token = {}; export const realm = Object;");
+  try {
+    const expr = "import('./choice.mjs')";
+    const absolute = await runInThisContext(
+      `import(${JSON.stringify(pathToFileURL(target).href)})`,
+      options
+    );
+    expect(absolute.realm).toBe(Object);
+    const delayed = new Script(`eval("() => ${expr}")`, options).runInNewContext({});
+    for (const result of [
+      new Script(expr, options).runInThisContext(),
+      runInThisContext(expr, options),
+      runInNewContext(expr, {}, options),
+      runInContext(expr, createContext({}), options),
+      compileFunction("return " + expr, [], options)(),
+      delayed(),
+      runInNewContext(expr, {}, { ...options, filename: pathToFileURL(filename).href }),
+    ]) {
+      const namespace = await result;
+      expect(namespace.token).toBe(absolute.token);
+      expect(namespace.realm).toBe(Object);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("links valid typeless import cycles and rejects circular re-exports during linking", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-vm-cycle-"));
+  const options = {
+    filename: path.join(dir, "entry.js"),
+    importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+  };
+  try {
+    fs.writeFileSync(path.join(dir, "a.js"), "export const a = 42; export { read } from './b.js'");
+    fs.writeFileSync(
+      path.join(dir, "b.js"),
+      "import { a } from './a.js'; export function read(){return a}"
+    );
+    const valid = await runInThisContext("import('./a.js')", options);
+    expect(valid.read()).toBe(42);
+    fs.writeFileSync(path.join(dir, "x.js"), "export { missing } from './y.js'");
+    fs.writeFileSync(path.join(dir, "y.js"), "export { missing } from './x.js'");
+    await expect(runInNewContext("import('./x.js')", {}, options)).rejects.toBeInstanceOf(
+      SyntaxError
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 it("implements importModuleDynamically on Script and SourceTextModule", async () => {

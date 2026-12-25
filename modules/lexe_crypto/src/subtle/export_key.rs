@@ -12,7 +12,7 @@ use crate::CRYPTO_PROVIDER;
 
 use super::{
     crypto_key::KeyKind,
-    key_algorithm::{KeyAlgorithm, KeyFormat},
+    key_algorithm::{rsa_jwk_algorithm, KeyAlgorithm, KeyFormat},
     CryptoKey,
 };
 
@@ -31,7 +31,7 @@ pub enum ExportOutput<'js> {
 pub async fn subtle_export_key<'js>(
     ctx: Ctx<'js>,
     format: KeyFormat,
-    key: Class<'js, CryptoKey>,
+    key: Class<'js, CryptoKey<'js>>,
 ) -> Result<Object<'js>> {
     let key = key.borrow();
     let export = export_key(&ctx, format, &key)?;
@@ -47,9 +47,10 @@ pub fn export_key<'js>(
     key: &CryptoKey,
 ) -> Result<ExportOutput<'js>> {
     if !key.extractable {
-        return Err(Exception::throw_type(
+        return Err(super::dom_error(
             ctx,
-            "The CryptoKey is non extractable",
+            "InvalidAccessException",
+            "key is not extractable",
         ));
     }
     let bytes = match format {
@@ -181,7 +182,7 @@ fn export_spki(ctx: &Ctx<'_>, key: &CryptoKey) -> Result<Vec<u8>> {
 
 fn export_jwk<'js>(ctx: &Ctx<'js>, key: &CryptoKey) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
-    obj.set("key_ops", key.usages())?;
+    obj.set("key_ops", key.usages.clone())?;
     obj.set("ext", true)?;
 
     match &key.algorithm {
@@ -199,7 +200,7 @@ fn export_jwk<'js>(ctx: &Ctx<'js>, key: &CryptoKey) -> Result<Object<'js>> {
         },
         KeyAlgorithm::Hmac { hash, .. } => {
             obj.set("kty", "oct")?;
-            obj.set("alg", ["HS", &hash.as_str()[4..]].concat())?;
+            obj.set("alg", ["HS", hash.as_numeric_str()].concat())?;
             obj.set("k", bytes_to_b64_url_safe_string(&key.handle))?;
         },
         KeyAlgorithm::Ec { curve, .. } => {
@@ -310,17 +311,10 @@ fn export_jwk<'js>(ctx: &Ctx<'js>, key: &CryptoKey) -> Result<Object<'js>> {
             let jwk = CRYPTO_PROVIDER
                 .export_rsa_jwk(&key.handle, key.kind == KeyKind::Private)
                 .or_throw(ctx)?;
-            let alg_suffix = hash.as_numeric_str();
-            let alg_prefix = match key.name.as_ref() {
-                "RSASSA-PKCS1-v1_5" => "RS",
-                "RSA-PSS" => "PS",
-                "RSA-OAEP" => "RSA-OAEP-",
-                _ => unreachable!(),
-            };
             obj.set("kty", "RSA")?;
             obj.set("n", bytes_to_b64_url_safe_string(&jwk.n))?;
             obj.set("e", bytes_to_b64_url_safe_string(&jwk.e))?;
-            obj.set("alg", [alg_prefix, alg_suffix].concat())?;
+            obj.set("alg", rsa_jwk_algorithm(ctx, &key.name, hash)?)?;
             if let Some(d) = jwk.d {
                 obj.set("d", bytes_to_b64_url_safe_string(&d))?;
                 obj.set("p", bytes_to_b64_url_safe_string(&jwk.p.unwrap()))?;

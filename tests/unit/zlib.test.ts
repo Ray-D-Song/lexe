@@ -366,6 +366,33 @@ describe("unzip, crc32, streaming controls, and zlib options", () => {
     expect(zlib.inflateSync(compressed).toString()).toBe("header" + body);
   });
 
+  it("queues flush behind corked writes and drain, even inside a microtask", async () => {
+    const stream = defaultImport.createDeflate({ level: 0, highWaterMark: 16 });
+    const order: string[] = [];
+    stream.resume();
+    try {
+      await Promise.resolve();
+      stream.cork();
+      expect(stream.write(Buffer.alloc(10240, 120), () => order.push("write"))).toBe(false);
+      const flushed = new Promise<void>((resolve) => {
+        stream.flush(() => {
+          order.push(`flush/${stream.writableNeedDrain}`);
+          resolve();
+        });
+      });
+      stream.once("drain", () => order.push("drain"));
+      await Promise.resolve();
+      expect(order).toEqual([]);
+      stream.uncork();
+      await flushed;
+      expect(order.filter((e) => e === "drain")).toHaveLength(1);
+      expect(order).toContain("write");
+      expect(order.at(-1)).toBe("flush/false");
+    } finally {
+      stream.destroy();
+    }
+  });
+
   it("supports real flush(kind), params(), bytesWritten, reset(), and close()", async () => {
     const zlib = defaultImport as unknown as typeof import("node:zlib");
 

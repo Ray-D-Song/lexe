@@ -440,7 +440,7 @@ fn handle_uncaught_error<'js>(ctx: &Ctx<'js>, err: rquickjs::CaughtError<'js>) {
     #[cfg(feature = "process")]
     if let Some(worker) = crate::modules::process::lifecycle::WorkerExit::current(ctx) {
         if !worker.requested() {
-            worker.fail(err.to_string());
+            worker.fail(err.into());
         }
         return;
     }

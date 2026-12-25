@@ -155,12 +155,12 @@ describe("readdir", () => {
     expect(dir[0].isFile()).toBeTruthy();
   });
 
-  it("should read a directory with types", async () => {
+  it("preserves the caller's trailing separator in the direct parent", async () => {
     const dir = await readdir(".cargo/", { withFileTypes: true });
     expect(dir).toEqual([
       {
         name: "config.toml",
-        parentPath: ".cargo",
+        parentPath: ".cargo/",
       },
     ]);
     expect(dir[0].isFile()).toBeTruthy();
@@ -187,6 +187,17 @@ describe("readdir", () => {
 });
 
 describe("readdirSync", () => {
+  it("keeps dot-root names relative and separates nested Dirent parents", () => {
+    const names = readdirSync(".", { encoding: "buffer" });
+    expect(names.some((name) => name.toString() === ".cargo")).toBe(true);
+    const entries = readdirSync("./fixtures/fs/readdir/", { withFileTypes: true, recursive: true });
+    const parents = entries
+      .filter((entry) => entry.isFile() && entry.name === "readdir.js")
+      .map((entry) => entry.parentPath.replaceAll("\\", "/"))
+      .sort();
+    expect(parents).toEqual(["./fixtures/fs/readdir/", "fixtures/fs/readdir/recursive"]);
+  });
+
   it("should read a directory synchronously", () => {
     const dir = readdirSync(".cargo");
     expect(dir).toEqual(["config.toml"]);

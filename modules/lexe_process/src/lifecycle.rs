@@ -11,6 +11,7 @@ use std::{
 };
 
 use lexe_events::EventEmitter;
+use lexe_utils::error::WorkerError;
 
 use rquickjs::{
     function::{Args, This},
@@ -27,7 +28,7 @@ pub struct WorkerExit {
     code: AtomicI32,
     requested: AtomicBool,
     wake: Mutex<Option<Waker>>,
-    error: Mutex<Option<String>>,
+    error: Mutex<Option<WorkerError>>,
 }
 
 impl WorkerExit {
@@ -41,7 +42,7 @@ impl WorkerExit {
     pub fn requested(&self) -> bool {
         self.requested.load(Ordering::Acquire)
     }
-    pub fn take_error(&self) -> Option<String> {
+    pub fn take_error(&self) -> Option<WorkerError> {
         self.error.lock().unwrap().take()
     }
 
@@ -68,7 +69,7 @@ impl WorkerExit {
         true
     }
 
-    pub fn fail(&self, message: String) {
+    pub fn fail(&self, message: WorkerError) {
         if self.request(1) {
             *self.error.lock().unwrap() = Some(message);
         }

@@ -53,7 +53,9 @@ from forced calls via `flags`), used by `node:perf_hooks` GC observers.
 - `build.rs` emits `cargo:rerun-if-changed=quickjs` and `cargo:rerun-if-changed=quickjs.bind.h`.
 - `JS_ExecutePendingJobForContext`: drains microtasks strictly belonging to one `JSContext` (`microtaskMode: "afterEvaluate"`).
 - `JS_DiscardPendingJobsForContext` cancels jobs left in that context when a VM interrupt stops the microtask drain. Jobs in the caller and other contexts stay queued.
-- `JS_SetDynamicImportHook`: intercepts `js_dynamic_import` for `importModuleDynamically` callbacks (`JS_UNINITIALIZED` falls back to default loader).
+- A terminating worker drops queued jobs in all its realms. A VM timeout still applies only to the interrupted evaluation.
+- Direct eval inherits its caller's filename for dynamic imports. When a typeless module re-enters synchronous require during resolution, the outer loader finishes linking its graph before validating circular exports.
+- `JS_SetDynamicImportHook`: intercepts `js_dynamic_import` for `importModuleDynamically` callbacks and can select the default loader context within the same runtime. Returning `JS_UNINITIALIZED` preserves the original referrer, attributes and caller promise.
 - `JS_EVAL_FLAG_NO_RESOLVE`, `JS_READ_OBJ_NO_RESOLVE`, `JS_ValueToModule`, `JS_GetModuleReqCount`, `JS_GetModuleReqName`, `JS_GetModuleReqAttributes`, `JS_SetModuleReqModule`, `JS_SetModuleResolved`, `JS_VmLinkModule`, `JS_VmEvaluateModule`, `JS_GetModuleStatus`, `JS_GetModuleEvalException`, and `JS_ModuleHasTLA` for `vm.SourceTextModule` and `vm.SyntheticModule`.
 
 ### 5. Historical note

@@ -16,6 +16,7 @@ itoa = { version = "1", default-features = false }
 lexe_buffer = { version = "0.1.18", path = "../lexe_buffer" }
 lexe_context = { version = "0.1.18", path = "../../libs/lexe_context" }
 lexe_events = { version = "0.1.18", path = "../lexe_events" }
+lexe_net = { version = "0.1.18", path = "../lexe_net" }
 lexe_utils = { version = "0.1.18", path = "../../libs/lexe_utils", default-features = false }
 rquickjs = { version = "=0.12.1", default-features = false }
 socket2 = { version = "0.6", default-features = false }

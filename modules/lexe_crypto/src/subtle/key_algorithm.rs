@@ -837,6 +837,20 @@ fn from_rsa<'js>(
     let (modulus_length, public_exponent, key_kind) =
         import(ctx, mode, &obj, algorithm_name, &hash)?;
 
+    if key_kind == Some(KeyKind::Private) && usages.is_empty() {
+        return Err(super::dom_error(
+            ctx,
+            "SyntaxError",
+            "Usages cannot be empty when importing a private key.",
+        ));
+    }
+    if key_kind == Some(KeyKind::Public) && usages.is_empty() {
+        return Ok(KeyAlgorithm::Rsa {
+            modulus_length,
+            public_exponent: Rc::new(public_exponent),
+            hash,
+        });
+    }
     KeyUsage::classify_and_check_usages(
         ctx,
         if algorithm_name == "RSA-OAEP" {
@@ -1256,6 +1270,19 @@ fn import_derive_key<'js>(
     Ok(())
 }
 
+// Use one mapping for import and export. RSA-OAEP with SHA-1 has no suffix.
+#[cfg(feature = "_subtle-full")]
+pub(super) fn rsa_jwk_algorithm(ctx: &Ctx<'_>, name: &str, hash: &HashAlgorithm) -> Result<String> {
+    let prefix = match name {
+        "RSA-OAEP" if matches!(hash, HashAlgorithm::Sha1) => return Ok("RSA-OAEP".into()),
+        "RSA-OAEP" => "RSA-OAEP-",
+        "RSA-PSS" => "PS",
+        "RSASSA-PKCS1-v1_5" => "RS",
+        _ => return algorithm_mismatch_error(ctx, name),
+    };
+    Ok([prefix, hash.as_numeric_str()].concat())
+}
+
 #[cfg(feature = "_subtle-full")]
 fn import_rsa_key<'js>(
     ctx: &Ctx<'js>,
@@ -1272,46 +1299,43 @@ fn import_rsa_key<'js>(
 
     let validate_oid = |other_oid: const_oid::ObjectIdentifier| -> Result<()> {
         if other_oid != const_oid::db::rfc5912::RSA_ENCRYPTION {
-            return algorithm_mismatch_error(ctx, algorithm_name);
+            return Err(super::dom_error(ctx, "DataError", "Invalid key type"));
         }
         Ok(())
     };
 
     let (modulus_length, public_exponent) = match format {
         KeyFormatData::Jwk(object) => {
-            let kty: String = object.get_required("kty", "keyData")?;
-            let alg: String = object.get_required("alg", "keyData")?;
-            if kty != "RSA" {
-                return algorithm_mismatch_error(ctx, algorithm_name);
+            let invalid = || super::dom_error(ctx, "DataError", "Invalid keyData");
+            let kty = object.get_optional::<_, String>("kty")?;
+            if kty.as_deref() != Some("RSA") {
+                return Err(invalid());
             }
-            let prefix = &alg[..2];
-            let numeric_hash_str = match prefix {
-                "RS" => {
-                    if algorithm_name == "RSA-OAEP" {
-                        if !alg.starts_with(algorithm_name) {
-                            return algorithm_mismatch_error(ctx, algorithm_name);
-                        }
-                        &alg["RSA-OAEP-".len()..]
-                    } else if algorithm_name != "RSASSA-PKCS1-v1_5" {
-                        return algorithm_mismatch_error(ctx, algorithm_name);
-                    } else {
-                        &alg["RS".len()..]
-                    }
-                },
-                "PS" => {
-                    if algorithm_name != "RSA-PSS" {
-                        return algorithm_mismatch_error(ctx, algorithm_name);
-                    }
-                    &alg["PS".len()..]
-                },
-                _ => return algorithm_mismatch_error(ctx, algorithm_name),
-            };
-            if numeric_hash_str != hash.as_numeric_str() {
-                return hash_mismatch_error(ctx, hash);
+            if let Some(usage) = object.get_optional::<_, String>("use")? {
+                let expected = if algorithm_name == "RSA-OAEP" {
+                    "enc"
+                } else {
+                    "sig"
+                };
+                if usage != expected {
+                    return Err(super::dom_error(
+                        ctx,
+                        "DataError",
+                        "Invalid JWK \"use\" Parameter",
+                    ));
+                }
             }
-
-            let n: String = object.get_required("n", "keyData")?;
-            let e: String = object.get_required("e", "keyData")?;
+            if let Some(alg) = object.get_optional::<_, String>("alg")? {
+                if alg != rsa_jwk_algorithm(ctx, algorithm_name, hash)? {
+                    return Err(super::dom_error(
+                        ctx,
+                        "DataError",
+                        "JWK \"alg\" does not match the requested algorithm",
+                    ));
+                }
+            }
+            let n: String = object.get_optional("n")?.ok_or_else(invalid)?;
+            let e: String = object.get_optional("e")?.ok_or_else(invalid)?;
             let n_bytes = bytes_from_b64_url_safe(n.as_bytes()).or_throw(ctx)?;
             let e_bytes = bytes_from_b64_url_safe(e.as_bytes()).or_throw(ctx)?;
 
@@ -1413,31 +1437,20 @@ fn import_symmetric_key<'js>(
             let kty: String = object.get_required("kty", "keyData")?;
             if kty == "oct" {
                 let k: String = object.get_required("k", "keyData")?;
-                let alg: String = object.get_required("alg", "keyData")?;
-
-                let prefix = &alg[..1];
-
-                match (prefix, hash) {
-                    //HMAC - HS256, HS512 etc
-                    ("H", Some(hash)) => {
-                        if &alg[2..] != hash.as_numeric_str() {
+                *data = bytes_from_b64_url_safe(k.as_bytes()).or_throw(ctx)?;
+                if let Some(alg) = object.get_optional::<_, String>("alg")? {
+                    if let Some(hash) = hash {
+                        if alg.strip_prefix("HS") != Some(hash.as_numeric_str()) {
                             return hash_mismatch_error(ctx, hash);
                         }
-                    },
-                    //AES - A256KW, A256GCM, A256CRT, A512CBC etc
-                    ("A", None) => {
-                        //extract AES-{suffix}
-                        let (_, name_suffix) = algorithm_name.split_once("-").unwrap_or_default();
-                        let aes_variant = &alg[4..];
-
-                        if aes_variant != name_suffix {
+                    } else if let Some(variant) = algorithm_name.strip_prefix("AES-") {
+                        if alg != format!("A{}{variant}", data.len() * 8) {
                             return algorithm_mismatch_error(ctx, algorithm_name);
                         }
-                    },
-                    _ => return algorithm_mismatch_error(ctx, algorithm_name),
+                    } else {
+                        return algorithm_mismatch_error(ctx, algorithm_name);
+                    }
                 }
-
-                *data = bytes_from_b64_url_safe(k.as_bytes()).or_throw(ctx)?;
                 return Ok(data.len() * 8);
             }
         },

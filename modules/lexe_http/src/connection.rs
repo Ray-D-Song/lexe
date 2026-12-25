@@ -1,13 +1,18 @@
 //! HTTP/1 assigns a transport to a socket for its full lifetime. A second
 //! implicit Hyper pool would defeat Agent limits and allow cross-agent reuse.
-use std::sync::LazyLock;
+use std::{
+    io::{self, IoSlice},
+    pin::Pin,
+    sync::LazyLock,
+    task::{Context, Poll, Waker},
+};
 
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
 use hyper::{
     body::Incoming,
     client::conn::http1::{handshake, SendRequest},
-    rt::{Read, Write},
+    rt::{Read, ReadBufCursor, Write},
     Request, Response, Uri,
 };
 use hyper_util::{
@@ -63,7 +68,7 @@ pub(crate) fn reusable<'js>(
 }
 
 pub(super) enum Handoff<'js> {
-    Tcp,
+    Plain,
     Tls(Class<'js, lexe_tls::tls_socket::TlsSocket<'js>>),
 }
 
@@ -118,23 +123,22 @@ impl Transport {
         uri: Uri,
         adopted: Option<Handoff<'js>>,
     ) -> Result<(), HyperBodyError> {
-        use tokio::io::AsyncReadExt;
         let sender = match adopted {
             // Preserve bytes that arrived between connect and the handoff.
-            Some(Handoff::Tcp) if matches!(self, Self::Http | Self::Unix(_)) => {
-                let (read, write, prefix) = Socket::begin_tls_handoff(ctx, socket.clone())
+            Some(Handoff::Plain) if matches!(self, Self::Http | Self::Unix(_)) => {
+                let (read, write, prefix) = Socket::begin_handoff(ctx, socket.clone())
                     .await
                     .map_err(|e| e.to_string())?;
-                let stream = tokio::io::join(std::io::Cursor::new(prefix).chain(read), write);
+                let stream = lexe_net::PrefixedTcpStream::new(prefix, read, write);
                 open(ctx, socket, TokioIo::new(stream)).await?
             },
-            Some(Handoff::Tcp) => return Err("HTTPS requires a TLS socket".into()),
+            Some(Handoff::Plain) => return Err("HTTPS requires a TLS socket".into()),
             Some(Handoff::Tls(tls)) => {
                 let (read, write, prefix) =
                     lexe_tls::tls_socket::TlsSocket::begin_http2_handoff(ctx, tls)
                         .await
                         .map_err(|e| e.to_string())?;
-                let stream = tokio::io::join(std::io::Cursor::new(prefix).chain(read), write);
+                let stream = lexe_net::PrefixedTcpStream::new(prefix, read, write);
                 open(ctx, socket, TokioIo::new(stream)).await?
             },
             None => self.connect(ctx, socket, uri).await?,
@@ -165,7 +169,7 @@ impl Transport {
             return Ok(client.request(request).await?);
         }
         if socket.borrow().destroyed() {
-            return Err("socket hang up".into());
+            return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
         }
         let key = key(ctx).map_err(|e| e.to_string())?;
         let connection: Class<Connection> = socket.get(key).map_err(|e| e.to_string())?;
@@ -186,6 +190,72 @@ impl Transport {
     }
 }
 
+// Hyper probes a new HTTP/1 connection for idle data before dispatching
+// the first request. An early response (including already buffered socket
+// data) belongs to that request. Allow reads once Hyper starts its write.
+struct ClientIo<T> {
+    inner: T,
+    started: bool,
+    reader: Option<Waker>,
+}
+
+impl<T> ClientIo<T> {
+    fn start(&mut self) {
+        if !self.started {
+            self.started = true;
+            if let Some(reader) = self.reader.take() {
+                reader.wake();
+            }
+        }
+    }
+}
+
+impl<T: Read + Unpin> Read for ClientIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.started {
+            self.reader = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: Write + Unpin> Write for ClientIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.start();
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.start();
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 async fn open<'js, T>(
     ctx: &Ctx<'js>,
     socket: &Class<'js, Socket<'js>>,
@@ -194,7 +264,12 @@ async fn open<'js, T>(
 where
     T: Read + Write + Unpin + Send + 'static,
 {
-    let (sender, connection) = handshake(io).await?;
+    let (sender, connection) = handshake(ClientIo {
+        inner: io,
+        started: false,
+        reader: None,
+    })
+    .await?;
     let (destroy, mut closed) = watch::channel(false);
     Socket::mark_connected(socket);
     Socket::attach_raw_destroy(socket, destroy);

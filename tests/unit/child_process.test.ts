@@ -374,14 +374,18 @@ describe("spawn options, properties, stdio, and unref", () => {
     expect(child.killed).toBe(false);
     expect(child.connected).toBe(false);
 
-    let sawSpawn = false;
-    child.once("spawn", () => {
-      sawSpawn = true;
-    });
+    const events: string[] = [];
+    child.on("spawn", () => events.push("spawn"));
+    child.stdout.on("data", () => events.push("data"));
+    child.stdout.on("end", () => events.push("stdout end"));
+    child.stderr.on("end", () => events.push("stderr end"));
+    child.on("exit", () => events.push("exit"));
     const code = await new Promise<number | null>((resolve) => {
       child.once("close", (c) => resolve(c));
     });
-    expect(sawSpawn).toBe(true);
+    expect(events[0]).toBe("spawn");
+    expect(events.filter((event) => event === "spawn")).toHaveLength(1);
+    expect(events).toContain("data");
     expect(code).toBe(0);
     expect(child.exitCode).toBe(0);
     expect(child.signalCode).toBeNull();

@@ -244,6 +244,11 @@ impl EventLoopRef {
         self.rt
     }
 
+    /// Terminal worker shutdown is different from a temporarily idle loop.
+    pub fn is_stopping(&self) -> bool {
+        self.state.stopping.load(Ordering::Acquire)
+    }
+
     pub fn reference(&self) {
         if !self.referenced.swap(true, Ordering::AcqRel) {
             increment_ref(&self.state, self.id, self.kind);

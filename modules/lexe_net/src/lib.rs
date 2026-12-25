@@ -37,14 +37,28 @@ mod server;
 mod socket;
 mod transport;
 
+pub use self::blocklist::BlockList;
 pub use self::server::{create_accepted_socket, Server};
 pub use self::socket::{
     apply_keep_alive, apply_tcp_options, parse_port_value, prepare_keep_alive_option,
     prepare_no_delay_option, reset_tcp_linger, Socket, TcpSocketOptions, TransportState,
 };
-pub use self::transport::PrefixedTcpStream;
+pub use self::transport::{take_transport, PrefixedTcpStream, TransportHalves};
 
 const LOCALHOST: &str = "localhost";
+
+/// Snapshot the count before entering JS. A next-tick callback may close
+/// the same server, so callers must have released all class borrows.
+pub fn defer_connection_count<'js>(
+    ctx: &Ctx<'js>,
+    callback: Opt<Value<'js>>,
+    count: usize,
+) -> Result<()> {
+    let callback = callback
+        .0
+        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    lexe_utils::ctx::next_tick(ctx, callback, (rquickjs::Null, count))
+}
 
 #[derive(PartialEq)]
 #[allow(dead_code)]
@@ -762,6 +776,12 @@ const NET_SOCKET_GLUE_JS: &str = r#"(function () {
 
       get bufferSize() {
         return this.writableLength;
+      }
+      get blockList() {
+        return this._handle?.blockList;
+      }
+      set blockList(list) {
+        this._handle.blockList = list;
       }
       get readyState() {
         return this._handle ? this._handle.readyState : "closed";

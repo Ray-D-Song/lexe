@@ -97,10 +97,8 @@ pub struct RuntimeVmState {
     dont_contextify_sym: qjs::JSValue,
     default_loader_sym: qjs::JSValue,
     main_object_proto: qjs::JSValue,
-    default_import_helper: qjs::JSValue,
     promise_unwrap_helper: qjs::JSValue,
     module_unwrap_fn: Option<qjs::JSValue>,
-    bypass_default_import: bool,
     next_context_id: u64,
     next_module_id: u64,
     child_contexts: HashMap<u64, ContextMeta>,
@@ -161,7 +159,6 @@ fn cleanup_runtime_vm_state(rt_ptr: *mut c_void) {
         qjs::JS_FreeValueRT(rt, state.dont_contextify_sym);
         qjs::JS_FreeValueRT(rt, state.default_loader_sym);
         qjs::JS_FreeValueRT(rt, state.main_object_proto);
-        qjs::JS_FreeValueRT(rt, state.default_import_helper);
         qjs::JS_FreeValueRT(rt, state.promise_unwrap_helper);
 
         for (_, child) in state.child_contexts.drain() {
@@ -195,7 +192,6 @@ pub fn ensure_runtime_state(ctx: &Ctx<'_>) -> Result<*mut qjs::JSRuntime> {
                 dontContextify: Symbol("vm_context_no_contextify"),
                 defaultLoader: Symbol("vm_dynamic_import_main_context_default"),
                 objectProto: Object.prototype,
-                defaultImport: (spec, attrs) => attrs !== undefined ? import(spec, { with: attrs }) : import(spec),
                 promiseUnwrap: (res, unwrapFn) => unwrapFn ? Promise.resolve(res).then(unwrapFn) : Promise.resolve(res),
             };
         })()"#,
@@ -207,7 +203,6 @@ pub fn ensure_runtime_state(ctx: &Ctx<'_>) -> Result<*mut qjs::JSRuntime> {
     let dont_contextify_sym = into_raw_value(helpers.get::<_, Value>("dontContextify")?);
     let default_loader_sym = into_raw_value(helpers.get::<_, Value>("defaultLoader")?);
     let main_object_proto = into_raw_value(helpers.get::<_, Value>("objectProto")?);
-    let default_import_helper = into_raw_value(helpers.get::<_, Value>("defaultImport")?);
     let promise_unwrap_helper = into_raw_value(helpers.get::<_, Value>("promiseUnwrap")?);
 
     let mut states = runtime_states().lock().unwrap();
@@ -219,7 +214,6 @@ pub fn ensure_runtime_state(ctx: &Ctx<'_>) -> Result<*mut qjs::JSRuntime> {
             qjs::JS_FreeValueRT(rt, dont_contextify_sym);
             qjs::JS_FreeValueRT(rt, default_loader_sym);
             qjs::JS_FreeValueRT(rt, main_object_proto);
-            qjs::JS_FreeValueRT(rt, default_import_helper);
             qjs::JS_FreeValueRT(rt, promise_unwrap_helper);
         }
         return Ok(rt);
@@ -240,10 +234,8 @@ pub fn ensure_runtime_state(ctx: &Ctx<'_>) -> Result<*mut qjs::JSRuntime> {
             dont_contextify_sym,
             default_loader_sym,
             main_object_proto,
-            default_import_helper,
             promise_unwrap_helper,
             module_unwrap_fn: None,
-            bypass_default_import: false,
             next_context_id: 1,
             next_module_id: 0,
             child_contexts: HashMap::new(),
@@ -1315,7 +1307,6 @@ enum ResolvedHookAction {
     Missing,
     DefaultLoader {
         main_ctx: *mut qjs::JSContext,
-        helper: qjs::JSValue,
     },
     Custom {
         callback: qjs::JSValue,
@@ -1334,7 +1325,6 @@ unsafe fn clone_action_from_hook(
         StoredImportHookKind::None => ResolvedHookAction::Missing,
         StoredImportHookKind::UseMainContextDefaultLoader => ResolvedHookAction::DefaultLoader {
             main_ctx: state.main_ctx.0,
-            helper: qjs::JS_DupValue(state.main_ctx.0, state.default_import_helper),
         },
         StoredImportHookKind::Custom {
             callback,
@@ -1355,6 +1345,7 @@ unsafe extern "C" fn vm_dynamic_import_hook(
     basename: qjs::JSValue,
     specifier: qjs::JSValue,
     attributes: qjs::JSValue,
+    loader_ctx: *mut *mut qjs::JSContext,
     opaque: *mut c_void,
 ) -> qjs::JSValue {
     let rt = opaque as *mut qjs::JSRuntime;
@@ -1370,9 +1361,7 @@ unsafe extern "C" fn vm_dynamic_import_hook(
         let Some(state) = states.get(&(rt as usize)) else {
             return qjs::JS_UNINITIALIZED;
         };
-        if state.bypass_default_import {
-            ResolvedHookAction::NotHandled
-        } else if let Some(top) = state
+        if let Some(top) = state
             .active_import_hooks
             .iter()
             .rev()
@@ -1401,35 +1390,11 @@ unsafe extern "C" fn vm_dynamic_import_hook(
             qjs::JS_Throw(ctx, into_raw_value(err));
             qjs::JS_EXCEPTION
         },
-        ResolvedHookAction::DefaultLoader { main_ctx, helper } => {
-            {
-                let mut states = runtime_states().lock().unwrap();
-                if let Some(state) = states.get_mut(&(rt as usize)) {
-                    state.bypass_default_import = true;
-                }
-            }
-            let spec_dup = qjs::JS_DupValue(main_ctx, specifier);
-            let attrs_dup = qjs::JS_DupValue(main_ctx, attributes);
-            let mut args = [spec_dup, attrs_dup];
-            let res = qjs::JS_Call(main_ctx, helper, qjs::JS_UNDEFINED, 2, args.as_mut_ptr());
-            qjs::JS_FreeValue(main_ctx, helper);
-            qjs::JS_FreeValue(main_ctx, spec_dup);
-            qjs::JS_FreeValue(main_ctx, attrs_dup);
-            {
-                let mut states = runtime_states().lock().unwrap();
-                if let Some(state) = states.get_mut(&(rt as usize)) {
-                    state.bypass_default_import = false;
-                }
-            }
-            if qjs::JS_VALUE_GET_NORM_TAG(res) == qjs::JS_TAG_EXCEPTION {
-                qjs::JS_FreeValue(main_ctx, res);
-                if main_ctx != ctx {
-                    let exc = qjs::JS_GetException(main_ctx);
-                    qjs::JS_Throw(ctx, exc);
-                }
-                return qjs::JS_EXCEPTION;
-            }
-            res
+        ResolvedHookAction::DefaultLoader { main_ctx } => {
+            // Reuse QuickJS's original import job. Calling import() again
+            // from a helper would replace the script's filename with its own.
+            *loader_ctx = main_ctx;
+            qjs::JS_UNINITIALIZED
         },
         ResolvedHookAction::Custom {
             callback,

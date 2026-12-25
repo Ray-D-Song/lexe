@@ -133,8 +133,14 @@ impl<'js> HttpsServer<'js> {
         self.http.borrow().close_idle_connections();
     }
 
-    pub fn get_connections(&self, cb: Opt<Function<'js>>) -> Result<()> {
-        self.tls.borrow().get_connections(cb)
+    pub fn get_connections(
+        this: This<Class<'js, Self>>,
+        ctx: Ctx<'js>,
+        cb: Opt<Value<'js>>,
+    ) -> Result<Class<'js, Self>> {
+        let tls = this.borrow().tls.clone();
+        TlsServer::get_connections(This(tls), ctx, cb)?;
+        Ok(this.0)
     }
 
     pub fn set_secure_context(&self, ctx: Ctx<'js>, context: Value<'js>) -> Result<()> {

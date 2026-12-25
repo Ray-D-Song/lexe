@@ -51,6 +51,53 @@ describe("net.isIPv4 / net.isIPv6", () => {
 });
 
 describe("net.BlockList", () => {
+  it("checks live rules on each resolved endpoint and falls back to an allowed address", async () => {
+    const rules = new net.BlockList();
+    const socket = new net.Socket({ blockList: rules });
+    const server = net.createServer((peer) => peer.end());
+    const attempts: string[] = [];
+    const errors: string[] = [];
+    try {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const { port } = server.address() as net.AddressInfo;
+      socket.on("connectionAttemptFailed", (ip, _port, _family, err: any) => {
+        attempts.push(ip + "/" + err.code);
+      });
+      socket.on("error", (e: any) => errors.push(e.code));
+      const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+      socket.connect({
+        host: "local.test",
+        port,
+        autoSelectFamily: true,
+        lookup(_host, opts, cb) {
+          expect(opts.all).toBe(true);
+          rules.addAddress("::ffff:127.0.0.2", "ipv6");
+          process.nextTick(() =>
+            cb(null, [
+              { address: "127.0.0.2", family: 4 },
+              { address: "127.0.0.1", family: 4 },
+            ])
+          );
+        },
+      });
+      socket.resume();
+      await closed;
+      expect(errors).toEqual([]);
+      expect(attempts).toEqual(["127.0.0.2/ERR_IP_BLOCKED"]);
+    } finally {
+      socket.destroy();
+      server.close();
+    }
+  });
+
+  it("validates the BlockList brand before starting I/O", () => {
+    expect(net.BlockList.isBlockList(new net.BlockList())).toBe(true);
+    const fake = { check: () => true } as any;
+    expect(net.BlockList.isBlockList(fake)).toBe(false);
+    expect(() => new net.Socket({ blockList: fake })).toThrow(TypeError);
+    expect(() => net.createServer({ blockList: fake })).toThrow(TypeError);
+  });
+
   it("matches addresses and subnets", () => {
     const list = new net.BlockList();
     list.addAddress("1.2.3.4");

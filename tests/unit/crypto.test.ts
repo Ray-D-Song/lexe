@@ -104,6 +104,32 @@ cKWTjpBP2dPwVZ4WWC+9aGVd+Gyn1o0CLelf4rEjGoXbAAEgAqeGUxrcIlbjXfbc
 mwIDAQAB
 -----END PUBLIC KEY-----`;
 
+  it("round-trips the unsuffixed RSA-OAEP label and rejects invalid JWK labels", async () => {
+    if (LIMITED_CRYPTO) return;
+    const jwk = defaultImport.createPublicKey(SPKI_PEM).export({ format: "jwk" });
+    const load = (alg: string) =>
+      webcrypto.subtle.importKey(
+        "jwk",
+        { ...jwk, alg },
+        { name: "RSA-OAEP", hash: "SHA-1" },
+        true,
+        ["encrypt"]
+      );
+    const key = await load("RSA-OAEP");
+    expect(key.type).toBe("public");
+    expect(key.algorithm).toBe(key.algorithm);
+    expect(key.usages).toBe(key.usages);
+    expect((key.algorithm as any).hash.name).toBe("SHA-1");
+    expect((await webcrypto.subtle.exportKey("jwk", key)).alg).toBe("RSA-OAEP");
+    for (const alg of ["", "R", "🌐", "RSA-OAEP-", "RSA-OAEP-256", "PS1"]) {
+      const name = await load(alg).then(
+        () => "accepted",
+        (err) => err.name
+      );
+      expect(name).toBe("DataError");
+    }
+  });
+
   it("module shape: default has publicEncrypt and Node-compatible subtle", () => {
     expect(typeof defaultImport.publicEncrypt).toEqual("function");
     expect(typeof defaultImport.randomUUID).toEqual("function");
@@ -247,6 +273,40 @@ mwIDAQAB
 });
 
 describe("random", () => {
+  it("fills only the selected view range and validates it before scheduling", async () => {
+    const backing = new ArrayBuffer(48);
+    const bytes = new Uint8Array(backing).fill(0x5a);
+    const view = Buffer.from(backing, 16, 24);
+    expect(randomFillSync(view, 24, 0)).toBe(view);
+    expect(bytes.every((v) => v === 0x5a)).toBe(true);
+    expect(randomFillSync(view)).toBe(view);
+    expect(bytes.slice(0, 16).every((v) => v === 0x5a)).toBe(true);
+    expect(bytes.slice(40).every((v) => v === 0x5a)).toBe(true);
+
+    bytes.fill(0x5a);
+    const words = new Uint32Array(backing, 8, 8);
+    const result = await new Promise<Uint32Array>((resolve, reject) => {
+      randomFill(words, 2, 4, (err, value) => (err ? reject(err) : resolve(value)));
+    });
+    expect(result).toBe(words);
+    expect(bytes.slice(0, 16).every((v) => v === 0x5a)).toBe(true);
+    expect(bytes.slice(16, 32).some((v) => v !== 0x5a)).toBe(true);
+    expect(bytes.slice(32).every((v) => v === 0x5a)).toBe(true);
+    for (const run of [
+      () => randomFillSync(view, -1),
+      () => randomFillSync(new DataView(backing, 8, 4), 3, 2),
+      () => randomFill(words, 8, 1, () => {}),
+    ]) {
+      let code;
+      try {
+        run();
+      } catch (e: any) {
+        code = e.code;
+      }
+      expect(code).toBe("ERR_OUT_OF_RANGE");
+    }
+  });
+
   it("should generate a random buffer synchronously using randomFillSync", () => {
     const buffer = randomFillSync(Buffer.alloc(16));
     expect(buffer.length).toEqual(16);

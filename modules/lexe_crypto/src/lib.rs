@@ -43,14 +43,14 @@ mod x509;
 
 mod provider;
 
-use std::slice;
+use std::ops::Range;
 
-use lexe_buffer::Buffer;
+use lexe_buffer::{ArrayBufferView, Buffer};
 use lexe_context::CtxExtension;
 use lexe_encoding::{bytes_to_b64_string, bytes_to_hex_string};
 use lexe_utils::{
-    bytes::{get_start_end_indexes, ObjectBytes},
-    error::ErrorExtensions,
+    bytes::ObjectBytes,
+    error::{invalid_arg, out_of_range, ErrorExtensions},
     error_messages::{ERROR_MSG_ARRAY_BUFFER_DETACHED, ERROR_MSG_NOT_ARRAY_BUFFER},
     module::{export_default, ModuleInfo},
     result::ResultExt,
@@ -64,7 +64,7 @@ use rquickjs::{
     module::{Declarations, Exports, ModuleDef},
     object::Property,
     prelude::{Func, Rest},
-    Array, Class, Ctx, Error, Exception, FromJs, Function, IntoJs, Null, Object, Result, Value,
+    Array, Class, Ctx, Exception, FromJs, IntoJs, Null, Object, Result, Value,
 };
 use subtle::{
     subtle_decrypt, subtle_derive_bits, subtle_derive_key, subtle_digest, subtle_encrypt,
@@ -127,61 +127,98 @@ fn get_random_int(first: i64, second: Opt<i64>) -> Result<i64> {
     Ok(random_number)
 }
 
-fn random_fill<'js>(ctx: Ctx<'js>, obj: Object<'js>, args: Rest<Value<'js>>) -> Result<()> {
-    let args_iter = args.0.into_iter();
-    let mut args_iter = args_iter.rev();
+struct RandomFill<'js> {
+    view: ArrayBufferView<'js>,
+    range: Range<usize>,
+}
 
-    let callback: Function = args_iter
-        .next()
-        .and_then(|v| v.into_function())
-        .or_throw_msg(&ctx, "Callback required")?;
-    let size = args_iter
-        .next()
-        .and_then(|arg| arg.as_int())
-        .map(|i| i as usize);
-    let offset = args_iter
-        .next()
-        .and_then(|arg| arg.as_int())
-        .map(|i| i as usize);
+impl<'js> RandomFill<'js> {
+    fn prepare(
+        ctx: &Ctx<'js>,
+        buf: &Value<'js>,
+        offset: Option<&Value<'js>>,
+        size: Option<&Value<'js>>,
+    ) -> Result<Self> {
+        let view = ArrayBufferView::from_js(ctx, buf.clone())
+            .map_err(|_| invalid_arg(ctx, "buf", "ArrayBuffer or ArrayBufferView", Some(buf)))?;
+        // Node takes element counts for TypedArrays and byte counts for
+        // DataView and ArrayBuffer. The view already accounts for byteOffset.
+        let width = buf
+            .as_object()
+            .map(|o| o.get::<_, Option<f64>>("BYTES_PER_ELEMENT"))
+            .transpose()?
+            .flatten()
+            .filter(|n| *n > 0.0)
+            .unwrap_or(1.0);
+        let length = view.len();
+        let count = |name, arg: &Value, limit: usize| {
+            let n = arg
+                .as_number()
+                .ok_or_else(|| invalid_arg(ctx, name, "number", Some(arg)))?
+                * width;
+            let max = limit.min(i32::MAX as usize);
+            if !(0.0..=max as f64).contains(&n) {
+                return Err(out_of_range(ctx, &format!("The value of \"{name}\" is out of range. It must be >= 0 && <= {max}. Received {n}")));
+            }
+            Ok(n as usize)
+        };
+        let start = match offset.filter(|v| !v.is_undefined()) {
+            Some(v) => count("offset", v, length)?,
+            None => 0,
+        };
+        let end = match size.filter(|v| !v.is_undefined()) {
+            Some(v) => start + count("size", v, length - start)?,
+            None => length,
+        };
+        Ok(Self {
+            view,
+            range: start..end,
+        })
+    }
 
-    ctx.clone().spawn_exit(async move {
-        if let Err(err) = random_fill_sync(ctx.clone(), obj.clone(), Opt(offset), Opt(size)) {
-            let err = err.into_value(&ctx)?;
-            () = callback.call((err,))?;
-
-            return Ok(());
+    fn fill(mut self, ctx: &Ctx<'js>) -> Result<()> {
+        if !self.range.is_empty() {
+            // Reacquire and recheck after yielding. A transfer or resize
+            // between scheduling and execution can invalidate an earlier view.
+            let bytes = self
+                .view
+                .as_bytes_mut()
+                .and_then(|b| b.get_mut(self.range))
+                .ok_or_else(|| Exception::throw_type(ctx, ERROR_MSG_ARRAY_BUFFER_DETACHED))?;
+            rand::rng().fill(bytes);
         }
-        () = callback.call((Null.into_js(&ctx), obj))?;
-        Ok::<_, Error>(())
+        Ok(())
+    }
+}
+
+fn random_fill<'js>(ctx: Ctx<'js>, buf: Value<'js>, mut args: Rest<Value<'js>>) -> Result<()> {
+    let last = args.0.pop();
+    let callback = last
+        .as_ref()
+        .and_then(|v| v.as_function())
+        .cloned()
+        .ok_or_else(|| invalid_arg(&ctx, "callback", "function", last.as_ref()))?;
+    let job = RandomFill::prepare(&ctx, &buf, args.0.first(), args.0.get(1))?;
+    if job.range.is_empty() {
+        return callback.call((Null, buf));
+    }
+    ctx.clone().spawn_exit(async move {
+        match job.fill(&ctx) {
+            Ok(()) => callback.call::<_, ()>((Null, buf)),
+            Err(err) => callback.call::<_, ()>((err.into_value(&ctx)?,)),
+        }
     })?;
     Ok(())
 }
 
 fn random_fill_sync<'js>(
     ctx: Ctx<'js>,
-    obj: Object<'js>,
-    offset: Opt<usize>,
-    size: Opt<usize>,
-) -> Result<Object<'js>> {
-    let offset = offset.unwrap_or(0);
-
-    if let Some(object_bytes) = ObjectBytes::from_array_buffer(&obj)? {
-        let (array_buffer, source_length, source_offset) = object_bytes
-            .get_array_buffer()?
-            .expect(ERROR_MSG_NOT_ARRAY_BUFFER);
-        let raw = array_buffer
-            .as_raw()
-            .ok_or(ERROR_MSG_ARRAY_BUFFER_DETACHED)
-            .or_throw(&ctx)?;
-
-        let (start, end) = get_start_end_indexes(source_length, size.0, offset);
-
-        let bytes = unsafe { slice::from_raw_parts_mut(raw.ptr.as_ptr(), source_length) };
-
-        rand::rng().fill(&mut bytes[start + source_offset..end - source_offset]);
-    }
-
-    Ok(obj)
+    buf: Value<'js>,
+    offset: Opt<Value<'js>>,
+    size: Opt<Value<'js>>,
+) -> Result<Value<'js>> {
+    RandomFill::prepare(&ctx, &buf, offset.0.as_ref(), size.0.as_ref())?.fill(&ctx)?;
+    Ok(buf)
 }
 
 fn get_random_values<'js>(ctx: Ctx<'js>, obj: Object<'js>) -> Result<Object<'js>> {
@@ -464,7 +501,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
 
     // Compare the opaque key data without exporting it to JavaScript. The
     // assert module compares the public algorithm, usages and flags separately.
-    fn same_key_data<'js>(a: Class<'js, CryptoKey>, b: Class<'js, CryptoKey>) -> bool {
+    fn same_key_data<'js>(a: Class<'js, CryptoKey<'js>>, b: Class<'js, CryptoKey<'js>>) -> bool {
         use constant_time::ConstantTimeEq;
         a.borrow()
             .handle

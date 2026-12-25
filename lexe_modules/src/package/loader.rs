@@ -152,12 +152,16 @@ impl PackageLoader {
             Ok(value) => value,
             Err(err) if err.is_exception() => {
                 let cause = ctx.catch();
-                if cause
+                // The CJS-first path can discover ESM while its parent is
+                // still resolving a cycle. Return the declaration to the
+                // outer import so QuickJS can link the completed graph.
+                let code = cause
                     .as_object()
-                    .and_then(|e| e.get::<_, String>("code").ok())
-                    .as_deref()
-                    == Some("ERR_REQUIRE_ASYNC_MODULE")
-                {
+                    .and_then(|e| e.get::<_, String>("code").ok());
+                if matches!(
+                    code.as_deref(),
+                    Some("ERR_REQUIRE_ASYNC_MODULE" | "ERR_REQUIRE_CYCLE_MODULE")
+                ) {
                     if let Some(module) = get_live_cached_module(&ctx, name, name) {
                         return Ok(module);
                     }

@@ -300,6 +300,7 @@ const STREAM_GLUE_JS: &str = r#"(function () {
     const { Transform } = require("node:stream");
 
     const completed = Symbol();
+    const flushKind = Symbol();
     function makeTransform(encoding, decompress) {
       return class extends Transform {
         constructor(options, state, consumed) {
@@ -324,11 +325,14 @@ const STREAM_GLUE_JS: &str = r#"(function () {
             if (!this._handle) {
               throw new Error("zlib handle is closed");
             }
-            const out = this._handle.push(chunk);
+            const kind = chunk[flushKind];
+            const out = kind === undefined ? this._handle.push(chunk) : this._handle.flush(kind);
             if (out && out.length > 0) {
               this.push(out);
             }
-            cb();
+            // Keep Writable from completing a buffered flush recursively
+            // before the callback of the write that released backpressure.
+            process.nextTick(cb);
           } catch (err) {
             cb(err);
           }
@@ -368,22 +372,16 @@ const STREAM_GLUE_JS: &str = r#"(function () {
           if (kind === undefined) {
             kind = this._encoding === "br" ? 1 : 3;
           }
-          if (!this._handle || !this._handle.alive()) {
-            if (typeof cb === "function") queueMicrotask(cb);
-            return;
-          }
-          try {
-            const out = this._handle.flush(kind);
-            if (out && out.length > 0) {
-              this.push(out);
-            }
-            if (typeof cb === "function") queueMicrotask(cb);
-          } catch (err) {
-            if (typeof cb === "function") {
-              queueMicrotask(() => cb(err));
-            } else {
-              this.destroy(err);
-            }
+          if (this.writableFinished) {
+            if (typeof cb === "function") process.nextTick(cb);
+          } else if (this.writableEnded) {
+            if (typeof cb === "function") this.once("end", cb);
+          } else {
+            // A flush belongs in the write queue. This preserves ordering
+            // across cork/uncork and lets Writable emit drain before cb.
+            const marker = Buffer.alloc(0);
+            marker[flushKind] = kind;
+            this.write(marker, "", cb);
           }
         }
 

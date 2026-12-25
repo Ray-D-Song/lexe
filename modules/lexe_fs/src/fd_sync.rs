@@ -776,17 +776,46 @@ pub fn writev_sync<'js>(
     buffers: Value<'js>,
     position: Opt<Value<'js>>,
 ) -> Result<usize> {
-    let views = collect_views(&ctx, &buffers)?;
     let pos = parse_position_lenient(&ctx, &position.0);
-    let mut total = 0usize;
-    for view in views {
-        let bytes = view
-            .as_bytes()
-            .ok_or_else(|| throw_invalid_arg_type(&ctx, "Buffer is detached"))?
-            .to_vec();
-        let written = with_fd(&ctx, fd, "write", |entry| {
-            write_at(&mut entry.file, &bytes, pos.map(|p| p + total as i64))
-        })?;
+    writev_fd(&ctx, fd, &buffers, pos)
+}
+
+pub(crate) fn writev_fd<'js>(
+    ctx: &Ctx<'js>,
+    fd: i32,
+    buffers: &Value<'js>,
+    pos: Option<i64>,
+) -> Result<usize> {
+    let views = collect_views(ctx, buffers)?;
+    if views.is_empty() {
+        return Ok(0);
+    }
+    let slices = views
+        .iter()
+        .map(|view| {
+            view.as_bytes()
+                .ok_or_else(|| throw_invalid_arg_type(ctx, "Buffer is detached"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    with_fd(ctx, fd, "write", |entry| {
+        write_chunks(&mut entry.file, slices, pos)
+    })
+}
+
+pub(crate) fn write_chunks<'a>(
+    file: &mut std::fs::File,
+    chunks: impl IntoIterator<Item = &'a [u8]>,
+    position: Option<i64>,
+) -> std::io::Result<usize> {
+    let mut total = 0;
+    for bytes in chunks {
+        let pos = position
+            .map(|base| {
+                base.checked_add(total as i64)
+                    .ok_or(std::io::ErrorKind::InvalidInput)
+            })
+            .transpose()?;
+        let written = write_at(file, bytes, pos)?;
         total += written;
         if written < bytes.len() {
             break;
@@ -795,23 +824,27 @@ pub fn writev_sync<'js>(
     Ok(total)
 }
 
-/// Write `bytes` at `position`, or at the shared offset when `None`.
+/// Use the platform's positional write. In particular, pwrite on an
+/// O_APPEND descriptor honors the offset on Darwin and appends on Linux.
 pub(crate) fn write_at(
     file: &mut std::fs::File,
     bytes: &[u8],
     position: Option<i64>,
 ) -> std::io::Result<usize> {
-    match position {
-        Some(pos) => {
-            // An explicit position must not leave the shared offset moved, so
-            // restore it afterwards.
-            let current = file.stream_position()?;
-            file.seek(SeekFrom::Start(pos as u64))?;
-            let n = file.write(bytes)?;
-            file.seek(SeekFrom::Start(current))?;
-            Ok(n)
-        },
-        None => file.write(bytes),
+    let Some(pos) = position else {
+        return file.write(bytes);
+    };
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::write_at(file, bytes, pos as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        let current = file.stream_position()?;
+        file.seek(SeekFrom::Start(pos as u64))?;
+        let result = file.write(bytes);
+        file.seek(SeekFrom::Start(current))?;
+        result
     }
 }
 

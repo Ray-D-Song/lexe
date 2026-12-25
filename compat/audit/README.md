@@ -4,6 +4,22 @@ This scanner compares Lexe with the pinned Node executable. The curated [CI mani
 
 See the [0.1.18 baseline](BASELINE.md) for audited totals, platform differences and the P0 reproductions.
 
+## Run the regression suite
+
+The Linux compatibility job runs three [reviewed ID lists](regressions/) alongside the existing Node manifest. The 84 distinct IDs cover 77 P0 cases across Linux and macOS, four Buffer and zlib P1 observations, and three controls for connection limits, HTTP half-close and queued TLS writes. They include the macOS append cases on both systems. Each run compares with the host's Node v24.3.0, including platform-specific file behavior.
+
+```sh
+git submodule update --init --depth 1 refs/node
+for lane in behavior interop upstream; do
+  node compat/audit/run.mjs target/debug/lexe --lane "$lane" --require-pass \
+    --select "compat/audit/regressions/$lane.txt" --timeout-ms 30000 --jobs 3 \
+    > "target/audit-$lane.jsonl" || exit 1
+done
+node compat/process-lifecycle/check.mjs target/debug/lexe
+```
+
+`--require-pass` returns a nonzero exit status for any result other than `pass`, including a skip or failed Node control. The runner still writes the whole selected lane and its end record. Without this flag, completed scans can contain differences. The [61 behavior cases](regressions/behavior.txt), [10 peer roles](regressions/interop.txt) and [13 upstream files](regressions/upstream.txt) reuse the frozen probes. The separate process checks cover typed worker failures and termination during file I/O with explicit message barriers.
+
 ## Run the frozen scope
 
 Use Node v24.3.0, Docker and a Linux Lexe executable for Docker's native architecture. Start in the Lexe checkout. Keep the new destination outside the checkout or under `target/`.

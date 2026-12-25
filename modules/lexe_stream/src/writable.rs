@@ -1,11 +1,8 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::{
-    any::Any,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, RwLock,
-    },
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, RwLock,
 };
 
 use lexe_context::CtxExtension;
@@ -32,6 +29,8 @@ use tokio::{
 
 use super::{impl_stream_events, set_destroyed_and_error, SteamEvents};
 
+pub type WriteHalf = Box<dyn AsyncWrite + Send + Unpin>;
+
 pub struct WritableStreamInner<'js> {
     emitter: EventEmitter<'js>,
     command_tx: UnboundedSender<WriteCommand<'js>>,
@@ -43,7 +42,6 @@ pub struct WritableStreamInner<'js> {
     emit_close: bool,
     is_destroyed: bool,
     destroy_tx: Sender<Option<Value<'js>>>,
-    handoff_waiter: Arc<Mutex<Option<Box<dyn Any + Send>>>>,
 }
 
 impl<'js> Trace<'js> for WritableStreamInner<'js> {
@@ -68,7 +66,6 @@ impl<'js> WritableStreamInner<'js> {
             destroy_tx,
             emit_close,
             errored: false,
-            handoff_waiter: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -104,14 +101,12 @@ impl<'js> WritableStreamInner<'js> {
     }
 }
 
-#[derive(Debug)]
-#[allow(dead_code)]
 pub enum WriteCommand<'js> {
     End(Option<Function<'js>>),
     Write(Value<'js>, Option<Function<'js>>, bool),
     Flush,
     FlushBarrier(oneshot::Sender<()>),
-    Handoff,
+    Handoff(oneshot::Sender<WriteHalf>),
 }
 
 #[rquickjs::class]
@@ -446,16 +441,13 @@ where
         Ok(rx)
     }
 
-    fn request_handoff<T: Send + 'static>(
-        this: Class<'js, Self>,
-        ctx: &Ctx<'js>,
-    ) -> Result<Receiver<T>> {
+    fn request_handoff(this: Class<'js, Self>, ctx: &Ctx<'js>) -> Result<Receiver<WriteHalf>> {
         let (tx, rx) = oneshot::channel();
-        let mut borrow = this.borrow_mut();
-        let inner = borrow.inner_mut();
-        *inner.handoff_waiter.lock().unwrap() = Some(Box::new(tx));
-        inner.command_tx.send(WriteCommand::Handoff).or_throw(ctx)?;
-        drop(borrow);
+        this.borrow()
+            .inner()
+            .command_tx
+            .send(WriteCommand::Handoff(tx))
+            .or_throw(ctx)?;
         Ok(rx)
     }
 
@@ -492,7 +484,6 @@ where
             .take()
             .expect("rx from writable process already taken!");
         let mut destroy_rx = inner.destroy_tx.subscribe();
-        let handoff_waiter = inner.handoff_waiter.clone();
         let mut error_value = None;
 
         drop(borrow);
@@ -521,7 +512,11 @@ where
                             }
                         }
 
+                        // Writable submits the next _write before running the
+                        // previous user's callback. If that callback destroys
+                        // the socket, give the submitted write its first poll.
                         tokio::select! {
+                            biased;
                             _ = async {
                                 if let Some(lr) = io_loop_ref.clone() {
                                     event_loop::wait_until_io_unref(lr).await;
@@ -534,13 +529,21 @@ where
                                     Some(WriteCommand::Write(value, cb, flush)) => {
                                         let bytes = ObjectBytes::from(&ctx3, &value)?;
                                         let data = bytes.as_bytes(&ctx4)?;
-                                        let result = async {
-                                            writer.write_all(data).await?;
-                                            if flush {
-                                                writer.flush().await.or_throw(&ctx3)?;
+                                        let result = tokio::select! {
+                                            biased;
+                                            result = async {
+                                                writer.write_all(data).await?;
+                                                if flush {
+                                                    writer.flush().await.or_throw(&ctx3)?;
+                                                }
+                                                Ok::<_, Error>(())
+                                            } => result,
+                                            // Never wait on a backpressured peer after destroy.
+                                            error = destroy_rx.recv() => {
+                                                set_destroyed_and_error(&mut is_destroyed, &mut error_value, error);
+                                                break;
                                             }
-                                            Ok::<_, Error>(())
-                                        }.await;
+                                        };
 
                                         match result {
                                             Ok(_) => {
@@ -587,15 +590,12 @@ where
                                         writer.flush().await.or_throw(&ctx3)?;
                                         let _ = ack.send(());
                                     },
-                                    Some(WriteCommand::Handoff) => {
-                                        writer.flush().await.or_throw(&ctx3)?;
-                                        let inner_writer = writer.into_inner();
-                                        if let Some(boxed) = handoff_waiter.lock().unwrap().take() {
-                                            let tx = *boxed
-                                                .downcast::<oneshot::Sender<T>>()
-                                                .expect("handoff waiter type mismatch");
-                                            let _ = tx.send(inner_writer);
+                                    Some(WriteCommand::Handoff(tx)) => {
+                                        if tx.is_closed() {
+                                            continue;
                                         }
+                                        writer.flush().await.or_throw(&ctx3)?;
+                                        let _ = tx.send(Box::new(writer.into_inner()));
                                         handoff_completed2.store(true, Ordering::SeqCst);
                                         return Ok(());
                                     },

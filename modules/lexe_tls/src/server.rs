@@ -215,11 +215,14 @@ impl<'js> Server<'js> {
         self.already_listen.load(Ordering::Relaxed)
     }
 
-    pub fn get_connections(&self, cb: Opt<Function<'js>>) -> Result<()> {
-        if let Some(cb) = cb.0 {
-            cb.call::<_, ()>((Undefined, self.sockets.len()))?;
-        }
-        Ok(())
+    pub fn get_connections(
+        this: This<Class<'js, Self>>,
+        ctx: Ctx<'js>,
+        cb: Opt<Value<'js>>,
+    ) -> Result<Class<'js, Self>> {
+        let count = this.borrow().sockets.len();
+        lexe_net::defer_connection_count(&ctx, cb, count)?;
+        Ok(this.0)
     }
 
     pub fn set_secure_context(
@@ -422,7 +425,7 @@ impl<'js> Server<'js> {
         cb: Opt<Function<'js>>,
     ) -> Result<Class<'js, Self>> {
         if let Some(cb) = cb.0 {
-            Self::add_event_listener_str(this.clone(), &ctx, "close", cb, true, true)?;
+            Self::add_event_listener_str(this.clone(), &ctx, "close", cb, false, true)?;
         }
         {
             let borrow = this.borrow_mut();

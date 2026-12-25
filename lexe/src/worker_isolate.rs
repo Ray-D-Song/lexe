@@ -11,6 +11,7 @@ use lexe_core::modules::module::register_worker::{
 use lexe_core::modules::module_builder::{ModuleBuilder, ModuleBuilderConfig};
 use lexe_core::vm::{Vm, VmOptions};
 use lexe_utils::clone_wire::{deserialize, CloneWirePayload};
+use lexe_utils::error::WorkerError;
 use lexe_worker_threads::{
     attach_thread_inbox, set_worker_isolate_runner, set_worker_thread_id, unregister_thread_inbox,
     worker_write_stderr_hook, worker_write_stdout_hook, MainToWorker, WorkerEnvMode,
@@ -46,12 +47,13 @@ fn run_worker_isolate(start: WorkerIsolateStart) {
 
 async fn run_worker_isolate_async(
     start: WorkerIsolateStart,
-) -> Result<(i32, Option<String>), String> {
+) -> Result<(i32, Option<WorkerError>), WorkerError> {
     let sqlite_enabled = !lexe_process::exec_argv()
         .iter()
         .any(|arg| arg == "--no-experimental-sqlite");
-    let mut vm_opts = VmOptions {
+    let vm_opts = VmOptions {
         sqlite_enabled,
+        max_stack_size: start.resource_limits.js_stack_bytes(),
         module_builder: ModuleBuilder::with_config(ModuleBuilderConfig { sqlite_enabled })
             .with_global(lexe_core::modules::embedded::init)
             .with_global(lexe_core::builtins_inspect::init)
@@ -62,20 +64,11 @@ async fn run_worker_isolate_async(
             .with_module(lexe_core::modules::lexe::xml::LexeXmlModule),
         ..VmOptions::default()
     };
-    if let Some(stack_mb) = start.resource_limits.stack_size_mb {
-        if stack_mb > 0.0 && stack_mb.is_finite() {
-            vm_opts.max_stack_size = (stack_mb * 1024.0 * 1024.0) as usize;
-        }
-    }
     let vm = Vm::from_options(vm_opts).await.map_err(|e| e.to_string())?;
 
     // The mailbox cannot interrupt synchronous JS or a pending entry module.
     // Monitor the same cancellation request in all three execution phases.
     let mut terminate = start.terminate;
-    let interrupt = terminate.clone();
-    vm.runtime
-        .set_interrupt_handler(Some(Box::new(move || *interrupt.borrow())))
-        .await;
     let mut bootstrap_cancel = terminate.clone();
     let exit = Arc::new(WorkerExit::default());
     let init_exit = Arc::clone(&exit);
@@ -90,6 +83,23 @@ async fn run_worker_isolate_async(
         })
         .await;
 
+    let rt_key = alive_ref.rt();
+    let interrupt = terminate.clone();
+    let cancel_tasks = stop.clone();
+    vm.runtime
+        .set_interrupt_handler(Some(Box::new(move || {
+            if !*interrupt.borrow() {
+                return false;
+            }
+            // A job can be interrupted inside AsyncRuntime::idle, before
+            // the outer select regains control. Stop native dispatch too.
+            if !*cancel_tasks.borrow() {
+                lexe_utils::event_loop::stop_worker(rt_key);
+                cancel_tasks.send_replace(true);
+            }
+            true
+        })))
+        .await;
     let to_main_init = start.to_main.clone();
     let mut from_main = start.from_main;
     let thread_id = start.thread_id;
@@ -100,7 +110,7 @@ async fn run_worker_isolate_async(
     let resource_limits = start.resource_limits;
     let thread_inbox = start.thread_inbox;
 
-    let init_result: Result<(), String> = vm
+    let init_result: Result<(), WorkerError> = vm
         .ctx
         .async_with(async move |ctx| {
             let to_main = to_main_init;
@@ -281,12 +291,12 @@ delete globalThis.__lexeWorkerBootstrapData;
             let mut opts = rquickjs::context::EvalOptions::default();
             opts.promise = true;
             let promise = ctx.eval_with_options::<Promise, _>(body, opts)
-                .catch(&ctx).map_err(|e| e.to_string())?;
+                .catch(&ctx)?;
             tokio::select! {
                 biased;
                 _ = bootstrap_cancel.wait_for(|quit| *quit) => {},
                 _ = init_exit.wait() => {},
-                result = promise.into_future::<()>() => result.catch(&ctx).map_err(|e| e.to_string())?,
+                result = promise.into_future::<()>() => result.catch(&ctx)?,
             }
             Ok(())
         })
@@ -297,7 +307,6 @@ delete globalThis.__lexeWorkerBootstrapData;
     vm.ctx
         .with(|ctx| lexe_worker_threads::start_thread_inbox_pump(&ctx))
         .await;
-    let rt_key = alive_ref.rt();
     // Bootstrap owns a ref only until evaluation finishes. Live timers,
     // message listeners and piped stdin now own their own references.
     alive_ref.unreference();
@@ -320,7 +329,7 @@ delete globalThis.__lexeWorkerBootstrapData;
                 if !lexe_utils::event_loop::has_refed_handles(rt_key) {
                     vm.ctx.with(|ctx| {
                         if let Err(err) = lexe_process::lifecycle::emit_before_exit(&ctx).catch(&ctx) {
-                            exit.fail(err.to_string());
+                            exit.fail(err.into());
                         }
                     }).await;
                     if !lexe_utils::event_loop::has_refed_handles(rt_key) {
@@ -336,7 +345,6 @@ delete globalThis.__lexeWorkerBootstrapData;
         }
     }
     let terminated = *terminate.borrow() || from_main.is_closed();
-    vm.runtime.set_interrupt_handler(None).await;
     if !terminated && !exit.requested() {
         vm.ctx
             .with(|ctx| {
@@ -362,10 +370,15 @@ delete globalThis.__lexeWorkerBootstrapData;
             }
         })
         .await;
+    // Let outstanding I/O release its JS values before freeing the context.
+    // Finalizers and destroy hooks may themselves have queued work.
     let _ = vm.idle().await;
+    vm.runtime.set_interrupt_handler(None).await;
     vm.ctx
         .with(|ctx| unsafe {
             let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+            let _ = lexe_timers::discard_all_timers_on_process_exit(&ctx, rt);
+            rquickjs::qjs::JS_DiscardPendingJobsForContext(ctx.as_raw().as_ptr());
             rquickjs::qjs::JS_SetMemoryLimit(rt, 0);
         })
         .await;

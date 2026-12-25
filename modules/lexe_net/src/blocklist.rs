@@ -1,22 +1,21 @@
 //! Node-compatible `net.BlockList` and `net.SocketAddress`.
 //!
-//! Semantics are pinned to Node 24.21 (`refs/node/lib/internal/blocklist.js`
-//! and `lib/internal/blocklist.js`). The behaviours that are easy to get wrong
+//! The behaviours that are easy to get wrong in Node 24's `internal/blocklist`
 //! and are covered by `tests/unit/net-address-tools.test.ts`:
 //!
 //! - `addAddress`/`addSubnet`/`addRange` require a `family` for IPv6, and a
 //!   family that disagrees with the address is `ERR_INVALID_ADDRESS`.
-//! - `check(addr)` with no family matches against both families; an unknown
-//!   `family` string returns `false` (it does not throw), but a non-string
-//!   family is `ERR_INVALID_ARG_TYPE`.
-//! - `::ffff:1.2.3.4` matches as IPv6, not as the mapped IPv4 address.
-//! - `rules` lists IPv6 rules before IPv4 ones (Node keeps two tables).
+//! - `check(addr)` defaults to IPv4. A non-string family is `ERR_INVALID_ARG_TYPE`.
+//! - IPv4 and its IPv4-mapped IPv6 address match each other's rules.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use lexe_utils::primordials::{BasePrimordials, Primordial};
-use rquickjs::{class::Trace, Class, Ctx, Exception, JsLifetime, Object, Result, Value};
+use rquickjs::{
+    class::Trace, prelude::This, Class, Coerced, Ctx, Exception, FromJs, Function, JsLifetime,
+    Object, Result, Value,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Family {
@@ -56,14 +55,6 @@ enum Rule {
 }
 
 impl Rule {
-    fn family(&self) -> Family {
-        match self {
-            Rule::Address(a) => a.family(),
-            Rule::Subnet { base, .. } => base.family(),
-            Rule::Range { start, .. } => start.family(),
-        }
-    }
-
     fn matches(&self, addr: Addr) -> bool {
         match self {
             Rule::Address(a) => addr_eq(*a, addr),
@@ -257,6 +248,49 @@ impl<'js> Trace<'js> for BlockList {
 }
 
 impl BlockList {
+    pub fn option<'js>(options: &Object<'js>, key: &str) -> Result<Option<Class<'js, Self>>> {
+        let value: Value = options.get(key)?;
+        if value.is_undefined() || !Coerced::<bool>::from_js(options.ctx(), value.clone())?.0 {
+            return Ok(None);
+        }
+        let list = value
+            .as_object()
+            .and_then(Class::<Self>::from_object)
+            .ok_or_else(|| {
+                throw_coded(
+                    options.ctx(),
+                    CodedError::Type,
+                    "ERR_INVALID_ARG_TYPE",
+                    &format!("The \"options.{key}\" property must be an instance of net.BlockList"),
+                )
+            })?;
+        Ok(Some(list))
+    }
+
+    /// Check the resolved address at the point of use. Keep the JS instance
+    /// live so edits and overrides of `check` are visible to every attempt.
+    pub fn denies(list: Option<&Class<'_, Self>>, ip: IpAddr) -> Result<bool> {
+        let Some(list) = list else { return Ok(false) };
+        let family = if ip.is_ipv4() {
+            Family::Ipv4
+        } else {
+            Family::Ipv6
+        };
+        let check: Function = list.get("check")?;
+        Ok(check
+            .call::<_, Coerced<bool>>((This(list.clone()), ip.to_string(), family.as_str()))?
+            .0)
+    }
+
+    pub fn blocked_error<'js>(ctx: &Ctx<'js>, ip: IpAddr) -> Result<Value<'js>> {
+        let err = Exception::from_message(
+            ctx.clone(),
+            &format!("IP({ip}) is blocked by net.BlockList"),
+        )?;
+        err.set("code", "ERR_IP_BLOCKED")?;
+        Ok(err.into_value())
+    }
+
     fn push_rule(&mut self, rule: Rule) {
         // Node's `rules` order comes from its internal tables and is not part of
         // the contract (v4-only lists come back reversed, mixed lists do not),
@@ -267,6 +301,13 @@ impl BlockList {
 
 #[rquickjs::methods(rename_all = "camelCase")]
 impl BlockList {
+    #[qjs(static, rename = "isBlockList")]
+    pub fn is_block_list(value: Value<'_>) -> bool {
+        value
+            .as_object()
+            .is_some_and(|obj| obj.instance_of::<Self>())
+    }
+
     #[qjs(constructor)]
     pub fn new(ctx: Ctx<'_>, options: rquickjs::prelude::Opt<Object<'_>>) -> Result<Self> {
         // `new BlockList({ add: [...] })` pre-populates; keep it simple and
@@ -412,42 +453,14 @@ impl BlockList {
         let Some(addr) = parse_addr_for_check(&text, family) else {
             return Ok(false);
         };
-        if family.table() == Family::Ipv6 {
-            if self
-                .rules
-                .iter()
-                .filter(|r| r.family() == Family::Ipv6)
-                .any(|r| r.matches(addr))
-            {
-                return Ok(true);
-            }
-            // An IPv4-mapped IPv6 literal is also checked against the IPv4
-            // table, so a v4 SSRF rule still catches `::ffff:1.2.3.4`.
-            if let Addr::V6(v6) = addr {
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    return Ok(self
-                        .rules
-                        .iter()
-                        .filter(|r| r.family() == Family::Ipv4)
-                        .any(|r| r.matches(Addr::V4(v4))));
-                }
-            }
-            // A rule stored from a mapped literal also matches the plain v4 form.
-            if let Addr::V4(v4) = addr {
-                let mapped = v4.to_ipv6_mapped();
-                return Ok(self
-                    .rules
-                    .iter()
-                    .filter(|r| r.family() == Family::Ipv6)
-                    .any(|r| r.matches(Addr::V6(mapped))));
-            }
-            return Ok(false);
-        }
+        let mapped = match addr {
+            Addr::V4(ip) => Some(Addr::V6(ip.to_ipv6_mapped())),
+            Addr::V6(ip) => ip.to_ipv4_mapped().map(Addr::V4),
+        };
         Ok(self
             .rules
             .iter()
-            .filter(|r| r.family() == Family::Ipv4)
-            .any(|r| r.matches(addr)))
+            .any(|r| r.matches(addr) || mapped.is_some_and(|ip| r.matches(ip))))
     }
 
     /// Node exposes the registered rules as human-readable strings.

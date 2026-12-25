@@ -291,6 +291,9 @@ fn spawn_worker<'js>(
         WorkerResourceLimits::default()
     };
 
+    let stack_size = resource_limits
+        .thread_stack_bytes()
+        .ok_or_else(|| lexe_utils::error::out_of_range(&ctx, "worker stackSizeMb is too large"))?;
     let worker_wire = serialize(&ctx, worker_data, Opt(worker_transfer))?;
     let env_wire = serialize(&ctx, env_snapshot, Opt(None))?;
 
@@ -322,6 +325,7 @@ fn spawn_worker<'js>(
 
     thread::Builder::new()
         .name(format!("lexe-worker-{thread_id}"))
+        .stack_size(stack_size)
         .spawn({
             let script = script.clone();
             move || {
@@ -483,9 +487,7 @@ fn dispatch_worker_event<'js>(
         WorkerToMain::Stderr(bytes) => {
             sink.call(("stderr", TypedArray::<u8>::new_copy(ctx.clone(), &bytes)?))
         },
-        WorkerToMain::Error(msg) => {
-            sink.call(("error", Exception::from_message(ctx.clone(), &msg)?))
-        },
+        WorkerToMain::Error(error) => sink.call(("error", error.into_exception(ctx)?)),
         WorkerToMain::Exit { .. } => unreachable!(),
     }
 }

@@ -387,23 +387,8 @@ fn writev_callback_inner<'js>(
         ));
     }
     let buffers = rest.remove(0);
-    let views = collect_views(ctx, &buffers)?;
     let pos = parse_position_lenient(ctx, &rest.first().cloned());
-
-    let mut total = 0usize;
-    for view in views {
-        let bytes = view
-            .as_bytes()
-            .ok_or_else(|| throw_invalid_arg_type(ctx, "Buffer is detached"))?
-            .to_vec();
-        let written = crate::fd_sync::with_fd(ctx, fd, "write", |entry| {
-            write_at(&mut entry.file, &bytes, pos.map(|p| p + total as i64))
-        })?;
-        total += written;
-        if written < bytes.len() {
-            break;
-        }
-    }
+    let total = crate::fd_sync::writev_fd(ctx, fd, &buffers, pos)?;
     Ok((Value::new_int(ctx.clone(), total as i32), buffers))
 }
 

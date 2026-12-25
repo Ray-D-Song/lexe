@@ -5,7 +5,7 @@
 >
 > The table excludes internal names. The Node 24.3 entry points `node:test/reporters`, `node:trace_events`, `node:domain`, `node:punycode` and `node:sys` are currently unavailable.
 >
-> See the [0.1.18 behavior audit](../compat/audit/BASELINE.md) for reproducible high-impact differences and the [audit guide](../compat/audit/README.md) for targeted rechecks. The audit covers both successful calls with unintended side effects and unexpected process exits.
+> The [0.1.18 audit](../compat/audit/BASELINE.md) records the original failures. The [regression suite](../compat/audit/README.md#run-the-regression-suite) covers all 10 P0 groups and the two confirmed P1 regressions in Buffer and zlib. It checks 81 affected cases and three additional controls for TCP admission, HTTP half-close and queued TLS writes. Other differences in the audit remain separate.
 
 | [Node.js API](https://nodejs.org/api/index.html) | Node.js | lexe | Key differences from Node.js |
 | --- | --- | --- | --- |
@@ -18,7 +18,7 @@
 | node:console | ✔︎ | ✔︎ | — |
 | node:constants | ✔︎ | ✔︎ | — |
 | node:crypto | ✔︎ | ✔︎⚠️ | WebCrypto + classic APIs (`hash`, `Hash`/`Hmac`, `createSign`/`createVerify`, `pbkdf2*`, `scrypt*`, `generateKey*`/`generateKeyPair*`, `DiffieHellman*`, `checkPrime*`/`generatePrime*`, RSA encrypt/decrypt, `chacha20-poly1305`, `getCipherInfo`, Ed448/X448); omits OpenSSL engine/FIPS/SPKAC `Certificate` ([details](#nodecrypto)) |
-| node:dgram | ✔︎ | ✔︎⚠️ | In 0.1.18 the UDP probes observed delivery despite matching `sendBlockList` or `receiveBlockList` rules. Missing internal `_createSocketHandle` |
+| node:dgram | ✔︎ | ✔︎⚠️ | `sendBlockList` rejects blocked UDP destinations on send or connect. `receiveBlockList` drops matching datagrams before the `message` event. Missing internal `_createSocketHandle` |
 | node:diagnostics_channel | ✔︎ | ✔︎ | — |
 | node:dns | ✔︎ | ✔︎⚠️ | A resolver can reject a server list containing only `::1` |
 | node:dns/promises | ✔︎ | ✔︎⚠️ | A resolver can reject a server list containing only `::1` |
@@ -31,7 +31,7 @@
 | node:inspector | ✔︎ | ✔︎⚠️ | `url()` returns `undefined`; `Session` supports in-process memory profiling; no remote server ([details](#nodeinspector)) |
 | node:inspector/promises | ✔︎ | ✔︎⚠️ | `url()` returns `undefined`; promise-only `Session` subclass supporting in-process HeapProfiler; no remote server ([details](#nodeinspector)) |
 | node:module | ✔︎ | ✔︎ | TypeScript stripping, worker `register`, on-disk bytecode compile cache, `Module._load`, and CJS/ESM loader ([notes](#nodemodule)) |
-| node:net | ✔︎ | ✔︎⚠️ | In 0.1.18 a matching `blockList` still allowed outbound TCP connections and incoming connection callbacks. Aborting the connection signal also closes a connected socket with `ABORT_ERR`. `resetAndDestroy()` sends a TCP reset. A reading peer receives `ECONNRESET`. Missing `_createServerHandle` and some `SocketAddress` and `BlockList` static helpers |
+| node:net | ✔︎ | ✔︎⚠️ | `blockList` checks each resolved TCP address before connecting and drops blocked peers before the server callback. Blocked attempts report `ERR_IP_BLOCKED`. Aborting the connection signal also closes a connected socket with `ABORT_ERR`. `resetAndDestroy()` sends a TCP reset. A reading peer receives `ECONNRESET`. Missing `_createServerHandle` and some `SocketAddress` and `BlockList` static helpers |
 | node:os | ✔︎ | ✔︎ | — |
 | node:path | ✔︎ | ✔︎ | — |
 | node:path/posix | ✔︎ | ✔︎ | POSIX path semantics |
@@ -58,7 +58,7 @@
 | node:util | ✔︎ | ✔︎⚠️ | `MIMEParams.toJSON()` is unavailable |
 | node:util/types | ✔︎ | ✔︎ | — |
 | node:v8 | ✔︎ | ✔︎⚠️ | QuickJS memory stats (`"quickjs"` heap space); `setFlagsFromString` no-op; structured-clone-backed serialization; experimental QuickJS heap snapshots; missing `GCProfiler` ([details](#nodev8)) |
-| node:vm | ✔︎ | ✔︎⚠️ | Pass `{ filename }` to `runInNewContext`. The string shorthand is unsupported. Available APIs include `Script`, `createContext`/`isContext`, `runIn*Context`, `compileFunction`, `SourceTextModule`, `SyntheticModule`, `measureMemory`, `cachedData`, `timeout`, `codeGeneration`, `microtaskMode`, `importModuleDynamically` |
+| node:vm | ✔︎ | ✔︎⚠️ | Pass `{ filename }` to `runInNewContext`. The string shorthand is unsupported. With `USE_MAIN_CONTEXT_DEFAULT_LOADER`, `Script`, `runIn*Context` and `compileFunction` resolve relative imports from that filename and use the main module cache. Available APIs include `Script`, `createContext`/`isContext`, `runIn*Context`, `compileFunction`, `SourceTextModule`, `SyntheticModule`, `measureMemory`, `cachedData`, `timeout`, `codeGeneration`, `microtaskMode`, `importModuleDynamically` |
 | node:wasi | ✔︎ | ✔︎⚠️ | WASI Preview 1 (`WASI({ version: 'preview1', args, env, preopens, returnOnExit, stdin, stdout, stderr })`, `wasiImport`, `getImportObject()`, `start()`, `initialize()`, JS overrides); backed by `wasmz` (no WASI Preview 2) ([details](#nodewasi)) |
 | node:worker_threads | ✔︎ | ✔︎ | OS-thread worker isolates, `SHARE_ENV`, piped stdio, `resourceLimits`, and `SharedArrayBuffer`; QuickJS-backed `Worker.prototype.getHeapSnapshot()` ([notes](#nodeworker_threads)) |
 | node:zlib | ✔︎ | ✔︎ | [Output limits, gzip members and info](#nodezlib) |
@@ -119,6 +119,9 @@ See [`compat/README.md`](../compat/README.md) for exact fixture scope, commands,
 
 #### `node:crypto`
 
+- `randomFill` and `randomFillSync` interpret offsets relative to the supplied view. Typed arrays use element counts. Buffer, DataView and ArrayBuffer use bytes. An invalid range throws before the callback is scheduled.
+- WebCrypto accepts the `RSA-OAEP` JWK label for SHA-1 and the matching suffixed labels for SHA-2. A mismatched label rejects the import with `DataError`. The default backend also round-trips RSA private keys through PKCS#8.
+
 - Supports WebCrypto and classic Node crypto APIs: streaming `Hash`/`Hmac`, one-shot `crypto.hash()`, `createSign`/`createVerify`, `Sign`/`Verify`, `pbkdf2`/`pbkdf2Sync`, `scrypt`/`scryptSync`, `generateKey`/`generateKeySync`, `generateKeyPair`/`generateKeyPairSync`, `DiffieHellman`/`DiffieHellmanGroup`/`createDiffieHellman*`/`getDiffieHellman`, `checkPrime*`/`generatePrime*`, `privateEncrypt`/`publicDecrypt`/`publicEncrypt`/`privateDecrypt`, `chacha20-poly1305`, `getCipherInfo`, `Ed448`/`X448`, encrypted PKCS#8 PEM import/export, and `prng`/`pseudoRandomBytes`/`rng`/`fips`/`getFips`/`DH_*`/`OPENSSL_VERSION_NUMBER`.
 - Intentionally rejects `RSA_PKCS1_PADDING` on `privateDecrypt` (CVE-2023-46809 mitigation matching Node 24) and `MD5` in RSA-OAEP; omits OpenSSL engine/SPKAC/FIPS mutability APIs (`Certificate`, `setFips`, `setEngine`, `secureHeapUsed`, `ENGINE_*`/`SSL_OP_*`/`RSA_X931_PADDING` constants); algorithm availability depends on the compiled backend (default RustCrypto vs `graviola`).
 
@@ -172,11 +175,12 @@ All previously tracked architectural/product decisions have been resolved: Quick
 ### `node:buffer`
 
 - `constants.MAX_LENGTH` and `kMaxLength` are capped at `2147483647` by QuickJS.
+- `Buffer.from({ buffer })` produces an empty Buffer when the object wraps an ArrayBuffer or SharedArrayBuffer without an array-like length. `Buffer.from(buffer)` uses the backing store directly.
 - `Buffer.from()` accepts serialized `{ type: "Buffer", data: [...] }` objects and array-like values. Passing a typed array copies its elements. Passing its `ArrayBuffer` shares the specified byte range and checks the offset and length.
 
 ### `node:child_process`
 
-- A failed spawn emits `error` followed by `close` without an `exit` event. `spawnSync` preserves the chunk that triggers `ENOBUFS`.
+- A successful `spawn` event precedes pipe data and exit events, even for short-lived commands. A failed spawn emits `error` followed by `close` without an `exit` event. `spawnSync` preserves the chunk that triggers `ENOBUFS`.
 - `util.promisify(execFile)` and `util.promisify(exec)` expose `.child` on the promise. Both output streams are available on the result or the rejection error.
 
 ### `node:sqlite`
@@ -186,6 +190,8 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:zlib`
 
+- `flush()` runs in the writable queue, including while corked. After a write returns `false`, the `drain` event precedes the flush callback and `writableNeedDrain` is clear.
+
 - The buffer helpers enforce `maxOutputLength` during decompression, including Brotli and Zstandard. The exact limit is allowed. Excess output fails with `ERR_BUFFER_TOO_LARGE`. The limit applies across concatenated gzip members. Trailing zero padding is accepted.
 - With `info: true` the result contains `buffer` and `engine`. The engine exposes `bytesWritten`.
 
@@ -194,6 +200,9 @@ All previously tracked architectural/product decisions have been resolved: Quick
 - Asset APIs (`isSea`, `getAsset`, `getAssetAsBlob`, `getRawAsset`) are supported; Lexe compiles into its own self-contained SEA executable container format rather than Node's postject ELF/Mach-O/PE resource layout.
 
 ### `node:fs/promises`
+
+- `readdir` and `readdirSync` return names relative to the requested directory for both `.` and `./`. A Dirent reports its basename and the containing `parentPath`. Recursive Buffer encoding still differs from Node 24.3.0 on some inputs.
+- Positional writes preserve the shared cursor on Unix, including vector writes and FileHandle calls. On append descriptors, macOS honors the explicit offset and Linux appends. Both behaviors follow the host Node runtime.
 
 - `copyFile` preserves the source when both paths identify the same file, including hard links. On macOS, if `COPYFILE_FICLONE_FORCE` fails on an existing target, Lexe preserves that entry. Node 24.3 can remove it on failure.
 - `cp` rejects self-copies and file/directory conflicts before replacing a destination. With `dereference: true`, the checks follow symbolic links. When replacing an existing regular file, `cp` writes the new contents separately so other hard links keep their original bytes. These checks also apply to the synchronous APIs.
@@ -206,6 +215,7 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 - `await worker.terminate()` waits for the worker runtime and its listeners to shut down. The parent receives one `exit` event and sees `threadId === -1`. Nested workers release their own message handlers. A transferred port retains pending messages and stops keeping the sender alive.
 - `postMessageToThread()` waits for the destination to dispatch the message and reports a missing listener, a handler error or a timeout.
+- Worker threads reserve space for native calls in addition to the QuickJS stack budget. Exceeding `stackSizeMb` raises a `RangeError` on the worker and exits it with code 1. The parent can continue starting workers. Termination cancels outstanding jobs and releases timer callbacks before the isolate is freed.
 - A worker's `process.exit()`, `process.exitCode` and uncaught failures affect that worker. The parent receives the worker's `exit` event. Workers cannot change the process working directory. Worker-owned listeners are released before the parent receives the exit code.
 - Uses **OS-thread worker isolates** (QuickJS per thread) with structured-clone `postMessage`, in-process `MessageChannel`, environment data sync, `SHARE_ENV`, `postMessageToThread()`, `moveMessagePortToContext()`, piped worker stdio (`stdin`, `stdout`, `stderr`), QuickJS-backed `resourceLimits` (`stackSizeMb` via QuickJS max stack size, `maxOldGenerationSizeMb` via `JS_SetMemoryLimit`), and **SharedArrayBuffer** hooks for shared memory within the process.
 - `Worker.prototype.getHeapSnapshot()` requests a QuickJS snapshot on the worker thread and returns a file-backed Readable; see [Memory diagnostics](memory-diagnostics.md).
@@ -232,9 +242,11 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:http`
 
+- `server.getConnections(callback)` returns the server and reports `(null, count)` on a later tick. The callback can close the server. HTTP/1.1 chunked responses support `addTrailers()` after data has been sent.
+
 - `IncomingMessage.headersDistinct` and `trailersDistinct` expose arrays of values. An idle keep-alive connection returned to the pool can be unreferenced so the process can exit.
 - `ClientRequest` streams responses as data arrives. When `write()` returns `false`, wait for `drain` before writing more data. Continuing to write queues additional bytes.
-- HTTP/1 agents enforce per-origin and total socket limits. A keep-alive agent can reuse a socket after the response has been consumed. Request-specific TLS verification options prevent reuse. Custom connection factories can supply TCP or TLS sockets. Arbitrary JS transports and Node's private agent internals have limited support.
+- HTTP/1 agents enforce per-origin and total socket limits. A keep-alive agent can reuse a socket after the response has been consumed. Request-specific TLS verification options prevent reuse. Custom connection factories can supply TCP, Unix domain or TLS sockets. Buffered bytes are passed to the HTTP parser before further reads. A peer that closes without a response causes a request error with `ECONNRESET`. Arbitrary JS transports and Node's private agent internals have limited support.
 - Request callbacks preserve `AsyncLocalStorage` context, including when a request waits for an agent slot. The global `WebSocket` constructor loads on first access.
 
 ### `node:https`

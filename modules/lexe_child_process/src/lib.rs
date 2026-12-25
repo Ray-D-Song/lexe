@@ -572,12 +572,13 @@ impl<'js> ChildProcess<'js> {
                     )?;
                 }
 
-                let ctx_spawn = ctx.clone();
+                // A short-lived child can have data and EOF ready already.
+                // Dispatch spawn on the tick queue before polling its pipes.
                 let inst_spawn = instance.clone();
-                ctx.spawn_exit_simple(async move {
-                    let _ = ChildProcess::emit_str(inst_spawn, &ctx_spawn, "spawn", vec![], false);
-                    Ok(())
-                });
+                let on_spawn = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+                    ChildProcess::emit_str(inst_spawn.clone(), &ctx, "spawn", vec![], false)
+                })?;
+                lexe_utils::ctx::next_tick(&ctx, on_spawn.into_value(), ())?;
 
                 let ctx2 = ctx.clone();
                 let ctx3 = ctx.clone();

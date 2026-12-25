@@ -232,7 +232,7 @@ impl<'js> TlsSocket<'js> {
         ctx.spawn_exit(async move {
             let (net_control, net_options) = net_socket.borrow().tcp_control_and_options();
             let (read_half, write_half, prefix) =
-                lexe_net::Socket::begin_tls_handoff(&ctx2, net_socket).await?;
+                lexe_net::Socket::begin_handoff(&ctx2, net_socket).await?;
             Self::adopt_tcp_control(&this2, &ctx2, net_control, net_options)?;
             let io = lexe_net::PrefixedTcpStream::new(prefix, read_half, write_half);
             let selected_local_cert = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -934,8 +934,7 @@ impl<'js> TlsSocket<'js> {
                 WritableStream::end(This(end_this.clone()));
             }
         };
-        let reader: Box<dyn AsyncRead + Send + Unpin> = Box::new(CloseNotifyEofReader(reader));
-        let writer: Box<dyn AsyncWrite + Send + Unpin> = Box::new(writer);
+        let reader = CloseNotifyEofReader(reader);
         let readable_done = match owner.clone() {
             Some(owner) => ReadableStream::process_callback_loop_duplex(
                 this.clone(),
@@ -1059,11 +1058,7 @@ impl<'js> TlsSocket<'js> {
     pub async fn begin_http2_handoff(
         ctx: &Ctx<'js>,
         this: Class<'js, Self>,
-    ) -> Result<(
-        Box<dyn AsyncRead + Send + Unpin>,
-        Box<dyn AsyncWrite + Send + Unpin>,
-        Vec<u8>,
-    )> {
+    ) -> Result<lexe_net::TransportHalves> {
         {
             let borrow = this.borrow();
             if borrow.destroyed {
@@ -1079,72 +1074,21 @@ impl<'js> TlsSocket<'js> {
 
         this.borrow_mut().transport_state = TransportState::HandoffPending;
 
-        let flush_rx = WritableStream::request_flush_barrier(this.clone(), ctx)?;
-        match tokio::time::timeout(std::time::Duration::from_secs(10), flush_rx).await {
-            Ok(Ok(())) => {},
-            Ok(Err(_)) => {
-                this.borrow_mut().transport_state = TransportState::Attached;
-                return Err(Exception::throw_message(ctx, "Flush barrier failed"));
-            },
-            Err(_) => {
-                this.borrow_mut().transport_state = TransportState::Attached;
-                return Err(Exception::throw_message(ctx, "Flush barrier timeout"));
-            },
+        let result = lexe_net::take_transport(ctx, &this).await;
+        if result.is_err() {
+            ReadableStream::destroy(This(this.clone()), Opt(None));
+            WritableStream::destroy(This(this.clone()), Opt(None));
         }
-
-        this.borrow_mut().transport_state = TransportState::Detached;
-
-        let fail_handoff = |this: &Class<'js, Self>| {
-            let mut borrow = this.borrow_mut();
-            borrow.transport_state = TransportState::Closed;
-            borrow.destroyed = true;
-        };
-
-        let read_rx = match ReadableStream::request_handoff::<Box<dyn AsyncRead + Send + Unpin>>(
-            this.clone(),
-            ctx,
-        ) {
-            Ok(rx) => rx,
-            Err(err) => {
-                fail_handoff(&this);
-                return Err(err);
-            },
-        };
-        let write_rx = match WritableStream::request_handoff::<Box<dyn AsyncWrite + Send + Unpin>>(
-            this.clone(),
-            ctx,
-        ) {
-            Ok(rx) => rx,
-            Err(err) => {
-                fail_handoff(&this);
-                return Err(err);
-            },
-        };
-
-        let (read_half, read_prefix) =
-            match tokio::time::timeout(std::time::Duration::from_secs(10), read_rx).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) | Err(_) => {
-                    fail_handoff(&this);
-                    return Err(Exception::throw_message(ctx, "Readable handoff failed"));
-                },
-            };
-        let write_half =
-            match tokio::time::timeout(std::time::Duration::from_secs(10), write_rx).await {
-                Ok(Ok(half)) => half,
-                Ok(Err(_)) | Err(_) => {
-                    fail_handoff(&this);
-                    return Err(Exception::throw_message(ctx, "Writable handoff failed"));
-                },
-            };
-
-        {
-            let mut borrow = this.borrow_mut();
-            borrow.tcp_control = None;
-            borrow.loop_ref.unreference();
+        let mut socket = this.borrow_mut();
+        socket.loop_ref.unreference();
+        socket.tcp_control = None;
+        if result.is_ok() {
+            socket.transport_state = TransportState::Detached;
+        } else {
+            socket.transport_state = TransportState::Closed;
+            socket.destroyed = true;
         }
-
-        Ok((read_half, write_half, read_prefix))
+        result
     }
 }
 

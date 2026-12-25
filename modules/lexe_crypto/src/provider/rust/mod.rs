@@ -1032,10 +1032,9 @@ impl CryptoProvider for RustCryptoProvider {
             .map_err(|_| CryptoError::InvalidKey(None))?;
         let modulus_length = private_key.modulus.as_bytes().len() * 8;
         let public_exponent = private_key.public_exponent.as_bytes().to_vec();
-        let key_data = pk_info
-            .private_key
-            .to_der()
-            .map_err(|_| CryptoError::InvalidKey(None))?;
+        // The OCTET STRING already contains the PKCS#1 DER expected by
+        // the provider. Encoding the OCTET STRING itself adds a second tag.
+        let key_data = pk_info.private_key.as_bytes().to_vec();
         Ok(super::RsaImportResult {
             key_data,
             modulus_length: modulus_length as u32,

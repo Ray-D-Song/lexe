@@ -603,8 +603,7 @@ impl FileHandle {
             .position
             .or(position.0.flatten())
             .or(pos_from_str_arg2)
-            .filter(|&p| p >= 0)
-            .map(|p| p as u64);
+            .filter(|&p| p >= 0);
         validate_length_offset(&ctx, length, offset, buffer.len())?;
 
         // JS may detach or transfer this view while the write is awaiting I/O.
@@ -613,40 +612,11 @@ impl FileHandle {
             Cow::Owned(bytes) if offset == 0 && length == bytes.len() => bytes,
             Cow::Owned(bytes) => bytes[offset..offset + length].to_vec(),
         };
-        let file = self.file_mut(&ctx)?;
-
-        let mut cursor = None;
-        if let Some(position) = position {
-            cursor = Some(
-                file.seek(SeekFrom::Current(0))
-                    .await
-                    .or_throw_msg(&ctx, "Can't get cursor")?,
-            );
-            file.seek(SeekFrom::Start(position))
-                .await
-                .or_throw_msg(&ctx, "Can't seek file")?;
-        }
-
-        file.write_all(&bytes)
+        let written = write_handle_chunks(self.file_mut(&ctx)?, [bytes], position)
             .await
             .or_throw_msg(&ctx, "Failed to write to file")?;
-        file.flush()
-            .await
-            .or_throw_msg(&ctx, "Failed to flush file")?;
-
-        if let Some(cursor) = cursor {
-            if let Err(err) = file
-                .seek(SeekFrom::Start(cursor))
-                .await
-                .or_throw_msg(&ctx, "Failed to reset cursor")
-            {
-                self.close().await;
-                return Err(err);
-            }
-        }
-
         let result = Object::new(ctx)?;
-        result.set("bytesWritten", length)?;
+        result.set("bytesWritten", written)?;
         result.set("buffer", buffer_or_string)?;
         Ok(result)
     }
@@ -658,7 +628,7 @@ impl FileHandle {
         position: Opt<Option<i64>>,
     ) -> Result<Object<'js>> {
         let views = collect_views(&ctx, &buffers)?;
-        let pos = position.0.flatten().filter(|&p| p >= 0).map(|p| p as u64);
+        let pos = position.0.flatten().filter(|&p| p >= 0);
         let mut chunks = Vec::with_capacity(views.len());
         for view in &views {
             let bytes = view
@@ -668,49 +638,9 @@ impl FileHandle {
             chunks.push(bytes);
         }
 
-        let file = self.file_mut(&ctx)?;
-        let mut cursor = None;
-        if let Some(p) = pos {
-            cursor = Some(
-                file.seek(SeekFrom::Current(0))
-                    .await
-                    .or_throw_msg(&ctx, "Can't get cursor")?,
-            );
-            file.seek(SeekFrom::Start(p))
-                .await
-                .or_throw_msg(&ctx, "Can't seek file")?;
-        }
-
-        let mut total = 0usize;
-        let mut write_err = None;
-        for bytes in &chunks {
-            match file.write_all(bytes).await {
-                Ok(()) => total += bytes.len(),
-                Err(err) => {
-                    write_err = Some(err);
-                    break;
-                },
-            }
-        }
-
-        if let Some(cursor) = cursor {
-            if let Err(err) = file
-                .seek(SeekFrom::Start(cursor))
-                .await
-                .or_throw_msg(&ctx, "Failed to reset cursor")
-            {
-                self.close().await;
-                return Err(err);
-            }
-        }
-
-        if let Some(err) = write_err {
-            return Err(err).or_throw_msg(&ctx, "Failed to write to file");
-        }
-        file.flush()
+        let total = write_handle_chunks(self.file_mut(&ctx)?, chunks, pos)
             .await
-            .or_throw_msg(&ctx, "Failed to flush file")?;
-
+            .or_throw_msg(&ctx, "Failed to write to file")?;
         let result = Object::new(ctx)?;
         result.set("bytesWritten", total)?;
         result.set("buffers", buffers)?;
@@ -744,6 +674,34 @@ impl FileHandle {
         )
         .await
     }
+}
+
+async fn write_handle_chunks(
+    file: &mut File,
+    chunks: impl AsRef<[Vec<u8>]> + Send + 'static,
+    position: Option<i64>,
+) -> io::Result<usize> {
+    if let Some(pos) = position {
+        // Finish any buffered write before using the shared descriptor. No
+        // borrowed JS memory or descriptor may outlive this async operation.
+        file.flush().await?;
+        let mut owned = try_clone_sync(file)?;
+        return tokio::task::spawn_blocking(move || {
+            crate::fd_sync::write_chunks(
+                &mut owned,
+                chunks.as_ref().iter().map(Vec::as_slice),
+                Some(pos),
+            )
+        })
+        .await?;
+    }
+    let mut total = 0;
+    for bytes in chunks.as_ref() {
+        file.write_all(bytes).await?;
+        total += bytes.len();
+    }
+    file.flush().await?;
+    Ok(total)
 }
 
 fn validate_length_offset(

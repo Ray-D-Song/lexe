@@ -410,7 +410,16 @@ fn from<'js>(
             }
         }
         let len: Value = obj.get("length")?;
-        if !len.is_undefined() {
+        // A wrapper with an ArrayBuffer backing store is array-like. It
+        // contributes no elements without a numeric length, unlike a raw
+        // ArrayBuffer passed directly to Buffer.from.
+        if !len.is_undefined() || {
+            let backing: Value = obj.get("buffer")?;
+            unsafe {
+                qjs::JS_IsArrayBuffer(backing.as_raw())
+                    || qjs::JS_IsSharedArrayBuffer(backing.as_raw())
+            }
+        } {
             if !len.is_number() || len.as_number().is_some_and(|n| n.is_nan() || n <= 0.0) {
                 return Buffer::from_encoding(&ctx, Vec::new());
             }

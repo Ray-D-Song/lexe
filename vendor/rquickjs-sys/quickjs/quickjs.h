@@ -1152,6 +1152,7 @@ JS_EXTERN void JS_SetGCHook(JSRuntime *rt, JSGCHook *gc_hook, void *opaque);
 typedef JSValue JSDynamicImportHook(JSContext *ctx, JSValueConst basename,
                                     JSValueConst specifier,
                                     JSValueConst attributes,
+                                    JSContext **loader_ctx,
                                     void *opaque);
 JS_EXTERN void JS_SetDynamicImportHook(JSRuntime *rt, JSDynamicImportHook *cb, void *opaque);
 JS_EXTERN void JS_SetCodegenFromStrings(JSContext *ctx, bool allow);

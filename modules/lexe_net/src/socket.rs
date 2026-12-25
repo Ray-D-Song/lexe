@@ -17,6 +17,7 @@ use lexe_stream::{
     SteamEvents,
 };
 use lexe_utils::{
+    error::ErrorExtensions,
     event_loop::EventLoopRef,
     object::ObjectExt,
     perf::{self, PerfEntryKind},
@@ -26,8 +27,9 @@ use lexe_utils::{
 use rquickjs::{
     class::{Trace, Tracer},
     function::Constructor,
-    prelude::{Opt, Rest, This},
-    Array, Class, Ctx, Error, Exception, Function, IntoJs, JsLifetime, Object, Result, Value,
+    prelude::{OnceFn, Opt, Rest, This},
+    CatchResultExt, Class, Ctx, Error, Exception, Function, IntoJs, JsLifetime, Object, Result,
+    Value,
 };
 use socket2::{SockRef, TcpKeepalive};
 #[cfg(windows)]
@@ -36,7 +38,7 @@ use tokio::net::windows::named_pipe::ClientOptions as NamedPipeClientOptions;
 use tokio::net::UnixStream;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::{lookup_host, tcp::OwnedReadHalf, tcp::OwnedWriteHalf, TcpStream},
+    net::{lookup_host, tcp::OwnedWriteHalf, TcpStream},
     sync::{mpsc::UnboundedSender, oneshot::Receiver, watch},
     task::JoinSet,
 };
@@ -44,8 +46,8 @@ use tracing::trace;
 
 use super::{
     ensure_access, get_address_parts, get_default_auto_select_family,
-    get_default_auto_select_family_attempt_timeout, get_hostname, join_socket_io, ReadyState,
-    LOCALHOST,
+    get_default_auto_select_family_attempt_timeout, get_hostname, join_socket_io, BlockList,
+    ReadyState, LOCALHOST,
 };
 
 impl<'js> SteamEvents<'js> for Socket<'js> {
@@ -88,6 +90,14 @@ pub enum TransportState {
     Closed,
 }
 
+struct TcpConnectOptions<'js> {
+    family: u8,
+    auto_select_family: bool,
+    attempt_timeout_ms: u32,
+    lookup: Option<Function<'js>>,
+    block_list: Option<Class<'js, BlockList>>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct KeepAliveOptions {
     pub enabled: bool,
@@ -121,9 +131,6 @@ pub struct Socket<'js> {
     raw_reader: Option<Arc<Mutex<Vec<u8>>>>,
     raw_destroy: Option<watch::Sender<bool>>,
     transport_state: TransportState,
-    tcp_read_half: Option<OwnedReadHalf>,
-    tcp_write_half: Option<OwnedWriteHalf>,
-    handoff_prefix: Option<Vec<u8>>,
     tcp_options: TcpSocketOptions,
     auto_select_family_attempted_addresses: Vec<String>,
     /// Control handle for TCP socket options / force-close. Not shared with
@@ -198,13 +205,7 @@ impl<'js> WritableStream<'js> for Socket<'js> {
 impl<'js> Socket<'js> {
     /// Create the native backend for the JS `net.Socket` class.
     pub fn handle_factory(ctx: Ctx<'js>, opts: Opt<Object<'js>>) -> Result<Class<'js, Self>> {
-        let mut allow_half_open = false;
-        if let Some(opts) = opts.0 {
-            if let Some(v) = opts.get_optional("allowHalfOpen")? {
-                allow_half_open = v;
-            }
-        }
-        Self::new(ctx, allow_half_open)
+        Self::ctor(ctx, opts)
     }
 
     /// Bind the owning JS Duplex so native events reach its EventEmitter.
@@ -255,13 +256,19 @@ impl<'js> Socket<'js> {
     #[qjs(constructor)]
     pub fn ctor(ctx: Ctx<'js>, opts: Opt<Object<'js>>) -> Result<Class<'js, Self>> {
         let mut allow_half_open = false;
+        let mut block_list = None;
         if let Some(opts) = opts.0 {
+            block_list = BlockList::option(&opts, "blockList")?;
             if let Some(opt_allow_half_open) = opts.get_optional("allowHalfOpen")? {
                 allow_half_open = opt_allow_half_open;
             }
         }
 
-        Self::new(ctx, allow_half_open)
+        let socket = Self::new(ctx, allow_half_open)?;
+        if let Some(list) = block_list {
+            socket.set("blockList", list)?;
+        }
+        Ok(socket)
     }
 
     #[qjs(get, enumerable)]
@@ -556,6 +563,8 @@ impl<'js> Socket<'js> {
         let mut listener = None;
         let mut last = None;
         let mut family: u8 = 0;
+        let mut lookup = None;
+        let mut block_list = BlockList::option(&this, "blockList")?;
         let mut auto_select_family = get_default_auto_select_family();
         let mut auto_select_family_attempt_timeout =
             get_default_auto_select_family_attempt_timeout();
@@ -567,6 +576,11 @@ impl<'js> Socket<'js> {
 
         if let Some(first) = args.next() {
             if let Some(opts) = first.as_object() {
+                if let Some(list) = BlockList::option(opts, "blockList")? {
+                    this.set("blockList", list.clone())?;
+                    block_list = Some(list);
+                }
+                lookup = opts.get_optional("lookup")?;
                 if let Some(port_val) = opts.get_optional::<_, Value>("port")? {
                     port = parse_port_value(&ctx, &port_val)?;
                 }
@@ -711,9 +725,13 @@ impl<'js> Socket<'js> {
                         &ctx3,
                         host,
                         port,
-                        family,
-                        auto_select_family,
-                        auto_select_family_attempt_timeout,
+                        TcpConnectOptions {
+                            family,
+                            auto_select_family,
+                            attempt_timeout_ms: auto_select_family_attempt_timeout,
+                            lookup,
+                            block_list,
+                        },
                     )
                     .await?;
                     Self::process_tcp_stream(&this2, &ctx3, stream, allow_half_open)
@@ -784,10 +802,26 @@ impl<'js> Socket<'js> {
             }
             .await;
 
-            if connect.is_err() {
-                this3.borrow_mut().connecting = false;
+            if let Err(err) = connect.catch(&ctx2) {
+                // A failed attempt has no I/O driver to release the handle or
+                // emit close. Let Duplex.destroy deliver the error exactly once.
+                let owner = {
+                    let mut socket = this3.borrow_mut();
+                    socket.connecting = false;
+                    if socket.transport_state == TransportState::Closed {
+                        socket.pending = false;
+                        socket.js_owner.clone()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(owner) = owner {
+                    let err = err.into_value(&ctx2)?;
+                    let destroy: Function = owner.get("destroy")?;
+                    return destroy.call((This(owner), err));
+                }
+                Err::<(), _>(err.throw(&ctx2)).emit_error("connect", &ctx2, this3)?;
             }
-            connect.emit_error("connect", &ctx2, this3)?;
             Ok(())
         })?;
 
@@ -832,9 +866,6 @@ impl<'js> Socket<'js> {
                 raw_reader: None,
                 raw_destroy: None,
                 transport_state: TransportState::Closed,
-                tcp_read_half: None,
-                tcp_write_half: None,
-                handoff_prefix: None,
                 tcp_options: TcpSocketOptions::default(),
                 auto_select_family_attempted_addresses: Vec::new(),
                 tcp_control: None,
@@ -846,7 +877,10 @@ impl<'js> Socket<'js> {
     }
 
     pub fn is_detached(&self) -> bool {
-        self.transport_state == TransportState::Detached
+        matches!(
+            self.transport_state,
+            TransportState::HandoffPending | TransportState::Detached
+        )
     }
 
     async fn connect_tcp(
@@ -854,11 +888,16 @@ impl<'js> Socket<'js> {
         ctx: &Ctx<'js>,
         host: String,
         port: u16,
-        family: u8,
-        auto_select_family: bool,
-        attempt_timeout_ms: u32,
+        options: TcpConnectOptions<'js>,
     ) -> Result<TcpStream> {
-        if let Ok(ip) = IpAddr::from_str(&host) {
+        let TcpConnectOptions {
+            family,
+            auto_select_family,
+            attempt_timeout_ms,
+            lookup,
+            block_list,
+        } = options;
+        let resolved = if let Ok(ip) = IpAddr::from_str(&host) {
             if (family == 4 && ip.is_ipv6()) || (family == 6 && ip.is_ipv4()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -866,24 +905,28 @@ impl<'js> Socket<'js> {
                 ))
                 .or_throw(ctx);
             }
-            let addr = SocketAddr::new(ip, port);
-            if auto_select_family {
-                this.borrow_mut()
-                    .auto_select_family_attempted_addresses
-                    .push(addr.to_string());
-            }
-            return TcpStream::connect(addr).await.or_throw(ctx);
-        }
-
-        let resolved: Vec<SocketAddr> = lookup_host((host.as_str(), port))
-            .await
-            .or_throw(ctx)?
-            .filter(|a| match family {
-                4 => a.is_ipv4(),
-                6 => a.is_ipv6(),
-                _ => true,
-            })
-            .collect();
+            vec![SocketAddr::new(ip, port)]
+        } else if let Some(lookup) = lookup {
+            lookup_addresses(
+                ctx,
+                lookup,
+                &host,
+                port,
+                family,
+                auto_select_family && family == 0,
+            )
+            .await?
+        } else {
+            lookup_host((host.as_str(), port))
+                .await
+                .or_throw(ctx)?
+                .filter(|a| match family {
+                    4 => a.is_ipv4(),
+                    6 => a.is_ipv6(),
+                    _ => true,
+                })
+                .collect()
+        };
 
         if resolved.is_empty() {
             return Err(io::Error::new(
@@ -934,34 +977,62 @@ impl<'js> Socket<'js> {
             (resolved, false)
         };
 
+        let multiple = auto_select_family && ordered.len() > 1;
+        let mut errors = Vec::new();
+        let allow_attempt = |addr: SocketAddr, errors: &mut Vec<Value<'js>>| -> Result<bool> {
+            if BlockList::denies(block_list.as_ref(), addr.ip())? {
+                let err = BlockList::blocked_error(ctx, addr.ip())?;
+                if multiple {
+                    let family: u8 = if addr.is_ipv4() { 4 } else { 6 };
+                    Self::emit_str(
+                        this.clone(),
+                        ctx,
+                        "connectionAttemptFailed",
+                        vec![
+                            addr.ip().to_string().into_js(ctx)?,
+                            port.into_js(ctx)?,
+                            family.into_js(ctx)?,
+                            err.clone(),
+                        ],
+                        false,
+                    )?;
+                }
+                errors.push(err);
+                return Ok(false);
+            }
+            if auto_select_family {
+                this.borrow_mut()
+                    .auto_select_family_attempted_addresses
+                    .push(addr.to_string());
+            }
+            Ok(true)
+        };
+
         if !use_happy_eyeballs {
-            let mut errors: Vec<(SocketAddr, io::Error)> = Vec::new();
             for addr in ordered {
-                if auto_select_family {
-                    this.borrow_mut()
-                        .auto_select_family_attempted_addresses
-                        .push(addr.to_string());
+                if !allow_attempt(addr, &mut errors)? {
+                    continue;
                 }
                 match TcpStream::connect(addr).await {
                     Ok(stream) => return Ok(stream),
-                    Err(err) => errors.push((addr, err)),
+                    Err(err) => errors
+                        .push(Exception::from_message(ctx.clone(), &err.to_string())?.into_value()),
                 }
             }
-            return Err(build_connect_error(ctx, errors));
+            return connect_failed(ctx, errors);
         }
 
         let timeout_dur = Duration::from_millis(attempt_timeout_ms.max(10) as u64);
         let mut join_set: JoinSet<(SocketAddr, io::Result<TcpStream>)> = JoinSet::new();
-        let mut errors: Vec<(SocketAddr, io::Error)> = Vec::new();
         let mut idx = 0usize;
 
         while idx < ordered.len() || !join_set.is_empty() {
             if idx < ordered.len() {
                 let addr = ordered[idx];
                 idx += 1;
-                this.borrow_mut()
-                    .auto_select_family_attempted_addresses
-                    .push(addr.to_string());
+                if !allow_attempt(addr, &mut errors)? {
+                    continue;
+                }
                 join_set.spawn(async move { (addr, TcpStream::connect(addr).await) });
             }
 
@@ -978,7 +1049,7 @@ impl<'js> Socket<'js> {
                                     return Ok(stream);
                                 },
                                 Some(Ok((addr, Err(err)))) => {
-                                    errors.push((addr, err));
+                                    errors.push(Exception::from_message(ctx.clone(), &format!("connect {err} {addr}"))?.into_value());
                                     if join_set.is_empty() {
                                         break;
                                     }
@@ -994,13 +1065,16 @@ impl<'js> Socket<'js> {
                         join_set.abort_all();
                         return Ok(stream);
                     },
-                    Ok((addr, Err(err))) => errors.push((addr, err)),
+                    Ok((addr, Err(err))) => errors.push(
+                        Exception::from_message(ctx.clone(), &format!("connect {err} {addr}"))?
+                            .into_value(),
+                    ),
                     Err(_) => {},
                 }
             }
         }
 
-        Err(build_connect_error(ctx, errors))
+        connect_failed(ctx, errors)
     }
 
     fn blocks_transport_writes(socket: &Socket<'_>) -> bool {
@@ -1010,10 +1084,10 @@ impl<'js> Socket<'js> {
         )
     }
 
-    pub async fn begin_tls_handoff(
+    pub async fn begin_handoff(
         ctx: &Ctx<'js>,
         this: Class<'js, Socket<'js>>,
-    ) -> Result<(OwnedReadHalf, OwnedWriteHalf, Vec<u8>)> {
+    ) -> Result<super::TransportHalves> {
         {
             let borrow = this.borrow();
             if borrow.destroyed {
@@ -1022,7 +1096,7 @@ impl<'js> Socket<'js> {
             if borrow.raw_writer.is_some() || borrow.raw_reader.is_some() {
                 return Err(Exception::throw_message(
                     ctx,
-                    "STARTTLS handoff is not supported for raw transport sockets",
+                    "Handoff is not supported for raw transport sockets",
                 ));
             }
             if borrow.transport_state != TransportState::Attached {
@@ -1038,72 +1112,21 @@ impl<'js> Socket<'js> {
 
         this.borrow_mut().transport_state = TransportState::HandoffPending;
 
-        let flush_rx = WritableStream::request_flush_barrier(this.clone(), ctx)?;
-        match tokio::time::timeout(Duration::from_secs(10), flush_rx).await {
-            Ok(Ok(())) => {},
-            Ok(Err(_)) => {
-                this.borrow_mut().transport_state = TransportState::Attached;
-                return Err(Exception::throw_message(ctx, "Flush barrier failed"));
-            },
-            Err(_) => {
-                this.borrow_mut().transport_state = TransportState::Attached;
-                return Err(Exception::throw_message(ctx, "Flush barrier timeout"));
-            },
+        let result = super::take_transport(ctx, &this).await;
+        if result.is_err() {
+            ReadableStream::destroy(This(this.clone()), Opt(None));
+            WritableStream::destroy(This(this.clone()), Opt(None));
         }
-
-        this.borrow_mut().transport_state = TransportState::Detached;
-
-        let fail_handoff = |this: &Class<'js, Socket<'js>>| {
-            let mut borrow = this.borrow_mut();
-            borrow.loop_ref.unreference();
-            borrow.transport_state = TransportState::Closed;
-            borrow.destroyed = true;
-        };
-
-        let read_rx = match ReadableStream::request_handoff::<OwnedReadHalf>(this.clone(), ctx) {
-            Ok(rx) => rx,
-            Err(err) => {
-                fail_handoff(&this);
-                return Err(err);
-            },
-        };
-        let write_rx = match WritableStream::request_handoff::<OwnedWriteHalf>(this.clone(), ctx) {
-            Ok(rx) => rx,
-            Err(err) => {
-                fail_handoff(&this);
-                return Err(err);
-            },
-        };
-
-        let (read_half, read_prefix) =
-            match tokio::time::timeout(Duration::from_secs(10), read_rx).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) | Err(_) => {
-                    fail_handoff(&this);
-                    return Err(Exception::throw_message(ctx, "Readable handoff failed"));
-                },
-            };
-        let write_half = match tokio::time::timeout(Duration::from_secs(10), write_rx).await {
-            Ok(Ok(half)) => half,
-            Ok(Err(_)) | Err(_) => {
-                fail_handoff(&this);
-                return Err(Exception::throw_message(ctx, "Writable handoff failed"));
-            },
-        };
-
-        let prefix = read_prefix;
-
-        {
-            let mut borrow = this.borrow_mut();
-            borrow.handoff_prefix = Some(prefix.clone());
-            // The transport owner now tracks liveness for both halves.
-            borrow.loop_ref.unreference();
-            // Full handoff succeeded: drop the TCP control handle so detached
-            // sockets only update local option state.
-            borrow.tcp_control = None;
+        let mut socket = this.borrow_mut();
+        socket.loop_ref.unreference();
+        socket.tcp_control = None;
+        if result.is_ok() {
+            socket.transport_state = TransportState::Detached;
+        } else {
+            socket.transport_state = TransportState::Closed;
+            socket.destroyed = true;
         }
-
-        Ok((read_half, write_half, prefix))
+        result
     }
 
     pub fn process_tcp_stream(
@@ -1317,30 +1340,88 @@ impl<'js> Socket<'js> {
     }
 }
 
-fn build_connect_error(ctx: &Ctx<'_>, errors: Vec<(SocketAddr, io::Error)>) -> Error {
-    if errors.len() <= 1 {
-        let err = errors
-            .into_iter()
-            .next()
-            .map(|(_, e)| e)
-            .unwrap_or_else(|| io::Error::other("Connection failed"));
-        return Err::<(), _>(err).or_throw(ctx).unwrap_err();
+async fn lookup_addresses<'js>(
+    ctx: &Ctx<'js>,
+    lookup: Function<'js>,
+    host: &str,
+    port: u16,
+    family: u8,
+    all: bool,
+) -> Result<Vec<SocketAddr>> {
+    let options = Object::new(ctx.clone())?;
+    options.set("family", family)?;
+    options.set("hints", 0)?;
+    if all {
+        options.set("all", true)?;
     }
-
-    if let Ok(ctor) = ctx.globals().get::<_, Constructor>("AggregateError") {
-        if let Ok(arr) = Array::new(ctx.clone()) {
-            for (i, (addr, err)) in errors.iter().enumerate() {
-                let msg = format!("connect {} {addr}", err);
-                let _ = arr.set(i, Exception::from_message(ctx.clone(), &msg).ok());
-            }
-            if let Ok(agg) = ctor.construct::<_, Value>((arr, "")) {
-                return ctx.throw(agg);
-            }
+    // The callback may fire inline or after returning to the event loop.
+    // Use the same address list for filtering and connecting (no second DNS lookup).
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let done = Function::new(
+        ctx.clone(),
+        OnceFn::new(
+            move |err: Value<'js>, address: Opt<Value<'js>>, kind: Opt<u8>| {
+                let _ = tx.send((err, address.0, kind.0));
+            },
+        ),
+    )?;
+    lookup.call::<_, ()>((host, options, done))?;
+    let (err, answer, kind) = rx.await.or_throw(ctx)?;
+    if !err.is_null() && !err.is_undefined() {
+        return Err(ctx.throw(err));
+    }
+    let invalid_address = || {
+        crate::blocklist::throw_coded(
+            ctx,
+            crate::blocklist::CodedError::Type,
+            "ERR_INVALID_IP_ADDRESS",
+            "Invalid lookup address",
+        )
+    };
+    let parse = |text: String, kind: Option<u8>| -> Result<SocketAddr> {
+        let ip = text.parse::<IpAddr>().map_err(|_| invalid_address())?;
+        let version = if ip.is_ipv4() { 4 } else { 6 };
+        if kind != Some(version) || (family != 0 && family != version) {
+            return Err(invalid_address());
+        }
+        Ok(SocketAddr::new(ip, port))
+    };
+    let answer = answer.ok_or_else(invalid_address)?;
+    if !all {
+        return Ok(vec![parse(
+            answer
+                .as_string()
+                .ok_or_else(invalid_address)?
+                .to_string()?,
+            kind,
+        )?]);
+    }
+    let mut addresses = Vec::new();
+    let records = answer.as_array().ok_or_else(invalid_address)?;
+    for record in records.iter::<Object>() {
+        let record = record?;
+        let address = parse(record.get("address")?, record.get("family")?)?;
+        if !addresses.contains(&address) {
+            addresses.push(address);
         }
     }
+    Ok(addresses)
+}
 
-    let (_, first) = errors.into_iter().next().unwrap();
-    Err::<(), _>(first).or_throw(ctx).unwrap_err()
+fn connect_failed<'js>(ctx: &Ctx<'js>, mut errors: Vec<Value<'js>>) -> Result<TcpStream> {
+    if errors.len() < 2 {
+        return Err(match errors.pop() {
+            Some(err) => ctx.throw(err),
+            None => Exception::throw_message(ctx, "Connection failed"),
+        });
+    }
+    let code = errors[0].get_optional::<_, String>("code")?;
+    let ctor: Constructor = ctx.globals().get("AggregateError")?;
+    let aggregate: Object = ctor.construct((errors, ""))?;
+    if let Some(code) = code {
+        aggregate.set("code", code)?;
+    }
+    Err(ctx.throw(aggregate.into_value()))
 }
 
 fn value_to_bool(value: &Value<'_>) -> bool {

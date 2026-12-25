@@ -1,11 +1,8 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::{
-    any::Any,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, RwLock,
-    },
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex, RwLock,
 };
 
 use lexe_buffer::Buffer;
@@ -31,30 +28,29 @@ use tokio::{
 
 use super::{impl_stream_events, set_destroyed_and_error, SteamEvents, DEFAULT_BUFFER_SIZE};
 
+pub type ReadHalf = Box<dyn AsyncRead + Unpin + Send>;
+type ReadHandoff = (ReadHalf, Vec<u8>);
+type ReadWaiter = Arc<Mutex<Option<oneshot::Sender<ReadHandoff>>>>;
+
 fn complete_readable_handoff<T: AsyncRead + Unpin + Send + 'static>(
     reader: &mut Option<BufReader<T>>,
     ba_buffer: &BytearrayBuffer,
     buffer: &mut Vec<u8>,
-    handoff_waiter: &Arc<Mutex<Option<Box<dyn Any + Send>>>>,
+    handoff_waiter: &ReadWaiter,
 ) -> Result<bool> {
-    if handoff_waiter.lock().unwrap().is_none() {
+    let Some(tx) = handoff_waiter.lock().unwrap().take() else {
+        return Ok(false);
+    };
+    if tx.is_closed() {
         return Ok(false);
     }
-
-    let reader = reader.take().expect("reader available for handoff");
-    let mut prefix = Vec::new();
-    if let Some(stored) = ba_buffer.read(None) {
-        prefix.extend(stored);
-    }
-    prefix.extend(buffer.drain(..));
+    let Some(reader) = reader.take() else {
+        return Ok(true);
+    };
+    let mut prefix = ba_buffer.read(None).unwrap_or_default();
+    prefix.append(buffer);
     prefix.extend_from_slice(reader.buffer());
-    let inner_reader = reader.into_inner();
-    if let Some(boxed) = handoff_waiter.lock().unwrap().take() {
-        let tx = *boxed
-            .downcast::<oneshot::Sender<(T, Vec<u8>)>>()
-            .expect("handoff waiter type mismatch");
-        let _ = tx.send((inner_reader, prefix));
-    }
+    let _ = tx.send((Box::new(reader.into_inner()), prefix));
     Ok(true)
 }
 
@@ -80,7 +76,7 @@ pub struct ReadableStreamInner<'js> {
     listener: Option<&'static str>,
     data_listener_attached_tx: Sender<()>,
     paused: Arc<AtomicBool>,
-    handoff_waiter: Arc<Mutex<Option<Box<dyn Any + Send>>>>,
+    handoff_waiter: ReadWaiter,
     handoff_notify: Sender<()>,
 }
 
@@ -748,6 +744,9 @@ where
                                 match duplex_push(&owner, &ctx3, &buffer)? {
                                     Some(true) => {},
                                     Some(false) => {
+                                        // The JS readable queue owns the chunk even on
+                                        // backpressure. Never include this copy in a handoff.
+                                        buffer.clear();
                                         // Buffered, but the consumer is at its
                                         // high-water mark. Park until
                                         // `_read`/`resume` says otherwise.
@@ -846,22 +845,35 @@ where
             }
             .await;
 
+            // A read failure or EOF can race the request. Drop any sender
+            // still waiting so the receiver observes the close immediately.
+            this.borrow().inner().handoff_waiter.lock().unwrap().take();
             let had_error = read_function.emit_error("readable", &ctx2, this.clone())?;
 
             Ok::<_, Error>(had_error)
         })
     }
 
-    fn request_handoff<T: Send + 'static>(
-        this: Class<'js, Self>,
-        _ctx: &Ctx<'js>,
-    ) -> Result<Receiver<(T, Vec<u8>)>> {
+    fn request_handoff(this: Class<'js, Self>, ctx: &Ctx<'js>) -> Result<Receiver<ReadHandoff>> {
         let (tx, rx) = oneshot::channel();
         let mut borrow = this.borrow_mut();
         let inner = borrow.inner_mut();
-        *inner.handoff_waiter.lock().unwrap() = Some(Box::new(tx));
+        if inner.is_ended || inner.is_closed || inner.is_destroyed {
+            return Err(rquickjs::Exception::throw_message(
+                ctx,
+                "Readable stream is closed",
+            ));
+        }
+        let mut slot = inner.handoff_waiter.lock().unwrap();
+        if slot.as_ref().is_some_and(|tx| !tx.is_closed()) {
+            return Err(rquickjs::Exception::throw_message(
+                ctx,
+                "Readable handoff already pending",
+            ));
+        }
+        *slot = Some(tx);
+        drop(slot);
         let _ = inner.handoff_notify.send(());
-        drop(borrow);
         Ok(rx)
     }
 
@@ -869,12 +881,12 @@ where
         this: Class<'js, Self>,
         ctx: &Ctx<'js>,
         readable: T,
-    ) -> Result<(Receiver<bool>, Receiver<(T, Vec<u8>)>)> {
+    ) -> Result<(Receiver<bool>, Receiver<ReadHandoff>)> {
         let (handoff_tx, handoff_rx) = oneshot::channel();
         {
             let mut borrow = this.borrow_mut();
             let inner = borrow.inner_mut();
-            *inner.handoff_waiter.lock().unwrap() = Some(Box::new(handoff_tx));
+            *inner.handoff_waiter.lock().unwrap() = Some(handoff_tx);
         }
         let completion_rx = Self::do_process(this, ctx, readable, || {}, None)?;
         Ok((completion_rx, handoff_rx))
@@ -1125,6 +1137,9 @@ where
             }
             .await;
 
+            // A read failure or EOF can race the request. Drop any sender
+            // still waiting so the receiver observes the close immediately.
+            this.borrow().inner().handoff_waiter.lock().unwrap().take();
             let had_error = read_function.emit_error("readable",&ctx2, this.clone())?;
 
             if emit_close && !handoff_completed.load(Ordering::SeqCst) {
@@ -1192,6 +1207,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_handoff_does_not_consume_reader_or_prefix() {
+        let mut reader = Some(BufReader::new(Cursor::new(b"reader".to_vec())));
+        let mut local = b"prefix".to_vec();
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        let waiter = Arc::new(Mutex::new(Some(tx)));
+        assert!(!complete_readable_handoff(
+            &mut reader,
+            &BytearrayBuffer::new(8),
+            &mut local,
+            &waiter
+        )
+        .unwrap());
+        assert_eq!(local, b"prefix");
+        assert!(reader.is_some());
+        assert!(waiter.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn handoff_prefix_preserves_buffer_order() {
         let ba_buffer = BytearrayBuffer::new(8);
         ba_buffer.write_forced(b"ba");
@@ -1200,10 +1234,8 @@ mod tests {
         let mut reader = Some(BufReader::new(Cursor::new(b"reader".to_vec())));
         reader.as_mut().unwrap().fill_buf().await.unwrap();
 
-        let handoff_waiter: Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>> =
-            Arc::new(Mutex::new(None));
-        let (tx, mut rx) = oneshot::channel::<(Cursor<Vec<u8>>, Vec<u8>)>();
-        *handoff_waiter.lock().unwrap() = Some(Box::new(tx));
+        let (tx, mut rx) = oneshot::channel();
+        let handoff_waiter = Arc::new(Mutex::new(Some(tx)));
 
         assert!(complete_readable_handoff::<Cursor<Vec<u8>>>(
             &mut reader,
@@ -1221,10 +1253,8 @@ mod tests {
     #[tokio::test]
     async fn handoff_waiter_available_without_broadcast_subscriber() {
         let (notify_tx, _) = broadcast::channel(1);
-        let handoff_waiter: Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>> =
-            Arc::new(Mutex::new(None));
-        let (tx, mut rx) = oneshot::channel::<(Cursor<Vec<u8>>, Vec<u8>)>();
-        *handoff_waiter.lock().unwrap() = Some(Box::new(tx));
+        let (tx, mut rx) = oneshot::channel();
+        let handoff_waiter = Arc::new(Mutex::new(Some(tx)));
 
         assert!(notify_tx.send(()).is_err());
 
@@ -1251,10 +1281,8 @@ mod tests {
         ba_buffer.write_forced(&[1, 2, 3]);
 
         let mut local = vec![4u8, 5, 6, 7];
-        let handoff_waiter: Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>> =
-            Arc::new(Mutex::new(None));
-        let (tx, mut rx) = oneshot::channel::<(Cursor<Vec<u8>>, Vec<u8>)>();
-        *handoff_waiter.lock().unwrap() = Some(Box::new(tx));
+        let (tx, mut rx) = oneshot::channel();
+        let handoff_waiter = Arc::new(Mutex::new(Some(tx)));
 
         {
             let write = ba_buffer.write_consuming(&mut local);

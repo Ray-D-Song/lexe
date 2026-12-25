@@ -2308,6 +2308,17 @@ static void js_free_job(JSRuntime *rt, JSJobEntry *e)
     js_free_rt(rt, e);
 }
 
+/* Worker termination stops all realms, unlike a vm.Script timeout which
+   only affects the interrupted evaluation. Never run another JS continuation
+   while the embedder is cancelling I/O and releasing the worker's handles. */
+static bool js_worker_stopping(JSRuntime *rt)
+{
+    return rt->worker_id && rt->interrupt_handler &&
+           rt->interrupt_handler(rt, rt->interrupt_opaque);
+}
+
+static void js_discard_jobs(JSRuntime *rt, JSContext *target_ctx);
+
 static int js_execute_pending_job(JSRuntime *rt, JSContext *target_ctx, JSContext **pctx)
 {
     JSJobEntry *e = js_pending_job(rt, target_ctx, &rt->draining_microtasks);
@@ -2317,9 +2328,19 @@ static int js_execute_pending_job(JSRuntime *rt, JSContext *target_ctx, JSContex
     *pctx = e ? e->ctx : NULL;
     if (!e)
         return 0;
+    if (unlikely(js_worker_stopping(rt))) {
+        js_discard_jobs(rt, NULL);
+        *pctx = NULL;
+        return 0;
+    }
     list_del(&e->link);
     res = e->job_func(e->ctx, e->argc, vc(e->argv));
     ret = JS_IsException(res) ? -1 : 1;
+    if (unlikely(ret < 0 && js_worker_stopping(rt))) {
+        /* The worker's terminal interrupt is not an uncaught job error. */
+        JS_FreeValue(e->ctx, JS_GetException(e->ctx));
+        ret = 1;
+    }
     JS_FreeValue(e->ctx, res);
     js_free_job(rt, e);
     if (list_empty(&rt->job_list))
@@ -31676,9 +31697,12 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
     args[3] = specifier_str;
     args[4] = attributes;
 
+    /* A vm script can select the main realm's loader. Keep the original
+       referrer, attributes and caller promise when crossing realms. */
+    JSContext *loader_ctx = ctx;
     if (ctx->rt->dynamic_import_hook) {
         JSValue hook_ret = ctx->rt->dynamic_import_hook(
-            ctx, basename_val, specifier_str, attributes,
+            ctx, basename_val, specifier_str, attributes, &loader_ctx,
             ctx->rt->dynamic_import_hook_opaque);
         if (!JS_IsUninitialized(hook_ret)) {
             if (JS_IsException(hook_ret)) {
@@ -31694,7 +31718,7 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
 
     /* cannot run JS_LoadModuleInternal synchronously because it would
        cause an unexpected recursion in js_evaluate_module() */
-    JS_EnqueueJob(ctx, js_dynamic_import_job, 5, vc(args));
+    JS_EnqueueJob(loader_ctx, js_dynamic_import_job, 5, vc(args));
 done:
     /* The observer wraps the existing promise. It must see both loader
        failures and successes, including an embedder-provided import hook. */
@@ -32153,10 +32177,11 @@ static int js_check_require_graph(JSContext *ctx, JSModuleDef *m)
         return 1;
     for (i = 0; i < m->req_module_entries_count; i++) {
         JSModuleDef *dep = m->req_module_entries[i].module;
-        if (!dep) {
-            JS_ThrowReferenceError(ctx, "unresolved module dependency");
-            return -1;
-        }
+        /* An ambiguous .js file can re-enter require() while the outer
+           loader is still resolving an import cycle. Let that loader finish
+           populating the graph before linking any of its exports. */
+        if (!dep)
+            return 2;
         ret = js_check_require_graph(ctx, dep);
         if (ret)
             return ret;
@@ -32194,9 +32219,11 @@ JSValue JS_RequireModule(JSContext *ctx, const char *base, const char *name,
         return JS_EXCEPTION;
     ctx->require_epoch++;
     ret = js_check_require_graph(ctx, m);
-    if (ret)
-        return ret < 0 ? JS_EXCEPTION : JS_UNDEFINED;
-    if (m->status == JS_MODULE_STATUS_EVALUATING)
+    if (ret < 0)
+        return JS_EXCEPTION;
+    if (ret == 1)
+        return JS_UNDEFINED;
+    if (ret == 2 || m->status == JS_MODULE_STATUS_EVALUATING)
         return JS_NULL;
     promise = JS_EvalFunction(ctx, JS_NewModuleValue(ctx, m));
     if (JS_IsException(promise))
@@ -38080,7 +38107,18 @@ static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
     str = JS_ToCStringLen(ctx, &len, val);
     if (!str)
         return JS_EXCEPTION;
-    ret = JS_EvalInternal(ctx, this_obj, str, len, "<input>", 1, flags, scope_idx);
+    /* Direct eval inherits the enclosing script's referrer, including for
+       functions that import modules after the eval call has returned. */
+    JSAtom referrer = (flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_DIRECT
+        ? JS_GetScriptOrModuleName(ctx, 0) : JS_ATOM_NULL;
+    const char *filename = referrer ? JS_AtomToCString(ctx, referrer) : NULL;
+    JS_FreeAtom(ctx, referrer);
+    if (referrer && !filename)
+        ret = JS_EXCEPTION;
+    else
+        ret = JS_EvalInternal(ctx, this_obj, str, len,
+                              filename ? filename : "<input>", 1, flags, scope_idx);
+    JS_FreeCString(ctx, filename);
     JS_FreeCString(ctx, str);
     return ret;
 

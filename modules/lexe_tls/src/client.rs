@@ -214,7 +214,7 @@ pub fn connect<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
 
                 let (net_control, net_options) = net_socket.borrow().tcp_control_and_options();
                 let (read_half, write_half, prefix) =
-                    Socket::begin_tls_handoff(&ctx2, net_socket.clone()).await?;
+                    Socket::begin_handoff(&ctx2, net_socket.clone()).await?;
                 TlsSocket::adopt_tcp_control(&tls_socket2, &ctx2, net_control, net_options)?;
 
                 let addresses = net_socket.borrow();
