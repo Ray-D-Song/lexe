@@ -3,13 +3,17 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 
-const [testFile] = process.argv.slice(2);
+// Lexe may retain preload arguments in argv. This harness takes exactly one
+// positional argument, always last, even when the executable uses --import.
+const testFile = process.argv.length >= 3 ? process.argv.at(-1) : undefined;
 if (!testFile) {
   console.error("Usage: harness.mjs <test-file>");
   process.exit(2);
 }
 
 const resolvedTest = path.resolve(testFile);
+const collectCounts = process.env.LEXE_AUDIT_TEST_COUNT === "1";
+delete process.env.LEXE_AUDIT_TEST_COUNT;
 process.env.NODE_SKIP_FLAG_CHECK = "1";
 process.env.NODE_TEST_KNOWN_GLOBALS ??= "0";
 process.argv = [process.execPath, resolvedTest];
@@ -65,4 +69,19 @@ if (isEsm) {
 } else {
   const require = createRequire(resolvedTest);
   require(resolvedTest);
+}
+
+// Standalone Lexe scripts normally run the registered node:test plan silently.
+// Only take ownership of that plan when the Node control emitted a summary.
+if (collectCounts) {
+  const { run } = await import("node:test");
+  const result = await run();
+  if (result && typeof result.pass === "number") {
+    const { pass, fail, skip, todo } = result;
+    for (const item of result.failed ?? []) console.error(item.name, item.error);
+    console.log("# tests", pass + fail + skip + todo);
+    console.log("# fail", fail);
+    console.log("# skipped", skip);
+    console.log("# todo", todo);
+  }
 }

@@ -1,0 +1,33 @@
+{
+  "node": "v24.3.0",
+  "upstream": "741975041995a272ff7e378bcbb6d6fa4b93f38f",
+  "test262": "ce7e72d2107f99d165f4259571f10aa75753d997",
+  "wpt": "078ddfbdf50e1444e3de9f3f47de93bee84e28c0",
+  "optional": ["wpt", "test262"],
+  "lanes": {
+    "upstream": {
+      "count": 4160,
+      "selection": "0bcadf93be0ba9922fb632c3524e6f4c35680d4641d2bbdf74243a23b46d6dfa"
+    },
+    "behavior": {
+      "count": 310,
+      "selection": "d220e8a3f09ae1fab0c0fa60b59cac220c7cee151c1182373f7fc17a1c015046"
+    },
+    "surface": {
+      "count": 59,
+      "selection": "fc7357c13e983baaad76fdaaa6ba97932c96626a4855146c83950507ec717016"
+    },
+    "interop": {
+      "count": 72,
+      "selection": "3b16c561b063112d1ddedefbd67c62d7e83d4e73214a845aa4f2863070195ecf"
+    },
+    "wpt": {
+      "count": 215,
+      "selection": "61ef67cede54edba26ea12cd20a4f352ebc811bf81fbda051e5e128add67651b"
+    },
+    "test262": {
+      "count": 95448,
+      "selection": "05f6f68806b47ad6eaf11434837d745cffa355bb6ba532e869afb98056d8f4e8"
+    }
+  }
+}

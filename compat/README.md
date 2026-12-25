@@ -23,6 +23,8 @@ The V8 shim and `refs/node` are pinned to **Node 24.3.0 / NODE_MODULE_VERSION 13
 
 ## Upstream Node tests
 
+Use the [Node compatibility audit](audit/README.md) to scan the five upstream suites beyond the curated manifest, compare public behavior and protocol peers, or generate a grouped report. Discovery never updates the reviewed CI expectations.
+
 Initialize the pinned checkout with `git submodule update --init --depth 1 refs/node`. Run `node compat/node-upstream/run.mjs target/debug/lexe --passing-only` from the repository root to exercise the [required cases](node-upstream/manifest.json).
 
 [`refs/package.json`](../refs/package.json) starts a package scope without declaring `type`. This keeps the repository's `"type": "module"` from changing the format of upstream `.js` files. CommonJS fixtures retain `require`, `__filename` and their original source locations. Nested packages can still declare their own format.

@@ -198,6 +198,9 @@ async function main() {
   }
 
   let manifest;
+  if (opts.discover && opts.updateManifest) {
+    throw new Error("--discover is read-only. Use an explicit reviewed manifest for --update-manifest.");
+  }
   if (opts.discover) {
     manifest = {
       nodeVersion: "v24.3.0",
@@ -251,8 +254,9 @@ async function main() {
           { ...process.env, NODE_TEST_DIR: tmpRoot, TEST_THREAD_ID: `n${idx}` },
           opts.timeoutMs
         );
-        if (classifyOutcome(nodeRes) === "fail") {
-          return { file, meta, status: "skip", reason: "failed on host Node baseline" };
+        const baseline = classifyOutcome(nodeRes);
+        if (baseline !== "pass") {
+          return { file, meta, status: "skip", reason: "host Node baseline: " + baseline };
         }
       }
 
@@ -282,7 +286,7 @@ async function main() {
 
     for (const item of outcomes) {
       const { file, meta, status } = item;
-      if (opts.discover || opts.updateManifest) {
+      if (opts.updateManifest) {
         manifest.tests[file] = {
           suite: meta.suite,
           expected: status === "fail" ? "xfail" : status,
@@ -319,7 +323,7 @@ async function main() {
       }
     }
 
-    if (opts.discover || opts.updateManifest) {
+    if (opts.updateManifest) {
       await fs.writeFile(opts.manifest, JSON.stringify(manifest, null, 2) + "\n");
       console.log(`Updated ${path.relative(ROOT, opts.manifest)} (${selected.length} tests).`);
     }

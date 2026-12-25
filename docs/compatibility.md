@@ -4,6 +4,8 @@
 > This matrix tracks the [API probe](../compat/api-surface/probe.mjs) against Node.js 24.3.0. A check mark means the entry point is available. [Unit tests](../tests/unit), [process tests](../compat/process-lifecycle/check.mjs) and [required Node tests](../compat/node-upstream/manifest.json) cover selected behaviors. A passing export check alone does not establish behavioral equivalence.
 >
 > The table excludes internal names. The Node 24.3 entry points `node:test/reporters`, `node:trace_events`, `node:domain`, `node:punycode` and `node:sys` are currently unavailable.
+>
+> See the [0.1.18 behavior audit](../compat/audit/BASELINE.md) for reproducible high-impact differences and the [audit guide](../compat/audit/README.md) for targeted rechecks. The audit covers both successful calls with unintended side effects and unexpected process exits.
 
 | [Node.js API](https://nodejs.org/api/index.html) | Node.js | lexe | Key differences from Node.js |
 | --- | --- | --- | --- |
@@ -16,7 +18,7 @@
 | node:console | ✔︎ | ✔︎ | — |
 | node:constants | ✔︎ | ✔︎ | — |
 | node:crypto | ✔︎ | ✔︎⚠️ | WebCrypto + classic APIs (`hash`, `Hash`/`Hmac`, `createSign`/`createVerify`, `pbkdf2*`, `scrypt*`, `generateKey*`/`generateKeyPair*`, `DiffieHellman*`, `checkPrime*`/`generatePrime*`, RSA encrypt/decrypt, `chacha20-poly1305`, `getCipherInfo`, Ed448/X448); omits OpenSSL engine/FIPS/SPKAC `Certificate` ([details](#nodecrypto)) |
-| node:dgram | ✔︎ | ✔︎⚠️ | Missing internal `_createSocketHandle` |
+| node:dgram | ✔︎ | ✔︎⚠️ | In 0.1.18 the UDP probes observed delivery despite matching `sendBlockList` or `receiveBlockList` rules. Missing internal `_createSocketHandle` |
 | node:diagnostics_channel | ✔︎ | ✔︎ | — |
 | node:dns | ✔︎ | ✔︎⚠️ | A resolver can reject a server list containing only `::1` |
 | node:dns/promises | ✔︎ | ✔︎⚠️ | A resolver can reject a server list containing only `::1` |
@@ -29,7 +31,7 @@
 | node:inspector | ✔︎ | ✔︎⚠️ | `url()` returns `undefined`; `Session` supports in-process memory profiling; no remote server ([details](#nodeinspector)) |
 | node:inspector/promises | ✔︎ | ✔︎⚠️ | `url()` returns `undefined`; promise-only `Session` subclass supporting in-process HeapProfiler; no remote server ([details](#nodeinspector)) |
 | node:module | ✔︎ | ✔︎ | TypeScript stripping, worker `register`, on-disk bytecode compile cache, `Module._load`, and CJS/ESM loader ([notes](#nodemodule)) |
-| node:net | ✔︎ | ✔︎⚠️ | Aborting the connection signal also closes a connected socket with `ABORT_ERR`. `resetAndDestroy()` sends a TCP reset. A reading peer receives `ECONNRESET`. Missing `_createServerHandle` and some `SocketAddress` and `BlockList` static helpers |
+| node:net | ✔︎ | ✔︎⚠️ | In 0.1.18 a matching `blockList` still allowed outbound TCP connections and incoming connection callbacks. Aborting the connection signal also closes a connected socket with `ABORT_ERR`. `resetAndDestroy()` sends a TCP reset. A reading peer receives `ECONNRESET`. Missing `_createServerHandle` and some `SocketAddress` and `BlockList` static helpers |
 | node:os | ✔︎ | ✔︎ | — |
 | node:path | ✔︎ | ✔︎ | — |
 | node:path/posix | ✔︎ | ✔︎ | POSIX path semantics |
