@@ -321,14 +321,34 @@ const STREAM_GLUE_JS: &str = r#"(function () {
         }
 
         _transform(chunk, _enc, cb) {
+          this._pump(chunk, cb);
+        }
+
+        _read(size) {
+          const cb = this._resumeDecode;
+          if (!cb) return super._read(size);
+          this._resumeDecode = null;
+          this._pump(undefined, cb);
+        }
+
+        _pump(chunk, cb) {
           try {
             if (!this._handle) {
               throw new Error("zlib handle is closed");
             }
-            const kind = chunk[flushKind];
-            const out = kind === undefined ? this._handle.push(chunk) : this._handle.flush(kind);
-            if (out && out.length > 0) {
-              this.push(out);
+            const kind = chunk && chunk[flushKind];
+            let out = chunk === undefined ? this._handle.push()
+              : kind === undefined ? this._handle.push(chunk) : this._handle.flush(kind);
+            for (;;) {
+              const ready = !out.length || this.push(out);
+              if (!this._handle || !this._handle.hasMoreOutput()) break;
+              // Retain the current write callback until the consumer asks
+              // for more. No output is produced while the reader is paused.
+              if (!ready) {
+                this._resumeDecode = cb;
+                return;
+              }
+              out = this._handle.push();
             }
             // Keep Writable from completing a buffered flush recursively
             // before the callback of the write that released backpressure.
@@ -355,12 +375,15 @@ const STREAM_GLUE_JS: &str = r#"(function () {
         }
 
         _destroy(err, cb) {
+          const pending = this._resumeDecode;
+          this._resumeDecode = null;
           if (this._handle) {
             this._bytesWritten = this._handle.bytesWritten();
             this._handle.close();
             this._handle = null;
           }
           this._closed = true;
+          if (pending) pending(err);
           cb(err);
         }
 

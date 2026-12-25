@@ -221,15 +221,23 @@ async function responsePressure() {
   let saturated = false,
     bytes = 0,
     written = 0;
+  const flow = { callbacks: 0, drains: 0, finishes: 0 };
   const server = http.createServer((_req, res) => {
     const block = Buffer.alloc(4096, 97);
+    res.on("finish", () => flow.finishes++);
+    res.on("drain", () => {
+      flow.drains++;
+      flow.empty = res.writableLength === 0 && !res.writableNeedDrain;
+      res.end();
+    });
     // A peer that never signals pressure must not turn the probe into an
     // unbounded producer. The exact threshold can differ across systems.
     for (let i = 0; i < 256; i++) {
       written += block.length;
-      if (!res.write(block)) {
+      if (!res.write(block, () => flow.callbacks++)) {
         saturated = true;
-        break;
+        flow.pending = res.writableNeedDrain && res.writableLength >= res.writableHighWaterMark;
+        return;
       }
     }
     res.end();
@@ -243,7 +251,15 @@ async function responsePressure() {
       bytes += b.length;
     });
     await once(response, "end");
-    return { saturated, complete: bytes === written };
+    return {
+      saturated,
+      complete: bytes === written,
+      callbacks: flow.callbacks * 4096 === written,
+      drains: flow.drains,
+      finishes: flow.finishes,
+      pending: flow.pending,
+      empty: flow.empty,
+    };
   } finally {
     server.close();
   }

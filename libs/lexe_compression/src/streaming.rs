@@ -18,7 +18,7 @@ pub enum StreamingDecoderInner {
     #[cfg(any(feature = "zstd-c", feature = "zstd-rust"))]
     Zstd(zstd::stream::write::Decoder<'static, Vec<u8>>),
     #[cfg(any(feature = "brotli-c", feature = "brotli-rust"))]
-    Brotli(brotlic::DecompressorWriter<Vec<u8>>),
+    Brotli(Box<crate::brotli_decoder::BrotliDecoder>),
     Identity,
 }
 
@@ -44,11 +44,9 @@ impl StreamingDecoder {
             },
             #[cfg(any(feature = "zstd-c", feature = "zstd-rust"))]
             "zstd" => StreamingDecoderInner::Zstd(zstd::stream::write::Decoder::new(Vec::new())?),
-            #[cfg(feature = "brotli-c")]
-            "br" => StreamingDecoderInner::Brotli(brotlic::DecompressorWriter::new(Vec::new())),
-            #[cfg(all(not(feature = "brotli-c"), feature = "brotli-rust"))]
+            #[cfg(any(feature = "brotli-c", feature = "brotli-rust"))]
             "br" => {
-                StreamingDecoderInner::Brotli(brotlic::DecompressorWriter::new(Vec::new(), 8_096))
+                StreamingDecoderInner::Brotli(Box::new(crate::brotli_decoder::BrotliDecoder::new()))
             },
             "" | "identity" => StreamingDecoderInner::Identity,
             _ => {
@@ -74,23 +72,47 @@ impl StreamingDecoder {
         }
     }
 
+    /// Pull one Brotli output buffer. Pass None when resuming an unfinished
+    /// input. Other codecs keep their existing chunk semantics.
+    pub fn decompress_step(&mut self, input: Option<Vec<u8>>, size: usize) -> io::Result<Vec<u8>> {
+        #[cfg(any(feature = "brotli-c", feature = "brotli-rust"))]
+        if let StreamingDecoderInner::Brotli(dec) = &mut self.inner {
+            return dec.step(input, size.max(1), &mut self.bytes_in);
+        }
+        self.decompress_chunk(input.as_deref().unwrap_or_default())
+    }
+
+    pub fn has_more_output(&self) -> bool {
+        #[cfg(any(feature = "brotli-c", feature = "brotli-rust"))]
+        if let StreamingDecoderInner::Brotli(dec) = &self.inner {
+            return dec.more_output;
+        }
+        false
+    }
+
     pub fn decompress_chunk(&mut self, input: &[u8]) -> io::Result<Vec<u8>> {
-        self.bytes_in = self.bytes_in.saturating_add(input.len() as u64);
         match &mut self.inner {
-            StreamingDecoderInner::Identity => Ok(input.to_vec()),
+            StreamingDecoderInner::Identity => {
+                self.bytes_in += input.len() as u64;
+                Ok(input.to_vec())
+            },
             #[cfg(any(feature = "flate2-c", feature = "flate2-rust"))]
             StreamingDecoderInner::Zlib(dec) => dec.decompress_chunk(input),
             #[cfg(any(feature = "zstd-c", feature = "zstd-rust"))]
             StreamingDecoderInner::Zstd(dec) => {
+                self.bytes_in += input.len() as u64;
                 dec.write_all(input)?;
                 dec.flush()?;
                 Ok(std::mem::take(dec.get_mut()))
             },
             #[cfg(any(feature = "brotli-c", feature = "brotli-rust"))]
             StreamingDecoderInner::Brotli(dec) => {
-                dec.write_all(input)?;
-                dec.flush()?;
-                Ok(std::mem::take(dec.get_mut()))
+                // Fetch callers consume a whole input chunk in one operation.
+                let mut out = dec.step(Some(input.to_vec()), 16 * 1024, &mut self.bytes_in)?;
+                while dec.more_output {
+                    out.extend(dec.step(None, 16 * 1024, &mut self.bytes_in)?);
+                }
+                Ok(out)
             },
         }
     }
@@ -107,11 +129,7 @@ impl StreamingDecoder {
                 Ok(std::mem::take(dec.get_mut()))
             },
             #[cfg(any(feature = "brotli-c", feature = "brotli-rust"))]
-            StreamingDecoderInner::Brotli(dec) => {
-                let _ = kind;
-                dec.flush()?;
-                Ok(std::mem::take(dec.get_mut()))
-            },
+            StreamingDecoderInner::Brotli(_) => Ok(Vec::new()),
         }
     }
 
@@ -135,14 +153,10 @@ impl StreamingDecoder {
             StreamingDecoderInner::Zlib(dec) => dec.finish(),
             #[cfg(any(feature = "zstd-c", feature = "zstd-rust"))]
             StreamingDecoderInner::Zstd(dec) => Ok(dec.into_inner()),
-            #[cfg(feature = "brotli-c")]
-            StreamingDecoderInner::Brotli(dec) => dec
-                .into_inner()
-                .map_err(|e| io::Error::other(e.to_string())),
-            #[cfg(all(not(feature = "brotli-c"), feature = "brotli-rust"))]
-            StreamingDecoderInner::Brotli(dec) => dec
-                .into_inner()
-                .map_err(|_| io::Error::other("brotli decompression failed")),
+            #[cfg(any(feature = "brotli-c", feature = "brotli-rust"))]
+            StreamingDecoderInner::Brotli(dec) if dec.finished => Ok(Vec::new()),
+            #[cfg(any(feature = "brotli-c", feature = "brotli-rust"))]
+            StreamingDecoderInner::Brotli(_) => Err(io::ErrorKind::UnexpectedEof.into()),
         }
     }
 }
@@ -328,6 +342,36 @@ impl StreamingEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "brotli-c", feature = "brotli-rust"))]
+    #[test]
+    fn brotli_pull_preserves_split_input_and_limits_each_output() {
+        let source = b"0123456789abcdef".repeat(8193);
+        let mut encoder = StreamingEncoder::new("br", 5).unwrap();
+        let mut packed = encoder.compress_chunk(&source).unwrap();
+        packed.extend(encoder.finish().unwrap());
+        let mut decoder = StreamingDecoder::new("br").unwrap();
+        let mut result = Vec::new();
+        for input in packed.chunks(3) {
+            let mut chunk = Some(input.to_vec());
+            loop {
+                let out = decoder.decompress_step(chunk.take(), 1024).unwrap();
+                assert!(out.len() <= 1024);
+                result.extend(out);
+                if !decoder.has_more_output() {
+                    break;
+                }
+            }
+        }
+        assert_eq!(decoder.bytes_written(), packed.len() as u64);
+        assert!(decoder.finish().unwrap().is_empty());
+        assert_eq!(result, source);
+        let mut truncated = StreamingDecoder::new("br").unwrap();
+        truncated
+            .decompress_chunk(&packed[..packed.len() - 1])
+            .unwrap();
+        assert!(truncated.finish().is_err());
+    }
 
     #[cfg(any(feature = "flate2-c", feature = "flate2-rust"))]
     #[test]

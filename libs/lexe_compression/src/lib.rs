@@ -1,6 +1,8 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(any(feature = "brotli-c", feature = "brotli-rust"))]
+mod brotli_decoder;
 pub mod raw_zlib;
 pub mod streaming;
 

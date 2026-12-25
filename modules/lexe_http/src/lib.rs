@@ -29,6 +29,17 @@ mod lenient_http1;
 mod websocket;
 pub use self::server::HttpModule;
 
+// EventEmitter invokes this symbol only for captured listener rejections.
+// OutgoingMessage destroys the actual request/response with the same Error.
+fn init_outgoing<'js, T: Emitter<'js>>(ctx: &Ctx<'js>) -> Result<()> {
+    let proto = T::add_event_emitter_prototype(ctx)?;
+    let reject: rquickjs::Function = ctx.eval("(function (error) { this.destroy(error) })")?;
+    proto.set(
+        rquickjs::Symbol::new_global(ctx.clone(), "nodejs.rejection")?,
+        reject,
+    )
+}
+
 #[cfg(any(
     feature = "tls-ring",
     feature = "tls-aws-lc",
@@ -120,9 +131,9 @@ impl ModuleDef for HttpsModule {
                 Class::<IncomingMessage>::define(&scratch)?;
                 IncomingMessage::init_prototype(ctx)?;
                 Class::<ServerResponse>::define(&scratch)?;
-                ServerResponse::add_event_emitter_prototype(ctx)?;
+                init_outgoing::<ServerResponse>(ctx)?;
                 Class::<ClientRequest>::define(&scratch)?;
-                ClientRequest::add_event_emitter_prototype(ctx)?;
+                init_outgoing::<ClientRequest>(ctx)?;
                 Class::<Socket>::define(&ctx.globals())?;
                 Socket::add_event_emitter_prototype(ctx)?;
 

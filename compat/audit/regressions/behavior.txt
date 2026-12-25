@@ -1,4 +1,6 @@
+brotli-flow/contracts
 buffer/boundary/shared-view
+child_process/backpressure
 crypto-randomfill/contracts
 exit-timer/contracts
 fs/boundary/lookup
@@ -52,6 +54,7 @@ fs/readdir/slash/tree/name/utf8/callback
 fs/readdir/slash/tree/name/utf8/promise
 fs/readdir/slash/tree/name/utf8/sync
 http-close/contracts
+http/boundary/response-pressure
 vm/boundary/compileFunction
 vm/boundary/runInContext
 vm/boundary/runInNewContext

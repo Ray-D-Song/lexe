@@ -542,6 +542,7 @@ describe("spawn options, properties, stdio, and unref", () => {
 
     const ptChunks: Buffer[] = [];
     pt.on("data", (c: Buffer) => ptChunks.push(Buffer.from(c)));
+    const echoed = IS_WINDOWS ? null : new Promise<void>((resolve) => pt.once("data", () => resolve()));
     const ptEnded = new Promise<void>((resolve) => pt.once("end", () => resolve()));
 
     const wrote = await new Promise<boolean>((resolve, reject) => {
@@ -551,10 +552,15 @@ describe("spawn options, properties, stdio, and unref", () => {
       });
     });
     expect(wrote).toBe(true);
+    // Interactive stdin must flush short writes even when end() is delayed.
+    if (echoed) await echoed;
 
     await new Promise<void>((resolve) => {
       child.stdin.end("world\n", "utf8", () => resolve());
+      expect(child.stdin.writableEnded).toBe(true);
+      expect(child.stdin.writableFinished).toBe(false);
     });
+    expect(child.stdin.writableFinished).toBe(true);
     await ptEnded;
     expect(Buffer.concat(ptChunks).toString("utf8").trim()).toBe("hello-world");
 

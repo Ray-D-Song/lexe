@@ -122,14 +122,24 @@ async function child({ mode }, check) {
     child.stderr.on("data", (d) => (stderr += d));
     const closed = once(child, "close");
     if (mode === "pipe") child.stdin.write("x".repeat(32768));
+    const flow = {};
     if (mode === "backpressure") {
-      // Bounded reproduction of write-until-false. Never grow a queue indefinitely.
+      // Keep a hard cap, including the writes submitted after the first false.
+      Object.assign(flow, { callbacks: 0, drains: 0, finishes: 0 });
+      child.stdin.on("finish", () => flow.finishes++);
+      child.stdin.on("drain", () => flow.drains++);
       const buf = Buffer.alloc(256 * 1024, 46);
-      for (let i = 0; i < 8; i++) if (!child.stdin.write(buf)) saturated = true;
+      for (let i = 0; i < 8; i++) {
+        if (!child.stdin.write(buf, () => flow.callbacks++)) saturated = true;
+      }
+      flow.pending =
+        child.stdin.writableNeedDrain && child.stdin.writableLength >= child.stdin.writableHighWaterMark;
+      if (saturated) await once(child.stdin, "drain");
+      flow.empty = !child.stdin.writableNeedDrain && child.stdin.writableLength === 0;
     }
     child.stdin.end();
     const [rc, sig] = await closed;
-    return { rc, sig, saturated, stdout: stdout.trim(), stderr: stderr.trim() };
+    return { rc, sig, saturated, stdout: stdout.trim(), stderr: stderr.trim(), ...flow };
   });
 }
 module.exports = (opts, check) => ({ streams, worker, child })[opts.group](opts, check);

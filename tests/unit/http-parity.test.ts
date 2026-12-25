@@ -209,6 +209,52 @@ describe("ClientRequest parity", () => {
     }
   });
 
+  for (const insecureHTTPParser of [false, true]) {
+    it(`finishes writes in order when ending under pressure (insecureHTTPParser=${insecureHTTPParser})`, async () => {
+      const requestEvents: string[] = [];
+      const responseEvents: string[] = [];
+      const store = new AsyncLocalStorage<string>();
+      const chunk = "x".repeat(8192);
+      const writeAndEnd = (out: any, events: string[]) => {
+        out.on("drain", () => events.push("drain"));
+        out.on("finish", () => events.push("finish"));
+        events.push(String(out.write(chunk, () => events.push("write"))));
+        events.push(String(out.write("tail", () => events.push("tail"))));
+        out.end("last", () => events.push("end"));
+        events.push("returned");
+      };
+      const server = http.createServer(
+        { highWaterMark: chunk.length, insecureHTTPParser },
+        (req, res) => {
+          req.resume();
+          req.on("end", () => {
+            store.run("response", () => {
+              res.on("close", () => responseEvents.push("close", String(store.getStore())));
+              writeAndEnd(res, responseEvents);
+            });
+          });
+        }
+      );
+      const { port, close } = await listenServer(server);
+      try {
+        const body = await new Promise<string>((resolve, reject) => {
+          const req = http.request(
+            { host: "127.0.0.1", port, method: "POST", agent: false, highWaterMark: chunk.length },
+            (res) => readBody(res).then(resolve, reject)
+          );
+          req.on("error", reject);
+          writeAndEnd(req, requestEvents);
+        });
+        expect(body).toBe(chunk + "taillast");
+        const expected = ["false", "false", "returned", "write", "tail", "finish", "end"];
+        expect(requestEvents).toEqual(expected);
+        expect(responseEvents).toEqual([...expected, "close", "response"]);
+      } finally {
+        await close();
+      }
+    });
+  }
+
   it("streams before EOF and restores the right context across queued requests", async () => {
     const store = new AsyncLocalStorage<string>();
     const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });

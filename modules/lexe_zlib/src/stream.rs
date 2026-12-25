@@ -87,8 +87,8 @@ pub fn create_decoder_js<'js>(
 
 #[rquickjs::methods(rename_all = "camelCase")]
 impl EncoderHandle {
-    pub fn push<'js>(&self, ctx: Ctx<'js>, chunk: ObjectBytes<'js>) -> Result<Value<'js>> {
-        let bytes = chunk.as_bytes(&ctx)?.to_vec();
+    pub fn push<'js>(&self, ctx: Ctx<'js>, chunk: Opt<ObjectBytes<'js>>) -> Result<Value<'js>> {
+        let bytes = chunk.0.map(|c| c.into_bytes(&ctx)).transpose()?;
         let mut slot = self.inner.borrow_mut();
         let Some(handle) = slot.as_mut() else {
             return Err(Exception::throw_message(
@@ -101,8 +101,10 @@ impl EncoderHandle {
             ));
         };
         let out = match handle {
-            EncoderHandleInner::Encode(enc) => enc.compress_chunk(&bytes),
-            EncoderHandleInner::Decode(dec) => dec.decompress_chunk(&bytes),
+            EncoderHandleInner::Encode(enc) => {
+                enc.compress_chunk(bytes.as_deref().unwrap_or_default())
+            },
+            EncoderHandleInner::Decode(dec) => dec.decompress_step(bytes, 16 * 1024),
         };
         self.snapshot_bytes_written(handle);
         match out {
@@ -113,6 +115,10 @@ impl EncoderHandle {
                 Err(Exception::throw_message(&ctx, &err.to_string()))
             },
         }
+    }
+
+    pub fn has_more_output(&self) -> bool {
+        matches!(self.inner.borrow().as_ref(), Some(EncoderHandleInner::Decode(dec)) if dec.has_more_output())
     }
 
     pub fn flush<'js>(&self, ctx: Ctx<'js>, kind: Opt<i32>) -> Result<Value<'js>> {

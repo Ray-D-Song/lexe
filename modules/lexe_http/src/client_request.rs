@@ -19,6 +19,7 @@ use lexe_events::{Emitter, EventEmitter, EventList};
 use lexe_net::Socket;
 use lexe_timers::{resume_timer_loop_if_idle, IdleTimeout};
 use lexe_utils::{
+    ctx::next_tick,
     event_loop::{self, EventLoopRef},
     object::ObjectExt,
     perf::{self, PerfEntryKind},
@@ -419,7 +420,7 @@ fn parse_request_args<'js>(
         .map(|o| o.get_optional::<_, usize>("highWaterMark"))
         .transpose()?
         .flatten()
-        .unwrap_or(if cfg!(windows) { 16 * 1024 } else { 64 * 1024 });
+        .unwrap_or(crate::server::DEFAULT_HIGH_WATER_MARK);
     let connect_options = Object::new(ctx.clone())?;
     connect_options.set("host", hostname.to_ascii_lowercase())?;
     connect_options.set("port", port)?;
@@ -900,6 +901,22 @@ impl<'js> ClientRequest<'js> {
             let socket = Class::<Socket>::from_value(&req.borrow().socket.borrow())?;
             Socket::emit_str(socket, &js, "timeout", vec![], false)
         });
+        Ok(())
+    }
+
+    fn notify_finished(
+        this: Class<'js, Self>,
+        ctx: Ctx<'js>,
+        cb: Option<Function<'js>>,
+    ) -> Result<()> {
+        if this.borrow().destroyed.get() {
+            return Ok(());
+        }
+        let _scope = Self::enter(&this, &ctx)?;
+        Self::emit_str(this, &ctx, "finish", vec![], false)?;
+        if let Some(cb) = cb {
+            cb.call::<_, ()>(())?;
+        }
         Ok(())
     }
 
@@ -1507,7 +1524,7 @@ impl<'js> ClientRequest<'js> {
                 .write(bytes.unwrap_or_default(), req.high_water_mark)
         };
         if let Some(cb) = cb {
-            cb.defer::<()>(())?;
+            next_tick(&ctx, cb.into_value(), ())?;
         }
         Ok(writable)
     }
@@ -1565,10 +1582,8 @@ impl<'js> ClientRequest<'js> {
                 Self::start_dispatch(&this.0, &ctx, Some(bytes.unwrap_or_default()));
             }
         }
-        let _ = Self::emit_str(this.0.clone(), &ctx, "finish", vec![], false);
-        if let Some(cb) = cb {
-            cb.call::<_, ()>(())?;
-        }
+        let finish = Function::new(ctx.clone(), Self::notify_finished)?;
+        next_tick(&ctx, finish.into_value(), (this.0.clone(), cb))?;
         Ok(this.0)
     }
 

@@ -31,11 +31,16 @@ use super::{impl_stream_events, set_destroyed_and_error, SteamEvents};
 
 pub type WriteHalf = Box<dyn AsyncWrite + Send + Unpin>;
 
+pub const DEFAULT_HIGH_WATER_MARK: usize = if cfg!(windows) { 16 * 1024 } else { 64 * 1024 };
+
 pub struct WritableStreamInner<'js> {
     emitter: EventEmitter<'js>,
     command_tx: UnboundedSender<WriteCommand<'js>>,
     command_rx: Option<UnboundedReceiver<WriteCommand<'js>>>,
     is_finished: bool,
+    finish_emitted: bool,
+    pending_bytes: usize,
+    need_drain: bool,
     is_closed: bool,
     #[allow(dead_code)]
     errored: bool,
@@ -61,6 +66,9 @@ impl<'js> WritableStreamInner<'js> {
             command_rx: Some(rx),
             emitter,
             is_finished: false,
+            finish_emitted: false,
+            pending_bytes: 0,
+            need_drain: false,
             is_closed: false,
             is_destroyed: false,
             destroy_tx,
@@ -69,7 +77,7 @@ impl<'js> WritableStreamInner<'js> {
         }
     }
 
-    /// Whether the writable side has finished (end() completed).
+    /// Whether the writable side has stopped accepting writes.
     #[inline]
     pub fn is_finished(&self) -> bool {
         self.is_finished
@@ -103,7 +111,7 @@ impl<'js> WritableStreamInner<'js> {
 
 pub enum WriteCommand<'js> {
     End(Option<Function<'js>>),
-    Write(Value<'js>, Option<Function<'js>>, bool),
+    Write(Vec<u8>, Option<Function<'js>>, bool),
     Flush,
     FlushBarrier(oneshot::Sender<()>),
     Handoff(oneshot::Sender<WriteHalf>),
@@ -180,7 +188,10 @@ where
   Object.defineProperties(proto, {
     writable: { get() { const s = stateFn.call(this); return !s[0] && !s[1]; }, enumerable: true, configurable: true },
     writableEnded: { get() { return stateFn.call(this)[0]; }, enumerable: true, configurable: true },
-    writableFinished: { get() { return stateFn.call(this)[0]; }, enumerable: true, configurable: true },
+    writableFinished: { get() { return stateFn.call(this)[6]; }, enumerable: true, configurable: true },
+    writableLength: { get() { return stateFn.call(this)[3]; }, enumerable: true, configurable: true },
+    writableNeedDrain: { get() { return stateFn.call(this)[4]; }, enumerable: true, configurable: true },
+    writableHighWaterMark: { get() { return stateFn.call(this)[5]; }, enumerable: true, configurable: true },
     destroyed: { get() { return stateFn.call(this)[1]; }, enumerable: true, configurable: true },
     closed: { get() { return stateFn.call(this)[2]; }, enumerable: true, configurable: true },
   });
@@ -203,11 +214,18 @@ where
         arr.set(0, inner.is_finished)?;
         arr.set(1, inner.is_destroyed)?;
         arr.set(2, inner.is_closed)?;
+        arr.set(3, inner.pending_bytes)?;
+        arr.set(
+            4,
+            inner.need_drain && !inner.is_finished && !inner.is_destroyed,
+        )?;
+        arr.set(5, DEFAULT_HIGH_WATER_MARK)?;
+        arr.set(6, inner.finish_emitted)?;
         arr.into_js(&ctx)
     }
 
     fn destroy(this: This<Class<'js, Self>>, error: Opt<Value<'js>>) -> Class<'js, Self> {
-        if !this.borrow().inner().is_finished {
+        if !this.borrow().inner().is_destroyed {
             let mut borrow = this.borrow_mut();
             let inner = borrow.inner_mut();
             inner.is_finished = true;
@@ -216,8 +234,6 @@ where
             drop(borrow);
             //it doesn't matter if channel is closed because then writable is already closed
             let _ = tx.send(error.0);
-        } else {
-            this.borrow_mut().inner_mut().is_destroyed = true;
         }
         this.0
     }
@@ -270,7 +286,10 @@ where
             )?;
         }
 
-        let finish_event_pending = !this.borrow().inner().is_finished;
+        let finish_event_pending = {
+            let borrow = this.borrow();
+            !borrow.inner().finish_emitted && !borrow.inner().is_destroyed
+        };
         if let Some(cb_fn) = callback {
             if finish_event_pending {
                 if let Ok(once_fn) = this.0.get::<_, Function>("once") {
@@ -411,13 +430,17 @@ where
             return Ok(false);
         }
 
-        if this
-            .borrow()
-            .inner()
+        // Own the encoded bytes across await. A JS view can be detached while
+        // the pipe is full. Count the in-flight write until it completes too.
+        let bytes = ObjectBytes::from(&ctx, &value)?.into_bytes(&ctx)?;
+        let size = bytes.len();
+        let mut borrow = this.borrow_mut();
+        let inner = borrow.inner_mut();
+        if let Err(mpsc::error::SendError(WriteCommand::Write(_, callback, _))) = inner
             .command_tx
-            .send(WriteCommand::Write(value, callback.clone(), flush))
-            .is_err()
+            .send(WriteCommand::Write(bytes, callback, flush))
         {
+            drop(borrow);
             if let Some(cb_fn) = callback {
                 let err = Exception::from_message(ctx.clone(), "write after end")?.into_value();
                 ctx.clone().spawn_exit(async move {
@@ -428,7 +451,10 @@ where
             return Ok(false);
         }
 
-        Ok(true)
+        inner.pending_bytes += size;
+        let writable = inner.pending_bytes < DEFAULT_HIGH_WATER_MARK;
+        inner.need_drain |= !writable;
+        Ok(writable)
     }
 
     fn request_flush_barrier(this: Class<'js, Self>, ctx: &Ctx<'js>) -> Result<Receiver<()>> {
@@ -494,7 +520,6 @@ where
 
         ctx.spawn_exit(async move {
             let ctx3 = ctx2.clone();
-            let ctx4 = ctx2.clone();
             let this2 = this.clone();
             let write_function = async move {
                 let mut writer = BufWriter::new(writable);
@@ -526,13 +551,18 @@ where
                             }
                             command = command_rx.recv() => {
                                  match command {
-                                    Some(WriteCommand::Write(value, cb, flush)) => {
-                                        let bytes = ObjectBytes::from(&ctx3, &value)?;
-                                        let data = bytes.as_bytes(&ctx4)?;
+                                    Some(WriteCommand::Write(data, cb, flush)) => {
+                                        let flush = flush || {
+                                            let borrow = this2.borrow();
+                                            let inner = borrow.inner();
+                                            // Interactive child processes can wait for a short
+                                            // command before reading the next one or seeing EOF.
+                                            inner.pending_bytes == data.len() && !inner.is_finished
+                                        };
                                         let result = tokio::select! {
                                             biased;
                                             result = async {
-                                                writer.write_all(data).await?;
+                                                writer.write_all(&data).await?;
                                                 if flush {
                                                     writer.flush().await.or_throw(&ctx3)?;
                                                 }
@@ -547,6 +577,19 @@ where
 
                                         match result {
                                             Ok(_) => {
+                                                let drain = {
+                                                    let mut borrow = this2.borrow_mut();
+                                                    let inner = borrow.inner_mut();
+                                                    inner.pending_bytes -= data.len();
+                                                    inner.pending_bytes == 0
+                                                        && std::mem::take(&mut inner.need_drain)
+                                                        && !inner.is_finished && !inner.is_destroyed
+                                                };
+                                                // JS Duplex sockets own their drain event. Native
+                                                // child pipes have no second writable queue.
+                                                if drain && this2.borrow().js_owner(&ctx3).is_none() {
+                                                    Self::emit_str(this2.clone(), &ctx3, "drain", vec![], false)?;
+                                                }
                                                 if let Some(cb) = cb {
                                                     () = cb.call(())?;
                                                 }
@@ -615,6 +658,7 @@ where
                 // A JS Duplex owner already emits finish from _final. A
                 // native finish here would notify the same listeners twice.
                 if !is_destroyed && this2.borrow().js_owner(&ctx3).is_none() {
+                    this2.borrow_mut().inner_mut().finish_emitted = true;
                     Self::emit_str(this2, &ctx3, "finish", vec![], false)?;
                 }
 
@@ -626,6 +670,12 @@ where
             }
             .await;
 
+            {
+                let mut borrow = this.borrow_mut();
+                let inner = borrow.inner_mut();
+                inner.pending_bytes = 0;
+                inner.need_drain = false;
+            }
             let had_error = write_function.emit_error("writable", &ctx2, this.clone())?;
 
             if emit_close && !handoff_completed.load(Ordering::SeqCst) {

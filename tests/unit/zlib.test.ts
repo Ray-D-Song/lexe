@@ -214,6 +214,21 @@ describe("streaming factories", () => {
     await new Promise<void>((resolve) => gz.on("close", () => resolve()));
     expect(gz.destroyed).toBe(true);
   });
+
+  it("can close a paused Brotli decoder with output still pending", async () => {
+    const decoder = defaultImport.createBrotliDecompress({ highWaterMark: 16384 });
+    const closed = new Promise<void>((resolve, reject) => {
+      decoder.on("error", reject);
+      decoder.once("close", resolve);
+    });
+    const ready = new Promise<void>((resolve) => decoder.once("readable", resolve));
+    decoder.end(brotliCompressSync(Buffer.alloc(256 * 1024)));
+    await ready;
+    expect(decoder.readableLength).toBeLessThanOrEqual(32768);
+    decoder.destroy();
+    await closed;
+    expect(decoder.destroyed).toBe(true);
+  });
 });
 
 describe("raw deflate streaming (ws permessage-deflate)", () => {

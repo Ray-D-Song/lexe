@@ -36,6 +36,7 @@ use lexe_utils::{
         AcceptErrorAction,
     },
     bytes::ObjectBytes,
+    ctx::next_tick,
     event_loop::{self, EventLoopRef},
     module::{export_default, ModuleInfo},
     object::ObjectExt,
@@ -72,6 +73,7 @@ use crate::{
 };
 
 pub const MAX_HEADER_SIZE: usize = 16 * 1024;
+pub(crate) const DEFAULT_HIGH_WATER_MARK: usize = if cfg!(windows) { 16 * 1024 } else { 64 * 1024 };
 
 pub const HTTP_METHODS: [&str; 35] = [
     "ACL",
@@ -113,28 +115,32 @@ pub const HTTP_METHODS: [&str; 35] = [
 
 /// The JS runtime serializes callbacks. Never hold a per-runtime lock or an
 /// active async context while waiting for another request or network I/O.
-pub(crate) struct IncomingContext<'js> {
+pub(crate) struct HttpContext<'js> {
     ctx: Ctx<'js>,
-    request: Object<'js>,
+    object: Object<'js>,
     resource: NativeAsyncResource,
 }
 
-impl<'js> IncomingContext<'js> {
-    pub(crate) fn new(ctx: &Ctx<'js>, request: Object<'js>) -> Result<Self> {
-        let resource = NativeAsyncResource::new(ctx, request.clone(), "HTTPINCOMINGMESSAGE")?;
+impl<'js> HttpContext<'js> {
+    pub(crate) fn incoming(ctx: &Ctx<'js>, object: Object<'js>) -> Result<Self> {
+        Self::new(ctx, object, "HTTPINCOMINGMESSAGE")
+    }
+
+    fn new(ctx: &Ctx<'js>, object: Object<'js>, kind: &str) -> Result<Self> {
+        let resource = NativeAsyncResource::new(ctx, object.clone(), kind)?;
         Ok(Self {
             ctx: ctx.clone(),
-            request,
+            object,
             resource,
         })
     }
 
     pub(crate) fn enter(&self) -> Result<NativeAsyncScope<'js>> {
-        self.resource.enter(&self.ctx, self.request.clone())
+        self.resource.enter(&self.ctx, self.object.clone())
     }
 }
 
-impl Drop for IncomingContext<'_> {
+impl Drop for HttpContext<'_> {
     fn drop(&mut self) {
         self.resource.destroy(&self.ctx);
     }
@@ -257,7 +263,7 @@ pub(crate) struct RawResponseHead {
     pub(crate) status_code: u16,
     pub(crate) status_message: Option<String>,
     pub(crate) headers: HeaderStore,
-    pub(crate) body_rx: mpsc::UnboundedReceiver<ResponseFrame>,
+    pub(crate) body_rx: std::pin::Pin<Box<dyn tokio_stream::Stream<Item = ResponseFrame> + Send>>,
     pub(crate) is_head: bool,
 }
 
@@ -1507,6 +1513,11 @@ pub struct ServerResponse<'js> {
     header_sent_flag: bool,
     strict_content_length: bool,
     written_body_bytes: usize,
+    high_water_mark: usize,
+    need_drain: bool,
+    write_callbacks: Vec<Function<'js>>,
+    consumed: Option<watch::Receiver<usize>>,
+    writer: Option<mpsc::WeakUnboundedSender<WriteCmd>>,
     sink: Option<ResponseSink>,
     body_tx: Option<mpsc::UnboundedSender<ResponseFrame>>,
     write_tx: Option<mpsc::UnboundedSender<WriteCmd>>,
@@ -1534,6 +1545,7 @@ impl<'js> Trace<'js> for ServerResponse<'js> {
         self.emitter.trace(t);
         self.req_value.trace(t);
         self.socket_value.trace(t);
+        self.write_callbacks.trace(t);
         if let Some(server) = &self.diag_server {
             server.trace(t);
         }
@@ -1567,6 +1579,11 @@ impl<'js> ServerResponse<'js> {
             header_sent_flag: false,
             strict_content_length: false,
             written_body_bytes: 0,
+            high_water_mark: DEFAULT_HIGH_WATER_MARK,
+            need_drain: false,
+            write_callbacks: Vec::new(),
+            consumed: None,
+            writer: write_tx.as_ref().map(|tx| tx.downgrade()),
             sink: Some(sink),
             body_tx: None,
             write_tx,
@@ -1584,6 +1601,69 @@ impl<'js> ServerResponse<'js> {
 
     pub(crate) fn set_perf_start_ms(&mut self, start_ms: Option<f64>) {
         self.perf_start_ms = start_ms;
+    }
+
+    pub(crate) fn set_high_water_mark(&mut self, n: usize) {
+        self.high_water_mark = n;
+    }
+
+    // Hyper and the lenient parser both pull body frames before the writer
+    // flushes them. Wait for both stages, including writes made after false.
+    // A disconnected peer drops the receiver or the flush acknowledgement.
+    fn wait_for_writes(this: Class<'js, Self>, ctx: Ctx<'js>) -> Result<()> {
+        let (Some(mut consumed), writer) = ({
+            let res = this.borrow();
+            (res.consumed.clone(), res.writer.clone())
+        }) else {
+            return Ok(());
+        };
+        let write = HttpContext::new(&ctx, this.clone().into_inner(), "WRITEWRAP")?;
+        ctx.clone().spawn_exit_simple(async move {
+            loop {
+                let target = {
+                    let res = this.borrow();
+                    if res.destroyed || res.writable_finished {
+                        return Ok(());
+                    }
+                    res.written_body_bytes
+                };
+                if consumed.wait_for(|n| *n >= target).await.is_err() {
+                    return Ok(());
+                }
+                if let Some(writer) = &writer {
+                    let (tx, rx) = oneshot::channel();
+                    let Some(sender) = writer.upgrade() else {
+                        return Ok(());
+                    };
+                    if sender.send(WriteCmd::Flush(tx)).is_err() || !matches!(rx.await, Ok(Ok(())))
+                    {
+                        return Ok(());
+                    }
+                }
+                let (drain, callbacks) = {
+                    let mut res = this.borrow_mut();
+                    if res.destroyed || res.writable_finished {
+                        return Ok(());
+                    }
+                    if target != res.written_body_bytes {
+                        continue;
+                    }
+                    (
+                        std::mem::take(&mut res.need_drain),
+                        std::mem::take(&mut res.write_callbacks),
+                    )
+                };
+                let _scope = write.enter()?;
+                if drain {
+                    Self::emit_str(this, &ctx, "drain", vec![], false)?;
+                }
+                for cb in callbacks {
+                    cb.call::<_, ()>(())?;
+                }
+                return Ok(());
+            }
+        });
+        Ok(())
     }
 
     pub(crate) fn is_bodyless(&self) -> bool {
@@ -1609,6 +1689,17 @@ impl<'js> ServerResponse<'js> {
     fn start(&mut self) {
         if let Some(sink) = self.sink.take() {
             let (body_tx, body_rx) = mpsc::unbounded_channel();
+            let progress = (!self.writable_finished && !self.is_bodyless()).then(|| {
+                let (tx, rx) = watch::channel(0);
+                self.consumed = Some(rx);
+                tx
+            });
+            let body_rx = UnboundedReceiverStream::new(body_rx).map(move |frame| {
+                if let (Some(progress), ResponseFrame::Data(bytes)) = (&progress, &frame) {
+                    progress.send_modify(|n| *n += bytes.len());
+                }
+                frame
+            });
             match sink {
                 ResponseSink::Hyper(tx) => {
                     let mut builder = HyperResponse::builder().status(self.status_code);
@@ -1620,14 +1711,13 @@ impl<'js> ServerResponse<'js> {
                     for (name, value) in self.headers.iter_pairs() {
                         builder = builder.header(name, value);
                     }
-                    let body =
-                        StreamBody::new(UnboundedReceiverStream::new(body_rx).map(|frame| {
-                            Ok::<_, Infallible>(match frame {
-                                ResponseFrame::Data(bytes) => Frame::data(bytes),
-                                ResponseFrame::Trailers(trailers) => Frame::trailers(trailers),
-                            })
-                        }))
-                        .boxed();
+                    let body = StreamBody::new(body_rx.map(|frame| {
+                        Ok::<_, Infallible>(match frame {
+                            ResponseFrame::Data(bytes) => Frame::data(bytes),
+                            ResponseFrame::Trailers(trailers) => Frame::trailers(trailers),
+                        })
+                    }))
+                    .boxed();
                     let response = builder
                         .body(body)
                         .unwrap_or_else(|_| HyperResponse::new(Full::new(Bytes::new()).boxed()));
@@ -1638,7 +1728,7 @@ impl<'js> ServerResponse<'js> {
                         status_code: self.status_code,
                         status_message: self.status_message.clone(),
                         headers: self.headers.clone(),
-                        body_rx,
+                        body_rx: Box::pin(body_rx),
                         is_head: self.is_head,
                     });
                 },
@@ -1655,13 +1745,123 @@ impl<'js> ServerResponse<'js> {
     }
 
     fn finish(&mut self) {
-        self.start();
         if let (Some(tx), Some(trailers)) = (&self.body_tx, self.trailers.take()) {
             let _ = tx.send(ResponseFrame::Trailers(trailers));
         }
         self.body_tx.take();
         self.write_tx.take();
-        self.writable_finished = true;
+    }
+
+    fn notify_finished(
+        this: Class<'js, Self>,
+        ctx: Ctx<'js>,
+        cb: Option<Function<'js>>,
+    ) -> Result<()> {
+        let (
+            diag_request,
+            diag_socket,
+            diag_server,
+            track_finish,
+            perf_start_ms,
+            perf_req_val,
+            perf_status_code,
+            perf_status_msg,
+            perf_res_headers,
+        ) = {
+            let mut res = this.borrow_mut();
+            if res.destroyed {
+                return Ok(());
+            }
+            let perf_start_ms = res.perf_start_ms.take();
+            let perf_res_headers = if perf_start_ms.is_some() {
+                res.headers.get_headers_object(&ctx).ok()
+            } else {
+                None
+            };
+            (
+                res.track_finish_diag.then(|| res.req_value.clone()),
+                res.track_finish_diag.then(|| res.socket_value.clone()),
+                res.diag_server.take(),
+                res.track_finish_diag,
+                perf_start_ms,
+                perf_start_ms.map(|_| res.req_value.clone()),
+                res.status_code,
+                res.status_message.clone(),
+                perf_res_headers,
+            )
+        };
+        // If end() overtook a pending drain, it owns those write callbacks.
+        let callbacks = std::mem::take(&mut this.borrow_mut().write_callbacks);
+        for callback in callbacks {
+            callback.call::<_, ()>(())?;
+        }
+        // Node emits `finish` after the response has been fully handed off.
+        // Next's pipe-readable waits on this event before completing pipeTo.
+        let _ = ServerResponse::emit_str(this.clone(), &ctx, "finish", vec![], false);
+        if let Some(cb) = cb {
+            cb.call::<_, ()>(())?;
+        }
+        if track_finish {
+            let _ = lexe_utils::diagnostics::publish(&ctx, "http.server.response.finish", |ctx| {
+                let msg = Object::new(ctx.clone())?;
+                if let Some(req) = diag_request {
+                    msg.set("request", req)?;
+                }
+                msg.set("response", this.clone().into_value())?;
+                if let Some(sock) = diag_socket {
+                    msg.set("socket", sock)?;
+                }
+                if let Some(srv) = diag_server {
+                    msg.set("server", srv)?;
+                }
+                Ok(msg)
+            });
+        }
+        if let Some(start_ms) = perf_start_ms {
+            let dur = (time::monotonic_elapsed_ms() - start_ms).max(0.0);
+            perf::emit_node_entry(
+                &ctx,
+                PerfEntryKind::Http,
+                "HttpRequest",
+                start_ms,
+                dur,
+                |ctx| {
+                    let detail = Object::new(ctx.clone())?;
+                    let req_obj = Object::new(ctx.clone())?;
+                    if let Some(req_o) = perf_req_val.as_ref().and_then(|v| v.as_object()) {
+                        if let Ok(m) = req_o.get::<_, Value>("method") {
+                            req_obj.set("method", m)?;
+                        }
+                        if let Ok(u) = req_o.get::<_, Value>("url") {
+                            req_obj.set("url", u)?;
+                        }
+                        if let Ok(h) = req_o.get::<_, Value>("headers") {
+                            req_obj.set("headers", h)?;
+                        }
+                    }
+                    let res_obj = Object::new(ctx.clone())?;
+                    res_obj.set("statusCode", perf_status_code)?;
+                    let status_msg = perf_status_msg.unwrap_or_else(|| {
+                        StatusCode::from_u16(perf_status_code)
+                            .ok()
+                            .and_then(|s| s.canonical_reason())
+                            .unwrap_or("")
+                            .to_string()
+                    });
+                    res_obj.set("statusMessage", status_msg)?;
+                    if let Some(h) = perf_res_headers {
+                        res_obj.set("headers", h)?;
+                    } else {
+                        res_obj.set("headers", Object::new(ctx.clone())?)?;
+                    }
+                    detail.set("req", req_obj)?;
+                    detail.set("res", res_obj)?;
+                    Ok(detail.into_value())
+                },
+            );
+        }
+        let _ = ServerResponse::emit_str(this.clone(), &ctx, "close", vec![], false);
+        Ok(())
     }
 }
 
@@ -1689,6 +1889,11 @@ impl<'js> ServerResponse<'js> {
             header_sent_flag: false,
             strict_content_length: false,
             written_body_bytes: 0,
+            high_water_mark: DEFAULT_HIGH_WATER_MARK,
+            need_drain: false,
+            write_callbacks: Vec::new(),
+            consumed: None,
+            writer: None,
             sink: None,
             body_tx: None,
             write_tx: None,
@@ -1858,7 +2063,9 @@ impl<'js> ServerResponse<'js> {
     ) -> Result<bool> {
         let (bytes, cb) = parse_write_or_end_args(&ctx, &args.0, false)?;
         let bytes = bytes.unwrap_or_default();
-        let sent = {
+        let mut cb = cb;
+        let mut watch_writes = false;
+        let writable = {
             let mut res = this.borrow_mut();
             if res.writable_finished || res.destroyed {
                 false
@@ -1874,15 +2081,52 @@ impl<'js> ServerResponse<'js> {
                 res.written_body_bytes = res.written_body_bytes.saturating_add(bytes.len());
                 res.body_started = true;
                 res.start();
-                res.body_tx
+                if res.is_bodyless() || bytes.is_empty() {
+                    true
+                } else if res
+                    .body_tx
                     .as_ref()
-                    .is_some_and(|tx| tx.send(ResponseFrame::Data(Bytes::from(bytes))).is_ok())
+                    .is_none_or(|tx| tx.send(ResponseFrame::Data(Bytes::from(bytes))).is_err())
+                {
+                    false
+                } else {
+                    let writable = res.writable_length() < res.high_water_mark;
+                    watch_writes = (cb.is_some() || !writable)
+                        && !res.need_drain
+                        && res.write_callbacks.is_empty();
+                    res.write_callbacks.extend(cb.take());
+                    res.need_drain |= !writable;
+                    writable
+                }
             }
         };
         if let Some(cb) = cb {
-            let _ = cb.defer::<()>(());
+            next_tick(&ctx, cb.into_value(), ())?;
         }
-        Ok(sent)
+        if watch_writes {
+            Self::wait_for_writes(this.0, ctx)?;
+        }
+        Ok(writable)
+    }
+
+    #[qjs(get, enumerable)]
+    fn writable_length(&self) -> usize {
+        if self.destroyed || self.is_bodyless() {
+            return 0;
+        }
+        self.consumed
+            .as_ref()
+            .map_or(0, |rx| self.written_body_bytes.saturating_sub(*rx.borrow()))
+    }
+
+    #[qjs(get, enumerable)]
+    fn writable_need_drain(&self) -> bool {
+        self.need_drain && !self.writable_finished && !self.destroyed
+    }
+
+    #[qjs(get, enumerable)]
+    fn writable_high_water_mark(&self) -> usize {
+        self.high_water_mark
     }
 
     pub fn end(
@@ -1891,17 +2135,7 @@ impl<'js> ServerResponse<'js> {
         args: Rest<Value<'js>>,
     ) -> Result<Class<'js, Self>> {
         let (raw_bytes, cb) = parse_write_or_end_args(&ctx, &args.0, true)?;
-        let (
-            diag_request,
-            diag_socket,
-            diag_server,
-            track_finish,
-            perf_start_ms,
-            perf_req_val,
-            perf_status_code,
-            perf_status_msg,
-            perf_res_headers,
-        ) = {
+        let progress = {
             let mut res = this.borrow_mut();
             if res.writable_finished || res.destroyed {
                 drop(res);
@@ -1935,6 +2169,7 @@ impl<'js> ServerResponse<'js> {
                 res.headers
                     .set("content-length", vec![len.to_string()], false);
             }
+            res.writable_finished = true;
             res.start();
             if let Some(bytes) = bytes {
                 if let Some(tx) = &res.body_tx {
@@ -1942,90 +2177,24 @@ impl<'js> ServerResponse<'js> {
                 }
             }
             res.finish();
-            let perf_start_ms = res.perf_start_ms.take();
-            let perf_res_headers = if perf_start_ms.is_some() {
-                res.headers.get_headers_object(&ctx).ok()
-            } else {
-                None
-            };
-            (
-                res.track_finish_diag.then(|| res.req_value.clone()),
-                res.track_finish_diag.then(|| res.socket_value.clone()),
-                res.diag_server.take(),
-                res.track_finish_diag,
-                perf_start_ms,
-                perf_start_ms.map(|_| res.req_value.clone()),
-                res.status_code,
-                res.status_message.clone(),
-                perf_res_headers,
-            )
+            res.consumed.take().map(|rx| (rx, res.written_body_bytes))
         };
-        // Node emits `finish` after the response has been fully handed off.
-        // Next's pipe-readable waits on this event before completing pipeTo.
-        let _ = ServerResponse::emit_str(this.0.clone(), &ctx, "finish", vec![], false);
-        if let Some(cb) = cb {
-            cb.call::<_, ()>(())?;
-        }
-        if track_finish {
-            let _ = lexe_utils::diagnostics::publish(&ctx, "http.server.response.finish", |ctx| {
-                let msg = Object::new(ctx.clone())?;
-                if let Some(req) = diag_request {
-                    msg.set("request", req)?;
+        // Keep finish and the end callback in the same job, behind every
+        // write callback. Streaming responses must first hand off their data.
+        let response = this.0.clone();
+        if let Some((mut rx, target)) = progress {
+            let write = HttpContext::new(&ctx, response.clone().into_inner(), "WRITEWRAP")?;
+            ctx.clone().spawn_exit_simple(async move {
+                if rx.wait_for(|n| *n >= target).await.is_ok() {
+                    let _scope = write.enter()?;
+                    Self::notify_finished(response, ctx, cb)?;
                 }
-                msg.set("response", this.0.clone().into_value())?;
-                if let Some(sock) = diag_socket {
-                    msg.set("socket", sock)?;
-                }
-                if let Some(srv) = diag_server {
-                    msg.set("server", srv)?;
-                }
-                Ok(msg)
+                Ok(())
             });
+        } else {
+            let finish = Function::new(ctx.clone(), Self::notify_finished)?;
+            next_tick(&ctx, finish.into_value(), (response, cb))?;
         }
-        if let Some(start_ms) = perf_start_ms {
-            let dur = (time::monotonic_elapsed_ms() - start_ms).max(0.0);
-            perf::emit_node_entry(
-                &ctx,
-                PerfEntryKind::Http,
-                "HttpRequest",
-                start_ms,
-                dur,
-                |ctx| {
-                    let detail = Object::new(ctx.clone())?;
-                    let req_obj = Object::new(ctx.clone())?;
-                    if let Some(req_o) = perf_req_val.as_ref().and_then(|v| v.as_object()) {
-                        if let Ok(m) = req_o.get::<_, Value>("method") {
-                            req_obj.set("method", m)?;
-                        }
-                        if let Ok(u) = req_o.get::<_, Value>("url") {
-                            req_obj.set("url", u)?;
-                        }
-                        if let Ok(h) = req_o.get::<_, Value>("headers") {
-                            req_obj.set("headers", h)?;
-                        }
-                    }
-                    let res_obj = Object::new(ctx.clone())?;
-                    res_obj.set("statusCode", perf_status_code)?;
-                    let status_msg = perf_status_msg.unwrap_or_else(|| {
-                        StatusCode::from_u16(perf_status_code)
-                            .ok()
-                            .and_then(|s| s.canonical_reason())
-                            .unwrap_or("")
-                            .to_string()
-                    });
-                    res_obj.set("statusMessage", status_msg)?;
-                    if let Some(h) = perf_res_headers {
-                        res_obj.set("headers", h)?;
-                    } else {
-                        res_obj.set("headers", Object::new(ctx.clone())?)?;
-                    }
-                    detail.set("req", req_obj)?;
-                    detail.set("res", res_obj)?;
-                    Ok(detail.into_value())
-                },
-            );
-        }
-        let _ = ServerResponse::emit_str(this.0.clone(), &ctx, "close", vec![], false);
         Ok(this.0)
     }
 
@@ -2058,11 +2227,11 @@ impl<'js> ServerResponse<'js> {
         Ok(this.0)
     }
 
-    /// Minimal Node Writable destroy — closes the response without a body frame.
+    /// A failed response terminates its socket with the caller's error.
     pub fn destroy(
         this: This<Class<'js, Self>>,
         ctx: Ctx<'js>,
-        _err: Opt<Value<'js>>,
+        err: Opt<Value<'js>>,
     ) -> Result<Class<'js, Self>> {
         let already = {
             let mut res = this.borrow_mut();
@@ -2073,13 +2242,24 @@ impl<'js> ServerResponse<'js> {
                 res.writable_finished = true;
                 res.body_tx.take();
                 res.sink.take();
+                res.write_callbacks.clear();
                 res.diag_server.take();
                 false
             }
         };
         if !already {
             let socket = this.borrow().socket_value.clone();
-            if let Ok(socket) = socket_class(&ctx, &socket) {
+            if let (Some(error), Some(obj)) = (
+                err.0.filter(|e| !e.is_undefined() && !e.is_null()),
+                socket.as_object(),
+            ) {
+                if let Some(raw) = Class::<Socket>::from_object(obj) {
+                    Socket::destroy(This(raw.clone()), Opt(None));
+                    Socket::emit_str(raw, &ctx, "error", vec![error], true)?;
+                } else if let Some(destroy) = obj.get_optional::<_, Function>("destroy")? {
+                    destroy.call::<_, ()>((This(obj.clone()), error))?;
+                }
+            } else if let Ok(socket) = socket_class(&ctx, &socket) {
                 Socket::destroy(This(socket), Opt(None));
             }
             let _ = ServerResponse::emit_str(this.0.clone(), &ctx, "close", vec![], false);
@@ -2379,6 +2559,7 @@ pub struct Server<'js> {
     headers_timeout: u64,
     request_timeout: u64,
     keep_alive_timeout: u64,
+    pub(crate) high_water_mark: usize,
     /// Node's `server.timeout`: per-socket inactivity limit in ms, `0` disables.
     /// Stored as the raw JS number so `setTimeout` keeps values like `-5` or
     /// `"50"` untouched, matching Node, which does not coerce or clamp.
@@ -2446,6 +2627,7 @@ impl<'js> Server<'js> {
             headers_timeout: 60_000,
             request_timeout: 300_000,
             keep_alive_timeout: 5_000,
+            high_water_mark: DEFAULT_HIGH_WATER_MARK,
             timeout: 0i32.into_js(&ctx)?,
             loop_ref,
         };
@@ -2467,6 +2649,9 @@ impl<'js> Server<'js> {
             }
             if let Some(value) = options.get_optional("keepAliveTimeout")? {
                 state.keep_alive_timeout = value;
+            }
+            if let Some(value) = options.get_optional("highWaterMark")? {
+                state.high_water_mark = value;
             }
             if let Some(value) = options.get_optional("maxHeaderSize")? {
                 state.max_header_size = value;
@@ -3425,7 +3610,7 @@ async fn dispatch<'js>(
         Some(object) => object.clone(),
         None => return Ok(empty()),
     };
-    let Ok(incoming) = IncomingContext::new(&ctx, req_object) else {
+    let Ok(incoming) = HttpContext::incoming(&ctx, req_object) else {
         return Ok(empty());
     };
     let Ok(http_scope) = incoming.enter() else {
@@ -3579,6 +3764,7 @@ async fn dispatch<'js>(
         track_finish.then(|| server.clone().into_value()),
         track_finish,
     );
+    response_inner.set_high_water_mark(server.borrow().high_water_mark);
     response_inner.set_perf_start_ms(
         perf::has_observers(perf::rt_key_for_ctx(&ctx), PerfEntryKind::Http)
             .then(time::monotonic_elapsed_ms),
@@ -3683,7 +3869,7 @@ async fn dispatch<'js>(
 }
 
 async fn read_request_body<'js>(
-    incoming: IncomingContext<'js>,
+    incoming: HttpContext<'js>,
     req: Class<'js, IncomingMessage<'js>>,
     mut body: Incoming,
     request_timeout: u64,
@@ -3850,7 +4036,7 @@ impl ModuleDef for HttpModule {
             Server::add_event_emitter_prototype(ctx)?;
             IncomingMessage::init_prototype(ctx)?;
             OutgoingMessage::add_event_emitter_prototype(ctx)?;
-            ServerResponse::add_event_emitter_prototype(ctx)?;
+            crate::init_outgoing::<ServerResponse>(ctx)?;
             Socket::add_event_emitter_prototype(ctx)?;
             default.set("createServer", Func::from(create_server))?;
             let agent_ctor = create_http_agent_constructor(ctx)?;
@@ -3901,7 +4087,7 @@ impl ModuleDef for HttpModule {
             {
                 use crate::client_request::{http_get, http_request, ClientRequest};
                 Class::<ClientRequest>::define(default)?;
-                ClientRequest::add_event_emitter_prototype(ctx)?;
+                crate::init_outgoing::<ClientRequest>(ctx)?;
                 crate::agent::install_queue(ctx, default, false)?;
                 default.set("request", Func::from(http_request))?;
                 default.set("get", Func::from(http_get))?;

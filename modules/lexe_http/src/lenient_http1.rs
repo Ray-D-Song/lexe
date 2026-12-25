@@ -22,13 +22,14 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::{interval, MissedTickBehavior},
 };
+use tokio_stream::StreamExt;
 
 use crate::{
     headers::is_valid_header_token,
     io::WriteCmd,
     server::{
         attach_upgrade_writer, await_oneshot_pumping, build_incoming_headers_js, socket_class,
-        IncomingContext, IncomingMessage, JsEventLoopPump, RawResponseHead, ResponseFrame,
+        HttpContext, IncomingMessage, JsEventLoopPump, RawResponseHead, ResponseFrame,
         ResponseSink, Server, ServerResponse,
     },
 };
@@ -368,7 +369,7 @@ async fn read_line_lenient<'js, R: AsyncRead + Unpin>(
 }
 
 struct BodyIo<'a, 'js, R> {
-    incoming: &'a IncomingContext<'js>,
+    incoming: &'a HttpContext<'js>,
     ctx: &'a Ctx<'js>,
     req: &'a Class<'js, IncomingMessage<'js>>,
     read_half: &'a mut R,
@@ -619,7 +620,7 @@ async fn send_raw_response<'js>(
     loop {
         let frame = tokio::select! {
             biased;
-            f = head.body_rx.recv() => f,
+            f = head.body_rx.next() => f,
             _ = tick.tick() => {
                 js_pump.tick(ctx);
                 continue;
@@ -892,7 +893,7 @@ async fn dispatch_lenient_request<'js, R: AsyncRead + Unpin>(
         Some(obj) => obj.clone(),
         None => return DispatchControl::Close,
     };
-    let Ok(incoming) = IncomingContext::new(ctx, req_object) else {
+    let Ok(incoming) = HttpContext::incoming(ctx, req_object) else {
         return DispatchControl::Close;
     };
 
@@ -931,6 +932,7 @@ async fn dispatch_lenient_request<'js, R: AsyncRead + Unpin>(
         track_finish.then(|| server.clone().into_value()),
         track_finish,
     );
+    res_inner.set_high_water_mark(server.borrow().high_water_mark);
     res_inner.set_perf_start_ms(
         lexe_utils::perf::has_observers(
             lexe_utils::perf::rt_key_for_ctx(ctx),
