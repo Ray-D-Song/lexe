@@ -7,14 +7,13 @@
 //! These operate on the descriptor table in [`crate::fd_sync`], so a descriptor
 //! opened through either path is visible to both and they share one file offset.
 
-use lexe_buffer::{ArrayBufferView, Buffer};
-use rquickjs::{prelude::Rest, Ctx, Exception, FromJs, Function, IntoJs, Result, Value};
+use crate::read::{prepare_read, ReadApi};
+use rquickjs::{prelude::Rest, Ctx, Exception, Function, Result, Value};
 
 use crate::errors::{defer_fs_callback, defer_fs_callback_2};
 use crate::fd_sync::{
-    collect_views, parse_position_lenient, parse_read_position, prepare_fd_write, read_at,
-    set_file_times_fd, throw_einval, throw_invalid_arg_type, throw_out_of_range,
-    utimes_value_to_secs, write_at,
+    collect_views, parse_position_lenient, prepare_fd_write, read_at, set_file_times_fd,
+    throw_invalid_arg_type, utimes_value_to_secs, write_at,
 };
 use crate::stats::{metadata_to_stats, parse_stat_options};
 
@@ -66,129 +65,42 @@ fn report_2<'js>(
 
 /// Split the trailing callback off an argument list.
 fn take_callback<'js>(ctx: &Ctx<'js>, args: &mut Vec<Value<'js>>) -> Result<Function<'js>> {
-    let last = args.pop().ok_or_else(|| {
-        Exception::throw_type(ctx, "The \"cb\" argument must be of type function")
-    })?;
-    Function::from_js(ctx, last)
-        .map_err(|_| Exception::throw_type(ctx, "The \"cb\" argument must be of type function"))
+    args.pop()
+        .and_then(Value::into_function)
+        .ok_or_else(|| throw_invalid_arg_type(ctx, "The \"cb\" argument must be of type function"))
 }
 
 /// `fs.read(fd, ...[, options], cb)` supporting all Node overloads.
-pub fn read_callback<'js>(ctx: Ctx<'js>, fd: i32, mut args: Rest<Value<'js>>) -> Result<()> {
+pub fn read_callback<'js>(ctx: Ctx<'js>, fd: Value<'js>, mut args: Rest<Value<'js>>) -> Result<()> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
     let callback = take_callback(&ctx, &mut args.0)?;
     let ctx = &ctx;
-    let mut rest = args.0;
-    let (buffer_val, mut buffer, offset, length, pos) = if rest.is_empty() {
-        let buf = Buffer::alloc(16384).into_js(ctx)?;
-        let view = ArrayBufferView::from_js(ctx, buf.clone())?;
-        let total = view.len();
-        (buf, view, 0usize, total, None)
+    let first = args.0.first();
+    let rest = args.0.get(1..).unwrap_or_default();
+    let mut request = prepare_read(ctx, ReadApi::Callback, first, rest)?;
+    let original = request.buffer.as_value().clone();
+    let result = if request.length == 0 {
+        Ok(0)
     } else {
-        let first = rest.remove(0);
-        // `fs.read(fd, options, cb)` when `first` is an options object rather than ArrayBufferView
-        if let Ok(view) = ArrayBufferView::from_js(ctx, first.clone()) {
-            let total = view.len();
-            let (off, len, pos) = if rest
-                .first()
-                .is_some_and(|v| !v.is_null() && !v.is_undefined() && v.is_object())
-            {
-                let obj = rest.remove(0).into_object().unwrap();
-                let off = obj
-                    .get::<_, Option<Value>>("offset")?
-                    .filter(|v| !v.is_null() && !v.is_undefined())
-                    .map(|v| u32::from_js(ctx, v).map(|n| n as usize))
-                    .transpose()?
-                    .unwrap_or(0);
-                if off > total {
-                    return Err(throw_out_of_range(
-                        ctx,
-                        &format!("The value of \"offset\" is out of range. It must be <= {total}. Received {off}"),
-                    ));
-                }
-                let len = obj
-                    .get::<_, Option<Value>>("length")?
-                    .filter(|v| !v.is_null() && !v.is_undefined())
-                    .map(|v| u32::from_js(ctx, v).map(|n| n as usize))
-                    .transpose()?
-                    .unwrap_or(total - off);
-                let pos_val = obj.get::<_, Option<Value>>("position")?;
-                let pos = parse_read_position(ctx, pos_val.as_ref(), len)?;
-                (off, len, pos)
-            } else {
-                let off = match rest.first() {
-                    Some(v) if !v.is_null() && !v.is_undefined() => {
-                        u32::from_js(ctx, v.clone())? as usize
-                    },
-                    _ => 0,
-                };
-                if off > total {
-                    return Err(throw_out_of_range(
-                        ctx,
-                        &format!("The value of \"offset\" is out of range. It must be <= {total}. Received {off}"),
-                    ));
-                }
-                let len = match rest.get(1) {
-                    Some(v) if !v.is_null() && !v.is_undefined() => {
-                        u32::from_js(ctx, v.clone())? as usize
-                    },
-                    _ => total - off,
-                };
-                let pos = parse_read_position(ctx, rest.get(2), len)?;
-                (off, len, pos)
-            };
-            (first, view, off, len, pos)
-        } else if let Some(obj) = first.as_object() {
-            let buf_val = obj
-                .get::<_, Option<Value>>("buffer")?
-                .filter(|v| !v.is_null() && !v.is_undefined())
-                .unwrap_or(Buffer::alloc(16384).into_js(ctx)?);
-            let view = ArrayBufferView::from_js(ctx, buf_val.clone()).map_err(|_| {
-                throw_invalid_arg_type(
-                    ctx,
-                    "The \"buffer\" argument must be an instance of Buffer, TypedArray, or DataView.",
-                )
-            })?;
-            let total = view.len();
-            let off = obj
-                .get::<_, Option<Value>>("offset")?
-                .filter(|v| !v.is_null() && !v.is_undefined())
-                .map(|v| u32::from_js(ctx, v).map(|n| n as usize))
-                .transpose()?
-                .unwrap_or(0);
-            if off > total {
-                return Err(throw_out_of_range(
-                    ctx,
-                    &format!("The value of \"offset\" is out of range. It must be <= {total}. Received {off}"),
-                ));
-            }
-            let len = obj
-                .get::<_, Option<Value>>("length")?
-                .filter(|v| !v.is_null() && !v.is_undefined())
-                .map(|v| u32::from_js(ctx, v).map(|n| n as usize))
-                .transpose()?
-                .unwrap_or(total - off);
-            let pos_val = obj.get::<_, Option<Value>>("position")?;
-            let pos = parse_read_position(ctx, pos_val.as_ref(), len)?;
-            (buf_val, view, off, len, pos)
-        } else {
-            return Err(throw_invalid_arg_type(
-                ctx,
-                "The \"buffer\" argument must be an instance of Buffer, TypedArray, or DataView.",
-            ));
-        }
-    };
-
-    let dst = crate::fd_sync::read_target(ctx, &mut buffer, offset, length)?;
-    let result =
-        crate::fd_sync::with_fd(ctx, fd, "read", |entry| read_at(&mut entry.file, dst, pos))
-            .map(|read| (Value::new_int(ctx.clone(), read as i32), buffer_val));
+        let dst =
+            crate::fd_sync::read_target(ctx, &mut request.buffer, request.offset, request.length)?;
+        crate::fd_sync::with_fd(ctx, fd, "read", |entry| {
+            read_at(&mut entry.file, dst, request.position)
+        })
+    }
+    .map(|read| (Value::new_int(ctx.clone(), read as i32), original));
     report_2(ctx, callback, result)
 }
 
 /// `fs.write(fd, buffer[, offset[, length[, position]]], cb)` /
 /// `fs.write(fd, buffer[, options], cb)` /
 /// `fs.write(fd, string[, position[, encoding]], cb)`.
-pub fn write_callback<'js>(ctx: Ctx<'js>, fd: i32, mut args: Rest<Value<'js>>) -> Result<()> {
+pub fn write_callback<'js>(
+    ctx: Ctx<'js>,
+    fd: Value<'js>,
+    mut args: Rest<Value<'js>>,
+) -> Result<()> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
     let callback = take_callback(&ctx, &mut args.0)?;
     let mut args = args.0.into_iter();
     let data = args
@@ -205,74 +117,41 @@ pub fn write_callback<'js>(ctx: Ctx<'js>, fd: i32, mut args: Rest<Value<'js>>) -
 }
 
 /// `fs.readv(fd, buffers[, position], cb)`.
-pub fn readv_callback<'js>(ctx: Ctx<'js>, fd: i32, mut args: Rest<Value<'js>>) -> Result<()> {
+pub fn readv_callback<'js>(
+    ctx: Ctx<'js>,
+    fd: Value<'js>,
+    mut args: Rest<Value<'js>>,
+) -> Result<()> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
     let callback = take_callback(&ctx, &mut args.0)?;
-    let res = readv_callback_inner(&ctx, fd, args.0);
+    let mut args = args.0.into_iter();
+    let buffers = args
+        .next()
+        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    let views = collect_views(&ctx, &buffers)?;
+    let pos = parse_position_lenient(args.next().as_ref());
+    let res = crate::fd_sync::readv_views(&ctx, fd, views, pos)
+        .map(|total| (Value::new_int(ctx.clone(), total as i32), buffers));
     report_2(&ctx, callback, res)
-}
-
-fn readv_callback_inner<'js>(
-    ctx: &Ctx<'js>,
-    fd: i32,
-    mut rest: Vec<Value<'js>>,
-) -> Result<(Value<'js>, Value<'js>)> {
-    if rest.is_empty() {
-        return Err(throw_invalid_arg_type(
-            ctx,
-            "The \"buffers\" argument must be an ArrayBufferView[].",
-        ));
-    }
-    let buffers = rest.remove(0);
-    let views = collect_views(ctx, &buffers)?;
-    if views.is_empty() {
-        // Node reports EINVAL for an empty iovec on read (not a 0-byte read),
-        // with syscall "read" — measured on Node 24.
-        return Err(throw_einval(ctx, "read"));
-    }
-    let pos = parse_position_lenient(rest.first());
-
-    let mut total = 0usize;
-    for mut view in views {
-        let len = view.len();
-        let mut chunk = vec![0u8; len];
-        let this_pos = pos.map(|p| p + total as i64);
-        let read = crate::fd_sync::with_fd(ctx, fd, "read", |entry| {
-            read_at(&mut entry.file, &mut chunk, this_pos)
-        })?;
-        let dst = view
-            .as_bytes_mut()
-            .ok_or_else(|| throw_invalid_arg_type(ctx, "Buffer is detached"))?;
-        dst[..read].copy_from_slice(&chunk[..read]);
-        total += read;
-        if read < len {
-            break;
-        }
-    }
-    Ok((Value::new_int(ctx.clone(), total as i32), buffers))
 }
 
 /// `fs.writev(fd, buffers[, position], cb)`. Reports the total bytes written and `buffers`.
-pub fn writev_callback<'js>(ctx: Ctx<'js>, fd: i32, mut args: Rest<Value<'js>>) -> Result<()> {
+pub fn writev_callback<'js>(
+    ctx: Ctx<'js>,
+    fd: Value<'js>,
+    mut args: Rest<Value<'js>>,
+) -> Result<()> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
     let callback = take_callback(&ctx, &mut args.0)?;
-    let res = writev_callback_inner(&ctx, fd, args.0);
-    report_2(&ctx, callback, res)
-}
-
-fn writev_callback_inner<'js>(
-    ctx: &Ctx<'js>,
-    fd: i32,
-    mut rest: Vec<Value<'js>>,
-) -> Result<(Value<'js>, Value<'js>)> {
-    if rest.is_empty() {
-        return Err(throw_invalid_arg_type(
-            ctx,
-            "The \"buffers\" argument must be an ArrayBufferView[].",
-        ));
-    }
-    let buffers = rest.remove(0);
-    let pos = parse_position_lenient(rest.first());
-    let total = crate::fd_sync::writev_fd(ctx, fd, &buffers, pos)?;
-    Ok((Value::new_int(ctx.clone(), total as i32), buffers))
+    let mut args = args.0.into_iter();
+    let buffers = args
+        .next()
+        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    let views = collect_views(&ctx, &buffers)?;
+    let pos = parse_position_lenient(args.next().as_ref());
+    let result = crate::fd_sync::writev_views(&ctx, fd, &views, pos)
+        .map(|bytes| (Value::new_int(ctx.clone(), bytes as i32), buffers));
+    report_2(&ctx, callback, result)
 }
 
 /// `fs.fstat(fd[, options], cb)`.
@@ -286,13 +165,14 @@ pub fn fstat_callback<'js>(ctx: Ctx<'js>, fd: i32, args: Rest<Value<'js>>) -> Re
 }
 
 /// `fs.ftruncate(fd[, len], cb)`.
-pub fn ftruncate_callback<'js>(ctx: Ctx<'js>, fd: i32, mut args: Rest<Value<'js>>) -> Result<()> {
+pub fn ftruncate_callback<'js>(
+    ctx: Ctx<'js>,
+    fd: Value<'js>,
+    mut args: Rest<Value<'js>>,
+) -> Result<()> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
+    let len = crate::validate::length(&ctx, args.0.first().filter(|v| !v.is_function()))?;
     let callback = take_callback(&ctx, &mut args.0)?;
-    let len = args
-        .0
-        .first()
-        .and_then(|v| v.get::<rquickjs::Coerced<u64>>().ok().map(|c| c.0))
-        .unwrap_or(0);
     let result = crate::fd_sync::with_fd(&ctx, fd, "ftruncate", |entry| entry.file.set_len(len));
     report(&ctx, callback, result.and_then(|v| into_cb_value(&ctx, v)))
 }

@@ -56,6 +56,7 @@ describe("server.close()", () => {
     expect(stdout).toContain("second-close-threw=false");
     expect(stdout).toContain("first-cb=undefined");
     expect(stdout).toContain("second-cb=ERR_SERVER_NOT_RUNNING");
+    expect(stdout).toContain("enumerable-message=false");
     expect(code).toBe(0);
   }, TIMEOUT);
 

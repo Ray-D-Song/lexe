@@ -640,11 +640,23 @@ pub fn run_in_this_context_js<'js>(
     run_in_this_context_impl(ctx, code_val, options.0)
 }
 
+// A filename shorthand belongs to the three module functions. Script's
+// instance methods still require an options object when one is supplied.
+fn run_options<'js>(ctx: &Ctx<'js>, options: Option<Value<'js>>) -> Result<Option<Value<'js>>> {
+    if let Some(value) = options.as_ref().filter(|value| value.is_string()) {
+        let opts = Object::new(ctx.clone())?;
+        opts.set("filename", value.clone())?;
+        return Ok(Some(opts.into_value()));
+    }
+    Ok(options)
+}
+
 pub fn run_in_this_context_impl<'js>(
     ctx: Ctx<'js>,
     code: Value<'js>,
     options: Option<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let options = run_options(&ctx, options)?;
     let (native, _) = compile_script_native(&ctx, code, options.clone())?;
     let ref_obj = Object::new(ctx.clone())?.into_value();
     native.eval_in_target(&ctx, ctx.as_raw().as_ptr(), false, &ref_obj, options)
@@ -669,6 +681,7 @@ pub fn run_in_context_impl<'js>(
     contextified_object: Value<'js>,
     options: Option<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let options = run_options(&ctx, options)?;
     if !code.is_string() {
         return Err(throw_invalid_arg_type(
             &ctx,
@@ -712,6 +725,7 @@ pub fn run_in_new_context_impl<'js>(
     context_object: Option<Value<'js>>,
     options: Option<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let options = run_options(&ctx, options)?;
     let script_opts = parse_script_options(&ctx, options.clone())?;
     let _ = validated_cstring(&ctx, "options.filename", &script_opts.filename)?;
     // Validate `code` and `filename` cleanly before creating context?

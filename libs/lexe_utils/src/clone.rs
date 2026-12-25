@@ -15,11 +15,82 @@ use super::{
         is_native_transferable, throw_data_clone_error, try_clone_native, try_transfer_native,
         PendingTransfer,
     },
-    object::ObjectExt,
     primordials::{BasePrimordials, Primordial},
 };
 
+/// Ordinary errors have non-enumerable data properties. Keep the cause as
+/// a graph edge, so aliases and cycles survive both local and IPC clones.
+#[derive(Clone, Debug)]
+pub(crate) struct ErrorData {
+    pub name: String,
+    pub message: Option<String>,
+    pub stack: Option<String>,
+}
+
+impl ErrorData {
+    pub fn capture<'js>(
+        p: &BasePrimordials<'js>,
+        source: &Object<'js>,
+    ) -> Result<(Self, Option<Value<'js>>)> {
+        let own_data = |key: &str| -> Result<Option<Value<'js>>> {
+            let desc: Option<Object> = p
+                .function_get_own_property_descriptor
+                .call((source.clone(), key))?;
+            match desc {
+                Some(desc) if desc.contains_key("value")? => Ok(Some(desc.get("value")?)),
+                _ => Ok(None),
+            }
+        };
+        let name = source
+            .get::<_, Value>("name")?
+            .as_string()
+            .map(|s| s.to_string())
+            .transpose()?
+            .unwrap_or_default();
+        let message = own_data("message")?
+            .map(|value| value.get::<rquickjs::Coerced<String>>().map(|s| s.0))
+            .transpose()?;
+        let stack = source
+            .get::<_, Value>("stack")?
+            .as_string()
+            .map(|s| s.to_string())
+            .transpose()?;
+        Ok((
+            Self {
+                name,
+                message,
+                stack,
+            },
+            own_data("cause")?,
+        ))
+    }
+
+    pub fn restore<'js>(&self, p: &BasePrimordials<'js>) -> Result<Object<'js>> {
+        let constructor = match self.name.as_str() {
+            "TypeError" => &p.constructor_type_error,
+            "RangeError" => &p.constructor_range_error,
+            "EvalError" => &p.constructor_eval_error,
+            "ReferenceError" => &p.constructor_reference_error,
+            "SyntaxError" => &p.constructor_syntax_error,
+            "URIError" => &p.constructor_uri_error,
+            _ => &p.constructor_error,
+        };
+        let error: Object = match &self.message {
+            Some(message) => constructor.construct((message.as_str(),))?,
+            None => constructor.construct(())?,
+        };
+        if let Some(stack) = &self.stack {
+            error.prop(
+                "stack",
+                Property::from(stack.as_str()).writable().configurable(),
+            )?;
+        }
+        Ok(error)
+    }
+}
+
 enum Pending<'js> {
+    Cause(Value<'js>, Object<'js>),
     Properties(Object<'js>, Object<'js>),
     Map(Object<'js>, Object<'js>),
     Set(Object<'js>, Object<'js>),
@@ -44,7 +115,18 @@ pub fn structured_clone<'js>(
     let primordials = BasePrimordials::get(ctx)?;
     let mut transfer = HashSet::new();
     if let Some(options) = options.0 {
-        if let Some(items) = options.get_optional::<_, Array>("transfer")? {
+        let list: Value = options.get("transfer")?;
+        if !list.is_undefined() {
+            if !matches!(list.as_object(), Some(obj) if obj.contains_key(rquickjs::Symbol::iterator(ctx.clone()))?)
+            {
+                let error: Object = primordials
+                    .constructor_type_error
+                    .construct(("The transfer list must be iterable",))?;
+                error.set("code", "ERR_INVALID_ARG_TYPE")?;
+                return Err(ctx.throw(error.into_value()));
+            }
+            // Finish iterating before touching any buffer or native resource.
+            let items: Array = primordials.function_array_from.call((list,))?;
             for item in items.iter::<Value>() {
                 let item = item?;
                 if unsafe { qjs::JS_IsArrayBuffer(item.as_raw()) } {
@@ -201,12 +283,15 @@ impl<'js> CloneGraph<'_, 'js> {
         if let Some(cloned) = try_clone_native(ctx, source.as_value())? {
             return Ok(cloned);
         }
-        let target = if source.is_instance_of(&p.constructor_error) {
-            let message: String = source.get(PredefinedAtom::Message)?;
-            p.constructor_error.construct((message,))?
-        } else {
-            Object::new(ctx.clone())?
-        };
+        if source.is_instance_of(&p.constructor_error) {
+            let (data, cause) = ErrorData::capture(p, source)?;
+            let target = data.restore(p)?;
+            if let Some(cause) = cause {
+                self.pending.push(Pending::Cause(cause, target.clone()));
+            }
+            return Ok(target.into_value());
+        }
+        let target = Object::new(ctx.clone())?;
         self.pending
             .push(Pending::Properties(source.clone(), target.clone()));
         Ok(target.into_value())
@@ -216,6 +301,12 @@ impl<'js> CloneGraph<'_, 'js> {
         let p = self.primordials;
         while let Some(item) = self.pending.pop() {
             match item {
+                Pending::Cause(cause, target) => {
+                    target.prop(
+                        "cause",
+                        Property::from(self.copy(cause)?).writable().configurable(),
+                    )?;
+                },
                 Pending::Properties(source, target) => {
                     for key in source.keys::<String>() {
                         let key = key?;

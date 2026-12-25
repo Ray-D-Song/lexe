@@ -572,7 +572,7 @@ function start(
       testNumber,
       details,
       skip: skip || undefined,
-      todo: todo || undefined,
+      todo: skip ? undefined : todo || undefined,
     });
     return outcome;
   };

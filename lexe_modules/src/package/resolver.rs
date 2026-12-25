@@ -782,6 +782,14 @@ fn valid_package_path(target: &str) -> bool {
         .any(|s| matches!(s, "." | "..") || s.eq_ignore_ascii_case("node_modules"))
 }
 
+fn node_addons_enabled() -> bool {
+    #[cfg(feature = "process")]
+    if lexe_process::has_exec_flag("--no-addons") {
+        return false;
+    }
+    LEXE_PLATFORM.as_str() == "node"
+}
+
 fn resolve_target<'a>(
     value: tape::Value<'_, 'a>,
     is_esm: bool,
@@ -826,6 +834,7 @@ fn resolve_target<'a>(
         for (condition, child) in conditions.iter() {
             if condition == LEXE_PLATFORM.as_str()
                 || condition == mode
+                || (condition == "node-addons" && node_addons_enabled())
                 || matches!(condition, "default" | "module-sync")
             {
                 let target = resolve_target(child, is_esm, imports, capture, depth + 1);

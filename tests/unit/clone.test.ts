@@ -175,7 +175,13 @@ describe("structuredClone", () => {
       expect(() => structuredClone({ buffer, bad }, { transfer: [buffer] })).toThrow();
       expect(buffer.byteLength).toBe(8);
     }
-    structuredClone(null, { transfer: [buffer] });
+    function* interrupted() {
+      yield buffer;
+      throw new Error("stopped");
+    }
+    expect(() => structuredClone(null, { transfer: interrupted() as any })).toThrow("stopped");
+    expect(buffer.byteLength).toBe(8);
+    structuredClone(null, { transfer: new Set([buffer]) as any });
     expect(buffer.byteLength).toBe(0);
     expect(() => structuredClone(buffer)).toThrow();
     expect(() => structuredClone(null, { transfer: [buffer] })).toThrow();
@@ -183,14 +189,19 @@ describe("structuredClone", () => {
 
   it("keeps own __proto__ keys and repeated errors on the wire", async () => {
     const { serialize, deserialize } = await import("node:v8");
-    const error = new Error("failure");
+    const error = new TypeError("failure", { cause: null });
+    error.cause = { parent: error };
     const input = { ["__proto__"]: { key: 1 }, error, alias: error };
     const result = deserialize(serialize(input));
     expect(Object.hasOwn(result, "__proto__")).toBe(true);
     expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
-    expect(result.error).toBeInstanceOf(Error);
-    expect(result.error.message).toBe("failure");
-    expect(result.alias).toBe(result.error);
+    for (const copy of [result, structuredClone(input)]) {
+      expect(copy.error).toBeInstanceOf(TypeError);
+      expect(copy.error.message).toBe("failure");
+      expect(copy.alias).toBe(copy.error);
+      expect(copy.error.cause.parent).toBe(copy.error);
+      expect(Object.keys(copy.error)).toEqual([]);
+    }
   });
 
   it("Clones DOMException, Blob, and File", async () => {

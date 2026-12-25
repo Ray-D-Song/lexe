@@ -15,7 +15,7 @@ use std::{
     task::{ready, Context, Poll},
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     sync::Notify,
 };
 
@@ -40,6 +40,7 @@ pub struct Link {
     pub pings: RefCell<BytesMut>,
     pub next_stream: Cell<u32>,
     pub last_stream: Cell<u32>,
+    received_goaway: Cell<bool>,
     pub target_window: Cell<Option<u32>>,
     pub local_window: Cell<i64>,
     pub remote_window: Cell<i64>,
@@ -77,6 +78,7 @@ struct Cursor {
     continuation: bool,
     started: bool,
     capture: bool,
+    goaway_only: bool,
     body: Vec<u8>,
 }
 
@@ -170,6 +172,9 @@ impl Cursor {
 
     fn finish(&mut self, link: &Link, incoming: bool) {
         let data = std::mem::take(&mut self.body);
+        if self.goaway_only && self.kind() != GOAWAY {
+            return;
+        }
         let ack = self.flags() & ACK != 0;
         match self.kind() {
             SETTINGS if incoming && data.len() % 6 == 0 => {
@@ -178,7 +183,10 @@ impl Cursor {
             PING if incoming && data.len() == 8 => {
                 link.event(if ack { "pong" } else { "ping" }, data)
             },
-            GOAWAY if incoming && data.len() >= 8 => link.event("goaway", data),
+            GOAWAY if incoming && data.len() >= 8 => {
+                link.received_goaway.set(true);
+                link.event("goaway", data);
+            },
             WINDOW_UPDATE if data.len() == 4 => {
                 let delta = u32::from_be_bytes(data.try_into().unwrap()) & 0x7fff_ffff;
                 let window = if incoming {
@@ -241,6 +249,36 @@ impl<T: AsyncWrite + Unpin> SessionIo<T> {
             self.flush = false;
         }
         Poll::Ready(Ok(()))
+    }
+}
+
+impl<T: AsyncRead + Unpin> SessionIo<T> {
+    // h2 completes a local close after shutting down the write half. When
+    // both sides close together, the peer's final GOAWAY may still be in
+    // flight. Continue the existing frame parser through EOF, with bounds
+    // for peers that leave the connection open or keep sending other data.
+    pub async fn drain_goaway(&mut self) {
+        if self.link.received_goaway.get() || self.link.next_stream.get() == 1 {
+            return;
+        }
+        // The write half is closed. Only deliver the peer's final GOAWAY.
+        // In particular h2 may send its shutdown PING in the same packet.
+        self.rx.goaway_only = true;
+        let drain = async {
+            let mut buf = [0; 4096];
+            let mut remaining = 64 * 1024;
+            while remaining != 0 && !self.link.received_goaway.get() {
+                let len = remaining.min(buf.len());
+                match self.inner.read(&mut buf[..len]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        self.rx.observe(&buf[..n], &self.link, true);
+                        remaining -= n;
+                    },
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(100), drain).await;
     }
 }
 
@@ -359,6 +397,26 @@ mod tests {
                 ("ack", vec![]),
                 ("pong", vec![1, 2, 3, 4, 5, 6, 7, 8]),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_finishes_fragmented_goaway_without_dispatching_shutdown_ping() {
+        let (sender, mut peer) = tokio::io::duplex(64);
+        let link = Link::new(false);
+        let mut io = SessionIo::new(sender, link.clone(), false);
+        link.next_stream.set(3);
+        let frames = [
+            0, 0, 8, GOAWAY, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 8, PING, 0, 0, 0, 0, 0,
+            1, 2, 3, 4, 5, 6, 7, 8,
+        ];
+        io.rx.observe(&frames[..12], &link, true);
+        peer.write_all(&frames[12..]).await.unwrap();
+        peer.shutdown().await.unwrap();
+        io.drain_goaway().await;
+        assert_eq!(
+            *link.events.borrow(),
+            [("goaway", vec![0, 0, 0, 1, 0, 0, 0, 0])]
         );
     }
 

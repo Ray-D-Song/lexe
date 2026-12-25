@@ -3,7 +3,7 @@
 
 use rquickjs::{atom::PredefinedAtom, function::Opt, Array, Ctx, Exception, Object, Result, Value};
 
-use crate::locale::{parse_bcp47_tag, resolve_locale_arg, supported_locales_of_impl};
+use crate::locale::{parse_bcp47_tag, resolve_locale_arg};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PluralType {
@@ -122,7 +122,17 @@ pub(crate) fn select_category_for_lang(
 
     match (lang, plural_type) {
         ("zh" | "ja" | "ko" | "vi" | "th" | "id" | "tr", PluralType::Cardinal) => "other",
-        ("zh" | "ja" | "ko" | "vi" | "th" | "id", PluralType::Ordinal) => "other",
+        ("zh" | "ja" | "ko" | "vi" | "th" | "id" | "sr", PluralType::Ordinal) => "other",
+        ("sr", PluralType::Cardinal) => {
+            // With visible fraction digits, the final digits of the fraction
+            // determine the form just as integer digits do for whole numbers.
+            let digits = if v == 0 { i } else { f };
+            match (digits % 10, digits % 100) {
+                (1, n) if n != 11 => "one",
+                (2..=4, n) if !(12..=14).contains(&n) => "few",
+                _ => "other",
+            }
+        },
         ("fr" | "pt" | "hi" | "bn", PluralType::Cardinal) => {
             if i == 0 || i == 1 {
                 "one"
@@ -245,7 +255,8 @@ pub(crate) fn select_category_for_lang(
 fn categories_for_lang(lang: &str, plural_type: PluralType) -> &'static [&'static str] {
     match (lang, plural_type) {
         ("zh" | "ja" | "ko" | "vi" | "th" | "id" | "tr", PluralType::Cardinal) => &["other"],
-        ("zh" | "ja" | "ko" | "vi" | "th" | "id", PluralType::Ordinal) => &["other"],
+        ("zh" | "ja" | "ko" | "vi" | "th" | "id" | "sr", PluralType::Ordinal) => &["other"],
+        ("sr", PluralType::Cardinal) => &["one", "few", "other"],
         ("fr" | "sv", PluralType::Ordinal) => &["one", "other"],
         ("ru" | "uk" | "pl" | "cs" | "sk", PluralType::Cardinal) => {
             &["one", "few", "many", "other"]
@@ -409,15 +420,6 @@ impl PluralRules {
             rounding_mode,
             trailing_zero_display,
         })
-    }
-
-    #[qjs(static, rename = "supportedLocalesOf")]
-    pub fn supported_locales_of<'js>(
-        ctx: Ctx<'js>,
-        locales: Opt<Value<'js>>,
-        options: Opt<Object<'js>>,
-    ) -> Result<Array<'js>> {
-        supported_locales_of_impl(&ctx, locales.into_inner(), options.into_inner())
     }
 
     pub fn select(&self, value: Opt<Value<'_>>) -> Result<&'static str> {

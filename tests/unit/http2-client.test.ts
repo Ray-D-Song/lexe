@@ -239,3 +239,117 @@ it("delivers peer settings and acknowledges the exact ping payload over a Duplex
     b.destroy();
   }
 });
+
+it("reports an invalid preface through sessionError and keeps the server available", async () => {
+  const server = http2.createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const port = (server.address() as net.AddressInfo).port;
+    const error = new Promise<any>((resolve) => server.once("sessionError", resolve));
+    const socket = net.connect(port, "127.0.0.1");
+    socket.on("error", () => {});
+    socket.end("not an HTTP/2 connection preface\r\n");
+    socket.resume();
+    expect((await error).code).toBe("ERR_HTTP2_ERROR");
+    expect(server.listening).toBe(true);
+  } finally {
+    server.close();
+  }
+});
+
+it("delivers the last flow-controlled byte and closes the stream before the session", async () => {
+  // One byte beyond the initial HTTP/2 stream window.
+  const body = Buffer.alloc(65_536, 97);
+  const server = http2.createServer((_req, res) => {
+    res.end(body);
+    server.close();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const client = http2.connect(`http://127.0.0.1:${(server.address() as net.AddressInfo).port}`);
+  const events: string[] = [];
+  const chunks: Buffer[] = [];
+  try {
+    await new Promise<void>((resolve, reject) => {
+      client.once("error", reject);
+      client.once("close", () => {
+        events.push("session");
+        resolve();
+      });
+      const req = client.request();
+      req.once("error", reject);
+      req.on("data", (chunk) => chunks.push(chunk));
+      req.once("end", () => events.push("end"));
+      req.once("close", () => events.push("stream"));
+      req.end();
+    });
+    expect(events).toEqual(["end", "stream", "session"]);
+    expect(Buffer.concat(chunks).equals(body)).toBe(true);
+  } finally {
+    client.destroy();
+    if (server.listening) server.close();
+  }
+});
+
+it("does not turn closing an idle server into an extra peer ping", async () => {
+  const server = http2.createServer((_req, res) => res.end("ok"));
+  server.on("session", (session) => session.ping(Buffer.from("ordinary"), () => {}));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const client = http2.connect(`http://127.0.0.1:${(server.address() as net.AddressInfo).port}`);
+  const pings: string[] = [];
+  try {
+    await new Promise<void>((resolve, reject) => {
+      client.on("ping", (payload) => pings.push(payload.toString()));
+      client.once("error", reject);
+      client.once("close", resolve);
+      const req = client.request();
+      req.once("error", reject);
+      req.once("close", () => {
+        client.close();
+        server.close();
+      });
+      req.resume();
+      req.end();
+    });
+    expect(pings).toEqual(["ordinary"]);
+  } finally {
+    client.destroy();
+    if (server.listening) server.close();
+  }
+});
+
+it("delivers GOAWAY on simultaneous close and publishes normal close before destruction", async () => {
+  const dc = await import("node:diagnostics_channel");
+  const events: string[] = [];
+  const topic = dc.channel("http2.server.stream.close");
+  const onClose = ({ stream }: any) => events.push(`diagnostic ${stream.closed} ${stream.destroyed}`);
+  topic.subscribe(onClose);
+  const server = http2.createServer((req, res) => {
+    const { stream } = req;
+    const session = stream.session!;
+    stream.once("finish", () => events.push("finish"));
+    stream.once("close", () => events.push(`close ${stream.destroyed}`));
+    res.once("finish", () => session.close());
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const client = http2.connect(`http://127.0.0.1:${(server.address() as net.AddressInfo).port}`);
+  let notified = false;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      client.on("goaway", () => { notified = true; });
+      client.once("error", reject);
+      client.once("close", resolve);
+      const req = client.request();
+      req.once("error", reject);
+      req.once("end", () => client.close());
+      req.resume();
+      req.end();
+    });
+    expect(notified).toBe(true);
+    expect(events).toEqual(["finish", "diagnostic true false", "close true"]);
+  } finally {
+    topic.unsubscribe(onClose);
+    client.destroy();
+    server.close();
+  }
+});

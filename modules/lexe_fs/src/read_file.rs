@@ -12,7 +12,7 @@ use tokio::{fs, io::AsyncReadExt};
 
 use crate::errors::throw_fs_error;
 use crate::fd_sync;
-use crate::realpath::path_from_value;
+use crate::realpath::validated_path as path_from_value;
 
 pub(crate) enum FileTarget {
     Fd(i32),
@@ -20,13 +20,8 @@ pub(crate) enum FileTarget {
 }
 
 pub(crate) fn parse_file_target<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<FileTarget> {
-    if let Some(fd) = value.as_int() {
-        return Ok(FileTarget::Fd(fd));
-    }
-    if let Some(n) = value.as_number() {
-        if n.is_finite() && n.fract() == 0.0 {
-            return Ok(FileTarget::Fd(n as i32));
-        }
+    if value.is_number() {
+        return crate::validate::fd(ctx, &value).map(FileTarget::Fd);
     }
     path_from_value(ctx, value).map(FileTarget::Path)
 }

@@ -505,3 +505,22 @@ describe("URL Utility Functions", () => {
     expect(typeof globalThis.URLPattern).toBe("function");
   });
 });
+
+it("keeps URLSearchParams iterators live across edits and coerces unpaired surrogates once", () => {
+  const params = new URLSearchParams({ "\ud800x": "first", z: "1", "\ud801x": "last" });
+  expect([...params]).toEqual([["\ufffdx", "last"], ["z", "1"]]);
+  let calls = 0;
+  params.set({ toString() { calls++; return "\ud800x"; } } as any, "changed");
+  expect(calls).toBe(1);
+  expect(params.get("\ud801x")).toBe("changed");
+  const url = new URL("https://example.org/?a=1&a=1&b=2");
+  url.searchParams.set("b", "3");
+  const seen: string[] = [];
+  url.searchParams.forEach((value, name, owner) => {
+    expect(owner).toBe(url.searchParams);
+    seen.push(name + value);
+    if (seen.length === 2) url.search = "?x=a&y=b&c=4";
+  });
+  expect(seen).toEqual(["a1", "a1", "c4"]);
+  expect(new URLSearchParams("a=b#c").get("a")).toBe("b#c");
+});

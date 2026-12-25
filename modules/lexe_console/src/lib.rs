@@ -1004,8 +1004,9 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     configurable: true,
   });
 
+  const apply = Reflect.apply;
   for (const name of methodNames) {
-    const fn = (...args) => implObj[name](...args);
+    const fn = (...args) => apply(implObj[name], implObj, args);
     Object.defineProperty(fn, "name", {
       value: name,
       writable: false,

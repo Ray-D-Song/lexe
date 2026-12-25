@@ -453,7 +453,7 @@ fn from<'js>(
         "The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object".into()))
 }
 
-fn is_buffer<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<bool> {
+pub(crate) fn is_buffer<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<bool> {
     if let Some(object) = value.as_object() {
         let constructor = BufferPrimordials::get(&ctx)?;
         return Ok(object.is_instance_of(&constructor.constructor));

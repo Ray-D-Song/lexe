@@ -612,3 +612,30 @@ test("an intermittent crash stays visible in both retry orders and in the export
     assert.match(report.raw, /signal/);
   }
 });
+
+test("the stability gate requires every observation and never clears an earlier failure", async () => {
+  const { check } = await import("./stability/check.mjs");
+  const empty = check(new Map(), "full");
+  assert.equal(empty.missing.length, 415);
+  assert.equal(check(new Map(), "native").missing.length, 411);
+  assert.equal(check(new Map(), "ci").missing.length, 404);
+  const runs = new Map();
+  for (const key of empty.missing) {
+    const slash = key.indexOf("/");
+    const kind = key.slice(0, slash);
+    const id = key.slice(slash + 1);
+    runs.set(kind + "\0" + id, { kind, id, status: "pass" });
+  }
+  assert.deepEqual(check(runs, "full"), { passed: 415, missing: [], failures: [], blockers: [] });
+  const [a, b, c] = [...runs.values()];
+  a.attempts = [{ status: "baseline-failed" }];
+  b.variable = true;
+  c.status = "timeout";
+  runs.set("upstream\0outside", {
+    kind: "upstream", id: "outside", status: "signal", lexe: { ...ok, signal: "SIGSEGV" },
+  });
+  const result = check(runs, "full");
+  assert.equal(result.passed, 412);
+  assert.equal(result.failures.length, 3);
+  assert.equal(result.blockers.length, 1);
+});

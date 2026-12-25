@@ -5,7 +5,7 @@
 >
 > The table excludes internal names. The Node 24.3 entry points `node:test/reporters`, `node:trace_events`, `node:domain`, `node:punycode` and `node:sys` are currently unavailable.
 >
-> The [0.1.18 audit](../compat/audit/BASELINE.md) records the original failures. The [108 regular regression checks](../compat/audit/README.md#run-the-regression-suite) retain coverage of the original 10 P0 groups and the two Buffer and zlib regressions. The 0.1.19 follow-up covers 27 cases across file I/O, process lifecycle, backpressure and HTTP/2. Of these, 23 run in the regular suite alongside a new file corruption check. The [four large pressure tests](../compat/audit/README.md#run-pressure-tests-separately) run in isolated containers.
+> The [Node 24 stability gate](../compat/audit/stability/README.md) freezes 415 required cases inside a 100,265-case audit. CI checks 404 of these, including the original 108 regressions. The full run adds seven WPT registrations and [four isolated pressure tests](../compat/audit/README.md#run-pressure-tests-separately). The [225 file safety comparisons](../compat/audit/stability/fs.mjs) check the actual file contents and directory entries after each operation. See the [audit results](../compat/audit/stability/RESULTS.md) for the remaining differences and the [0.1.18 baseline](../compat/audit/BASELINE.md) for historical context.
 
 | [Node.js API](https://nodejs.org/api/index.html) | Node.js | lexe | Key differences from Node.js |
 | --- | --- | --- | --- |
@@ -20,8 +20,8 @@
 | node:crypto | ✔︎ | ✔︎⚠️ | WebCrypto + classic APIs (`hash`, `Hash`/`Hmac`, `createSign`/`createVerify`, `pbkdf2*`, `scrypt*`, `generateKey*`/`generateKeyPair*`, `DiffieHellman*`, `checkPrime*`/`generatePrime*`, RSA encrypt/decrypt, `chacha20-poly1305`, `getCipherInfo`, Ed448/X448); omits OpenSSL engine/FIPS/SPKAC `Certificate` ([details](#nodecrypto)) |
 | node:dgram | ✔︎ | ✔︎⚠️ | `sendBlockList` rejects blocked UDP destinations on send or connect. `receiveBlockList` drops matching datagrams before the `message` event. Missing internal `_createSocketHandle` |
 | node:diagnostics_channel | ✔︎ | ✔︎ | — |
-| node:dns | ✔︎ | ✔︎⚠️ | A resolver can reject a server list containing only `::1` |
-| node:dns/promises | ✔︎ | ✔︎⚠️ | A resolver can reject a server list containing only `::1` |
+| node:dns | ✔︎ | ✔︎ | `Resolver.setLocalAddress` accepts IPv4 and IPv6 in either order and rejects two addresses of the same family |
+| node:dns/promises | ✔︎ | ✔︎ | `Resolver.setLocalAddress` accepts IPv4 and IPv6 in either order and rejects two addresses of the same family |
 | node:events | ✔︎ | ✔︎ | `EventTarget` accepts listener objects with `handleEvent`. Aborting the registration signal removes the listener, including before the first dispatch |
 | node:fs | ✔︎ | ✔︎⚠️ | [Copy and write behavior](#nodefspromises). `lchmod`/`lchmodSync` return `ENOTSUP` on Linux |
 | node:fs/promises | ✔︎ | ✔︎⚠️ | [File copying, handles and cancellation](#nodefspromises) |
@@ -54,11 +54,11 @@
 | node:timers/promises | ✔︎ | ✔︎ | — |
 | node:tls | ✔︎ | ✔︎ | Supports `pfx`/encrypted PEMs, async `SNICallback`, `ALPNCallback`, soft mTLS (`requestCert: true, rejectUnauthorized: false`), TLS session resumption, `rootCertificates`/`getCACertificates()`, and write backpressure; intentionally disables TLS < 1.2, weak `ciphers`/`sigalgs`/`dhparam`/`crl`/`psk`/`ocsp`, and `renegotiate()` ([notes](#nodetls)) |
 | node:tty | ✔︎ | ✔︎ | — |
-| node:url | ✔︎ | ✔︎⚠️ | `URL` and `URLSearchParams` can reject unpaired UTF-16 surrogates |
-| node:util | ✔︎ | ✔︎⚠️ | `MIMEParams.toJSON()` is unavailable |
+| node:url | ✔︎ | ✔︎ | `URL` and `URLSearchParams` replace lone surrogates with U+FFFD. Iterators observe subsequent query edits |
+| node:util | ✔︎ | ✔︎ | `MIMEParams` supports JSON serialization and quotes parameter values containing separators |
 | node:util/types | ✔︎ | ✔︎ | — |
 | node:v8 | ✔︎ | ✔︎⚠️ | QuickJS memory stats (`"quickjs"` heap space); `setFlagsFromString` no-op; structured-clone-backed serialization; experimental QuickJS heap snapshots; missing `GCProfiler` ([details](#nodev8)) |
-| node:vm | ✔︎ | ✔︎⚠️ | Pass `{ filename }` to `runInNewContext`. The string shorthand is unsupported. With `USE_MAIN_CONTEXT_DEFAULT_LOADER`, `Script`, `runIn*Context` and `compileFunction` resolve relative imports from that filename and use the main module cache. Available APIs include `Script`, `createContext`/`isContext`, `runIn*Context`, `compileFunction`, `SourceTextModule`, `SyntheticModule`, `measureMemory`, `cachedData`, `timeout`, `codeGeneration`, `microtaskMode`, `importModuleDynamically` |
+| node:vm | ✔︎ | ✔︎⚠️ | Module-level `runIn*Context` functions accept a filename string. `Script` instance methods expect an options object. A new context has a local console with no output sink unless the caller supplies one. With `USE_MAIN_CONTEXT_DEFAULT_LOADER`, `Script`, `runIn*Context` and `compileFunction` resolve relative imports from that filename and use the main module cache. Available APIs include `Script`, `createContext`/`isContext`, `runIn*Context`, `compileFunction`, `SourceTextModule`, `SyntheticModule`, `measureMemory`, `cachedData`, `timeout`, `codeGeneration`, `microtaskMode`, `importModuleDynamically` |
 | node:wasi | ✔︎ | ✔︎⚠️ | WASI Preview 1 (`WASI({ version: 'preview1', args, env, preopens, returnOnExit, stdin, stdout, stderr })`, `wasiImport`, `getImportObject()`, `start()`, `initialize()`, JS overrides); backed by `wasmz` (no WASI Preview 2) ([details](#nodewasi)) |
 | node:worker_threads | ✔︎ | ✔︎ | OS-thread worker isolates, `SHARE_ENV`, piped stdio, `resourceLimits`, and `SharedArrayBuffer`; QuickJS-backed `Worker.prototype.getHeapSnapshot()` ([notes](#nodeworker_threads)) |
 | node:zlib | ✔︎ | ✔︎ | [Output limits, gzip members and info](#nodezlib) |
@@ -76,8 +76,8 @@
 | CONSOLE | ✔︎ | — |
 | DOM | ✔︎ | — |
 | ECMASCRIPT | ✔︎ | QuickJS-ng engine (31-bit `ArrayBuffer` limit, no `ShadowRealm`, stub `Error.captureStackTrace`/`CallSite` fields) ([notes](#ecmascript)) |
-| ENCODING | ✔︎⚠️ | `TextEncoder` can reject unpaired UTF-16 surrogates |
-| FETCH | ✔︎ | Supports HTTP/1.1 & HTTP/2 streaming, `file:` / `blob:` / `data:` URLs, SRI `integrity`, and in-memory `caches` (`CacheStorage`/`Cache`); intentionally omits browser-origin policies (CORS preflight, `credentials`, `referrer`, `forbidden-header`) ([notes](#fetch)) |
+| ENCODING | ✔︎ | `TextEncoder` replaces lone surrogates with U+FFFD. `encodeInto` consumes only complete code points that fit in the destination |
+| FETCH | ✔︎ | Supports HTTP/1.1 and HTTP/2 streaming, `file:`, `blob:` and `data:` URLs, SRI `integrity` and in-memory `caches`. Browser-origin policies are limited ([notes](#fetch)) |
 | FILEAPI | ✔︎ | — |
 | HR-TIME | ✔︎ | — |
 | HTML | ✔︎ | — |
@@ -159,7 +159,9 @@ See [`compat/README.md`](../compat/README.md) for exact fixture scope, commands,
 #### `Intl`
 
 - Implements `Intl.DateTimeFormat`, `Intl.Collator`, `Intl.NumberFormat`, `Intl.ListFormat`, `Intl.Segmenter`, `Intl.Locale`, `Intl.PluralRules`, `Intl.RelativeTimeFormat`, `Intl.DisplayNames`, `Intl.DurationFormat`, and `Intl.supportedValuesOf()` (`timeZone`, `calendar`, `collation`, `currency`, `numberingSystem`, `unit`), plus `Date.prototype.toLocaleString` with `timeZone`.
-- Uses a compact pure-Rust / built-in CLDR rule and label subset (no full ICU4X data tables; unknown/unlisted codes or locales fall back to `en-US` / code fallback).
+- `Intl.getCanonicalLocales` normalizes and deduplicates language tags. The nine formatter constructors expose `supportedLocalesOf` using a compact locale inventory. Coverage is smaller than full ICU. Unsupported labels may fall back to English or to the supplied code.
+- Serbian duration formatting uses Cyrillic or Latin unit labels, local number separators and the `one`, `few` and `other` plural forms. `Date.prototype.toLocaleString` uses the corresponding date patterns. The separate `toLocaleDateString` method still uses the engine's default date format for these locales.
+- `NumberFormat` accepts the 45 sanctioned simple units and their `-per-` combinations. Unit labels use English data, including short, narrow and long liter forms. Full locale-specific unit patterns remain outside this subset.
 
 #### `Temporal`
 
@@ -187,6 +189,7 @@ All previously tracked architectural/product decisions have been resolved: Quick
 ### `node:sqlite`
 
 - Enable `statement.setReadBigInts(true)` to keep signed 64-bit integers exact in rows, iterators and `run()` metadata (`changes` and `lastInsertRowid`). Bind a BigInt to look up a key above `Number.MAX_SAFE_INTEGER`. Values outside the signed 64-bit range fail with `ERR_INVALID_ARG_VALUE`.
+- With the default numeric reader, Node 24.3.0 returns the exact number for `-2^63` on Linux GNU (arm64 and x64). On macOS arm64 it throws `ERR_OUT_OF_RANGE`. Lexe follows the host-specific result on those targets. Prefer BigInt for portable signed 64-bit reads.
 - Register a SQL function with `{ useBigIntArguments: true }` to receive integer arguments as BigInts. Worker isolates inherit the CLI's SQLite availability. Some constructor and function argument errors still differ from Node.
 
 ### `node:zlib`
@@ -203,6 +206,7 @@ All previously tracked architectural/product decisions have been resolved: Quick
 ### `node:fs/promises`
 
 - `fs.writeSync`, `fs.write` and `FileHandle.write` validate byte offsets and lengths against the supplied view before writing. An invalid range leaves file contents and the shared cursor unchanged. The sync and callback APIs throw at the call site without invoking the callback. `FileHandle.write` rejects its promise. An empty view passed to `FileHandle.write` returns zero before reading options.
+- Truncation lengths, open modes, copy and removal options, write encodings and abort signals are checked before filesystem mutations. Vector I/O validates all views before transferring data. A failed validation leaves the destination and cursor unchanged.
 - Single-buffer reads accept BigInt file positions, including `-1n` for the current cursor. Positions outside the supported signed 64-bit range fail without wrapping.
 - `readdir` and `readdirSync` return names relative to the requested directory for both `.` and `./`. A Dirent reports its basename and the containing `parentPath`. Recursive Buffer encoding still differs from Node 24.3.0 on some inputs.
 - Positional writes preserve the shared cursor on Unix, including vector writes and FileHandle calls. On append descriptors, macOS honors the explicit offset and Linux appends. Both behaviors follow the host Node runtime.
@@ -216,6 +220,7 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:worker_threads`
 
+- A worker receives its own `argv` and `execArgv`. Explicit worker options support `--import`, `--no-warnings`, `--trace-warnings`, `--enable-source-maps`, `--no-addons`, `--no-experimental-sqlite` and `--experimental-vm-modules`. File and data URL workers await imports before the entry point. CommonJS eval workers expose the flags without running those imports. Worker code cannot replace the process with `process.execve`.
 - `await worker.terminate()` waits for the worker runtime and its listeners to shut down. The parent receives one `exit` event and sees `threadId === -1`. Nested workers release their own message handlers. A transferred port retains pending messages and stops keeping the sender alive.
 - `postMessageToThread()` waits for the destination to dispatch the message and reports a missing listener, a handler error or a timeout.
 - Worker threads reserve space for native calls in addition to the QuickJS stack budget. Exceeding `stackSizeMb` raises a `RangeError` on the worker and exits it with code 1. The parent can continue starting workers. Termination cancels outstanding jobs and releases timer callbacks before the isolate is freed.
@@ -232,7 +237,7 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `WEBIDL`
 
-- Exposes `DOMException` and core JS/Rust type coercions; omits full WebIDL prototype, branding, dictionary, and overload machinery (`idlharness` WPT suites are excluded).
+- `DOMException` instances expose their own stack. Lexe implements core JS/Rust conversions. Full WebIDL prototype, branding, dictionary and overload checks remain outside the supported subset (`idlharness`).
 
 ### `XHR`
 
@@ -251,7 +256,7 @@ All previously tracked architectural/product decisions have been resolved: Quick
 - `ClientRequest` and `ServerResponse` expose `writableLength`, `writableHighWaterMark` and `writableNeedDrain`. After `write()` returns `false`, wait for `drain` before writing more. A streaming response waits for the body queue and socket writer to drain. The byte count tracks body data and can differ from Node's count including HTTP framing.
 - Calling `end()` under pressure runs queued write callbacks before `finish` and suppresses further `drain` events. With rejection capture enabled, a rejected listener destroys the outgoing message with the original error.
 - HTTP/1 agents enforce per-origin and total socket limits. A keep-alive agent can reuse a socket after the response has been consumed. Request-specific TLS verification options prevent reuse. Custom connection factories can supply TCP, Unix domain or TLS sockets. Buffered bytes are passed to the HTTP parser before further reads. A peer that closes without a response causes a request error with `ECONNRESET`. Arbitrary JS transports and Node's private agent internals have limited support.
-- Request callbacks preserve `AsyncLocalStorage` context, including when a request waits for an agent slot. The global `WebSocket` constructor loads on first access.
+- Request callbacks preserve `AsyncLocalStorage` context, including when a request waits for an agent slot. The global `WebSocket` constructor loads on first access. It reports the negotiated subprotocol and buffered bytes, and waits for a closing handshake with a bounded timeout.
 
 ### `node:https`
 
@@ -275,10 +280,14 @@ All previously tracked architectural/product decisions have been resolved: Quick
 - Aborting after headers arrive stops a pending reader or a body helper such as `text()`. Already delivered bytes are unaffected.
 - Supports HTTP/1.1 & HTTP/2 (`h2` over TLS ALPN) streaming `Request`/`Response` bodies (`duplex: "half"`, abort & mid-stream error reset propagation), `Response.clone()`/`Request.clone()`, `data:`, `blob:`, and local `file:` URLs (`GET`/`HEAD` reading with HTTP `200`/`403`/`404`/`500` status mapping).
 - Supports Subresource Integrity (`integrity` with `sha256`/`sha384`/`sha512` strongest-tier verification) and per-context in-memory `CacheStorage` (`caches`) / `Cache` (`open`, `has`, `keys`, `delete`, `match`, `matchAll`, `add`, `addAll`, `put`, `Vary` matching).
-- Intentionally omits browser-origin policies (`credentials`, `referrer`, `referrerPolicy`, `priority`, CORS preflight, and forbidden-header enforcement) for a server/CLI runtime.
+- `Request` validates and clones `credentials`, `referrer` and `referrerPolicy`. These fields describe the request. The transport does not implement browser cookie policy, referrer policy, priority, CORS preflight or forbidden-header enforcement.
 
 ### `node:http2`
 
+- On normal completion the stream publishes its close diagnostic with `closed === true` and `destroyed === false`. Public `close` listeners see `destroyed === true`. An invalid connection preface reaches the server's `sessionError` listener without terminating the process.
+- A clean transport shutdown lets active response readers deliver buffered bytes before the client session emits `close`. Explicit destruction still releases paused readers.
+- The upstream TLS tunnelling case that forwards a raw socket to `createSecureServer()` and wraps a CONNECT stream in another TLS socket remains unsupported. Its setup can time out before the proxy sends a response.
+- When both peers close at once, the client continues reading for a final `GOAWAY` after shutting down the write side. This final read stops on the frame, EOF, 64 KiB or 100 ms, whichever comes first. Closing an idle server sends a final `GOAWAY` without an extra application-visible `ping`. Active streams can finish their responses.
 - Late readers, pushed responses, `pause()`/`resume()` and async iterators use the same per-stream readable queue. When the queue fills, Lexe withholds stream credit. A separate 1 MiB connection window lets other streams progress while one reader is paused. Destroying the session releases blocked readers.
 - Closing a session before connection rejects queued requests with `ERR_HTTP2_GOAWAY_SESSION` before the server receives them. A compatibility response written immediately after `end()` returns `false` and calls back with `ERR_STREAM_WRITE_AFTER_END`. The peer receives `ERR_HTTP2_STREAM_ERROR`.
 - Server streams support `respondWithFile`, `respondWithFD`, informational `additionalHeaders` and trailing headers. With `waitForTrailers` enabled, call `sendTrailers` from `wantTrailers` after the last DATA frame. Clients receive informational responses such as 103 via `headers`.
@@ -293,7 +302,7 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 - Synchronous `require()` rejects an ES module graph containing top-level `await` with `ERR_REQUIRE_ASYNC_MODULE` before evaluating the graph. Use `await import()` to load it, including when a dependency awaits filesystem I/O.
 - File URL queries and fragments participate in ES module identity. The filesystem path is decoded separately. Repeated imports of the same URL reuse the module. JSON imports require `with { type: "json" }` and share the same object with `require` for an undecorated path.
-- Package resolution follows the declaration order of matching `exports` and `imports` conditions. Explicitly blocked and unexported subpaths stay inaccessible. `import.meta.resolve()` returns public URLs for CommonJS files.
+- Package resolution follows the declaration order of matching `exports` and `imports` conditions. `--no-addons` disables the `node-addons` condition and native addon loading. Explicitly blocked and unexported subpaths stay inaccessible. `import.meta.resolve()` returns public URLs for CommonJS files.
 - Provides CommonJS and ESM module loading (`Module`, `createRequire`, `require.resolve`, `require.cache`, `require.extensions`, writable `_resolveFilename`/`_nodeModulePaths`, `Module._load`, `Module._compile`, and internal compatibility helpers `_resolveLookupPaths`, `_findPath`, `_stat`, `_initPaths`, `_pathCache`, `_preloadModules`, `_readPackage`, `globalPaths`, `runMain`, `wrap`, `wrapper`).
 - Supports `stripTypeScriptTypes(code[, options])` (`'strip'` and `'transform'` modes, inline/URL source maps, `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX` on non-erasable TypeScript syntax) and [direct TypeScript execution](typescript.md).
 - Supports on-disk QuickJS bytecode compile cache (`enableCompileCache`, `flushCompileCache`, `getCompileCacheDir`, `NODE_COMPILE_CACHE`, `NODE_DISABLE_COMPILE_CACHE`) for both CommonJS and ESM modules.
@@ -303,6 +312,7 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:test`
 
+- File workers set `NODE_TEST_CONTEXT`. A nested `run({ files })` warns and returns an empty plan to prevent recursive child creation. A skipped test takes precedence over `todo`.
 - Use the `node:` prefix. `run({ files })` runs explicit files sequentially in separate processes and returns an object-mode readable. Consume it with `for await` or `resume()`. Check `test:fail` or the final `test:summary` for failures. A failed test file need not change the calling process's exit code.
 - Tests and suites run in declaration order. The context includes hooks, nested tests, `assert`, `plan`, `waitFor`, `signal`, `runOnly` and function/method mocks. Tests can compare existing snapshot files. Snapshot updates, mock timers, Node reporters and watch mode are outside this implementation.
 - Without a file list, Lexe's `await run()` returns the current in-process plan summary. Use `lexe test -d <directory>` for [CLI file discovery](test-runner.md).
@@ -310,6 +320,7 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:process`
 
+- `emitWarning` checks `noDeprecation` and `throwDeprecation` when called. A suppressed deprecation emits no event. A deprecation configured to throw raises the error on the next tick.
 - `beforeExit` handlers can schedule more work. Once final exit starts, timers and immediates created or refreshed by `exit` handlers cannot restart the event loop. On Unix, `SIGUSR1` listeners receive the signal name and platform signal number.
 - The CLI drains `nextTick` callbacks at host callback boundaries and reports unhandled promise rejections before the next timer turn. Referenced work started in `beforeExit` can cause a later `beforeExit` event. An otherwise idle entry module with an unsettled top-level `await` exits with code 13. The [process tests](../compat/process-lifecycle/check.mjs) check the exit code and absence of a terminating signal for the entry point, a static dependency and an awaited dynamic import, including macOS debug builds.
 - For process RSS and live buffer accounting, see [Memory diagnostics](memory-diagnostics.md#process-memory).

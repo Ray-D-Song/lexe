@@ -9,15 +9,20 @@
 
 use std::{
     collections::HashMap,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Write},
     path::PathBuf,
 };
+
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom};
 
 use lexe_buffer::ArrayBufferView;
 use rquickjs::{function::Opt, Ctx, Exception, FromJs, Function, Result, Value};
 
 use crate::errors::throw_fs_error;
+use crate::read::{prepare_read, ReadApi};
 use crate::stats::{metadata_to_stats, parse_stat_options};
+use crate::validate::MAX_SAFE_INTEGER;
 
 /// One open descriptor, as the sync API sees it.
 pub(crate) struct FdEntry {
@@ -119,8 +124,6 @@ pub(crate) fn throw_invalid_arg_value<'js>(ctx: &Ctx<'js>, message: &str) -> rqu
     throw_with_code(ctx, "ERR_INVALID_ARG_VALUE", "TypeError", message)
 }
 
-const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
-
 /// Single-buffer reads accept an exact BigInt position. Reserve room for
 /// the entire read before converting to the signed offset used by the OS.
 pub(crate) fn parse_read_position<'js>(
@@ -173,7 +176,7 @@ pub(crate) fn parse_read_position<'js>(
         ctx,
         &format!(
             "The \"position\" argument must be of type bigint or integer. Received {}",
-            describe_position_type(value)
+            lexe_utils::error::describe_argument(Some(value))
         ),
     ))
 }
@@ -183,20 +186,6 @@ pub(crate) fn parse_read_position<'js>(
 pub(crate) fn parse_position_lenient(value: Option<&Value<'_>>) -> Option<i64> {
     let n = value?.as_number()?;
     (n.fract() == 0.0 && (0.0..=MAX_SAFE_INTEGER).contains(&n)).then_some(n as i64)
-}
-
-/// Node's wording for the rejected `position` type.
-fn describe_position_type<'js>(value: &Value<'js>) -> String {
-    if let Some(s) = value.as_string() {
-        return format!("type string ('{}')", s.to_string().unwrap_or_default());
-    }
-    if value.is_bool() {
-        return format!("type boolean ({})", value.as_bool().unwrap_or(false));
-    }
-    if value.as_object().is_some() {
-        return "an instance of Object".to_string();
-    }
-    "an unsupported type".to_string()
 }
 
 /// Convert JS `number | Date | string` timestamp to seconds since UNIX epoch.
@@ -299,16 +288,22 @@ pub(crate) fn collect_views<'js>(
             "The \"buffers\" argument must be an ArrayBufferView[]. Received an instance of Object",
         ));
     };
-    let mut views = Vec::with_capacity(array.len());
+    // A sparse array can have an enormous length and an invalid first item.
+    let mut views = Vec::with_capacity(array.len().min(64));
     for item in array.iter::<Value>() {
         let item = item?;
-        let view = <ArrayBufferView as FromJs>::from_js(ctx, item).map_err(|_| {
+        let view = ArrayBufferView::from_js(ctx, item).ok().filter(ArrayBufferView::is_view).ok_or_else(|| {
             throw_invalid_arg_type(
                 ctx,
                 "The \"buffers\" argument must be an ArrayBufferView[]. Received an instance of Array",
             )
         })?;
         views.push(view);
+    }
+    // A later array getter can detach an earlier element. Check the entire
+    // list after JS has run and before touching the first byte or cursor.
+    if views.iter().any(|view| view.as_bytes().is_none()) {
+        return Err(throw_invalid_arg_type(ctx, "Buffer is detached"));
     }
     Ok(views)
 }
@@ -371,10 +366,11 @@ pub(crate) fn with_fd<T>(
 /// `fs.openSync(path[, flags[, mode]])` → descriptor number.
 pub fn open_sync<'js>(
     ctx: Ctx<'js>,
-    path: String,
+    path: Value<'js>,
     flags: Opt<Value<'js>>,
     mode: Opt<Value<'js>>,
 ) -> Result<i32> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
     let (options, _crt) = crate::open::build_std_open_options(&ctx, &path, flags, mode)?;
 
     let path_buf = PathBuf::from(&path);
@@ -467,12 +463,13 @@ pub fn close_sync(ctx: Ctx<'_>, fd: i32) -> Result<()> {
 /// `fs.writeSync(fd, buffer, options)`. Returns bytes written.
 pub fn write_sync<'js>(
     ctx: Ctx<'js>,
-    fd: i32,
+    fd: Value<'js>,
     data: Opt<Value<'js>>,
     arg2: Opt<Value<'js>>,
     arg3: Opt<Value<'js>>,
     position: Opt<Value<'js>>,
 ) -> Result<i64> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
     let data = data.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
     let (bytes, pos) = prepare_fd_write(&ctx, &data, arg2.0, arg3.0, position.0)?;
     with_fd(&ctx, fd, "write", |entry| {
@@ -511,12 +508,10 @@ pub(crate) fn write_view<'js>(ctx: &Ctx<'js>, data: &Value<'js>) -> Result<Array
             "The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, or DataView",
         )
     };
-    let raw = data.as_raw();
-    if unsafe { rquickjs::qjs::JS_IsArrayBuffer(raw) || rquickjs::qjs::JS_IsSharedArrayBuffer(raw) }
-    {
-        return Err(invalid());
-    }
-    ArrayBufferView::from_js(ctx, data.clone()).map_err(|_| invalid())
+    ArrayBufferView::from_js(ctx, data.clone())
+        .ok()
+        .filter(ArrayBufferView::is_view)
+        .ok_or_else(invalid)
 }
 
 /// Validate the original JS numbers before any integer conversion, allocation
@@ -620,66 +615,46 @@ pub(crate) fn encode_string_bytes(
 /// `fs.readSync(fd, buffer[, options])`. Returns bytes read, `0` at EOF.
 pub fn read_sync<'js>(
     ctx: Ctx<'js>,
-    fd: i32,
-    mut buffer: ArrayBufferView<'js>,
-    arg2: Opt<Value<'js>>,
-    arg3: Opt<Value<'js>>,
-    arg4: Opt<Value<'js>>,
+    fd: Value<'js>,
+    buffer: Value<'js>,
+    args: rquickjs::function::Rest<Value<'js>>,
 ) -> Result<i64> {
-    let total = buffer.len();
+    let fd = crate::validate::fd(&ctx, &fd)?;
+    let mut request = prepare_read(&ctx, ReadApi::Sync, Some(&buffer), &args.0)?;
+    if request.length == 0 {
+        return Ok(0);
+    }
+    let dst = read_target(&ctx, &mut request.buffer, request.offset, request.length)?;
+    with_fd(&ctx, fd, "read", |entry| {
+        read_at(&mut entry.file, dst, request.position)
+    })
+    .map(|read| read as i64)
+}
 
-    let (offset, length, pos) = if let Some(obj) = arg2
-        .0
-        .as_ref()
-        .filter(|v| !v.is_null() && !v.is_undefined())
-        .and_then(|v| v.as_object())
-    {
-        let off = obj
-            .get::<_, Option<Value>>("offset")?
-            .filter(|v| !v.is_null() && !v.is_undefined())
-            .map(|v| u32::from_js(&ctx, v).map(|n| n as usize))
-            .transpose()?
-            .unwrap_or(0);
-        if off > total {
-            return Err(throw_out_of_range(
-                &ctx,
-                &format!(
-                    "The value of \"offset\" is out of range. It must be <= {total}. Received {off}"
-                ),
-            ));
-        }
-        let len = obj
-            .get::<_, Option<Value>>("length")?
-            .filter(|v| !v.is_null() && !v.is_undefined())
-            .map(|v| u32::from_js(&ctx, v).map(|n| n as usize))
-            .transpose()?
-            .unwrap_or(total - off);
-        let pos_val = obj.get::<_, Option<Value>>("position")?;
-        let p = parse_read_position(&ctx, pos_val.as_ref(), len)?;
-        (off, len, p)
-    } else {
-        let off = match &arg2.0 {
-            Some(v) if !v.is_null() && !v.is_undefined() => u32::from_js(&ctx, v.clone())? as usize,
-            _ => 0,
+pub(crate) fn validate_read_buffer(
+    ctx: &Ctx<'_>,
+    buffer: &ArrayBufferView<'_>,
+    length: usize,
+) -> Result<()> {
+    if !buffer.is_view() {
+        return Err(throw_invalid_arg_type(
+            ctx,
+            "The \"buffer\" argument must be an instance of Buffer, TypedArray, or DataView",
+        ));
+    }
+    if length != 0 && buffer.is_empty() {
+        let name = buffer.class_name()?;
+        let received = if name == "Buffer" {
+            "<Buffer >".to_owned()
+        } else {
+            format!("{name}(0) []")
         };
-        if off > total {
-            return Err(throw_out_of_range(
-                &ctx,
-                &format!(
-                    "The value of \"offset\" is out of range. It must be <= {total}. Received {off}"
-                ),
-            ));
-        }
-        let len = match &arg3.0 {
-            Some(v) if !v.is_null() && !v.is_undefined() => u32::from_js(&ctx, v.clone())? as usize,
-            _ => total - off,
-        };
-        let p = parse_read_position(&ctx, arg4.0.as_ref(), len)?;
-        (off, len, p)
-    };
-
-    let dst = read_target(&ctx, &mut buffer, offset, length)?;
-    with_fd(&ctx, fd, "read", |entry| read_at(&mut entry.file, dst, pos)).map(|read| read as i64)
+        return Err(throw_invalid_arg_value(
+            ctx,
+            &format!("The argument 'buffer' is empty and cannot be written. Received {received}"),
+        ));
+    }
+    Ok(())
 }
 
 // Recheck the live view after options getters have run. Both fd APIs read
@@ -690,6 +665,7 @@ pub(crate) fn read_target<'a>(
     offset: usize,
     length: usize,
 ) -> Result<&'a mut [u8]> {
+    validate_read_buffer(ctx, buffer, length)?;
     let dst = buffer
         .as_bytes_mut()
         .ok_or_else(|| throw_invalid_arg_type(ctx, "Buffer is detached"))?;
@@ -764,15 +740,9 @@ pub fn fsync_sync(ctx: Ctx<'_>, fd: i32) -> Result<()> {
 }
 
 /// `fs.ftruncateSync(fd[, len])`.
-pub fn ftruncate_sync(ctx: Ctx<'_>, fd: i32, len: Opt<Value<'_>>) -> Result<()> {
-    let target_len = match len.0 {
-        None => 0u64,
-        Some(v) if v.is_null() || v.is_undefined() => 0u64,
-        Some(v) => {
-            let n = v.get::<rquickjs::Coerced<i64>>()?.0;
-            n.max(0) as u64
-        },
-    };
+pub fn ftruncate_sync<'js>(ctx: Ctx<'js>, fd: Value<'js>, len: Opt<Value<'js>>) -> Result<()> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
+    let target_len = crate::validate::length(&ctx, len.0.as_ref())?;
     with_fd(&ctx, fd, "ftruncate", |entry| {
         entry.file.set_len(target_len)
     })
@@ -795,29 +765,38 @@ pub fn futimes_sync<'js>(
 /// `fs.readvSync(fd, buffers[, position])`.
 pub fn readv_sync<'js>(
     ctx: Ctx<'js>,
-    fd: i32,
-    buffers: Value<'js>,
+    fd: Value<'js>,
+    buffers: Opt<Value<'js>>,
     position: Opt<Value<'js>>,
 ) -> Result<usize> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
+    let buffers = buffers
+        .0
+        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
     let views = collect_views(&ctx, &buffers)?;
+    readv_views(&ctx, fd, views, parse_position_lenient(position.0.as_ref()))
+}
+
+pub(crate) fn readv_views(
+    ctx: &Ctx<'_>,
+    fd: i32,
+    views: Vec<ArrayBufferView<'_>>,
+    pos: Option<i64>,
+) -> Result<usize> {
     if views.is_empty() {
-        return Err(throw_einval(&ctx, "read"));
+        return Err(throw_einval(ctx, "read"));
     }
-    let pos = parse_position_lenient(position.0.as_ref());
     let mut total = 0usize;
     for mut view in views {
-        let len = view.len();
-        let mut chunk = vec![0u8; len];
-        let this_pos = pos.map(|p| p + total as i64);
-        let read = with_fd(&ctx, fd, "read", |entry| {
-            read_at(&mut entry.file, &mut chunk, this_pos)
-        })?;
         let dst = view
             .as_bytes_mut()
-            .ok_or_else(|| throw_invalid_arg_type(&ctx, "Buffer is detached"))?;
-        dst[..read].copy_from_slice(&chunk[..read]);
+            .ok_or_else(|| throw_invalid_arg_type(ctx, "Buffer is detached"))?;
+        let this_pos = pos.map(|p| p.saturating_add(total as i64));
+        let read = with_fd(ctx, fd, "read", |entry| {
+            read_at(&mut entry.file, dst, this_pos)
+        })?;
         total += read;
-        if read < len {
+        if read < dst.len() {
             break;
         }
     }
@@ -827,10 +806,14 @@ pub fn readv_sync<'js>(
 /// `fs.writevSync(fd, buffers[, position])`.
 pub fn writev_sync<'js>(
     ctx: Ctx<'js>,
-    fd: i32,
-    buffers: Value<'js>,
+    fd: Value<'js>,
+    buffers: Opt<Value<'js>>,
     position: Opt<Value<'js>>,
 ) -> Result<usize> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
+    let buffers = buffers
+        .0
+        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
     let pos = parse_position_lenient(position.0.as_ref());
     writev_fd(&ctx, fd, &buffers, pos)
 }
@@ -842,6 +825,15 @@ pub(crate) fn writev_fd<'js>(
     pos: Option<i64>,
 ) -> Result<usize> {
     let views = collect_views(ctx, buffers)?;
+    writev_views(ctx, fd, &views, pos)
+}
+
+pub(crate) fn writev_views<'js>(
+    ctx: &Ctx<'js>,
+    fd: i32,
+    views: &[ArrayBufferView<'js>],
+    pos: Option<i64>,
+) -> Result<usize> {
     if views.is_empty() {
         return Ok(0);
     }
@@ -909,15 +901,20 @@ pub(crate) fn read_at(
     chunk: &mut [u8],
     position: Option<i64>,
 ) -> std::io::Result<usize> {
-    match position {
-        Some(pos) => {
-            let current = file.stream_position()?;
-            file.seek(SeekFrom::Start(pos as u64))?;
-            let n = file.read(chunk)?;
-            file.seek(SeekFrom::Start(current))?;
-            Ok(n)
-        },
-        None => file.read(chunk),
+    let Some(pos) = position else {
+        return file.read(chunk);
+    };
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(file, chunk, pos as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        let current = file.stream_position()?;
+        file.seek(SeekFrom::Start(pos as u64))?;
+        let result = file.read(chunk);
+        file.seek(SeekFrom::Start(current))?;
+        result
     }
 }
 
@@ -933,7 +930,7 @@ mod windows_tests {
         context.with(|ctx| {
             let fd = open_sync(
                 ctx.clone(),
-                path.to_string_lossy().into(),
+                rquickjs::IntoJs::into_js(path.to_string_lossy().as_ref(), &ctx).unwrap(),
                 Opt(None),
                 Opt(None),
             )

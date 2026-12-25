@@ -432,3 +432,22 @@ describe("Request class", () => {
     }).toThrow();
   });
 });
+
+it("preserves request policy and repairs lone surrogates when cloning a string body", async () => {
+  const url = "https://example.test/";
+  const request = new Request(url, {
+    method: "POST",
+    body: "a\ud800",
+    credentials: "include",
+    referrer: "https://ref.example",
+    referrerPolicy: "no-referrer",
+  });
+  const copy = request.clone();
+  expect(copy.credentials).toBe("include");
+  expect(copy.referrer).toBe("https://ref.example/");
+  expect(copy.referrerPolicy).toBe("no-referrer");
+  expect(await copy.text()).toBe("a\ufffd");
+  await expect(copy.text()).rejects.toThrow(TypeError);
+  expect(() => new Request(url, { credentials: "bad" as any })).toThrow(TypeError);
+  expect(() => new Request(url, { referrer: "bad" })).toThrow(TypeError);
+});

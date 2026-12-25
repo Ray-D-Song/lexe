@@ -182,12 +182,14 @@ async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     #[cfg(target_family = "wasm")]
     let embedded_bytecode: Option<&[u8]> = None;
 
+    let mut imports = Vec::new();
     let sqlite_enabled = if embedded_bytecode.is_none() {
         #[cfg(feature = "base")]
         let raw_args = diagnostics_cli::arguments(env::args().collect(), false)?;
         #[cfg(not(feature = "base"))]
         let raw_args = env::args().collect();
         let cli = parse_node_cli_flags(raw_args);
+        imports = cli.imports;
         set_argv(cli.argv);
         set_exec_argv(cli.exec_argv);
         NO_WARNINGS.store(cli.no_warnings, Ordering::Relaxed);
@@ -237,6 +239,9 @@ async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
         signal_bridge::install(&vm).await?;
     }
 
+    for file in imports {
+        vm.run_file(&file, true, true).await;
+    }
     start_cli(&vm, embedded_bytecode).await;
 
     drain::run_until_process_exit(&vm).await?;
@@ -334,6 +339,7 @@ pub const VERSION_STRING: &str = concat!("lexe v", VERSION, " (", PLATFORM, ", "
 
 struct NodeCliFlags {
     argv: Vec<String>,
+    imports: Vec<String>,
     exec_argv: Vec<String>,
     sqlite_enabled: bool,
     no_warnings: bool,
@@ -367,22 +373,25 @@ fn parse_node_cli_flags(raw_argv: Vec<String>) -> NodeCliFlags {
     }
 
     let mut i = 1usize;
-    let mut skip_next_code = false;
+    let mut imports = Vec::new();
     while i < raw_argv.len() {
         let arg = &raw_argv[i];
-        if skip_next_code {
-            argv.push(arg.clone());
-            skip_next_code = false;
-            i += 1;
-            continue;
-        }
-        if arg == "-e" || arg == "--eval" {
-            argv.push(arg.clone());
-            skip_next_code = true;
-            i += 1;
-            continue;
-        }
         match arg.as_str() {
+            "--import" => {
+                let Some(file) = raw_argv.get(i + 1) else {
+                    eprintln!("--import requires a filename");
+                    exit(1);
+                };
+                imports.push(file.clone());
+                exec_argv.push(arg.clone());
+                exec_argv.push(file.clone());
+                i += 1;
+            },
+            _ if arg.starts_with("--import=") => {
+                imports.push(arg["--import=".len()..].to_string());
+                exec_argv.push(arg.clone());
+            },
+            "--no-addons" => exec_argv.push(arg.clone()),
             "--no-experimental-sqlite" => {
                 sqlite_enabled = false;
                 exec_argv.push(arg.clone());
@@ -452,13 +461,19 @@ fn parse_node_cli_flags(raw_argv: Vec<String>) -> NodeCliFlags {
                 push_comma_paths(&mut permission_config.fs_write, rest);
                 exec_argv.push(arg.clone());
             },
-            _ => argv.push(arg.clone()),
+            _ => {
+                // The entry point (including -e) ends option parsing. Leave
+                // application arguments that look like runtime flags intact.
+                argv.extend_from_slice(&raw_argv[i..]);
+                break;
+            },
         }
         i += 1;
     }
 
     NodeCliFlags {
         argv,
+        imports,
         exec_argv,
         sqlite_enabled,
         no_warnings,
@@ -549,151 +564,128 @@ async fn start_cli(vm: &Vm, embedded_bytecode: Option<&[u8]>) {
         return;
     }
 
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-v" | "--version" => {
-                print_version();
-                return;
-            },
-            "-h" | "--help" => {
-                usage();
-                return;
-            },
-            "-e" | "--eval" => {
-                if i + 1 >= args.len() {
-                    eprintln!("-e requires an argument");
-                    exit(1);
-                }
-                let source = &args[i + 1];
-                // Node exposes built-ins as lazy globals for -e. Keep these
-                // bindings out of ordinary files and avoid eager module loads.
-                vm.run_with(|ctx| ctx.eval::<(), _>(include_str!("eval_globals.js")))
-                    .await;
-                vm.run(source.as_bytes(), false, false).await;
-                return;
-            },
-            "--import" => {
-                if i + 1 >= args.len() {
-                    eprintln!("--import requires a filename");
-                    exit(1);
-                }
-                let file = &args[i + 1];
-                vm.run_file(file, true, true).await;
-                i += 2;
-                continue;
-            },
-            "test" => {
-                if let Err(error) = run_tests(vm, &args[i + 1..]).await {
-                    eprintln!("{error}");
-                    exit(1);
-                }
-                return;
-            },
-            "compile" => {
-                #[cfg(not(target_family = "wasm"))]
-                {
-                    let compile_args = match executable::parse_compile_args(&args[i + 1..]) {
-                        Ok(parsed) => parsed,
-                        Err(error) => {
-                            eprintln!("{error}");
-                            exit(1);
-                        },
-                    };
-                    if compile_args.create_executable {
-                        if let Err(error) = executable::run_compile_executable(&compile_args).await
-                        {
-                            eprintln!("{error}");
-                            exit(1);
-                        }
-                    } else {
-                        let output_filename =
-                            executable::resolve_bytecode_output_path(&compile_args);
-                        if let Some(parent) = output_filename
-                            .parent()
-                            .filter(|p| !p.as_os_str().is_empty())
-                        {
-                            if let Err(error) = std::fs::create_dir_all(parent) {
-                                eprintln!("{error}");
-                                exit(1);
-                            }
-                        }
-                        if let Err(error) =
-                            compile_file(&compile_args.input, &output_filename).await
-                        {
-                            eprintln!("{error}");
-                            exit(1);
-                        }
-                    }
-                    return;
-                }
-                #[cfg(target_family = "wasm")]
-                {
-                    let rest = &args[i + 1..];
-                    if rest.iter().any(|a| {
-                        a == "--executable"
-                            || a == "-p"
-                            || a.starts_with("-p=")
-                            || a == "--platform"
-                            || a.starts_with("--platform=")
-                    }) {
-                        eprintln!("compile --executable is not supported on WASI");
+    let i = 1;
+    match args[i].as_str() {
+        "-v" | "--version" => {
+            print_version();
+            return;
+        },
+        "-h" | "--help" => {
+            usage();
+            return;
+        },
+        "-e" | "--eval" => {
+            if i + 1 >= args.len() {
+                eprintln!("-e requires an argument");
+                exit(1);
+            }
+            let source = &args[i + 1];
+            // Node exposes built-ins as lazy globals for -e. Keep these
+            // bindings out of ordinary files and avoid eager module loads.
+            vm.run_with(|ctx| ctx.eval::<(), _>(include_str!("eval_globals.js")))
+                .await;
+            vm.run(source.as_bytes(), false, false).await;
+            return;
+        },
+        "test" => {
+            if let Err(error) = run_tests(vm, &args[i + 1..]).await {
+                eprintln!("{error}");
+                exit(1);
+            }
+            return;
+        },
+        "compile" => {
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let compile_args = match executable::parse_compile_args(&args[i + 1..]) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        eprintln!("{error}");
+                        exit(1);
+                    },
+                };
+                if compile_args.create_executable {
+                    if let Err(error) = executable::run_compile_executable(&compile_args).await {
+                        eprintln!("{error}");
                         exit(1);
                     }
-                    if let Some(filename) = rest.first() {
-                        let output_filename = if let Some(out) = rest.get(1) {
-                            PathBuf::from(out)
-                        } else {
-                            let mut buf = PathBuf::from(filename);
-                            buf.set_extension("lbt");
-                            buf
-                        };
-                        if let Err(error) =
-                            compile_file(Path::new(filename), &output_filename).await
-                        {
+                } else {
+                    let output_filename = executable::resolve_bytecode_output_path(&compile_args);
+                    if let Some(parent) = output_filename
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                    {
+                        if let Err(error) = std::fs::create_dir_all(parent) {
                             eprintln!("{error}");
                             exit(1);
                         }
-                        return;
-                    } else {
-                        eprintln!("compile: input filename is required.");
+                    }
+                    if let Err(error) = compile_file(&compile_args.input, &output_filename).await {
+                        eprintln!("{error}");
                         exit(1);
                     }
                 }
-            },
-            "upgrade" => {
-                #[cfg(not(target_family = "wasm"))]
-                {
-                    let upgrade_args = match upgrade::parse_upgrade_args(&args[i + 1..]) {
-                        Ok(parsed) => parsed,
-                        Err(error) => {
-                            eprintln!("{error}");
-                            exit(1);
-                        },
+                return;
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                let rest = &args[i + 1..];
+                if rest.iter().any(|a| {
+                    a == "--executable"
+                        || a == "-p"
+                        || a.starts_with("-p=")
+                        || a == "--platform"
+                        || a.starts_with("--platform=")
+                }) {
+                    eprintln!("compile --executable is not supported on WASI");
+                    exit(1);
+                }
+                if let Some(filename) = rest.first() {
+                    let output_filename = if let Some(out) = rest.get(1) {
+                        PathBuf::from(out)
+                    } else {
+                        let mut buf = PathBuf::from(filename);
+                        buf.set_extension("lbt");
+                        buf
                     };
-                    if upgrade_args.help {
-                        upgrade::print_upgrade_usage();
-                        return;
-                    }
-                    if let Err(error) = upgrade::run_upgrade(&upgrade_args).await {
+                    if let Err(error) = compile_file(Path::new(filename), &output_filename).await {
                         eprintln!("{error}");
                         exit(1);
                     }
                     return;
-                }
-                #[cfg(target_family = "wasm")]
-                {
-                    eprintln!("upgrade is not supported on WASI");
+                } else {
+                    eprintln!("compile: input filename is required.");
                     exit(1);
                 }
-            },
-            _ => break,
-        }
-    }
-
-    if i >= args.len() {
-        eprintln!("No main script provided");
-        exit(1);
+            }
+        },
+        "upgrade" => {
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let upgrade_args = match upgrade::parse_upgrade_args(&args[i + 1..]) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        eprintln!("{error}");
+                        exit(1);
+                    },
+                };
+                if upgrade_args.help {
+                    upgrade::print_upgrade_usage();
+                    return;
+                }
+                if let Err(error) = upgrade::run_upgrade(&upgrade_args).await {
+                    eprintln!("{error}");
+                    exit(1);
+                }
+                return;
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                eprintln!("upgrade is not supported on WASI");
+                exit(1);
+            }
+        },
+        _ => {},
     }
 
     let arg = &args[i];

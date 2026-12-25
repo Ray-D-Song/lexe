@@ -40,7 +40,7 @@ use rquickjs::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
 };
 
 use crate::stream::{
@@ -120,6 +120,9 @@ pub struct ClientHttp2Session<'js> {
     emitter: EventEmitter<'js>,
     sender_rx: oneshot::Receiver<RequestSender>,
     cmd_tx: Option<mpsc::UnboundedSender<SessionCmd>>,
+    // Each response keeps a receiver until it has delivered its buffered
+    // frames to JS. A successful transport shutdown can precede that delivery.
+    responses: watch::Sender<bool>,
     closed: bool,
     destroyed: bool,
     encrypted: bool,
@@ -163,6 +166,7 @@ impl<'js> ClientHttp2Session<'js> {
                 emitter: EventEmitter::new(),
                 sender_rx,
                 cmd_tx: Some(cmd_tx),
+                responses: watch::Sender::new(false),
                 closed: false,
                 destroyed: false,
                 encrypted,
@@ -351,6 +355,7 @@ impl<'js> ClientHttp2Session<'js> {
         let ctx2 = ctx.clone();
         let stream = req_stream.clone();
         let session = this.0.clone();
+        let mut shutdown = session.borrow().responses.subscribe();
         ctx.spawn_exit_simple(async move {
             let perf_start_ms =
                 perf::has_observers(perf::rt_key_for_ctx(&ctx2), PerfEntryKind::Http2)
@@ -443,6 +448,7 @@ impl<'js> ClientHttp2Session<'js> {
             let mut push_promises = resp_future.push_promises();
             let push_ctx = ctx2.clone();
             let push_session = session.clone();
+            let push_shutdown = shutdown.clone();
             ctx2.spawn_exit_simple(async move {
                 loop {
                     let push = tokio::select! {
@@ -497,6 +503,7 @@ impl<'js> ClientHttp2Session<'js> {
                         false,
                     );
                     let push_ctx2 = push_ctx.clone();
+                    let mut shutdown = push_shutdown.clone();
                     push_ctx.spawn_exit_simple(async move {
                         let Ok(push_resp) = push_resp_fut.await else {
                             emit_stream_error_and_close(
@@ -521,8 +528,13 @@ impl<'js> ClientHttp2Session<'js> {
                             "push",
                             vec![p_resp_hdrs.into_value(), flags.into_js(&push_ctx2)?],
                         )?;
-                        let (_, completed) =
-                            pump_h2_recv_stream(&push_ctx2, &p_stream, &mut p_body, false).await?;
+                        let (_, completed) = pump_h2_recv_stream(
+                            &push_ctx2,
+                            &p_stream,
+                            &mut p_body,
+                            Some(&mut shutdown),
+                        )
+                        .await?;
                         if completed {
                             Http2Stream::complete(&p_stream, &push_ctx2)?;
                         }
@@ -604,7 +616,7 @@ impl<'js> ClientHttp2Session<'js> {
             )?;
 
             let (bytes_read, completed) =
-                pump_h2_recv_stream(&ctx2, &stream, &mut body, false).await?;
+                pump_h2_recv_stream(&ctx2, &stream, &mut body, Some(&mut shutdown)).await?;
             let _ = push_stop_tx.send(());
             if completed {
                 Http2Stream::complete(&stream, &ctx2)?;
@@ -753,7 +765,8 @@ where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
     let builder = control.client_builder(max_concurrent_cap);
-    let (send_request, mut conn) = match builder.handshake::<_, Bytes>(control.wrap(io)).await {
+    let mut transport = control.wrap(io);
+    let (send_request, mut conn) = match builder.handshake::<_, Bytes>(&mut transport).await {
         Ok(pair) => pair,
         Err(err) => {
             let msg = err.to_string();
@@ -823,12 +836,30 @@ where
             releasing = true;
         }
         tokio::select! {
+            // Poll buffered peer frames before dropping the last request
+            // sender. h2 otherwise closes an idle connection immediately.
+            biased;
             _ = control.ready() => {},
             _ = activity.idle(loop_ref.clone()) => break,
             res = &mut conn => {
                 control.deliver()?;
                 if let Err(e) = res {
                     conn_err = Some(e.to_string());
+                } else {
+                    drop(conn);
+                    let responses = {
+                        let mut state = session.borrow_mut();
+                        state.closed = true;
+                        state.responses.clone()
+                    };
+                    responses.send_replace(true);
+                    if releasing {
+                        tokio::select! {
+                            _ = transport.drain_goaway() => control.deliver()?,
+                            _ = cmd_rx.recv() => {},
+                        }
+                    }
+                    responses.closed().await;
                 }
                 break;
             }

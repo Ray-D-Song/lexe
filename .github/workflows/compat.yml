@@ -511,13 +511,16 @@ jobs:
             git submodule sync -- refs/node
             git submodule update --init --depth 1 refs/node
             node compat/node-upstream/run.mjs target/debug/lexe --passing-only
-            failed=0
+            node compat/audit/stability/fs.mjs target/debug/lexe
+            files=()
             for lane in behavior interop upstream; do
-              node compat/audit/run.mjs target/debug/lexe --lane "$lane" --require-pass \
-                --select "compat/audit/regressions/$lane.txt" --timeout-ms 30000 --jobs 3 \
-                --out "target/audit-$lane.jsonl" || failed=1
+              node compat/audit/stability/check.mjs --list "$lane" > "target/stable-$lane.txt"
+              node compat/audit/run.mjs target/debug/lexe --lane "$lane" \
+                --select "target/stable-$lane.txt" --timeout-ms 30000 --jobs 3 \
+                --out "target/audit-$lane.jsonl"
+              files+=("target/audit-$lane.jsonl")
             done
-            exit "$failed"
+            node compat/audit/stability/check.mjs --mode ci "${files[@]}"
           else
             node compat/run.mjs "${{ matrix.case }}" target/debug/lexe
             if [ "${{ matrix.case }}" = "api-surface" ]; then

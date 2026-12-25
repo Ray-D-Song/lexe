@@ -51,12 +51,7 @@ fn resolve_options<'js>(
             })?;
         }
         if let Some(mode) = obj.get::<_, Option<Value>>("mode")? {
-            opts.mode = Some(if let Some(text) = mode.as_string() {
-                u32::from_str_radix(&text.to_string()?, 8)
-                    .map_err(|_| fd_sync::throw_invalid_arg_value(ctx, "Invalid octal mode"))?
-            } else {
-                mode.get::<u32>()?
-            });
+            opts.mode = Some(crate::validate::mode(ctx, &mode)?);
         }
         if let Some(flag) = obj.get::<_, Option<String>>("flag")? {
             opts.flag = flag;
@@ -314,7 +309,6 @@ pub(crate) fn prepare_write<'js>(
         flag,
         flush,
     } = resolve_options(ctx, options, default_flag)?;
-    check_abort(ctx, signal.as_ref())?;
     let bytes = data_bytes(ctx, data, encoding.as_deref())?;
     Ok(PreparedWrite {
         bytes,
@@ -327,7 +321,8 @@ pub(crate) fn prepare_write<'js>(
 
 pub(crate) fn validate_write_options<'js>(ctx: Ctx<'js>, options: Opt<Value<'js>>) -> Result<()> {
     let empty = rquickjs::String::from_str(ctx.clone(), "")?.into_value();
-    prepare_write(&ctx, &empty, options, "w").map(|_| ())
+    let write = prepare_write(&ctx, &empty, options, "w")?;
+    check_abort(&ctx, write.signal.as_ref())
 }
 
 pub(crate) struct PreparedWrite<'js> {
@@ -360,15 +355,38 @@ async fn write_file_flagged<'js>(
             .write_file(ctx, data, options)
             .await;
     }
+    let write = prepare_write(&ctx, &data, options, default_flag)?;
+    execute_write(ctx.clone(), parse_file_target(&ctx, path)?, write).await
+}
+
+// Parse options once, before returning to the caller. Invalid callback arguments
+// throw synchronously while I/O failures and cancellation go to the callback.
+pub fn write_callback<'js>(
+    ctx: Ctx<'js>,
+    append: bool,
+    path: Value<'js>,
+    data: Value<'js>,
+    options: Opt<Value<'js>>,
+) -> Result<rquickjs::Promise<'js>> {
+    let write = prepare_write(&ctx, &data, options, if append { "a" } else { "w" })?;
+    let target = parse_file_target(&ctx, path)?;
+    rquickjs::Promise::wrap_future(&ctx, execute_write(ctx.clone(), target, write))
+}
+
+async fn execute_write<'js>(
+    ctx: Ctx<'js>,
+    target: FileTarget,
+    write: PreparedWrite<'js>,
+) -> Result<()> {
     let PreparedWrite {
         bytes,
         mode,
         flag,
         flush,
         signal,
-    } = prepare_write(&ctx, &data, options, default_flag)?;
-
-    let path = match parse_file_target(&ctx, path)? {
+    } = write;
+    check_abort(&ctx, signal.as_ref())?;
+    let path = match target {
         FileTarget::Fd(fd) => {
             return fd_sync::with_fd(&ctx, fd, "write", |entry| {
                 entry.file.write_all(&bytes)?;
@@ -416,6 +434,9 @@ fn write_file_sync_flagged<'js>(
     options: Opt<Value<'js>>,
     default_flag: &str,
 ) -> Result<()> {
+    if let Some(options) = &options.0 {
+        signal_from_options(&ctx, options)?;
+    }
     let WriteOptions {
         encoding,
         mode,

@@ -14,6 +14,57 @@ use rquickjs::{
     Object, Result, Value,
 };
 
+// Each Worker runs a dedicated OS thread. Keep its immutable launch options
+// separate from both process-wide defaults and JS-mutable process.execArgv.
+struct WorkerArgs {
+    argv: Vec<String>,
+    exec_argv: Vec<String>,
+    env_flags: Vec<String>,
+}
+thread_local! {
+    static WORKER_ARGS: std::cell::OnceCell<WorkerArgs> = const { std::cell::OnceCell::new() };
+}
+
+pub fn set_worker_args(mut argv: Vec<String>, exec_argv: Vec<String>, env_flags: Vec<String>) {
+    argv.insert(0, exec_path(""));
+    WORKER_ARGS.with(|args| {
+        let _ = args.set(WorkerArgs {
+            argv,
+            exec_argv,
+            env_flags,
+        });
+    });
+}
+
+pub(super) fn worker_argv() -> Option<Vec<String>> {
+    WORKER_ARGS.with(|args| args.get().map(|args| args.argv.clone()))
+}
+
+pub fn has_exec_flag(flag: &str) -> bool {
+    WORKER_ARGS.with(|args| {
+        let (exec, env) = match args.get() {
+            Some(args) => (&args.exec_argv[..], &args.env_flags[..]),
+            None => (
+                PROCESS_EXEC_ARGV
+                    .get()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+                &[][..],
+            ),
+        };
+        let mut flags = exec.iter().chain(env);
+        while let Some(option) = flags.next() {
+            if option == flag {
+                return true;
+            }
+            if option == "--import" {
+                flags.next();
+            }
+        }
+        false
+    })
+}
+
 static PROCESS_EXEC_ARGV: OnceLock<Vec<String>> = OnceLock::new();
 static SOURCE_MAPS_DEFAULT: AtomicBool = AtomicBool::new(false);
 static PROCESS_TITLE: OnceLock<Mutex<String>> = OnceLock::new();
@@ -25,7 +76,10 @@ pub fn set_exec_argv(argv: Vec<String>) {
 }
 
 pub fn exec_argv() -> Vec<String> {
-    PROCESS_EXEC_ARGV.get().cloned().unwrap_or_default()
+    WORKER_ARGS
+        .with(|args| args.get().map(|args| args.exec_argv.clone()))
+        .or_else(|| PROCESS_EXEC_ARGV.get().cloned())
+        .unwrap_or_default()
 }
 
 pub fn set_source_maps_default(enabled: bool) {
@@ -33,7 +87,11 @@ pub fn set_source_maps_default(enabled: bool) {
 }
 
 pub fn source_maps_default() -> bool {
-    SOURCE_MAPS_DEFAULT.load(Ordering::Relaxed)
+    if WORKER_ARGS.with(|args| args.get().is_some()) {
+        has_exec_flag("--enable-source-maps")
+    } else {
+        SOURCE_MAPS_DEFAULT.load(Ordering::Relaxed)
+    }
 }
 
 pub fn init_title(initial: String) {
@@ -527,6 +585,8 @@ pub fn build_allowed_env_flags<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
         "--no-warnings",
         "--trace-warnings",
         "--no-experimental-sqlite",
+        "--no-addons",
+        "--experimental-vm-modules",
         "--enable-source-maps",
         "--permission",
         "--allow-fs-read",

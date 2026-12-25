@@ -55,7 +55,16 @@ fn integer_to_js<'js>(ctx: &Ctx<'js>, val: i64, read_bigints: bool) -> Result<Va
     if read_bigints {
         return Ok(BigInt::from_i64(ctx.clone(), val)?.into_value());
     }
-    if is_safe_integer(val) {
+    // Node 24.3 checks std::abs(val) against MAX_SAFE_INTEGER. INT64_MIN
+    // has no positive signed counterpart. The Linux GNU builds return
+    // this exact power of two as a Number, whereas Darwin rejects it. Keep
+    // the exception local to reads, never relax the BigInt binding range.
+    let exact_min = cfg!(all(
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )) && val == i64::MIN;
+    if is_safe_integer(val) || exact_min {
         return Ok(Value::new_float(ctx.clone(), val as f64));
     }
     Err(throw_out_of_range(

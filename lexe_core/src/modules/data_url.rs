@@ -6,9 +6,7 @@ use rquickjs::{
     Ctx, Error, Module, Result,
 };
 
-fn is_data_url(specifier: &str) -> bool {
-    specifier.len() >= 5 && specifier[..5].eq_ignore_ascii_case("data:")
-}
+use lexe_utils::string::is_data_url;
 
 fn hex_val(b: u8) -> Option<u8> {
     match b {

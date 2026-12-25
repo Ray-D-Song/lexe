@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `fs.createWriteStream` built on embedded `stream.Writable`.
 //!
-//! Path coercion reuses [`crate::realpath::path_from_value_create_read_stream`]
+//! Path coercion reuses [`crate::realpath::validated_path`]
 //! unless `options.fd` is supplied with `null`/`undefined` path. Supports
 //! `fd` (numeric descriptor or `FileHandle`), `signal` (`AbortSignal`),
 //! custom `fs` providers, `autoClose`, `emitClose`, and `start`.
@@ -10,7 +10,7 @@
 use rquickjs::{function::Opt, Ctx, Function, Result, Value};
 
 use crate::read_stream::has_fd_option;
-use crate::realpath::path_from_value_create_read_stream;
+use crate::realpath::validated_path;
 
 /// JS body. Expects pre-coerced path (string or null when `options.fd` is set).
 const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function () {
@@ -132,7 +132,6 @@ const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function () {
             return;
           }
           stream.fd = openedFd;
-          stream.pending = false;
           stream.emit("open", openedFd);
           stream.emit("ready");
           resolve();
@@ -290,14 +289,12 @@ const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function () {
 
     if (fdOpt !== null) {
       stream.fd = isFileHandle ? fdOpt.fd : fdOpt;
-      stream.pending = false;
       openPromise = Promise.resolve();
       queueMicrotask(() => {
         if (!stream.destroyed) stream.emit("ready");
       });
     } else {
       stream.fd = null;
-      stream.pending = true;
       queueMicrotask(() => {
         if (!stream.destroyed && !(signal && signal.aborted)) {
           ensureOpen().catch((err) => {
@@ -366,7 +363,7 @@ pub fn create_write_stream<'js>(
         if has_fd_option(options.0.as_ref()) && (path.is_null() || path.is_undefined()) {
             Value::new_null(ctx.clone())
         } else {
-            rquickjs::IntoJs::into_js(path_from_value_create_read_stream(&ctx, path)?, &ctx)?
+            rquickjs::IntoJs::into_js(validated_path(&ctx, path)?, &ctx)?
         };
     let impl_fn = create_impl_function(&ctx)?;
     match options.0 {

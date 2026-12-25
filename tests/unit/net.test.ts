@@ -405,3 +405,18 @@ describe("net Happy-Eyeballs and Server options", () => {
     }
   });
 });
+
+it("preserves the address brand and shares only the BlockList table across clones", () => {
+  const { SocketAddress, BlockList } = defaultImport;
+  const address = SocketAddress.parse("[::1]:8443")!;
+  const list = new BlockList();
+  const copy = structuredClone({ address, list });
+  expect(SocketAddress.isSocketAddress(copy.address)).toBe(true);
+  expect(copy.address.toJSON()).toEqual(address.toJSON());
+  expect(copy.list === list).toBe(false);
+  copy.list.addAddress("127.0.0.1");
+  expect(list.check("127.0.0.1")).toBe(true);
+  expect(SocketAddress.parse("127.1:80")?.address).toBe("127.0.0.1");
+  expect(SocketAddress.parse("bad.example:443")).toBeUndefined();
+  expect(() => SocketAddress.parse(42 as any)).toThrow(TypeError);
+});

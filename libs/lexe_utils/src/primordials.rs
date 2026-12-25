@@ -16,6 +16,10 @@ pub struct BasePrimordials<'js> {
     pub constructor_error: Constructor<'js>,
     pub constructor_type_error: Constructor<'js>,
     pub constructor_range_error: Constructor<'js>,
+    pub constructor_eval_error: Constructor<'js>,
+    pub constructor_reference_error: Constructor<'js>,
+    pub constructor_syntax_error: Constructor<'js>,
+    pub constructor_uri_error: Constructor<'js>,
     pub constructor_regexp: Constructor<'js>,
     pub constructor_uint8array: Constructor<'js>,
     pub constructor_array_buffer: Constructor<'js>,
@@ -52,6 +56,7 @@ pub struct BasePrimordials<'js> {
     pub typed_array_get_buffer: Function<'js>,
     pub typed_array_get_byte_offset: Function<'js>,
     pub typed_array_get_byte_length: Function<'js>,
+    pub typed_array_get_tag: Function<'js>,
 }
 
 pub trait Primordial<'js>
@@ -113,6 +118,10 @@ impl<'js> Primordial<'js> for BasePrimordials<'js> {
         let constructor_error: Constructor = globals.get(PredefinedAtom::Error)?;
         let constructor_type_error: Constructor = ctx.globals().get(PredefinedAtom::TypeError)?;
         let constructor_range_error: Constructor = ctx.globals().get(PredefinedAtom::RangeError)?;
+        let constructor_eval_error: Constructor = globals.get("EvalError")?;
+        let constructor_reference_error: Constructor = globals.get("ReferenceError")?;
+        let constructor_syntax_error: Constructor = globals.get("SyntaxError")?;
+        let constructor_uri_error: Constructor = globals.get("URIError")?;
         let prototype_error: Object = constructor_error.get(PredefinedAtom::Prototype)?;
 
         let constructor_array: Object = globals.get(PredefinedAtom::Array)?;
@@ -165,6 +174,16 @@ impl<'js> Primordial<'js> for BasePrimordials<'js> {
             desc.get("get")?
         };
 
+        let typed_array_get_tag: Function = {
+            let desc: Object = function_get_own_property_descriptor.call((
+                prototype_typed_array,
+                globals
+                    .get::<_, Object>("Symbol")?
+                    .get::<_, rquickjs::Symbol>("toStringTag")?,
+            ))?;
+            desc.get("get")?
+        };
+
         let constructor_bool: Constructor = globals.get(PredefinedAtom::Boolean)?;
 
         let constructor_number: Constructor = globals.get(PredefinedAtom::Number)?;
@@ -181,6 +200,10 @@ impl<'js> Primordial<'js> for BasePrimordials<'js> {
             constructor_error,
             constructor_type_error,
             constructor_range_error,
+            constructor_eval_error,
+            constructor_reference_error,
+            constructor_syntax_error,
+            constructor_uri_error,
             constructor_regexp,
             constructor_uint8array,
             constructor_array_buffer: constructor_arraybuffer,
@@ -208,6 +231,7 @@ impl<'js> Primordial<'js> for BasePrimordials<'js> {
             typed_array_get_buffer,
             typed_array_get_byte_offset,
             typed_array_get_byte_length,
+            typed_array_get_tag,
         })
     }
 }

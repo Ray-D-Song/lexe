@@ -91,7 +91,8 @@ fn parse_mode_value(ctx: &Ctx<'_>, value: Option<Value<'_>>) -> Result<u32> {
     Ok(mode)
 }
 
-pub async fn access(ctx: Ctx<'_>, path: String, mode: Opt<Value<'_>>) -> Result<()> {
+pub async fn access<'js>(ctx: Ctx<'js>, path: Value<'js>, mode: Opt<Value<'js>>) -> Result<()> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
     let mode = parse_mode_value(&ctx, mode.0)?;
     match access_impl(&path, mode).await {
         Ok(()) => Ok(()),
@@ -99,7 +100,8 @@ pub async fn access(ctx: Ctx<'_>, path: String, mode: Opt<Value<'_>>) -> Result<
     }
 }
 
-pub fn access_sync(ctx: Ctx<'_>, path: String, mode: Opt<Value<'_>>) -> Result<()> {
+pub fn access_sync<'js>(ctx: Ctx<'js>, path: Value<'js>, mode: Opt<Value<'js>>) -> Result<()> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
     let mode = parse_mode_value(&ctx, mode.0)?;
     match access_impl_sync(&path, mode) {
         Ok(()) => Ok(()),
@@ -108,7 +110,8 @@ pub fn access_sync(ctx: Ctx<'_>, path: String, mode: Opt<Value<'_>>) -> Result<(
 }
 
 /// Callback-style `fs.access(path[, mode], callback)`.
-pub fn access_callback<'js>(ctx: Ctx<'js>, path: String, args: Rest<Value<'js>>) -> Result<()> {
+pub fn access_callback<'js>(ctx: Ctx<'js>, path: Value<'js>, args: Rest<Value<'js>>) -> Result<()> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
     let mut args = args.0;
     let (mode, callback) = match args.len() {
         0 => {

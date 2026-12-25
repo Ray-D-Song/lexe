@@ -55,11 +55,15 @@ pub struct TimeFormats {
 /// Get locale data for a given locale string.
 /// Falls back to en-US for unknown locales.
 pub fn get_locale_data(locale: &str) -> &'static LocaleData {
+    lookup_locale(locale).unwrap_or(&EN_US)
+}
+
+pub(super) fn lookup_locale(locale: &str) -> Option<&'static LocaleData> {
     // Normalize locale: lowercase, handle both - and _
     let locale_lower = locale.to_lowercase().replace('_', "-");
 
     // Try exact match first, then language-only fallback
-    match locale_lower.as_str() {
+    Some(match locale_lower.as_str() {
         "en-us" | "en" => &EN_US,
         "en-gb" | "en-au" | "en-nz" | "en-ie" => &EN_GB,
         "de" | "de-de" | "de-at" | "de-ch" => &DE,
@@ -83,6 +87,9 @@ pub fn get_locale_data(locale: &str) -> &'static LocaleData {
         "tr" | "tr-tr" => &TR,
         "pl" | "pl-pl" => &PL,
         "uk" | "uk-ua" => &UK,
+        "sr" => &SR,
+        "sr-latn" => &SR_LATN,
+        tag if tag.starts_with("sr-latn-") => &SR_LATN,
         // Medium priority locales
         "sv" | "sv-se" => &SV,
         "da" | "da-dk" => &DA,
@@ -93,47 +100,11 @@ pub fn get_locale_data(locale: &str) -> &'static LocaleData {
         "he" | "he-il" | "iw" => &HE,
         "hu" | "hu-hu" => &HU,
         "ro" | "ro-ro" => &RO,
-        // Fallback to en-US
         _ => {
-            // Try to match just the language part
-            if let Some(lang) = locale_lower.split('-').next() {
-                match lang {
-                    "en" => &EN_US,
-                    "de" => &DE,
-                    "fr" => &FR,
-                    "es" => &ES,
-                    "it" => &IT,
-                    "pt" => &PT,
-                    "nl" => &NL,
-                    "ru" => &RU,
-                    "ja" => &JA,
-                    "ko" => &KO,
-                    "zh" => &ZH,
-                    "ar" => &AR,
-                    "hi" => &HI,
-                    "bn" => &BN,
-                    "vi" => &VI,
-                    "th" => &TH,
-                    "id" => &ID,
-                    "tr" => &TR,
-                    "pl" => &PL,
-                    "uk" => &UK,
-                    "sv" => &SV,
-                    "da" => &DA,
-                    "nb" | "no" | "nn" => &NB,
-                    "fi" => &FI,
-                    "cs" => &CS,
-                    "el" => &EL,
-                    "he" | "iw" => &HE,
-                    "hu" => &HU,
-                    "ro" => &RO,
-                    _ => &EN_US,
-                }
-            } else {
-                &EN_US
-            }
+            let (language, _) = locale_lower.split_once('-')?;
+            return lookup_locale(language);
         },
-    }
+    })
 }
 
 // English (US) - en-US
@@ -1610,6 +1581,84 @@ static RO: LocaleData = LocaleData {
     am: "a.m.",
     pm: "p.m.",
     hour12_default: false,
+};
+
+// Serbian defaults to Cyrillic. Both scripts use the same date patterns.
+const SR: LocaleData = LocaleData {
+    date_formats: DateFormats {
+        full: "EEEE, d. MMMM y.",
+        long: "d. MMMM y.",
+        medium: "d. M. y.",
+        short: "d. M. y.",
+    },
+    time_formats: TimeFormats {
+        full: "HH:mm:ss zzzz",
+        long: "HH:mm:ss z",
+        medium: "HH:mm:ss",
+        short: "HH:mm",
+    },
+    datetime_pattern: "{1} {0}",
+    months_wide: [
+        "јануар",
+        "фебруар",
+        "март",
+        "април",
+        "мај",
+        "јун",
+        "јул",
+        "август",
+        "септембар",
+        "октобар",
+        "новембар",
+        "децембар",
+    ],
+    months_abbr: [
+        "јан", "феб", "мар", "апр", "мај", "јун", "јул", "авг", "сеп", "окт", "нов", "дец",
+    ],
+    days_wide: [
+        "недеља",
+        "понедељак",
+        "уторак",
+        "среда",
+        "четвртак",
+        "петак",
+        "субота",
+    ],
+    days_abbr: ["нед", "пон", "уто", "сре", "чет", "пет", "суб"],
+    am: "AM",
+    pm: "PM",
+    hour12_default: false,
+};
+
+static SR_LATN: LocaleData = LocaleData {
+    months_wide: [
+        "januar",
+        "februar",
+        "mart",
+        "april",
+        "maj",
+        "jun",
+        "jul",
+        "avgust",
+        "septembar",
+        "oktobar",
+        "novembar",
+        "decembar",
+    ],
+    months_abbr: [
+        "jan", "feb", "mar", "apr", "maj", "jun", "jul", "avg", "sep", "okt", "nov", "dec",
+    ],
+    days_wide: [
+        "nedelja",
+        "ponedeljak",
+        "utorak",
+        "sreda",
+        "četvrtak",
+        "petak",
+        "subota",
+    ],
+    days_abbr: ["ned", "pon", "uto", "sre", "čet", "pet", "sub"],
+    ..SR
 };
 
 #[cfg(test)]

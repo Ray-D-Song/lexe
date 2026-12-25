@@ -28,6 +28,7 @@ use lexe_utils::{
     bytes::ObjectBytes,
     mc_oneshot,
     perf::{self, ResourceTimingRecord},
+    string::usv_string,
     time,
 };
 use once_cell::sync::Lazy;
@@ -313,7 +314,11 @@ impl<'js> Response<'js> {
                     None
                 } else if body.is_string() {
                     content_type = Some(MIME_TYPE_TEXT.into());
-                    Some(Ok(BodyVariant::Provided(Some(body))))
+                    Some(
+                        usv_string(&ctx, &body)
+                            .and_then(|s| s.into_js(&ctx))
+                            .map(|s| BodyVariant::Provided(Some(s))),
+                    )
                 } else if let Some(obj) = body.as_object() {
                     // Check if it's a ReadableStream
                     if let Some(stream) = Class::<ReadableStream>::from_object(obj) {
@@ -921,7 +926,7 @@ impl<'js> Response<'js> {
             match &*body_guard {
                 BodyVariant::Incoming(incoming, enc) => Some((incoming.clone(), enc.clone())),
                 BodyVariant::Provided(None) => {
-                    return Err(Exception::throw_message(ctx, "Already read"))
+                    return Err(Exception::throw_type(ctx, "Already read"))
                 },
                 BodyVariant::Empty => return Ok(None),
                 BodyVariant::Provided(Some(_)) => None,
@@ -966,7 +971,7 @@ async fn take_incoming<'js>(
         .write()
         .unwrap()
         .take()
-        .ok_or_else(|| Exception::throw_message(ctx, "Already read"))?;
+        .ok_or_else(|| Exception::throw_type(ctx, "Already read"))?;
 
     // A signal can fire after headers, before the first read or while a
     // read is pending. Prefer it to an already buffered frame.
@@ -1024,7 +1029,7 @@ async fn take_provided<'js>(
         }
     };
 
-    let provided = provided.ok_or(Exception::throw_message(ctx, "Already read"))?;
+    let provided = provided.ok_or_else(|| Exception::throw_type(ctx, "Already read"))?;
 
     if let Some(stream) = provided
         .as_object()

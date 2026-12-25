@@ -157,6 +157,7 @@ pub struct Http2Stream<'js> {
     need_drain: bool,
     writable_ended: bool,
     writable_finished: bool,
+    close_after_finish: bool,
     write_tx: Option<mpsc::UnboundedSender<ClientStreamMsg>>,
     server_tx: Option<mpsc::UnboundedSender<ServerStreamMsg>>,
     server_end: Option<Bytes>,
@@ -286,6 +287,18 @@ impl<'js> Http2Stream<'js> {
     }
 
     pub(crate) fn complete(this: &Class<'js, Self>, ctx: &Ctx<'js>) -> Result<()> {
+        // h2 can accept END_STREAM before the last DATA frame releases its
+        // write buffer. Keep the normal close behind the writable finish.
+        {
+            let mut state = this.borrow_mut();
+            if state.closed {
+                return Ok(());
+            }
+            if state.writable_ended && !state.writable_finished {
+                state.close_after_finish = true;
+                return Ok(());
+            }
+        }
         if this.borrow().role == StreamRole::Request
             && !this.borrow().closed
             && this.get::<_, Option<usize>>("readableLength")?.unwrap_or(0) > 0
@@ -384,7 +397,10 @@ impl<'js> Http2Stream<'js> {
                 Self::emit_in_scope(stream.clone(), &js, "error", vec![error])?;
             }
         }
+        // Normal close diagnostics observe a closed, still live stream.
+        // A reset already set destroyed before publishing the error.
         Self::publish(&stream, &js, "close", None, None)?;
+        stream.borrow_mut().destroyed = true;
         let result = Self::emit_in_scope(stream.clone(), &js, "close", vec![]);
         let resource = stream.borrow_mut().resource.take();
         if let Some(resource) = resource {
@@ -470,6 +486,9 @@ impl<'js> Http2Stream<'js> {
             if !stream.borrow().destroyed {
                 stream.borrow_mut().writable_finished = true;
                 Self::emit_in_scope(stream.clone(), &context, "finish", vec![])?;
+                if stream.borrow().close_after_finish {
+                    return Self::complete(&stream, &context);
+                }
                 if !stream.borrow().closed && stream.borrow().trailer_state == TrailerState::Waiting
                 {
                     stream.borrow_mut().trailer_state = TrailerState::Ready;
@@ -548,6 +567,7 @@ impl<'js> Http2Stream<'js> {
                 need_drain: false,
                 writable_ended: false,
                 writable_finished: false,
+                close_after_finish: false,
                 server_end: None,
                 write_tx: None,
                 server_tx: Some(server_tx),
@@ -594,6 +614,7 @@ impl<'js> Http2Stream<'js> {
                 need_drain: false,
                 writable_ended: false,
                 writable_finished: false,
+                close_after_finish: false,
                 server_end: None,
                 write_tx: Some(write_tx),
                 server_tx: None,
@@ -645,6 +666,7 @@ impl<'js> Http2Stream<'js> {
                 need_drain: false,
                 writable_ended: false,
                 writable_finished: false,
+                close_after_finish: false,
                 server_end: None,
                 write_tx: None,
                 server_tx: None,
@@ -863,7 +885,7 @@ pub async fn pump_h2_recv_stream<'js>(
     ctx: &Ctx<'js>,
     stream: &Class<'js, Http2Stream<'js>>,
     body: &mut h2::RecvStream,
-    emit_aborted_on_error: bool,
+    mut client_shutdown: Option<&mut tokio::sync::watch::Receiver<bool>>,
 ) -> Result<(u64, bool)> {
     let mut bytes_read = 0u64;
     while let Some(chunk_res) = body.data().await {
@@ -883,7 +905,20 @@ pub async fn pump_h2_recv_stream<'js>(
                     while ctx.execute_pending_job() {}
                     while stream.borrow().read_blocked && !stream.borrow().closed {
                         let resume = stream.borrow().resume_notify.clone();
-                        resume.notified().await;
+                        // A paused reader cannot reach EOF by itself. Release it
+                        // on transport teardown just like explicit destroy().
+                        if let Some(shutdown) = client_shutdown.as_deref_mut() {
+                            if *shutdown.borrow() {
+                                Http2Stream::close_reader(stream.clone(), ctx.clone())?;
+                                return Ok((bytes_read, false));
+                            }
+                            tokio::select! {
+                                _ = resume.notified() => {},
+                                _ = shutdown.changed() => {},
+                            }
+                        } else {
+                            resume.notified().await;
+                        }
                     }
                     if stream.borrow().closed {
                         return Ok((bytes_read, false));
@@ -899,7 +934,7 @@ pub async fn pump_h2_recv_stream<'js>(
                         ctx,
                         stream,
                         &e.to_string(),
-                        emit_aborted_on_error,
+                        client_shutdown.is_none(),
                     )?;
                 }
                 return Ok((bytes_read, false));
@@ -976,7 +1011,7 @@ impl<'js> Http2Stream<'js> {
 
     #[qjs(get, enumerable)]
     fn destroyed(&self) -> bool {
-        self.destroyed || self.closed
+        self.destroyed
     }
 
     #[qjs(get, enumerable)]

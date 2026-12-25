@@ -11,6 +11,7 @@ pub fn io_error_code(err: &io::Error) -> &'static str {
     if let Some(raw) = err.raw_os_error() {
         match raw {
             libc::EPERM => return "EPERM",
+            libc::EBUSY => return "EBUSY",
             libc::EBADF => return "EBADF",
             libc::ELOOP => return "ELOOP",
             libc::ENOTEMPTY => return "ENOTEMPTY",

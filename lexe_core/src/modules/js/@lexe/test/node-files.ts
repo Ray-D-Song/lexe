@@ -64,7 +64,11 @@ function executeFile(
   return new Promise<void>((done, reject) => {
     const proc = spawn(process.execPath, [context.file], {
       cwd: options.cwd,
-      env: { ...process.env, LEXE_TEST_CONTEXT: JSON.stringify(context) },
+      env: {
+        ...process.env,
+        NODE_TEST_CONTEXT: "child-v8",
+        LEXE_TEST_CONTEXT: JSON.stringify(context),
+      },
       stdio: ["ignore", "pipe", "pipe"],
       timeout: options.timeout,
       signal: options.signal,
@@ -124,7 +128,7 @@ function executeFile(
       // Do not double-count a non-zero exit caused by a reported test failure.
       const failed = error || code !== 0 || signal;
       if (!completed || (failed && !failureSeen)) {
-        const data = { file, name: file, nesting: 0 };
+        const data = { file: context.file, name: file, line: 1, column: 1, nesting: 0 };
         report("test:start", data);
         const details: EventData = { type: "test" };
         if (failed) {
@@ -189,10 +193,16 @@ export function runFiles(options: RunOptions & { files: string[] }): Readable {
     stream.emit(type, data);
     stream.push({ type, data });
   };
+  // A runner child may load the entry point that called run() in its
+  // parent. Never recursively spawn another copy of the same test tree.
+  const nested = child !== undefined || process.env.NODE_TEST_CONTEXT !== undefined;
+  if (nested) {
+    process.emitWarning("node:test run() is being called recursively within a test file. skipping running files.");
+  }
   // Defer all events, even for an empty file list, until listeners can attach.
   queueMicrotask(async () => {
     try {
-      for (const file of options.files) {
+      for (const file of nested ? [] : options.files) {
         if (stream.destroyed) return;
         await executeFile(file, options, report, stream);
       }

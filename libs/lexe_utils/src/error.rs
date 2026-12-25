@@ -121,13 +121,8 @@ pub fn out_of_range(ctx: &Ctx<'_>, message: &str) -> Error {
     )
 }
 
-pub fn invalid_arg(
-    ctx: &Ctx<'_>,
-    name: &str,
-    expected: &str,
-    value: Option<&Value<'_>>,
-) -> rquickjs::Error {
-    let received = match value {
+pub fn describe_argument(value: Option<&Value<'_>>) -> String {
+    match value {
         None => "undefined".into(),
         Some(v) if v.is_undefined() => "undefined".into(),
         Some(v) if v.is_null() => "null".into(),
@@ -140,7 +135,16 @@ pub fn invalid_arg(
         Some(v) if v.is_number() => format!("type number ({})", v.as_number().unwrap()),
         Some(v) if v.is_bool() => format!("type boolean ({})", v.as_bool().unwrap()),
         Some(v) => format!("type {}", v.type_of().as_str()),
-    };
+    }
+}
+
+pub fn invalid_arg(
+    ctx: &Ctx<'_>,
+    name: &str,
+    expected: &str,
+    value: Option<&Value<'_>>,
+) -> rquickjs::Error {
+    let received = describe_argument(value);
     let msg = format!("The \"{name}\" argument must be of type {expected}. Received {received}");
     with_code(
         ctx,

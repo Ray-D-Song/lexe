@@ -5,22 +5,17 @@
 use std::io;
 use std::path::PathBuf;
 
-use either::Either;
-use lexe_buffer::{ArrayBufferView, Buffer};
-use lexe_utils::{
-    object::ObjectExt,
-    result::{OptionExt, ResultExt},
-};
+use crate::read::{prepare_read, ReadApi};
+use lexe_buffer::ArrayBufferView;
+use lexe_utils::result::ResultExt;
 use rquickjs::function::Opt;
-use rquickjs::{Ctx, Error, Exception, FromJs, Object, Result, Value};
+use rquickjs::{Ctx, Error, Exception, Object, Result, Value};
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+use tokio::io::AsyncWriteExt;
 
 use super::read_file;
 use crate::fd_sync::{collect_views, throw_einval, throw_invalid_arg_type, utimes_value_to_secs};
 use crate::stats::{metadata_to_stats, parse_stat_options};
-
-const DEFAULT_BUFFER_SIZE: usize = 16384;
 
 /// CRT open flags matching MSVC `<fcntl.h>` (used by `_open_osfhandle`).
 /// Defined on all platforms so unit tests can lock the mapping without Windows.
@@ -197,7 +192,8 @@ impl FileHandle {
             // friends) works on a handle opened through `fs.promises`. The
             // duplicate shares the file offset, which is what Node does: measured
             // there, `readSync` and `handle.read` advance the same cursor.
-            if let Ok(shared) = try_clone_sync(&file) {
+            {
+                let shared = try_clone_sync(&file)?;
                 use std::os::fd::AsRawFd;
                 crate::fd_sync::register(file.as_raw_fd(), shared, path.clone());
             }
@@ -216,11 +212,22 @@ impl FileHandle {
         err.throw()
     }
 
+    fn ensure_open(&self, ctx: &Ctx<'_>) -> Result<()> {
+        // closeSync(handle.fd) releases the registered descriptor even though
+        // the async implementation still owns its duplicate.
+        if !crate::fd_sync::is_open(self.fd()?) {
+            return Err(Self::closed(ctx));
+        }
+        Ok(())
+    }
+
     fn file(&self, ctx: &Ctx<'_>) -> Result<&File> {
+        self.ensure_open(ctx)?;
         self.file.as_ref().ok_or_else(|| Self::closed(ctx))
     }
 
     fn file_mut(&mut self, ctx: &Ctx<'_>) -> Result<&mut File> {
+        self.ensure_open(ctx)?;
         self.file.as_mut().ok_or_else(|| Self::closed(ctx))
     }
 }
@@ -249,23 +256,14 @@ impl FileHandle {
         Ok(())
     }
 
-    #[allow(unused_variables)]
     async fn chown(&self, ctx: Ctx<'_>, uid: u32, gid: u32) -> Result<()> {
-        #[cfg(unix)]
-        {
-            let path = self.path.clone();
-            tokio::task::spawn_blocking(move || {
-                std::os::unix::fs::chown(&path, Some(uid), Some(gid))
-            })
-            .await
-            .or_throw(&ctx)?
-            .or_throw_msg(&ctx, "Can't modify file owner")?;
-        }
-        Ok(())
+        self.ensure_open(&ctx)?;
+        crate::fd_sync::fchown_sync(ctx, self.fd()?, uid, gid)
     }
 
-    async fn close(&mut self) {
-        self.unregister();
+    async fn close(&mut self, ctx: Ctx<'_>) -> Result<()> {
+        let fd = self.fd()?;
+        let already_closed = fd >= 0 && !crate::fd_sync::unregister(fd);
         // Drop CRT fd first (closes the duplicated HANDLE), then the Rust File.
         #[cfg(windows)]
         {
@@ -274,6 +272,10 @@ impl FileHandle {
         if let Some(file) = self.file.take() {
             drop(file.into_std().await);
         }
+        if already_closed {
+            return Err(crate::fd_sync::throw_ebadf(&ctx, fd, "close"));
+        }
+        Ok(())
     }
 
     async fn datasync(&self, ctx: Ctx<'_>) -> Result<()> {
@@ -320,80 +322,24 @@ impl FileHandle {
     async fn read<'js>(
         &mut self,
         ctx: Ctx<'js>,
-        buffer_or_options: Opt<Option<Either<ArrayBufferView<'js>, ReadOptions<'js>>>>,
-        options_or_offset: Opt<Option<Either<ReadOptions<'js>, usize>>>,
-        length: Opt<Option<usize>>,
-        position: Opt<Value<'js>>,
+        args: rquickjs::function::Rest<Value<'js>>,
     ) -> Result<Object<'js>> {
-        let options_1 = match buffer_or_options.0.flatten() {
-            Some(Either::Left(buffer)) => ReadOptions {
-                buffer: Some(buffer),
-                ..Default::default()
-            },
-            Some(Either::Right(options)) => options,
-            None => ReadOptions::default(),
-        };
-        let options_2 = match options_or_offset.0.flatten() {
-            Some(Either::Left(options)) => options,
-            Some(Either::Right(offset)) => ReadOptions {
-                offset: Some(offset),
-                ..Default::default()
-            },
-            None => ReadOptions::default(),
-        };
-
-        let mut buffer = options_1
-            .buffer
-            .or(options_2.buffer)
-            .unwrap_or_else_ok(|| {
-                ArrayBufferView::from_buffer(&ctx, Buffer::alloc(DEFAULT_BUFFER_SIZE))
-            })?;
-        let offset = options_1.offset.or(options_2.offset).unwrap_or(0);
-        let length = options_1
-            .length
-            .or(options_2.length)
-            .or(length.0.flatten())
-            .unwrap_or_else(|| buffer.len().saturating_sub(offset));
-        validate_length_offset(&ctx, length, offset, buffer.len())?;
-        let position = options_1.position.or(options_2.position).or(position.0);
-        let position = crate::fd_sync::parse_read_position(&ctx, position.as_ref(), length)?
-            .map(|pos| pos as u64);
-
-        let mut buf = vec![0u8; length];
+        let first = args.0.first();
+        let rest = args.0.get(1..).unwrap_or_default();
+        let request = prepare_read(&ctx, ReadApi::Handle, first, rest)?;
+        let mut buffer = request.buffer;
         let file = self.file_mut(&ctx)?;
-
-        let mut cursor = None;
-        if let Some(position) = position {
-            cursor = Some(
-                file.seek(SeekFrom::Current(0))
-                    .await
-                    .or_throw_msg(&ctx, "Can't get cursor")?,
-            );
-            file.seek(SeekFrom::Start(position))
+        let bytes_read = if request.length == 0 {
+            0
+        } else {
+            let chunks = read_handle_chunks(file, [request.length], request.position)
                 .await
-                .or_throw_msg(&ctx, "Can't seek file")?;
-        }
-
-        let bytes_read = file
-            .read(&mut buf)
-            .await
-            .or_throw_msg(&ctx, "Failed to read file")?;
-
-        if let Some(cursor) = cursor {
-            if let Err(err) = file
-                .seek(SeekFrom::Start(cursor))
-                .await
-                .or_throw_msg(&ctx, "Failed to reset cursor")
-            {
-                self.close().await;
-                return Err(err);
-            }
-        }
-
-        let dst_buf = buffer
-            .as_bytes_mut()
-            .or_throw_msg(&ctx, "Buffer is detached")?;
-        dst_buf[offset..offset + bytes_read].copy_from_slice(&buf[..bytes_read]);
+                .or_throw_msg(&ctx, "Failed to read file")?;
+            let buf = &chunks[0];
+            let dst = crate::fd_sync::read_target(&ctx, &mut buffer, request.offset, buf.len())?;
+            dst.copy_from_slice(buf);
+            buf.len()
+        };
 
         let result = Object::new(ctx)?;
         result.set("bytesRead", bytes_read)?;
@@ -405,63 +351,22 @@ impl FileHandle {
         &mut self,
         ctx: Ctx<'js>,
         buffers: Value<'js>,
-        position: Opt<Option<i64>>,
+        position: Opt<Value<'js>>,
     ) -> Result<Object<'js>> {
         let views = collect_views(&ctx, &buffers)?;
         if views.is_empty() {
             return Err(throw_einval(&ctx, "read"));
         }
-        let pos = position.0.flatten().filter(|&p| p >= 0).map(|p| p as u64);
-        let file = self.file_mut(&ctx)?;
-
-        let mut cursor = None;
-        if let Some(p) = pos {
-            cursor = Some(
-                file.seek(SeekFrom::Current(0))
-                    .await
-                    .or_throw_msg(&ctx, "Can't get cursor")?,
-            );
-            file.seek(SeekFrom::Start(p))
-                .await
-                .or_throw_msg(&ctx, "Can't seek file")?;
-        }
-
-        let mut total = 0usize;
-        let mut read_err = None;
-        for mut view in views {
-            let len = view.len();
-            let mut chunk = vec![0u8; len];
-            match file.read(&mut chunk).await {
-                Ok(read) => {
-                    let dst = view
-                        .as_bytes_mut()
-                        .ok_or_else(|| throw_invalid_arg_type(&ctx, "Buffer is detached"))?;
-                    dst[..read].copy_from_slice(&chunk[..read]);
-                    total += read;
-                    if read < len {
-                        break;
-                    }
-                },
-                Err(err) => {
-                    read_err = Some(err);
-                    break;
-                },
-            }
-        }
-
-        if let Some(cursor) = cursor {
-            if let Err(err) = file
-                .seek(SeekFrom::Start(cursor))
-                .await
-                .or_throw_msg(&ctx, "Failed to reset cursor")
-            {
-                self.close().await;
-                return Err(err);
-            }
-        }
-
-        if let Some(err) = read_err {
-            return Err(err).or_throw_msg(&ctx, "Failed to read file");
+        let pos = crate::fd_sync::parse_position_lenient(position.0.as_ref());
+        let lengths: Vec<_> = views.iter().map(ArrayBufferView::len).collect();
+        let chunks = read_handle_chunks(self.file_mut(&ctx)?, lengths, pos)
+            .await
+            .or_throw_msg(&ctx, "Failed to read file")?;
+        let mut total = 0;
+        for (mut view, bytes) in views.into_iter().zip(chunks) {
+            let dst = crate::fd_sync::read_target(&ctx, &mut view, 0, bytes.len())?;
+            dst.copy_from_slice(&bytes);
+            total += bytes.len();
         }
 
         let result = Object::new(ctx)?;
@@ -498,8 +403,8 @@ impl FileHandle {
             .or_throw_msg(&ctx, "Can't sync file")
     }
 
-    async fn truncate(&mut self, ctx: Ctx<'_>, len: Opt<Option<u64>>) -> Result<()> {
-        let len = len.0.flatten().unwrap_or(0);
+    async fn truncate<'js>(&mut self, ctx: Ctx<'js>, len: Opt<Value<'js>>) -> Result<()> {
+        let len = crate::validate::length(&ctx, len.0.as_ref())?;
         self.file_mut(&ctx)?
             .set_len(len)
             .await
@@ -574,10 +479,10 @@ impl FileHandle {
         &mut self,
         ctx: Ctx<'js>,
         buffers: Value<'js>,
-        position: Opt<Option<i64>>,
+        position: Opt<Value<'js>>,
     ) -> Result<Object<'js>> {
         let views = collect_views(&ctx, &buffers)?;
-        let pos = position.0.flatten().filter(|&p| p >= 0);
+        let pos = crate::fd_sync::parse_position_lenient(position.0.as_ref());
         let mut chunks = Vec::with_capacity(views.len());
         for view in &views {
             let bytes = view
@@ -612,6 +517,7 @@ impl FileHandle {
         options: Opt<Value<'js>>,
     ) -> Result<()> {
         let write = crate::write_file::prepare_write(&ctx, &data, options, "w")?;
+        read_file::check_abort(&ctx, write.signal.as_ref())?;
         let path = self.path.to_string_lossy().into_owned();
         crate::write_file::write_bytes(
             &ctx,
@@ -623,6 +529,35 @@ impl FileHandle {
         )
         .await
     }
+}
+
+// Read on a blocking thread using owned memory. Explicit offsets must not
+// change the descriptor cursor even transiently. The destination JS views may
+// have been detached or resized when the task completes.
+async fn read_handle_chunks(
+    file: &mut File,
+    lengths: impl AsRef<[usize]> + Send + 'static,
+    position: Option<i64>,
+) -> io::Result<Vec<Vec<u8>>> {
+    file.flush().await?;
+    let mut owned = try_clone_sync(file)?;
+    tokio::task::spawn_blocking(move || {
+        let mut chunks = Vec::with_capacity(lengths.as_ref().len());
+        let mut total = 0i64;
+        for &len in lengths.as_ref() {
+            let mut bytes = vec![0; len];
+            let pos = position.map(|p| p.saturating_add(total));
+            let read = crate::fd_sync::read_at(&mut owned, &mut bytes, pos)?;
+            bytes.truncate(read);
+            chunks.push(bytes);
+            total += read as i64;
+            if read < len {
+                break;
+            }
+        }
+        Ok(chunks)
+    })
+    .await?
 }
 
 async fn write_handle_chunks(
@@ -651,56 +586,6 @@ async fn write_handle_chunks(
     }
     file.flush().await?;
     Ok(total)
-}
-
-fn validate_length_offset(
-    ctx: &Ctx<'_>,
-    length: usize,
-    offset: usize,
-    buffer_length: usize,
-) -> Result<()> {
-    if offset > buffer_length {
-        return Err(Exception::throw_range(
-            ctx,
-            &format!("offset ({}) <= {}", offset, buffer_length),
-        ));
-    }
-    if length > buffer_length - offset {
-        return Err(Exception::throw_range(
-            ctx,
-            &format!("length ({}) <= {}", length, buffer_length - offset),
-        ));
-    }
-    Ok(())
-}
-
-#[derive(Default)]
-struct ReadOptions<'js> {
-    buffer: Option<ArrayBufferView<'js>>,
-    offset: Option<usize>,
-    length: Option<usize>,
-    position: Option<Value<'js>>,
-}
-
-impl<'js> FromJs<'js> for ReadOptions<'js> {
-    fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let ty_name = value.type_name();
-        let obj = value
-            .as_object()
-            .ok_or(Error::new_from_js(ty_name, "Object"))?;
-
-        let buffer = obj.get_optional::<_, ArrayBufferView<'js>>("buffer")?;
-        let offset = obj.get_optional::<_, usize>("offset")?;
-        let length = obj.get_optional::<_, usize>("length")?;
-        let position = obj.get_optional("position")?;
-
-        Ok(Self {
-            buffer,
-            offset,
-            length,
-            position,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -914,7 +799,10 @@ mod tests {
                     panic!("Expected exception");
                 };
 
-                assert_eq!(exception.message().unwrap(), "length (2000) <= 1096");
+                assert_eq!(
+                    exception.message().unwrap(),
+                    "The value of \"length\" is out of range. It must be <= 1096. Received 2000"
+                );
             })
         })
         .await;

@@ -454,3 +454,70 @@ describe("async fd family", () => {
     }
   });
 });
+
+it("validates read offsets before consuming bytes and preserves fd length coercion", async () => {
+  const { file, cleanup } = tmp("abcd");
+  const handle = await fs.promises.open(file, "r");
+  try {
+    const out = Buffer.from("----");
+    let called = false;
+    for (const offset of [1.5, NaN]) {
+      const options = { offset, length: 2 };
+      expect(() => fs.readSync(handle.fd, out, options)).toThrow(RangeError);
+      expect(() => F.read(handle.fd, out, offset, 2, null, () => { called = true; })).toThrow(RangeError);
+      await expect(handle.read({ buffer: out, ...options })).rejects.toThrow(RangeError);
+    }
+    await expect(handle.read(out, 0, 1.5, null)).rejects.toThrow(RangeError);
+    expect(F.readSync(handle.fd, out, { length: null })).toBe(0);
+    expect(out.toString()).toBe("----");
+    const [n, target] = await call((cb) => F.read(handle.fd, out, 1, 1.5, null, cb));
+    expect(target).toBe(out);
+    expect(n).toBe(1);
+    expect(out.toString()).toBe("-a--");
+    expect(called).toBe(false);
+  } finally {
+    await handle.close();
+    cleanup();
+  }
+});
+
+it("rejects an invalid later vector before advancing the fd or writing earlier views", async () => {
+  const { file, cleanup } = tmp("original");
+  const handle = await fs.promises.open(file, "r+");
+  try {
+    const parts = [Buffer.from("x"), new ArrayBuffer(2)] as any;
+    for (const op of ["readv", "writev"]) {
+      expect(() => F[op + "Sync"](handle.fd, parts)).toThrow(TypeError);
+      expect(() => F[op](handle.fd, parts, () => {})).toThrow(TypeError);
+      await expect((handle as any)[op](parts)).rejects.toThrow(TypeError);
+    }
+    expect(fs.readFileSync(file, "utf8")).toBe("original");
+    const byte = Buffer.alloc(1);
+    expect(fs.readSync(handle.fd, byte, 0, 1, null)).toBe(1);
+    expect(byte.toString()).toBe("o");
+    await handle.readv([byte], 4);
+    expect(byte.toString()).toBe("i");
+    await handle.read(byte, 0, 1, null);
+    expect(byte.toString()).toBe("r");
+  } finally {
+    await handle.close();
+    cleanup();
+  }
+});
+
+it("keeps metadata operations bound to the open file when its path is renamed", async () => {
+  if (process.platform === "win32") return;
+  const { file, cleanup } = tmp("abc");
+  const handle = await fs.promises.open(file, "r+");
+  try {
+    fs.renameSync(file, file + ".moved");
+    await handle.chown(process.getuid!(), process.getgid!());
+    fs.writeFileSync(file, "replacement");
+    await handle.truncate(1);
+    expect(fs.readFileSync(file, "utf8")).toBe("replacement");
+    expect(fs.readFileSync(file + ".moved", "utf8")).toBe("a");
+  } finally {
+    await handle.close();
+    cleanup();
+  }
+});

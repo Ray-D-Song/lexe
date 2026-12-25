@@ -1,6 +1,7 @@
 // This closure belongs to one runtime. A checkpoint runs only after both
 // the microtask and nextTick queues have drained, before the next timer.
 (function (enqueue) {
+  const arrayFrom = Array.from;
   const pending = new Map();
   const reported = new WeakSet();
   const fatal = Symbol.for("lexe.fatalException");
@@ -13,7 +14,11 @@
   }
   function flush() {
     scheduled = false;
-    for (const [promise, reason] of Array.from(pending)) {
+    // Do not iterate or destructure arrays through user-editable iterators.
+    const batch = arrayFrom(pending);
+    for (let i = 0; i < batch.length; i++) {
+      const promise = batch[i][0];
+      const reason = batch[i][1];
       if (!pending.delete(promise)) continue;
       reported.add(promise);
       try {

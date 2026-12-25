@@ -791,11 +791,14 @@ where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let builder = control.server_builder();
-    let mut connection = match builder.handshake::<_, Bytes>(control.wrap(io)).await {
+    let mut transport = control.wrap(io);
+    let mut connection = match builder.handshake::<_, Bytes>(&mut transport).await {
         Ok(conn) => conn,
         Err(e) => {
             let msg = e.to_string();
-            let err_val = Exception::from_message(ctx.clone(), &msg)?.into_value();
+            let error = Exception::from_message(ctx.clone(), &msg)?;
+            error.set("code", "ERR_HTTP2_ERROR")?;
+            let err_val = error.into_value();
             if session.borrow().has_listener_str("error") {
                 let _ = ServerHttp2Session::emit_str(
                     session.clone(),
@@ -811,13 +814,18 @@ where
                         srv.clone(),
                         &ctx,
                         "sessionError",
-                        vec![err_val, session.clone().into_value()],
+                        vec![err_val.clone(), session.clone().into_value()],
                         false,
                     );
                 }
             }
             finish_server_session(&ctx, &session);
-            return Err(Exception::throw_message(&ctx, &msg));
+            // A peer can disconnect before the HTTP/2 connection preface.
+            // Do not promote a server's sessionError to a process failure.
+            if server.is_some() {
+                return Ok(());
+            }
+            return Err(ctx.throw(err_val));
         },
     };
 
@@ -871,6 +879,9 @@ where
         }
         control.submit(|window| connection.set_initial_window_size(window));
         tokio::select! {
+            // A close requested by a response callback must enqueue GOAWAY
+            // before the connection flushes the last response.
+            biased;
             _ = control.ready() => {},
             _ = activity.idle(loop_ref.clone()) => {
                 break;
@@ -883,7 +894,14 @@ where
                 }
             }, if srv_close_rx.is_some() && !graceful_closing => {
                 graceful_closing = true;
-                connection.graceful_shutdown();
+                // Preserve in-flight responses. An idle connection only needs
+                // the final GOAWAY. Starting h2's two-stage shutdown here
+                // also sends a round-trip PING visible to the application.
+                if connection.has_streams() {
+                    connection.graceful_shutdown();
+                } else {
+                    connection.abrupt_shutdown(h2::Reason::NO_ERROR);
+                }
             }
             close_cmd = close_rx.recv(), if !graceful_closing => {
                 match close_cmd {
@@ -921,7 +939,16 @@ where
                         }
                         break;
                     }
-                    None => break,
+                    None => {
+                        if graceful_closing {
+                            // A WINDOW_UPDATE for the final response may still be
+                            // in flight. Dropping a socket with unread bytes can
+                            // reset the peer after a successful GOAWAY.
+                            drop(connection);
+                            transport.drain_goaway().await;
+                        }
+                        break;
+                    },
                 }
             }
         }
@@ -1051,7 +1078,7 @@ fn dispatch_stream<'js>(
 
     let ctx_s = ctx.clone();
     ctx.spawn_exit_simple(async move {
-        let (bytes_read, _) = pump_h2_recv_stream(&ctx_s, &stream, &mut recv, true).await?;
+        let (bytes_read, _) = pump_h2_recv_stream(&ctx_s, &stream, &mut recv, None).await?;
 
         let (resp_status, bytes_sent, reset) = send_handle.await.unwrap_or((200, 0, Some(2)));
         if let Some(code) = reset {

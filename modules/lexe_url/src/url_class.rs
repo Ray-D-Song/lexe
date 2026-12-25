@@ -3,9 +3,10 @@
 #![allow(clippy::uninlined_format_args)]
 use std::{cell::RefCell, rc::Rc};
 
+use lexe_utils::string::UsvString;
 use rquickjs::{
-    atom::PredefinedAtom, class::Trace, function::Opt, Class, Coerced, Ctx, FromJs, IntoJs, Null,
-    Result, Value,
+    atom::PredefinedAtom, class::Trace, function::Opt, Class, Ctx, FromJs, IntoJs, Null, Result,
+    Value,
 };
 use url::{quirks, Url};
 
@@ -77,7 +78,7 @@ impl<'js> URL<'js> {
     }
 
     #[qjs(set, rename = "hash")]
-    pub fn set_hash(&mut self, hash: Coerced<String>) -> String {
+    pub fn set_hash(&mut self, hash: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 
         quirks::set_hash(&mut self.url.borrow_mut(), hash.as_str());
@@ -90,7 +91,7 @@ impl<'js> URL<'js> {
     }
 
     #[qjs(set, rename = "host")]
-    pub fn set_host(&mut self, host: Coerced<String>) -> String {
+    pub fn set_host(&mut self, host: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 
         let _ = quirks::set_host(&mut self.url.borrow_mut(), host.as_str());
@@ -103,7 +104,7 @@ impl<'js> URL<'js> {
     }
 
     #[qjs(set, rename = "hostname")]
-    pub fn set_hostname(&mut self, hostname: Coerced<String>) -> String {
+    pub fn set_hostname(&mut self, hostname: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 
         // TODO: This should be fixed in Url
@@ -119,7 +120,8 @@ impl<'js> URL<'js> {
     }
 
     #[qjs(set, rename = "href")]
-    pub fn set_href(&mut self, ctx: Ctx<'js>, href: Coerced<String>) -> Result<String> {
+    pub fn set_href(&mut self, ctx: Ctx<'js>, href: UsvString) -> Result<String> {
+        self.search_params.borrow().changed();
         if quirks::set_href(&mut self.url.borrow_mut(), href.as_str()).is_err() {
             return Err(throw_invalid_url(&ctx, href.as_str()));
         }
@@ -138,7 +140,7 @@ impl<'js> URL<'js> {
     }
 
     #[qjs(set, rename = "password")]
-    pub fn set_password(&mut self, password: Coerced<String>) -> String {
+    pub fn set_password(&mut self, password: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 
         let _ = quirks::set_password(&mut self.url.borrow_mut(), password.as_str());
@@ -151,7 +153,7 @@ impl<'js> URL<'js> {
     }
 
     #[qjs(set, rename = "pathname")]
-    pub fn set_pathname(&mut self, pathname: Coerced<String>) -> String {
+    pub fn set_pathname(&mut self, pathname: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 
         quirks::set_pathname(&mut self.url.borrow_mut(), pathname.as_str());
@@ -164,7 +166,7 @@ impl<'js> URL<'js> {
     }
 
     #[qjs(set, rename = "port")]
-    pub fn set_port(&mut self, port: Coerced<String>) -> String {
+    pub fn set_port(&mut self, port: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 
         if !port.as_str().starts_with('-') {
@@ -179,7 +181,7 @@ impl<'js> URL<'js> {
     }
 
     #[qjs(set, rename = "protocol")]
-    pub fn set_protocol(&mut self, protocol: Coerced<String>) -> String {
+    pub fn set_protocol(&mut self, protocol: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 
         let _ = quirks::set_protocol(&mut self.url.borrow_mut(), protocol.as_str());
@@ -192,9 +194,10 @@ impl<'js> URL<'js> {
     }
 
     #[qjs(set, rename = "search")]
-    pub fn set_search(&mut self, search: Coerced<String>) -> String {
+    pub fn set_search(&mut self, search: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 
+        self.search_params.borrow().changed();
         quirks::set_search(&mut self.url.borrow_mut(), search.as_str());
         search.0
     }
@@ -215,7 +218,7 @@ impl<'js> URL<'js> {
     }
 
     #[qjs(set, rename = "username")]
-    pub fn set_username(&mut self, username: Coerced<String>) -> String {
+    pub fn set_username(&mut self, username: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 
         let _ = quirks::set_username(&mut self.url.borrow_mut(), username.as_str());
@@ -283,10 +286,10 @@ impl<'js> URL<'js> {
             if let Some(url_inst) = Class::<URL>::from_object(obj) {
                 url_inst.borrow().url.borrow().as_str().to_string()
             } else {
-                Coerced::<String>::from_js(ctx, input_val)?.0
+                UsvString::from_js(ctx, input_val)?.0
             }
         } else {
-            Coerced::<String>::from_js(ctx, input_val)?.0
+            UsvString::from_js(ctx, input_val)?.0
         };
 
         let base = base.into_inner().filter(|value| !value.is_undefined());
@@ -297,10 +300,10 @@ impl<'js> URL<'js> {
                 if let Some(url_inst) = Class::<URL>::from_object(obj) {
                     url_inst.borrow().url.borrow().as_str().to_string()
                 } else {
-                    Coerced::<String>::from_js(ctx, base)?.0
+                    UsvString::from_js(ctx, base)?.0
                 }
             } else {
-                Coerced::<String>::from_js(ctx, base)?.0
+                UsvString::from_js(ctx, base)?.0
             };
 
             let Ok(base_url) = base_str.parse::<Url>() else {

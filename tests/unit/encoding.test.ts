@@ -201,7 +201,7 @@ describe("WHATWG legacy encodings", () => {
     expect(eucKr.decode(Uint8Array.of(0xc7, 0xd1, 0xb1, 0xdb))).toBe("한글");
   });
 
-  it("decodes single-byte encodings and replacement / x-user-defined", () => {
+  it("decodes legacy single-byte encodings", () => {
     const win1251 = new TextDecoder("cp1251");
     expect(win1251.encoding).toBe("windows-1251");
     expect(win1251.decode(Uint8Array.of(0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2))).toBe("Привет");
@@ -214,17 +214,20 @@ describe("WHATWG legacy encodings", () => {
     expect(koi8.encoding).toBe("koi8-r");
     expect(koi8.decode(Uint8Array.of(0xf0, 0xd2, 0xc9, 0xd7, 0xc5, 0xd4))).toBe("Привет");
 
-    const userDef = new TextDecoder("x-user-defined");
-    expect(userDef.encoding).toBe("x-user-defined");
-    expect(userDef.decode(Uint8Array.of(0x41, 0x80))).toBe("A\uF780");
+  });
 
-    const rep = new TextDecoder("iso-2022-kr");
-    expect(rep.encoding).toBe("replacement");
-    expect(rep.decode(new Uint8Array())).toBe("");
-    expect(rep.decode(Uint8Array.of(0x41, 0x42))).toBe("\uFFFD");
-    const repFatal = new TextDecoder("replacement", { fatal: true });
-    expect(repFatal.decode(new Uint8Array())).toBe("");
-    expect(() => repFatal.decode(Uint8Array.of(0x41))).toThrow(TypeError);
+  it("rejects unsupported and replacement labels before decoding", () => {
+    for (const label of ["x-user-defined", "replacement", "iso-2022-kr", "base64", "hex", ""]) {
+      expect(() => new TextDecoder(label)).toThrow(RangeError);
+    }
+  });
+
+  it("uses Node 24's one-shot latin1 path until switching to streaming", () => {
+    const decoder = new TextDecoder("latin1");
+    const byte = Uint8Array.of(0x80);
+    expect(decoder.decode(byte)).toBe("\x80");
+    expect(decoder.decode(byte, { stream: true })).toBe("€");
+    expect(decoder.decode(byte)).toBe("€");
   });
 
   it("streams multi-byte legacy encodings and honors fatal mode via TextDecoder, util.TextDecoder, and TextDecoderStream", async () => {

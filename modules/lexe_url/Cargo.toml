@@ -20,4 +20,4 @@ url = { version = "2", features = ["std"], default-features = false }
 
 [dev-dependencies]
 lexe_test = { path = "../../libs/lexe_test" }
-tokio = { version = "1", features = ["test-util"], default-features = false }
+tokio = { version = "1", features = ["test-util", "macros", "rt"], default-features = false }

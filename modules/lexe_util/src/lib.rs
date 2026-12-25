@@ -403,37 +403,32 @@ const UTIL_EXTRAS_JS: &str = r#"(function () {
   // --- MIME ---------------------------------------------------------------
   const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
+  const MIME_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
+  function invalidMime(part) {
+    const error = new TypeError("Invalid MIME " + part);
+    error.code = "ERR_INVALID_MIME_SYNTAX";
+    return error;
+  }
+
   class MIMEParams {
     #entries = new Map();
     constructor() {}
     get(name) {
-      const key = String(name).toLowerCase();
-      const entry = this.#entries.get(key);
+      const entry = this.#entries.get(String(name));
       return entry === undefined ? null : entry;
     }
     set(name, value) {
-      if (arguments.length < 2) {
-        throw new TypeError('The "value" argument must be specified');
-      }
-      const key = String(name).toLowerCase();
-      if (!TOKEN.test(key)) {
-        throw new TypeError("Invalid MIME parameter name: " + key);
-      }
+      const key = String(name);
       const text = String(value);
-      if (text.length > 0 && !TOKEN.test(text) && !/^"[^"]*"$/.test(text)) {
-        // A value with separators must be quoted, as in Node.
-        if (!/^[\x20-\x7e]*$/.test(text) || /[;,"\\]/.test(text)) {
-          throw new TypeError("Invalid MIME parameter value: " + text);
-        }
-      }
+      if (!TOKEN.test(key)) throw invalidMime("parameter name");
+      if (!MIME_VALUE.test(text)) throw invalidMime("parameter value");
       this.#entries.set(key, text);
-      return this;
     }
     delete(name) {
-      this.#entries.delete(String(name).toLowerCase());
+      this.#entries.delete(String(name));
     }
     has(name) {
-      return this.#entries.has(String(name).toLowerCase());
+      return this.#entries.has(String(name));
     }
     *entries() {
       // Insertion order, as in Node.
@@ -451,10 +446,12 @@ const UTIL_EXTRAS_JS: &str = r#"(function () {
     toString() {
       const parts = [];
       for (const [key, value] of this.entries()) {
-        parts.push(";" + key + "=" + value);
+        const quoted = TOKEN.test(value) ? value : '"' + value.replace(/["\\]/g, '\\$&') + '"';
+        parts.push(key + "=" + quoted);
       }
-      return parts.join("");
+      return parts.join(";");
     }
+    toJSON() { return this.toString(); }
     [Symbol.iterator]() {
       return this.entries();
     }
@@ -470,40 +467,63 @@ const UTIL_EXTRAS_JS: &str = r#"(function () {
       const essence = semi === -1 ? text : text.slice(0, semi);
       const slash = essence.indexOf("/");
       if (slash === -1) {
-        throw new TypeError("Invalid MIME type: " + text);
+        throw invalidMime("type");
       }
       const type = essence.slice(0, slash).trim().toLowerCase();
       const subtype = essence.slice(slash + 1).trim().toLowerCase();
       if (!TOKEN.test(type) || !TOKEN.test(subtype)) {
-        throw new TypeError("Invalid MIME type: " + text);
+        throw invalidMime("type");
       }
       this.#type = type;
       this.#subtype = subtype;
-      if (semi !== -1) {
-        for (const raw of text.slice(semi + 1).split(";")) {
-          const part = raw.trim();
-          if (!part) continue;
-          const eq = part.indexOf("=");
-          if (eq === -1) continue;
-          this.#params.set(part.slice(0, eq), part.slice(eq + 1));
+      // Only unquoted semicolons separate parameters. Ignore malformed
+      // entries and retain the first occurrence of each parsed name.
+      let i = semi === -1 ? text.length : semi;
+      while (i < text.length) {
+        i++;
+        while (i < text.length && /[\t \n\r]/.test(text[i])) i++;
+        const start = i;
+        while (i < text.length && text[i] !== "=" && text[i] !== ";") i++;
+        if (text[i] !== "=") continue;
+        const name = text.slice(start, i++).toLowerCase();
+        let value = "";
+        if (text[i] === '"') {
+          i++;
+          while (i < text.length) {
+            const c = text[i++];
+            if (c === '"') break;
+            value += c === "\\" && i < text.length ? text[i++] : c;
+          }
+          while (i < text.length && text[i] !== ";") i++;
+        } else {
+          const from = i;
+          while (i < text.length && text[i] !== ";") i++;
+          value = text.slice(from, i).replace(/[\t \n\r]+$/, "");
+          if (!value) continue;
+        }
+        if (TOKEN.test(name) && MIME_VALUE.test(value) && !this.#params.has(name)) {
+          this.#params.set(name, value);
         }
       }
     }
     get type() { return this.#type; }
     set type(value) {
       const text = String(value).toLowerCase();
-      if (!TOKEN.test(text)) throw new TypeError("Invalid MIME type: " + text);
+      if (!TOKEN.test(text)) throw invalidMime("type");
       this.#type = text;
     }
     get subtype() { return this.#subtype; }
     set subtype(value) {
       const text = String(value).toLowerCase();
-      if (!TOKEN.test(text)) throw new TypeError("Invalid MIME subtype: " + text);
+      if (!TOKEN.test(text)) throw invalidMime("subtype");
       this.#subtype = text;
     }
     get essence() { return this.#type + "/" + this.#subtype; }
     get params() { return this.#params; }
-    toString() { return this.essence + this.#params.toString(); }
+    toString() {
+      const params = this.#params.toString();
+      return params ? this.essence + ";" + params : this.essence;
+    }
     toJSON() { return this.toString(); }
   }
 

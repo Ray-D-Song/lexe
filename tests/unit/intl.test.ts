@@ -320,6 +320,29 @@ describe("Intl.DisplayNames", () => {
 });
 
 describe("Intl.DurationFormat", () => {
+  it("keeps supported language matches and uses Serbian duration forms in both scripts", () => {
+    expect(Intl.DurationFormat.supportedLocalesOf("sr")).toEqual(["sr"]);
+    expect(Intl.DurationFormat.supportedLocalesOf(
+      ["sr-Thai-RS", "zz", "de", "zh-CN", "sr-thai-rs"], { localeMatcher: "lookup" }
+    )).toEqual(["sr-Thai-RS", "de", "zh-CN"]);
+    const duration = { hours: 1, minutes: 22, seconds: 5 };
+    const long = new Intl.DurationFormat("sr", { style: "long" });
+    expect(long.format(duration)).toBe("1 сат, 22 минута и 5 секунди");
+    expect(new Intl.DurationFormat("sr-Latn-RS", { style: "long" }).format(duration))
+      .toBe("1 sat, 22 minuta i 5 sekundi");
+    expect(long.formatToParts({ hours: 2 })).toEqual([
+      { type: "integer", value: "2", unit: "hour" },
+      { type: "literal", value: " ", unit: "hour" },
+      { type: "unit", value: "сата", unit: "hour" },
+    ]);
+    expect(new Intl.DurationFormat("sr", { style: "digital" })
+      .format({ days: 1, hours: 2, minutes: 3, seconds: 4, milliseconds: 250 }))
+      .toBe("1 дан и 2:03:04,25");
+    const rules = new Intl.PluralRules("sr");
+    expect([11, 14, 21, 22, 1.22].map((v) => rules.select(v)))
+      .toEqual(["other", "other", "one", "few", "few"]);
+  });
+
   it("formats long, short, and digital durations", () => {
     const longFmt = new Intl.DurationFormat("en-US", { style: "long" });
     expect(longFmt[Symbol.toStringTag]).toBe("Intl.DurationFormat");
@@ -335,5 +358,54 @@ describe("Intl.DurationFormat", () => {
     expect(parts[0]).toEqual({ type: "integer", value: "2", unit: "day" });
 
     expect(() => longFmt.format({ hours: 1, minutes: -5 })).toThrow();
+  });
+});
+
+describe("Intl locale lists and units", () => {
+  it("canonicalizes sparse lists, aliases, Unicode extensions and locale objects", () => {
+    const tags = { 0: "en-us", 2: "EN-US", 3: "iw-il", 4: new Intl.Locale("zh-hans-cn-u-nu-hanidec"), length: 5 };
+    expect(Intl.getCanonicalLocales(tags as any)).toEqual(["en-US", "he-IL", "zh-Hans-CN-u-nu-hanidec"]);
+    expect(Intl.getCanonicalLocales(["en-u-nu-latn-ca-gregory", "en-u-ca-gregory-nu-latn"])).toEqual([
+      "en-u-ca-gregory-nu-latn",
+    ]);
+    for (const bad of ["en_US", " en", "zh-cmn", "en-u-12", "en-a"]) {
+      expect(() => Intl.getCanonicalLocales(bad)).toThrow(RangeError);
+    }
+    expect(() => Intl.getCanonicalLocales([null] as any)).toThrow(TypeError);
+  });
+
+  it("validates locale options consistently across constructors", () => {
+    for (const name of [
+      "NumberFormat", "DateTimeFormat", "Collator", "ListFormat", "PluralRules",
+      "Segmenter", "RelativeTimeFormat", "DisplayNames", "DurationFormat",
+    ]) {
+      const ctor = (Intl as any)[name];
+      expect(ctor.supportedLocalesOf(["en-us", "zz", "fr", "en-US"], { localeMatcher: "lookup" }))
+        .toEqual(["en-US", "fr"]);
+      expect(() => ctor.supportedLocalesOf("en_US")).toThrow(RangeError);
+      expect(() => ctor.supportedLocalesOf("en", { localeMatcher: "bad" })).toThrow(RangeError);
+      expect(() => ctor.supportedLocalesOf("en", null)).toThrow(TypeError);
+    }
+  });
+
+  it("uses unit display width, number parts and unit option validation", () => {
+    const format = (opts: any) => new Intl.NumberFormat("en-US", { style: "unit", ...opts });
+    const liters = format({ unit: "liter" });
+    expect(liters.format(2)).toBe("2 L");
+    expect(liters.formatToParts(2)).toEqual([
+      { type: "integer", value: "2" },
+      { type: "literal", value: " " },
+      { type: "unit", value: "L" },
+    ]);
+    expect(liters.resolvedOptions().unit).toBe("liter");
+    expect(liters.resolvedOptions().unitDisplay).toBe("short");
+    expect(format({ unit: "liter", unitDisplay: "narrow" }).format(2)).toBe("2L");
+    const long = format({ unit: "liter", unitDisplay: "long" });
+    expect([long.format(1), long.format(2)]).toEqual(["1 liter", "2 liters"]);
+    expect(format({ unit: "kilometer-per-hour" }).format(17)).toBe("17 km/h");
+    expect(() => format({})).toThrow(TypeError);
+    expect(() => format({ unit: "invalid" })).toThrow(RangeError);
+    expect(() => format({ unit: "liter", unitDisplay: "full" })).toThrow(RangeError);
+    expect(() => format({ unit: "liter", minimumIntegerDigits: 1e9 })).toThrow(RangeError);
   });
 });

@@ -12,7 +12,12 @@ use lexe_http::Agent;
 use lexe_json::parse::json_parse;
 use lexe_stream_web::ReadableStream;
 use lexe_url::{url_class::URL, url_search_params::URLSearchParams};
-use lexe_utils::{bytes::ObjectBytes, object::ObjectExt, result::ResultExt};
+use lexe_utils::{
+    bytes::ObjectBytes,
+    object::ObjectExt,
+    result::ResultExt,
+    string::{usv_string, UsvString},
+};
 use rquickjs::{
     atom::PredefinedAtom, class::Trace, function::Opt, ArrayBuffer, Class, Coerced, Ctx, Exception,
     FromJs, IntoJs, Null, Object, Result, TypedArray, Value,
@@ -60,6 +65,13 @@ enum BodyVariant<'js> {
     Empty,
 }
 
+#[derive(Clone, rquickjs::JsLifetime)]
+struct RequestPolicy {
+    credentials: String,
+    referrer: String,
+    referrer_policy: String,
+}
+
 #[rquickjs::class]
 #[derive(rquickjs::JsLifetime)]
 pub struct Request<'js> {
@@ -71,6 +83,7 @@ pub struct Request<'js> {
     signal: Option<Class<'js, AbortSignal<'js>>>,
     mode: RequestMode,
     redirect: String,
+    policy: RequestPolicy,
     integrity: String,
     keepalive: bool,
     agent: Option<Class<'js, Agent>>,
@@ -104,13 +117,18 @@ impl<'js> Request<'js> {
             signal: None,
             mode: RequestMode::Cors,
             redirect: "follow".into(),
+            policy: RequestPolicy {
+                credentials: "same-origin".into(),
+                referrer: "about:client".into(),
+                referrer_policy: String::new(),
+            },
             integrity: String::new(),
             keepalive: false,
             agent: None,
         };
 
         if input.is_string() {
-            request.url = input.get()?;
+            request.url = usv_string(&ctx, &input)?;
         } else if let Ok(url) = URL::from_js(&ctx, input.clone()) {
             request.url = url.to_string();
         } else if input.is_object() {
@@ -128,6 +146,7 @@ impl<'js> Request<'js> {
                 request.method = input_req.method.clone();
                 request.mode = input_req.mode.clone();
                 request.redirect = input_req.redirect.clone();
+                request.policy = input_req.policy.clone();
                 request.integrity = input_req.integrity.clone();
                 request.keepalive = input_req.keepalive;
                 request.signal = input_req.signal.clone();
@@ -266,6 +285,26 @@ impl<'js> Request<'js> {
     }
 
     #[qjs(get)]
+    fn credentials(&self) -> &str {
+        &self.policy.credentials
+    }
+
+    #[qjs(get)]
+    fn referrer(&self) -> &str {
+        &self.policy.referrer
+    }
+
+    #[qjs(get)]
+    fn referrer_policy(&self) -> &str {
+        &self.policy.referrer_policy
+    }
+
+    #[qjs(get)]
+    fn destination(&self) -> &'static str {
+        ""
+    }
+
+    #[qjs(get)]
     fn integrity(&self) -> String {
         self.integrity.clone()
     }
@@ -365,6 +404,7 @@ impl<'js> Request<'js> {
                     signal: self.signal.clone(),
                     mode: self.mode.clone(),
                     redirect: self.redirect.clone(),
+                    policy: self.policy.clone(),
                     integrity: self.integrity.clone(),
                     keepalive: self.keepalive,
                     agent: self.agent.clone(),
@@ -404,6 +444,7 @@ impl<'js> Request<'js> {
                         signal: self.signal.clone(),
                         mode: self.mode.clone(),
                         redirect: self.redirect.clone(),
+                        policy: self.policy.clone(),
                         integrity: self.integrity.clone(),
                         keepalive: self.keepalive,
                         agent: self.agent.clone(),
@@ -424,6 +465,7 @@ impl<'js> Request<'js> {
             signal: self.signal.clone(),
             mode: self.mode.clone(),
             redirect: self.redirect.clone(),
+            policy: self.policy.clone(),
             integrity: self.integrity.clone(),
             keepalive: self.keepalive,
             agent: self.agent.clone(),
@@ -509,7 +551,7 @@ impl<'js> Request<'js> {
             BodyVariant::Provided(provided) => {
                 let provided = provided
                     .take()
-                    .ok_or(Exception::throw_message(ctx, "Already read"))?;
+                    .ok_or_else(|| Exception::throw_type(ctx, "Already read"))?;
                 drop(body_guard);
 
                 // Check if it's a ReadableStream
@@ -579,6 +621,37 @@ fn assign_request<'js>(request: &mut Request<'js>, ctx: Ctx<'js>, obj: &Object<'
         }
         request.redirect = redirect;
     }
+    if let Some(UsvString(credentials)) = obj.get_optional("credentials")? {
+        if !matches!(credentials.as_str(), "omit" | "same-origin" | "include") {
+            return Err(Exception::throw_type(&ctx, "Invalid credentials option"));
+        }
+        request.policy.credentials = credentials;
+    }
+    if let Some(UsvString(referrer)) = obj.get_optional("referrer")? {
+        request.policy.referrer = if referrer.is_empty() {
+            referrer
+        } else {
+            url::Url::parse(&referrer)
+                .map_err(|_| Exception::throw_type(&ctx, "Invalid referrer URL"))?
+                .into()
+        };
+    }
+    if let Some(UsvString(policy)) = obj.get_optional("referrerPolicy")? {
+        if !matches!(
+            policy.as_str(),
+            "" | "no-referrer"
+                | "no-referrer-when-downgrade"
+                | "same-origin"
+                | "origin"
+                | "strict-origin"
+                | "origin-when-cross-origin"
+                | "strict-origin-when-cross-origin"
+                | "unsafe-url"
+        ) {
+            return Err(Exception::throw_type(&ctx, "Invalid referrerPolicy option"));
+        }
+        request.policy.referrer_policy = policy;
+    }
     if let Some(integrity) = obj.get_optional::<_, Value>("integrity")? {
         if !integrity.is_undefined() && !integrity.is_null() {
             request.integrity = integrity.get::<Coerced<String>>()?.0;
@@ -632,7 +705,7 @@ fn assign_request<'js>(request: &mut Request<'js>, ctx: Ctx<'js>, obj: &Object<'
 
             let body = if body.is_string() {
                 content_type = Some(MIME_TYPE_TEXT.into());
-                BodyVariant::Provided(Some(body))
+                BodyVariant::Provided(Some(usv_string(&ctx, &body)?.into_js(&ctx)?))
             } else if let Some(body_obj) = body.as_object() {
                 // Check if it's a ReadableStream
                 if let Some(stream) = Class::<ReadableStream>::from_object(body_obj) {

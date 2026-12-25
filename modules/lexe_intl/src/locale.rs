@@ -1,10 +1,11 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use rquickjs::{
-    atom::PredefinedAtom, function::Opt, Array, Class, Ctx, Exception, Object, Result, Value,
+    atom::PredefinedAtom, function::Opt, Array, Class, Coerced, Ctx, Exception, Object, Result,
+    Value,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +49,8 @@ fn normalize_language(s: &str) -> String {
         "in" => "id".to_string(),
         "ji" => "yi".to_string(),
         "mo" => "ro".to_string(),
+        "tl" => "fil".to_string(),
+        "sh" => "sr".to_string(),
         other => other.to_string(),
     }
 }
@@ -79,7 +82,7 @@ fn valid_unicode_type_seq(s: &str) -> bool {
 
 pub(crate) fn parse_bcp47_tag(raw: &str) -> std::result::Result<ParsedLocale, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('_') {
+    if trimmed != raw || trimmed.is_empty() || trimmed.contains('_') {
         return Err(format!("Incorrect locale information provided: {raw}"));
     }
 
@@ -100,15 +103,10 @@ pub(crate) fn parse_bcp47_tag(raw: &str) -> std::result::Result<ParsedLocale, St
     let language = normalize_language(lang_sub);
     idx += 1;
 
-    // Optional extlang (e.g., zh-cmn) -> fold only 1 3-alpha extlang if not followed by script/region?
-    if let Some(&next) = parts.get(idx) {
-        if next.len() == 3 && next.bytes().all(|b| b.is_ascii_alphabetic()) {
-            idx += 1;
-        }
-    }
-
     // Optional script (4 alpha)
-    let mut script = None;
+    let mut script = lang_sub
+        .eq_ignore_ascii_case("sh")
+        .then(|| "Latn".to_owned());
     if let Some(&next) = parts.get(idx) {
         if is_valid_script(next) {
             script = Some(normalize_script(next));
@@ -211,7 +209,7 @@ pub(crate) fn parse_bcp47_tag(raw: &str) -> std::result::Result<ParsedLocale, St
 
             while k < ext_slice.len() {
                 let key = ext_slice[k].to_ascii_lowercase();
-                if key.len() != 2 {
+                if key.len() != 2 || !key.as_bytes()[1].is_ascii_alphabetic() {
                     return Err(format!(
                         "Invalid Unicode extension key `{key}` in locale: {raw}"
                     ));
@@ -263,24 +261,27 @@ impl ParsedLocale {
 
     pub fn to_tag_string(&self) -> String {
         let mut out = self.base_name();
+        let mut extensions = self.rest_extensions.clone();
         if !self.unicode_attrs.is_empty() || !self.unicode_keywords.is_empty() {
-            out.push_str("-u");
+            let mut unicode = String::from("u");
             for attr in &self.unicode_attrs {
-                out.push('-');
-                out.push_str(attr);
+                unicode.push('-');
+                unicode.push_str(attr);
             }
             for (k, v) in &self.unicode_keywords {
-                out.push('-');
-                out.push_str(k);
-                if !v.is_empty() && !(k == "kn" && v == "true") {
-                    out.push('-');
-                    out.push_str(v);
+                unicode.push('-');
+                unicode.push_str(k);
+                if !v.is_empty() && v != "true" {
+                    unicode.push('-');
+                    unicode.push_str(v);
                 }
             }
+            extensions.push(unicode);
         }
-        for ext in &self.rest_extensions {
+        extensions.sort_by_key(|s| (s.starts_with("x-"), s.as_bytes()[0]));
+        for ext in extensions {
             out.push('-');
-            out.push_str(ext);
+            out.push_str(&ext);
         }
         out
     }
@@ -817,50 +818,46 @@ pub(crate) fn canonicalize_locale_list<'js>(
             "Cannot convert null to locale list",
         ));
     }
-    if let Some(s) = val.as_string() {
-        let raw = s.to_string()?;
-        let parsed = parse_bcp47_tag(&raw).map_err(|msg| Exception::throw_range(ctx, &msg))?;
-        return Ok(vec![parsed.base_name()]);
-    }
-    if let Some(obj) = val.as_object() {
-        if let Some(cls) = Class::<Locale>::from_object(obj) {
-            return Ok(vec![cls.borrow().parsed.base_name()]);
+    fn canonical(ctx: &Ctx<'_>, item: Value<'_>) -> Result<String> {
+        if let Some(obj) = item.as_object() {
+            if let Some(locale) = Class::<Locale>::from_object(obj) {
+                return Ok(locale.borrow().parsed.to_tag_string());
+            }
+        } else if !item.is_string() {
+            return Err(Exception::throw_type(
+                ctx,
+                "Language ID must be a string or object",
+            ));
         }
-        let array_ctor: Object<'js> = ctx.globals().get("Array")?;
-        let from_fn: rquickjs::Function<'js> = array_ctor.get("from")?;
-        let arr: Array<'js> = from_fn.call((val,))?;
-        let mut out = Vec::with_capacity(arr.len());
-        for entry in arr.iter::<Value<'js>>() {
-            let item = entry?;
-            let parsed = if let Some(item_obj) = item.as_object() {
-                if let Some(cls) = Class::<Locale>::from_object(item_obj) {
-                    cls.borrow().parsed.clone()
-                } else {
-                    return Err(Exception::throw_type(
-                        ctx,
-                        "Language ID must be string or Intl.Locale",
-                    ));
-                }
-            } else if let Some(s) = item.as_string() {
-                let raw = s.to_string()?;
-                parse_bcp47_tag(&raw).map_err(|msg| Exception::throw_range(ctx, &msg))?
-            } else {
-                return Err(Exception::throw_type(
-                    ctx,
-                    "Language ID must be string or Intl.Locale",
-                ));
-            };
-            let canonical = parsed.base_name();
-            if !out.contains(&canonical) {
-                out.push(canonical);
+        let raw = item.get::<Coerced<String>>()?.0;
+        parse_bcp47_tag(&raw)
+            .map(|parsed| parsed.to_tag_string())
+            .map_err(|msg| Exception::throw_range(ctx, &msg))
+    }
+    if val.is_string()
+        || val
+            .as_object()
+            .is_some_and(|obj| obj.instance_of::<Locale>())
+    {
+        return Ok(vec![canonical(ctx, val)?]);
+    }
+    // CanonicalizeLocaleList uses array-like indexing, including inherited
+    // indices. Array.from would consume iterators and materialize holes.
+    let Some(obj) = val.as_object() else {
+        return Ok(Vec::new());
+    };
+    let len = obj.get::<_, Coerced<f64>>("length")?.0 as u32;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for index in 0..len {
+        if obj.contains_key(index)? {
+            let tag = canonical(ctx, obj.get(index)?)?;
+            if seen.insert(tag.clone()) {
+                out.push(tag);
             }
         }
-        return Ok(out);
     }
-    Err(Exception::throw_type(
-        ctx,
-        "Language ID must be string, Intl.Locale, or array",
-    ))
+    Ok(out)
 }
 
 pub(crate) fn resolve_locale_arg<'js>(
@@ -874,22 +871,38 @@ pub(crate) fn resolve_locale_arg<'js>(
         .unwrap_or_else(|| "en-US".to_string()))
 }
 
-pub(crate) fn supported_locales_of_impl<'js>(
-    ctx: &Ctx<'js>,
-    locales: Option<Value<'js>>,
-    options: Option<Object<'js>>,
-) -> Result<Array<'js>> {
-    if let Some(opts) = options {
-        if let Some(lm) = opts.get::<_, Option<String>>("localeMatcher")? {
-            if lm != "lookup" && lm != "best fit" {
-                return Err(Exception::throw_range(ctx, "Invalid localeMatcher option"));
+pub(super) fn supported_locales_of<'js>(
+    ctx: Ctx<'js>,
+    locales: Opt<Value<'js>>,
+    options: Opt<Value<'js>>,
+) -> Result<Vec<String>> {
+    let mut list = canonicalize_locale_list(&ctx, locales.0)?;
+    if let Some(options) = options.0 {
+        if options.is_null() {
+            return Err(Exception::throw_type(
+                &ctx,
+                "Cannot convert null to options",
+            ));
+        }
+        if let Some(opts) = options.as_object() {
+            let matcher: Value = opts.get("localeMatcher")?;
+            if !matcher.is_undefined()
+                && !matches!(
+                    matcher.get::<Coerced<String>>()?.as_str(),
+                    "lookup" | "best fit"
+                )
+            {
+                return Err(Exception::throw_range(&ctx, "Invalid localeMatcher option"));
             }
         }
     }
-    let list = canonicalize_locale_list(ctx, locales)?;
-    let arr = Array::new(ctx.clone())?;
-    for (i, tag) in list.into_iter().enumerate() {
-        arr.set(i, tag)?;
-    }
-    Ok(arr)
+    list.retain(|tag| crate::cldr_data::lookup_locale(tag).is_some());
+    Ok(list)
+}
+
+pub(super) fn get_canonical_locales<'js>(
+    ctx: Ctx<'js>,
+    locales: Opt<Value<'js>>,
+) -> Result<Vec<String>> {
+    canonicalize_locale_list(&ctx, locales.0)
 }

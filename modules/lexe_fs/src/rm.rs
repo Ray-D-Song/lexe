@@ -1,8 +1,9 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 use crate::errors::throw_fs_error;
-use lexe_utils::result::ResultExt;
-use rquickjs::{function::Opt, Ctx, Object, Result};
+use lexe_utils::{error::invalid_arg, result::ResultExt};
+use rquickjs::{function::Opt, Ctx, Exception, Promise, Result, Value};
+use std::{io, time::Duration};
 use tokio::fs;
 
 /// `fs.promises.unlink(path)`.
@@ -21,119 +22,178 @@ pub fn unlink_sync(ctx: Ctx<'_>, path: String) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::manual_async_fn)]
-pub async fn rmdir<'js>(
-    ctx: Ctx<'js>,
+// Never follow a symlink when choosing between unlink and recursive removal.
+// In particular force only suppresses ENOENT, not EISDIR or access failures.
+struct Removal {
     path: String,
-    options: Opt<Option<Object<'js>>>,
-) -> Result<()> {
-    lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
-    let recursive = get_params_rm_dir(Opt(options.0.flatten()));
-
-    if recursive {
-        fs::remove_dir_all(&path).await
-    } else {
-        fs::remove_dir(&path).await
-    }
-    .or_throw_msg(&ctx, &["Can't remove dir \"", &path, "\""].concat())?;
-
-    Ok(())
+    dir_only: bool,
+    force: bool,
+    recursive: bool,
+    max_retries: u32,
+    retry_delay: u32,
 }
 
-#[allow(clippy::manual_async_fn)]
-pub fn rmdir_sync<'js>(
-    ctx: Ctx<'js>,
-    path: String,
-    options: Opt<Option<Object<'js>>>,
-) -> Result<()> {
-    lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
-    let recursive = get_params_rm_dir(Opt(options.0.flatten()));
-
-    if recursive {
-        std::fs::remove_dir_all(&path)
-    } else {
-        std::fs::remove_dir(&path)
+impl Removal {
+    fn prepare<'js>(
+        ctx: &Ctx<'js>,
+        path: Value<'js>,
+        options: Opt<Value<'js>>,
+        dir_only: bool,
+    ) -> Result<Self> {
+        let path = crate::realpath::validated_path(ctx, path)?;
+        let mut op = Self {
+            path,
+            dir_only,
+            recursive: false,
+            force: false,
+            max_retries: 0,
+            retry_delay: 100,
+        };
+        if let Some(value) = options.0.filter(|v| !v.is_undefined()) {
+            let obj = value
+                .as_object()
+                .filter(|_| !value.is_array() && !value.is_function())
+                .ok_or_else(|| invalid_arg(ctx, "options", "object", Some(&value)))?;
+            for entry in obj.props::<String, Value>() {
+                let (name, value) = entry?;
+                let boolean = || {
+                    value.as_bool().ok_or_else(|| {
+                        invalid_arg(ctx, &format!("options.{name}"), "boolean", Some(&value))
+                    })
+                };
+                match name.as_str() {
+                    "recursive" => op.recursive = boolean()?,
+                    "force" if !dir_only => op.force = boolean()?,
+                    "maxRetries" => {
+                        op.max_retries = crate::validate::integer(
+                            ctx,
+                            &value,
+                            "options.maxRetries",
+                            0.,
+                            u32::MAX as f64,
+                        )? as u32
+                    },
+                    "retryDelay" => {
+                        op.retry_delay = crate::validate::integer(
+                            ctx,
+                            &value,
+                            "options.retryDelay",
+                            0.,
+                            i32::MAX as f64,
+                        )? as u32
+                    },
+                    _ => {},
+                }
+            }
+        }
+        lexe_utils::permissions::ensure_fs_write(ctx, &op.path)?;
+        Ok(op)
     }
-    .or_throw_msg(&ctx, &["Can't remove dir \"", &path, "\""].concat())?;
 
-    Ok(())
-}
-
-pub async fn rmfile<'js>(
-    ctx: Ctx<'js>,
-    path: String,
-    options: Opt<Option<Object<'js>>>,
-) -> Result<()> {
-    lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
-    let (recursive, force) = get_params_rm(Opt(options.0.flatten()));
-
-    let res = async move {
-        let is_dir = fs::metadata(&path)
-            .await
-            .map(|metadata| metadata.is_dir())
-            .or_throw(&ctx)?;
-
-        (if is_dir && recursive {
-            fs::remove_dir_all(&path).await
-        } else if is_dir && !recursive {
-            fs::remove_dir(&path).await
+    fn attempt(&self) -> io::Result<()> {
+        let meta = std::fs::symlink_metadata(&self.path)?;
+        if !meta.is_dir() {
+            if self.dir_only {
+                return std::fs::remove_dir(&self.path);
+            }
+            return std::fs::remove_file(&self.path);
+        }
+        if self.recursive {
+            std::fs::remove_dir_all(&self.path)
+        } else if self.dir_only {
+            std::fs::remove_dir(&self.path)
         } else {
-            fs::remove_file(&path).await
+            Err(io::ErrorKind::IsADirectory.into())
+        }
+    }
+
+    fn run(&self) -> io::Result<()> {
+        let mut retries = 0u32;
+        loop {
+            match self.attempt() {
+                Err(e) if self.force && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e)
+                    if self.recursive
+                        && retries < self.max_retries
+                        && matches!(
+                            crate::errors::io_error_code(&e),
+                            "EBUSY" | "EMFILE" | "ENFILE" | "ENOTEMPTY" | "EPERM"
+                        ) =>
+                {
+                    retries += 1;
+                    std::thread::sleep(Duration::from_millis(
+                        u64::from(self.retry_delay) * u64::from(retries),
+                    ));
+                },
+                result => return result,
+            }
+        }
+    }
+
+    fn result(&self, ctx: &Ctx<'_>, result: io::Result<()>) -> Result<()> {
+        match result {
+            Err(e) if !self.dir_only && e.kind() == io::ErrorKind::IsADirectory => {
+                let err = Exception::from_message(
+                    ctx.clone(),
+                    &format!(
+                        "Path is a directory: rm returned EISDIR (is a directory) {}",
+                        self.path
+                    ),
+                )?;
+                let obj = err.as_object();
+                obj.set("name", "SystemError")?;
+                obj.set("code", "ERR_FS_EISDIR")?;
+                obj.set("syscall", "rm")?;
+                obj.set("path", self.path.as_str())?;
+                Err(err.throw())
+            },
+            other => other.map_err(|e| {
+                throw_fs_error(
+                    ctx,
+                    e,
+                    if self.dir_only { "rmdir" } else { "rm" },
+                    &self.path,
+                )
+            }),
+        }
+    }
+
+    async fn execute(self, ctx: Ctx<'_>) -> Result<()> {
+        let (op, result) = tokio::task::spawn_blocking(move || {
+            let result = self.run();
+            (self, result)
         })
-        .or_throw_msg(&ctx, &["Can't remove file \"", &path, "\""].concat())?;
-
-        Ok(())
+        .await
+        .or_throw(&ctx)?;
+        op.result(&ctx, result)
     }
-    .await;
-
-    if !force {
-        return res;
-    }
-
-    Ok(())
 }
 
-pub fn rmfile_sync(ctx: Ctx<'_>, path: String, options: Opt<Option<Object<'_>>>) -> Result<()> {
-    lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
-    let (recursive, force) = get_params_rm(Opt(options.0.flatten()));
-
-    let res = (|| -> Result<()> {
-        let is_dir = std::fs::metadata(&path).map(|metadata| metadata.is_dir())?;
-
-        (if is_dir && recursive {
-            std::fs::remove_dir_all(&path)
-        } else if is_dir && !recursive {
-            std::fs::remove_dir(&path)
-        } else {
-            std::fs::remove_file(&path)
-        })?;
-
-        Ok(())
-    })();
-
-    if !force {
-        return res;
-    }
-
-    Ok(())
+pub fn remove_sync<'js, const DIR: bool>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    options: Opt<Value<'js>>,
+) -> Result<()> {
+    let op = Removal::prepare(&ctx, path, options, DIR)?;
+    op.result(&ctx, op.run())
 }
 
-fn get_params_rm_dir(options: Opt<Object>) -> bool {
-    let mut recursive = false;
-
-    if let Some(options) = options.0 {
-        recursive = options.get("recursive").unwrap_or_default();
-    }
-    recursive
+pub async fn remove<'js, const DIR: bool>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    options: Opt<Value<'js>>,
+) -> Result<()> {
+    Removal::prepare(&ctx, path, options, DIR)?
+        .execute(ctx)
+        .await
 }
 
-fn get_params_rm(options: Opt<Object>) -> (bool, bool) {
-    let mut recursive = false;
-    let mut force = false;
-
-    if let Some(options) = options.0 {
-        recursive = options.get("recursive").unwrap_or_default();
-        force = options.get("force").unwrap_or_default();
-    }
-    (recursive, force)
+pub fn remove_callback<'js>(
+    ctx: Ctx<'js>,
+    dir_only: bool,
+    path: Value<'js>,
+    options: Opt<Value<'js>>,
+) -> Result<Promise<'js>> {
+    let op = Removal::prepare(&ctx, path, options, dir_only)?;
+    Promise::wrap_future(&ctx, op.execute(ctx.clone()))
 }

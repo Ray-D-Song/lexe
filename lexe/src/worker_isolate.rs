@@ -48,9 +48,36 @@ fn run_worker_isolate(start: WorkerIsolateStart) {
 async fn run_worker_isolate_async(
     start: WorkerIsolateStart,
 ) -> Result<(i32, Option<WorkerError>), WorkerError> {
-    let sqlite_enabled = !lexe_process::exec_argv()
-        .iter()
-        .any(|arg| arg == "--no-experimental-sqlite");
+    let mut preloads = Vec::new();
+    // Node's CommonJS worker eval path exposes execArgv without running the
+    // entry-module preloads. File and data URL entries use the module loader.
+    if !start.eval {
+        let mut flags = start.env_flags.iter().chain(&start.exec_argv);
+        while let Some(flag) = flags.next() {
+            let specifier = if flag == "--import" {
+                flags.next().map(String::as_str)
+            } else {
+                flag.strip_prefix("--import=")
+            };
+            if let Some(specifier) = specifier {
+                let url = if specifier.starts_with('.')
+                    || std::path::Path::new(specifier).is_absolute()
+                {
+                    let file = std::env::current_dir()
+                        .map_err(|e| e.to_string())?
+                        .join(specifier);
+                    Url::from_file_path(file)
+                        .map_err(|_| "Invalid worker preload path".to_string())?
+                        .to_string()
+                } else {
+                    specifier.to_owned()
+                };
+                preloads.push(url);
+            }
+        }
+    }
+    lexe_process::set_worker_args(start.argv, start.exec_argv, start.env_flags);
+    let sqlite_enabled = !lexe_process::has_exec_flag("--no-experimental-sqlite");
     let vm_opts = VmOptions {
         sqlite_enabled,
         max_stack_size: start.resource_limits.js_stack_bytes(),
@@ -105,8 +132,6 @@ async fn run_worker_isolate_async(
     let thread_id = start.thread_id;
     let env_mode = start.env_mode;
     let piped_stdin = start.piped_stdin;
-    let piped_stdout = start.piped_stdout;
-    let piped_stderr = start.piped_stderr;
     let resource_limits = start.resource_limits;
     let thread_inbox = start.thread_inbox;
 
@@ -192,32 +217,24 @@ async fn run_worker_isolate_async(
 
             let stdio_setup = format!(
                 r#"
-if ({piped_stdout} || {piped_stderr} || {piped_stdin}) {{
+{{
   const loadMod = (id) =>
     typeof require === "function" ? require(id) : process.getBuiltinModule(id);
   const streamMod = loadMod("node:stream");
-  if ({piped_stdout}) {{
-    const outStream = new streamMod.Writable({{
+  function workerOutput(write) {{
+    return new streamMod.Writable({{
       write(chunk, _enc, cb) {{
-        globalThis.__lexeWorkerWriteStdout(chunk);
+        write(chunk);
         cb();
       }},
     }});
-    Object.defineProperty(process, "stdout", {{ value: outStream, writable: true, configurable: true }});
   }}
-  if ({piped_stderr}) {{
-    const errStream = new streamMod.Writable({{
-      write(chunk, _enc, cb) {{
-        globalThis.__lexeWorkerWriteStderr(chunk);
-        cb();
-      }},
-    }});
-    Object.defineProperty(process, "stderr", {{ value: errStream, writable: true, configurable: true }});
-  }}
-  if ({piped_stdout} || {piped_stderr}) {{
-    const consoleMod = loadMod("node:console");
-    globalThis.console = new consoleMod.Console({{ stdout: process.stdout, stderr: process.stderr }});
-  }}
+  Object.defineProperties(process, {{
+    stdout: {{ value: workerOutput(globalThis.__lexeWorkerWriteStdout), writable: true, configurable: true }},
+    stderr: {{ value: workerOutput(globalThis.__lexeWorkerWriteStderr), writable: true, configurable: true }},
+  }});
+  const consoleMod = loadMod("node:console");
+  globalThis.console = new consoleMod.Console({{ stdout: process.stdout, stderr: process.stderr }});
   if ({piped_stdin}) {{
     const inStream = new streamMod.PassThrough();
     const stdinRef = typeof globalThis.__lexeCreateLoopRefController === "function"
@@ -256,7 +273,7 @@ if ({piped_stdout} || {piped_stderr} || {piped_stdin}) {{
                 } else {
                     start.script.clone()
                 }
-            } else if start.script.len() >= 5 && start.script[..5].eq_ignore_ascii_case("data:") {
+            } else if lexe_utils::string::is_data_url(&start.script) {
                 format!("await import({:?});", start.script)
             } else {
                 let script_path = resolve_script(&ctx, &start.script)?;
@@ -288,15 +305,22 @@ delete globalThis.__lexeWorkerBootstrapData;
 
             // Report readiness before user code can post a message or exit.
             let _ = to_main.send(WorkerToMain::Online);
-            let mut opts = rquickjs::context::EvalOptions::default();
-            opts.promise = true;
-            let promise = ctx.eval_with_options::<Promise, _>(body, opts)
-                .catch(&ctx)?;
+            let run = async {
+                let sources = preloads.into_iter().map(|specifier| format!("await import({specifier:?})"))
+                    .chain(std::iter::once(body));
+                for source in sources {
+                    let mut opts = rquickjs::context::EvalOptions::default();
+                    opts.promise = true;
+                    ctx.eval_with_options::<Promise, _>(source, opts)
+                        .catch(&ctx)?.into_future::<()>().await.catch(&ctx)?;
+                }
+                Ok::<_, WorkerError>(())
+            };
             tokio::select! {
                 biased;
                 _ = bootstrap_cancel.wait_for(|quit| *quit) => {},
                 _ = init_exit.wait() => {},
-                result = promise.into_future::<()>() => result.catch(&ctx)?,
+                result = run => result?,
             }
             Ok(())
         })

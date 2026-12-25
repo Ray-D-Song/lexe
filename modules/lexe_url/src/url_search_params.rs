@@ -1,14 +1,20 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::{cell::RefCell, collections::HashSet, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 use lexe_utils::{
-    class::IteratorDef,
     primordials::{BasePrimordials, Primordial},
+    string::UsvString,
 };
 use rquickjs::{
-    atom::PredefinedAtom, class::Trace, function::Opt, Array, Class, Coerced, Ctx, Exception,
-    FromJs, Function, IntoJs, Null, Object, Result, Symbol, Value,
+    atom::PredefinedAtom,
+    class::Trace,
+    function::{Opt, This},
+    Array, Class, Ctx, Exception, FromJs, Function, IntoJs, Null, Object, Result, Symbol, Value,
 };
 use url::Url;
 
@@ -33,6 +39,8 @@ pub struct URLSearchParams {
     // undering Url, and a RefCell allows interior mutability.
     #[qjs(skip_trace)]
     pub url: Rc<RefCell<Url>>,
+    #[qjs(skip_trace)]
+    revision: Cell<usize>,
 }
 
 // URLSearchParams is designed to operate directly on the underlying Url to
@@ -50,21 +58,15 @@ pub struct URLSearchParams {
 impl<'js> URLSearchParams {
     #[qjs(constructor)]
     pub fn new(ctx: Ctx<'js>, init: Opt<Value<'js>>) -> Result<Self> {
-        if let Some(init) = init.into_inner() {
-            if init.is_string() {
-                let string: String = Coerced::from_js(&ctx, init)?.0;
-                return Ok(Self::from_str(string));
-            } else if init.is_array() {
-                return Self::from_array(&ctx, unsafe { init.into_array().unwrap_unchecked() });
-            } else if init.is_object() {
-                return Self::from_object(&ctx, unsafe { init.into_object().unwrap_unchecked() });
-            }
+        match init.0 {
+            Some(value) if value.is_object() => {
+                Self::from_object(&ctx, Object::from_js(&ctx, value)?)
+            },
+            Some(value) if !value.is_null() && !value.is_undefined() => {
+                Ok(Self::from_str(UsvString::from_js(&ctx, value)?.0))
+            },
+            _ => Ok(Self::empty()),
         }
-        let url: Url = unsafe { "http://example.com".parse().unwrap_unchecked() };
-
-        Ok(URLSearchParams {
-            url: Rc::new(RefCell::new(url)),
-        })
     }
 
     //
@@ -85,7 +87,8 @@ impl<'js> URLSearchParams {
     // Instance methods
     //
 
-    pub fn append(&mut self, key: Coerced<String>, value: Coerced<String>) {
+    pub fn append(&self, key: UsvString, value: UsvString) {
+        self.changed();
         convert_trailing_space(&mut self.url.borrow_mut());
 
         self.url
@@ -94,12 +97,11 @@ impl<'js> URLSearchParams {
             .append_pair(key.as_str(), value.as_str());
     }
 
-    pub fn delete(&mut self, ctx: Ctx<'js>, key: Coerced<String>, value: Opt<Value<'js>>) {
-        convert_trailing_space(&mut self.url.borrow_mut());
-
+    pub fn delete(&self, ctx: Ctx<'js>, key: UsvString, value: Opt<Value<'js>>) -> Result<()> {
         let key = key.0;
-
-        let value = get_coerced_string_value(&ctx, value);
+        let value = optional_value(&ctx, value)?;
+        self.changed();
+        convert_trailing_space(&mut self.url.borrow_mut());
 
         let new_pairs: Vec<_> = self
             .url
@@ -123,22 +125,42 @@ impl<'js> URLSearchParams {
         } else {
             self.url.borrow_mut().set_query(None);
         }
-    }
-
-    pub fn entries(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        self.js_iterator(ctx)
-    }
-
-    pub fn for_each(&self, callback: Function<'js>) -> Result<()> {
-        self.url
-            .borrow()
-            .query_pairs()
-            .into_owned()
-            .try_for_each(|(k, v)| callback.call((v, k)))?;
         Ok(())
     }
 
-    pub fn get(&mut self, ctx: Ctx<'js>, key: String) -> Result<Value<'js>> {
+    pub fn entries(
+        this: This<Class<'js, Self>>,
+        ctx: Ctx<'js>,
+    ) -> Result<Class<'js, URLSearchParamsIter<'js>>> {
+        Self::iterator(this, ctx)
+    }
+
+    pub fn for_each(
+        this: This<Class<'js, Self>>,
+        callback: Function<'js>,
+        this_arg: Opt<Value<'js>>,
+    ) -> Result<()> {
+        // A callback can edit this list or replace the owning URL's search string.
+        // Never keep a URL or class borrow across JavaScript calls.
+        let mut iter = URLSearchParamsIter::new(this.0.clone(), IterKind::Entries);
+        while let Some((key, value)) = iter.next_pair() {
+            callback.call::<_, ()>((
+                This(
+                    this_arg
+                        .0
+                        .clone()
+                        .unwrap_or_else(|| Value::new_undefined(callback.ctx().clone())),
+                ),
+                value,
+                key,
+                this.0.clone(),
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn get(&self, ctx: Ctx<'js>, key: UsvString) -> Result<Value<'js>> {
+        let key = key.0;
         match self
             .url
             .borrow()
@@ -151,7 +173,8 @@ impl<'js> URLSearchParams {
         }
     }
 
-    pub fn get_all(&mut self, key: String) -> Vec<String> {
+    pub fn get_all(&self, key: UsvString) -> Vec<String> {
+        let key = key.0;
         self.url
             .borrow()
             .query_pairs()
@@ -159,53 +182,39 @@ impl<'js> URLSearchParams {
             .collect()
     }
 
-    pub fn has(&self, ctx: Ctx<'js>, key: Coerced<String>, value: Opt<Value<'js>>) -> bool {
-        let value = get_coerced_string_value(&ctx, value);
+    pub fn has(&self, ctx: Ctx<'js>, key: UsvString, value: Opt<Value<'js>>) -> Result<bool> {
+        let value = optional_value(&ctx, value)?;
         let key = key.0;
-        self.url.borrow().query_pairs().any(|(k, v)| {
+        Ok(self.url.borrow().query_pairs().any(|(k, v)| {
             if let Some(value) = value.as_ref() {
                 return *k == key && *v == *value;
             }
             *k == key
-        })
+        }))
     }
 
-    pub fn keys(&mut self) -> Vec<String> {
-        self.url
-            .borrow()
-            .query_pairs()
-            .map(|(k, _)| k.to_string())
-            .collect()
+    pub fn keys(
+        this: This<Class<'js, Self>>,
+        ctx: Ctx<'js>,
+    ) -> Result<Class<'js, URLSearchParamsIter<'js>>> {
+        Class::instance(ctx, URLSearchParamsIter::new(this.0, IterKind::Keys))
     }
 
-    pub fn set(&mut self, key: Coerced<String>, value: Coerced<String>) {
+    pub fn set(&self, key: UsvString, value: UsvString) {
+        self.changed();
         convert_trailing_space(&mut self.url.borrow_mut());
 
-        let key = key.0;
-        let value = value.0;
-
-        // Use a HashSet just to filter duplicates
-        let mut uniques = HashSet::new();
-        let mut new_query_pairs: Vec<(String, String)> = Vec::new();
-
-        for (k, v) in self.url.borrow().query_pairs() {
-            // Update the value for an existing key
-            let value = if k == key {
-                value.clone()
-            } else {
-                v.to_string()
-            };
-
-            let query_pair = (k.to_string(), value);
-            if uniques.insert(query_pair.clone()) {
-                new_query_pairs.push(query_pair);
+        let mut replacement = Some(value.0);
+        let mut new_query_pairs = Vec::new();
+        for (name, val) in self.url.borrow().query_pairs() {
+            if name != key.0 {
+                new_query_pairs.push((name.into_owned(), val.into_owned()));
+            } else if let Some(val) = replacement.take() {
+                new_query_pairs.push((name.into_owned(), val));
             }
         }
-
-        // Append a new key/value pair
-        let query_pair = (key, value);
-        if uniques.insert(query_pair.clone()) {
-            new_query_pairs.push(query_pair);
+        if let Some(val) = replacement {
+            new_query_pairs.push((key.0, val));
         }
 
         self.url
@@ -215,10 +224,11 @@ impl<'js> URLSearchParams {
             .extend_pairs(new_query_pairs);
     }
 
-    pub fn sort(&mut self) {
+    pub fn sort(&self) {
+        self.changed();
         let mut new_pairs: Vec<(String, String)> =
             self.url.borrow().query_pairs().into_owned().collect();
-        new_pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
+        new_pairs.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
 
         if new_pairs.is_empty() {
             self.url.borrow_mut().set_query(None);
@@ -252,165 +262,199 @@ impl<'js> URLSearchParams {
         )
     }
 
-    pub fn values(&mut self) -> Vec<String> {
-        self.url
-            .borrow()
-            .query_pairs()
-            .map(|(_, v)| v.to_string())
-            .collect()
+    pub fn values(
+        this: This<Class<'js, Self>>,
+        ctx: Ctx<'js>,
+    ) -> Result<Class<'js, URLSearchParamsIter<'js>>> {
+        Class::instance(ctx, URLSearchParamsIter::new(this.0, IterKind::Values))
     }
 
     #[qjs(rename = PredefinedAtom::SymbolIterator)]
-    pub fn iterator(&self, ctx: Ctx<'js>) -> Result<Class<'js, URLSearchParamsIter>> {
-        Class::instance(
-            ctx,
-            URLSearchParamsIter {
-                index: 0,
-                params: self.clone(),
-            },
-        )
+    pub fn iterator(
+        this: This<Class<'js, Self>>,
+        ctx: Ctx<'js>,
+    ) -> Result<Class<'js, URLSearchParamsIter<'js>>> {
+        Class::instance(ctx, URLSearchParamsIter::new(this.0, IterKind::Entries))
     }
 }
 
 impl<'js> URLSearchParams {
+    pub(super) fn changed(&self) {
+        self.revision.set(self.revision.get().wrapping_add(1));
+    }
+
+    fn empty() -> Self {
+        Self::from_url(&Rc::new(RefCell::new(
+            Url::parse("http://example.com").unwrap(),
+        )))
+    }
+
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(query: String) -> Self {
-        let query = if !query.starts_with('?') {
-            ["?", &query].concat()
-        } else {
-            query
-        };
-        let url = unsafe {
-            "http://example.com"
-                .parse::<Url>()
-                .unwrap_unchecked()
-                .join(&query)
-                .unwrap_unchecked()
-        };
-        Self {
-            url: Rc::new(RefCell::new(url)),
-        }
+        let params = Self::empty();
+        let raw = query.strip_prefix('?').unwrap_or(&query);
+        params
+            .url
+            .borrow_mut()
+            .query_pairs_mut()
+            .extend_pairs(url::form_urlencoded::parse(raw.as_bytes()));
+        params
     }
 
     pub fn from_url(url: &Rc<RefCell<Url>>) -> Self {
         Self {
             url: Rc::clone(url),
+            revision: Cell::new(0),
         }
     }
 
-    pub fn from_array(ctx: &Ctx<'js>, array: Array) -> Result<Self> {
-        let mut url: Url = "http://example.com".parse().unwrap();
-        let query_pairs: Vec<(String, String)> = array
-            .into_iter()
-            .map(|value| {
-                if let Ok(value) = value {
-                    if let Some(pair) = value.as_array() {
-                        if pair.len() == 2 {
-                            if let Ok(key) = pair.get::<Coerced<String>>(0) {
-                                if let Ok(value) = pair.get::<Coerced<String>>(1) {
-                                    return Ok((key.to_string(), value.to_string()));
-                                }
-                            }
-                        }
-                    }
-                };
-                Err(Exception::throw_type(
-                    ctx,
-                    "Invalid tuple: Each query pair must be an iterable [name, value] tuple",
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .collect();
-
-        url.query_pairs_mut().extend_pairs(query_pairs);
-
-        Ok(Self {
-            url: Rc::new(RefCell::new(url)),
-        })
+    pub fn from_array(ctx: &Ctx<'js>, array: Array<'js>) -> Result<Self> {
+        let params = Self::empty();
+        let invalid = || {
+            Exception::throw_type(
+                ctx,
+                "Each query pair must be an iterable [name, value] tuple",
+            )
+        };
+        let from = &BasePrimordials::get(ctx)?.function_array_from;
+        for item in array {
+            let item = item?;
+            let object = item.as_object().ok_or_else(invalid)?;
+            if !object
+                .get::<_, Value>(Symbol::iterator(ctx.clone()))?
+                .is_function()
+            {
+                return Err(invalid());
+            }
+            let pair: Array = from.call((item,))?;
+            if pair.len() != 2 {
+                return Err(invalid());
+            }
+            let name = pair.get::<UsvString>(0)?;
+            let value = pair.get::<UsvString>(1)?;
+            params
+                .url
+                .borrow_mut()
+                .query_pairs_mut()
+                .append_pair(&name, &value);
+        }
+        Ok(params)
     }
 
     pub fn from_object(ctx: &Ctx<'js>, object: Object<'js>) -> Result<Self> {
-        let iterator = Symbol::iterator(ctx.clone());
-        if object.contains_key(iterator)? {
-            let query_pairs: Array = BasePrimordials::get(ctx)?
+        let iterator: Value = object.get(Symbol::iterator(ctx.clone()))?;
+        if !iterator.is_undefined() && !iterator.is_null() {
+            let entries = BasePrimordials::get(ctx)?
                 .function_array_from
                 .call((object,))?;
-            return Self::from_array(ctx, query_pairs);
+            return Self::from_array(ctx, entries);
         }
 
-        let mut url: Url = "http://example.com".parse().unwrap();
-        let query_pairs: Vec<(String, String)> = object
-            .keys::<Value<'js>>()
-            .map(|key| {
-                let key = key?;
-                let key_string: String = Coerced::from_js(ctx, key.clone())?.0;
-                let value: String = object.get::<_, Coerced<String>>(key)?.0;
-                Ok((key_string, value))
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .collect();
-
-        url.query_pairs_mut().extend_pairs(query_pairs);
-
-        Ok(Self {
-            url: Rc::new(RefCell::new(url)),
-        })
+        // Web IDL record keys can collide after lone surrogates are replaced.
+        // Replace the value while preserving the first insertion position.
+        let mut positions = HashMap::<String, usize>::new();
+        let mut pairs = Vec::<(String, String)>::new();
+        for key in object.keys::<Value<'js>>() {
+            let key = key?;
+            let name = UsvString::from_js(ctx, key.clone())?.0;
+            let value = object.get::<_, UsvString>(key)?.0;
+            if let Some(index) = positions.get(&name) {
+                pairs[*index].1 = value;
+            } else {
+                positions.insert(name.clone(), pairs.len());
+                pairs.push((name, value));
+            }
+        }
+        let params = Self::empty();
+        params
+            .url
+            .borrow_mut()
+            .query_pairs_mut()
+            .extend_pairs(pairs);
+        Ok(params)
     }
+}
+
+#[derive(rquickjs::JsLifetime)]
+enum IterKind {
+    Entries,
+    Keys,
+    Values,
 }
 
 #[derive(Trace, rquickjs::JsLifetime)]
 #[rquickjs::class]
-pub struct URLSearchParamsIter {
-    params: URLSearchParams,
-    index: u32,
+pub struct URLSearchParamsIter<'js> {
+    params: Class<'js, URLSearchParams>,
+    #[qjs(skip_trace)]
+    kind: IterKind,
+    index: usize,
+    revision: Option<usize>,
+    #[qjs(skip_trace)]
+    pairs: std::vec::IntoIter<(String, String)>,
+}
+
+impl<'js> URLSearchParamsIter<'js> {
+    fn new(params: Class<'js, URLSearchParams>, kind: IterKind) -> Self {
+        Self {
+            params,
+            kind,
+            index: 0,
+            revision: None,
+            pairs: Vec::new().into_iter(),
+        }
+    }
+
+    fn next_pair(&mut self) -> Option<(String, String)> {
+        let params = self.params.borrow();
+        let revision = params.revision.get();
+        if self.revision != Some(revision) {
+            self.pairs = params
+                .url
+                .borrow()
+                .query_pairs()
+                .into_owned()
+                .skip(self.index)
+                .collect::<Vec<_>>()
+                .into_iter();
+            self.revision = Some(revision);
+        }
+        let pair = self.pairs.next()?;
+        self.index += 1;
+        Some(pair)
+    }
 }
 
 #[rquickjs::methods]
-impl<'js> URLSearchParamsIter {
+impl<'js> URLSearchParamsIter<'js> {
+    #[qjs(rename = PredefinedAtom::SymbolIterator)]
+    pub fn iterator(this: This<Class<'js, Self>>) -> Class<'js, Self> {
+        this.0
+    }
+
     pub fn next(&mut self, ctx: Ctx<'js>) -> Result<Object<'js>> {
         let obj = Object::new(ctx.clone())?;
-        let value = (*self.params.url.borrow())
-            .query_pairs()
-            .nth(self.index as _)
-            .map(|(k, v)| vec![k.to_string(), v.to_string()]);
-
-        if let Some(value) = value {
+        if let Some((name, value)) = self.next_pair() {
             obj.set("done", false)?;
-            obj.set("value", value)?;
+            match self.kind {
+                IterKind::Entries => obj.set("value", vec![name, value])?,
+                IterKind::Keys => obj.set("value", name)?,
+                IterKind::Values => obj.set("value", value)?,
+            }
         } else {
             obj.set("done", true)?;
+            obj.set("value", Value::new_undefined(ctx))?;
         }
-
-        self.index += 1;
-
         Ok(obj)
     }
 }
 
-impl<'js> IteratorDef<'js> for URLSearchParams {
-    fn js_entries(&self, ctx: Ctx<'js>) -> Result<Array<'js>> {
-        let array = Array::new(ctx.clone())?;
-        for (idx, (key, value)) in self.url.borrow().query_pairs().into_owned().enumerate() {
-            let entry = Array::new(ctx.clone())?;
-            entry.set(0, key)?;
-            entry.set(1, value)?;
-            array.set(idx, entry)?;
-        }
-        Ok(array)
-    }
-}
-
-fn get_coerced_string_value<'js>(ctx: &Ctx<'js>, value: Opt<Value<'js>>) -> Option<String> {
-    if let Some(value) = value.0 {
-        if !value.is_undefined() {
-            if let Ok(value) = Coerced::<String>::from_js(ctx, value) {
-                return Some(value.0);
-            }
-        }
-    };
-    None
+fn optional_value<'js>(ctx: &Ctx<'js>, value: Opt<Value<'js>>) -> Result<Option<String>> {
+    value
+        .0
+        .filter(|v| !v.is_undefined())
+        .map(|v| UsvString::from_js(ctx, v).map(|s| s.0))
+        .transpose()
 }
 
 #[cfg(test)]
@@ -610,6 +654,7 @@ mod tests {
     #[tokio::test]
     async fn test_new_array() {
         test_sync_with(|ctx| {
+            BasePrimordials::init(&ctx)?;
             Class::<URLSearchParams>::define(&ctx.globals()).unwrap();
             let result = ctx
                 .eval::<String, _>(

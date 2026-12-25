@@ -345,3 +345,14 @@ describe("util.types native, module namespace, and cross-realm parity", () => {
 });
 
 void Duplex;
+
+it("round trips quoted MIME parameters, separators, spaces and escaped quotes", () => {
+  const mime = new util.MIMEType('text/plain; A="a;b"; a=second');
+  mime.params.set("K", 'a "b"');
+  expect(mime.params.get("a")).toBe("a;b");
+  expect(mime.params.get("K")).toBe('a "b"');
+  expect(String(mime.params)).toBe('a="a;b";K="a \\"b\\""');
+  expect(JSON.stringify(mime.params)).toBe(JSON.stringify(String(mime.params)));
+  expect(new util.MIMEType(String(mime)).params.get("k")).toBe('a "b"');
+  expect(() => mime.params.set("k", "\n")).toThrow(TypeError);
+});

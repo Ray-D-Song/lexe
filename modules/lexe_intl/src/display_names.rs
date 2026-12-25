@@ -1,9 +1,9 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use rquickjs::{atom::PredefinedAtom, function::Opt, Array, Ctx, Exception, Object, Result, Value};
+use rquickjs::{atom::PredefinedAtom, function::Opt, Ctx, Exception, Object, Result, Value};
 
-use crate::locale::{parse_bcp47_tag, resolve_locale_arg, supported_locales_of_impl};
+use crate::locale::{parse_bcp47_tag, resolve_locale_arg};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DisplayNamesType {
@@ -777,15 +777,6 @@ impl DisplayNames {
             fallback,
             language_display,
         })
-    }
-
-    #[qjs(static, rename = "supportedLocalesOf")]
-    pub fn supported_locales_of<'js>(
-        ctx: Ctx<'js>,
-        locales: Opt<Value<'js>>,
-        options: Opt<Object<'js>>,
-    ) -> Result<Array<'js>> {
-        supported_locales_of_impl(&ctx, locales.into_inner(), options.into_inner())
     }
 
     pub fn of<'js>(&self, ctx: Ctx<'js>, code: Value<'_>) -> Result<Value<'js>> {

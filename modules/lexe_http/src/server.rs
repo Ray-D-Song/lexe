@@ -3026,13 +3026,9 @@ impl<'js> Server<'js> {
 }
 
 fn not_running_error<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
-    let error = Exception::from_message(ctx.clone(), "Server is not running.")?;
-    let value = error.into_value();
-    if let Some(object) = value.as_object() {
-        let code = rquickjs::String::from_str(ctx.clone(), "ERR_SERVER_NOT_RUNNING")?;
-        object.set("code", code)?;
-    }
-    Ok(value)
+    let error = lexe_utils::error::system_error(ctx, "Server is not running.")?;
+    error.set("code", "ERR_SERVER_NOT_RUNNING")?;
+    Ok(error.into_value())
 }
 
 fn emit_close_if_ready<'js>(ctx: &Ctx<'js>, server: Class<'js, Server<'js>>) -> Result<()> {

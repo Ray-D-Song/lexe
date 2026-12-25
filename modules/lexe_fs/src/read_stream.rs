@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `fs.createReadStream` built on embedded `stream.Readable`.
 //!
-//! Path coercion reuses [`crate::realpath::path_from_value_create_read_stream`]
+//! Path coercion reuses [`crate::realpath::validated_path`]
 //! unless `options.fd` is supplied with `null`/`undefined` path. Supports
 //! `fd` (numeric descriptor or `FileHandle`), `signal` (`AbortSignal`),
 //! custom `fs` providers, `autoClose`, `emitClose`, `start`, and `end`.
 
 use rquickjs::{function::Opt, Ctx, Function, Result, Value};
 
-use crate::realpath::path_from_value_create_read_stream;
+use crate::realpath::validated_path;
 
 /// JS implementation that expects `path` (string or null when `options.fd` is set).
 const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function () {
@@ -234,14 +234,12 @@ const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function () {
 
     if (fdOpt !== null) {
       stream.fd = isFileHandle ? fdOpt.fd : fdOpt;
-      stream.pending = false;
       openPromise = Promise.resolve();
       queueMicrotask(() => {
         if (!stream.destroyed) stream.emit("ready");
       });
     } else {
       stream.fd = null;
-      stream.pending = true;
     }
 
     function ensureOpen() {
@@ -264,7 +262,6 @@ const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function () {
             return;
           }
           stream.fd = openedFd;
-          stream.pending = false;
           stream.emit("open", openedFd);
           stream.emit("ready");
           resolve();
@@ -349,7 +346,7 @@ pub fn create_read_stream<'js>(
         if has_fd_option(options.0.as_ref()) && (path.is_null() || path.is_undefined()) {
             Value::new_null(ctx.clone())
         } else {
-            rquickjs::IntoJs::into_js(path_from_value_create_read_stream(&ctx, path)?, &ctx)?
+            rquickjs::IntoJs::into_js(validated_path(&ctx, path)?, &ctx)?
         };
     let impl_fn = create_impl_function(&ctx)?;
     match options.0 {

@@ -231,6 +231,7 @@ fn default_json_handler<'js>(ctx: Ctx<'js>, module: Object<'js>, filename: Strin
 
 #[cfg(feature = "napi")]
 fn default_node_handler<'js>(ctx: Ctx<'js>, module: Object<'js>, filename: String) -> Result<()> {
+    lexe_process::ensure_addon(&ctx)?;
     let ctx_ptr = ctx.as_raw();
     let exports: Object = module.get("exports")?;
     let exports_val = exports.clone().into_value().as_raw();

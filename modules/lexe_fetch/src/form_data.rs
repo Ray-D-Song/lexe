@@ -6,10 +6,11 @@ use std::{
 };
 
 use lexe_buffer::{Blob, File};
+use lexe_utils::string::usv_string as value_to_usv_string;
 use lexe_utils::{class::IteratorDef, object::map_to_entries, result::ResultExt};
 use rand::RngExt;
 use rquickjs::{
-    atom::PredefinedAtom, class::Trace, prelude::Opt, qjs, Array, Class, Ctx, Exception, Function,
+    atom::PredefinedAtom, class::Trace, prelude::Opt, Array, Class, Ctx, Exception, Function,
     IntoJs, JsLifetime, Result, Value,
 };
 
@@ -40,70 +41,6 @@ impl<'js> IteratorDef<'js> for FormData {
         let entries = self.entries.lock().or_throw(&ctx)?;
         map_to_entries(&ctx, entries.clone())
     }
-}
-
-fn value_to_usv_string<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<String> {
-    let raw = unsafe { qjs::JS_ToString(ctx.as_raw().as_ptr(), value.as_raw()) };
-    let js_val = unsafe { Value::from_raw(ctx.clone(), raw) };
-    if js_val.is_exception() {
-        return Err(rquickjs::Error::Exception);
-    }
-    let js_str = js_val
-        .into_string()
-        .ok_or_else(|| Exception::throw_type(ctx, "Expected string"))?;
-    let mut len = std::mem::MaybeUninit::uninit();
-    let ptr = unsafe {
-        qjs::JS_ToCStringLen2(
-            ctx.as_raw().as_ptr(),
-            len.as_mut_ptr(),
-            js_str.as_raw(),
-            true,
-        )
-    };
-    if ptr.is_null() {
-        return Err(rquickjs::Error::Exception);
-    }
-    let len = unsafe { len.assume_init() } as usize;
-    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
-    let units = cesu8_to_utf16(bytes);
-    unsafe { qjs::JS_FreeCString(ctx.as_raw().as_ptr(), ptr) };
-    Ok(char::decode_utf16(units)
-        .map(|r| r.unwrap_or('\u{FFFD}'))
-        .collect())
-}
-
-fn cesu8_to_utf16(bytes: &[u8]) -> Vec<u16> {
-    if bytes.is_ascii() {
-        return bytes.iter().map(|&b| b as u16).collect();
-    }
-    let mut units = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b0 = bytes[i];
-        let get = |n: usize| bytes.get(i + n).map_or(0, |b| (b & 0x3f) as u32);
-        match b0 {
-            0x00..=0x7f => {
-                units.push(b0 as u16);
-                i += 1;
-            },
-            0xc0..=0xdf => {
-                units.push((((b0 & 0x1f) as u32) << 6 | get(1)) as u16);
-                i += 2;
-            },
-            0xe0..=0xef => {
-                units.push((((b0 & 0x0f) as u32) << 12 | get(1) << 6 | get(2)) as u16);
-                i += 3;
-            },
-            _ => {
-                let cp = ((b0 & 0x07) as u32) << 18 | get(1) << 12 | get(2) << 6 | get(3);
-                let cp = cp - 0x10000;
-                units.push(0xd800 | (cp >> 10) as u16);
-                units.push(0xdc00 | (cp & 0x3ff) as u16);
-                i += 4;
-            },
-        }
-    }
-    units
 }
 
 fn build_form_value<'js>(

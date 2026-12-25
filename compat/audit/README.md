@@ -2,25 +2,33 @@
 
 This scanner compares Lexe with the pinned Node executable. The curated [CI manifest](../node-upstream/manifest.json) stays read-only during discovery and audit. CI updates still require the separate explicit `--update-manifest` command.
 
-See the [0.1.18 baseline](BASELINE.md) for audited totals, platform differences and the P0 reproductions.
+The [acceptance criteria](stability/README.md) define the fixed Node 24 scope. The [stability results](stability/RESULTS.md) separate required checks from discovery findings. The [0.1.18 baseline](BASELINE.md) retains the original reproductions.
 
 ## Run the regression suite
 
-The Linux compatibility job runs three [reviewed ID lists](regressions/) alongside the existing Node manifest. The 108 distinct IDs retain the original 84 checks and add 23 cases from the 0.1.19 review plus `fs/boundary/write-range`. Each run compares with the host's Node v24.3.0, including platform-specific append behavior.
+Use Node v24.3.0 on the same host as Lexe. The Linux CI job runs the required Node manifest, 225 independent file safety controls and 404 distinct audit IDs. The latter include all [108 earlier checks](regressions/), with 285 behavior probes, 72 interop roles and 47 upstream files in total.
 
-```sh
+```bash
+set -e
 git submodule update --init --depth 1 refs/node
+bin=target/debug/lexe
+node compat/node-upstream/run.mjs "$bin" --passing-only
+node compat/audit/stability/fs.mjs "$bin"
+out=$(mktemp -d)
+files=()
 for lane in behavior interop upstream; do
-  node compat/audit/run.mjs target/debug/lexe --lane "$lane" --require-pass \
-    --select "compat/audit/regressions/$lane.txt" --timeout-ms 30000 --jobs 3 \
-    > "target/audit-$lane.jsonl" || exit 1
+  node compat/audit/stability/check.mjs --list "$lane" > "$out/$lane.txt"
+  node compat/audit/run.mjs "$bin" --lane "$lane" --select "$out/$lane.txt" \
+    --timeout-ms 30000 --jobs 3 --out "$out/$lane.jsonl"
+  files+=("$out/$lane.jsonl")
 done
-node compat/process-lifecycle/check.mjs target/debug/lexe
+node compat/audit/stability/check.mjs --mode ci "${files[@]}"
+node compat/process-lifecycle/check.mjs "$bin"
 ```
 
-`--require-pass` returns a nonzero exit status for any result other than `pass`, including a skip or failed Node control. The runner still writes the whole selected lane and its end record. Without this flag, completed scans can contain differences. The lists contain [66 behavior cases](regressions/behavior.txt), [22 peer roles](regressions/interop.txt) and [20 upstream files](regressions/upstream.txt). The process checks exercise exit handlers, signal delivery, HTTP/2 teardown and worker termination in disposable child processes.
+The checker rejects missing IDs, skips, failed Node controls and inconsistent attempts in the required set. It also reports P0 signals anywhere in its input. For the 411 native checks, add `wpt` to the loop, provide `--tree "$WPT_PROJECT"` for that lane and use `--mode native`. For a single lane, `run.mjs --require-pass` fails on any non-pass after writing the complete stream.
 
-`fs/boundary/write-range` checks the file bytes and shared cursor after invalid writes through all three APIs. It also records whether an error was thrown, delivered to the callback or returned as a rejected promise. A changed file or cursor is a P0 even when an error was reported.
+The file controls run Node and Lexe in separate fresh directories. A parent process checks the resulting bytes and paths alongside the reported errors, completion phase and cursor. Platform-specific behavior, such as append offsets, follows the host's Node executable. The process checks exercise exit handlers, signal delivery, HTTP/2 teardown and worker termination in disposable child processes.
 
 ### Run pressure tests separately
 
@@ -45,7 +53,7 @@ node --test compat/audit/audit.test.mjs
 compat/audit/full.sh /path/to/lexe-linux-arm64-gnu refs/node target/audit-018
 ```
 
-`full.sh` creates the directory once. It writes one JSONL stream per lane in `raw/`, then validates and groups them in `report/`. A partial stream retains its `.partial` suffix. A successful run means that the scan completed, even when the report contains failures. Set `JOBS`, `TIMEOUT_MS` and `SEED` to override the defaults of 6, 15000 and 12345. Record the build revision and features alongside the binary digest.
+`full.sh` creates the directory once. It writes each lane to `raw/`, running the four pressure files and the self-invoking test runner in separate containers. This prevents an older runtime that spawns test children recursively from exhausting the process limit for unrelated Node controls. The report verifies the union against the original upstream selection before grouping observations in `report/`. A partial stream retains its `.partial` suffix. A successful run means that the scan completed, even when the report contains failures. Set `JOBS`, `TIMEOUT_MS` and `SEED` to override the defaults of 6, 15000 and 12345. Record the build revision and features alongside the binary digest.
 
 | Lane | Unit in [scope.json](scope.json) | Coverage |
 | --- | ---: | --- |
@@ -62,7 +70,10 @@ For the optional lanes, use separate clean source trees at the revisions in `sco
 export WPT_PROJECT=/path/to/lexe-with-wpt TEST262_TREE=/path/to/test262
 (cd "$WPT_PROJECT" && TEST_SUB_DIR=wpt JS_MINIFY=0 node build.mjs)
 compat/audit/full.sh /path/to/lexe-linux-arm64-gnu refs/node target/audit-all
+node compat/audit/stability/check.mjs target/audit-all/raw/*.jsonl
 ```
+
+Both optional lanes are required for full stability acceptance. The last command verifies all six inventories on Linux arm64, including 415 required results (411 native checks and four pressure files). It reads the existing reports without running any tests again. Keep the file safety and process checks separate.
 
 ## Isolate or replay
 
@@ -92,6 +103,8 @@ For Test262, `--direct` selects positive strict and sloppy scripts only. It inst
 For a controlled environment check use `--checkout-cwd` with upstream or Test262. This runs from the read-only Node checkout or from the Test262 script's directory. Compare with the private-cwd run to find path dependencies. `--file-stdio` is for short upstream rechecks of active resources that otherwise observe the parent pipes. Read-only fixtures, external dependencies, missing build tools or inspector features can still block a control. Code using detached child groups, watch mode or very large buffers can hit container limits. Use bounded public probes for those paths.
 
 ## Interpret the evidence
+
+The [stability gate](stability/README.md) is the release criterion for this scope. Discovery priorities help group the remaining work. P1 findings outside the required IDs stay in the backlog. Investigate every P0 signal, including signals outside the gate. The checker reads the raw data, so a report annotation cannot turn a failed check into a pass. Use the same settings and a pre-change binary for targeted comparisons before labeling a difference a regression.
 
 - `summary.json` records runtime, binary SHA-256, platform, seed, attempt settings, selection hashes and per-lane totals. `--full` validates all four required lanes plus any supplied optional lanes. A filtered report omits `--full`. A new scope requires a deliberate review of the changed IDs.
 - `cases.jsonl` has one record per ID. `issues.csv` contains all pending cases. `differences.csv` preserves each mismatched observation. `groups.json` and `REPORT.md` show repair queues. Raw file and line numbers retain the control, error and retry evidence. Units vary by lane. Never convert their sum into an API compatibility percentage.

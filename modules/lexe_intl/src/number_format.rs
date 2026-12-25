@@ -1,14 +1,18 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use rquickjs::{atom::PredefinedAtom, function::Opt, Array, Ctx, Exception, Object, Result, Value};
+use rquickjs::{
+    atom::PredefinedAtom, function::Opt, Array, Coerced, Ctx, Exception, Object, Result, Value,
+};
 
-use crate::parse_locale_value;
+use crate::{locale::resolve_locale_arg, units};
 
 #[derive(Clone)]
 struct NumberFormatOptions {
     locale: String,
     style: String,
+    unit: Option<String>,
+    unit_display: String,
     currency: Option<String>,
     currency_display: String,
     notation: String,
@@ -116,8 +120,14 @@ pub struct NumberFormat {
 #[rquickjs::methods(rename_all = "camelCase")]
 impl NumberFormat {
     #[qjs(constructor)]
-    pub fn new(ctx: Ctx<'_>, locales: Opt<Value<'_>>, options: Opt<Object<'_>>) -> Result<Self> {
-        let locale = parse_locale_value(locales.into_inner())?;
+    pub fn new<'js>(
+        ctx: Ctx<'js>,
+        locales: Opt<Value<'js>>,
+        options: Opt<Object<'js>>,
+    ) -> Result<Self> {
+        let locale = resolve_locale_arg(&ctx, locales.0)?;
+        let mut unit = None;
+        let mut unit_display = "short".to_owned();
         let mut style = "decimal".to_string();
         let mut currency: Option<String> = None;
         let mut currency_display = "symbol".to_string();
@@ -129,7 +139,14 @@ impl NumberFormat {
         let mut use_grouping = true;
 
         if let Some(obj) = options.into_inner() {
-            if let Ok(Some(s)) = obj.get::<_, Option<String>>("style") {
+            let option = |key: &str| -> Result<Option<String>> {
+                let value: Value = obj.get(key)?;
+                if value.is_undefined() {
+                    return Ok(None);
+                }
+                Ok(Some(value.get::<Coerced<String>>()?.0))
+            };
+            if let Some(s) = option("style")? {
                 if !matches!(s.as_str(), "decimal" | "currency" | "percent" | "unit") {
                     return Err(Exception::throw_range(
                         &ctx,
@@ -144,26 +161,58 @@ impl NumberFormat {
             if let Ok(Some(cd)) = obj.get::<_, Option<String>>("currencyDisplay") {
                 currency_display = cd;
             }
+            if let Some(id) = option("unit")? {
+                if !units::valid(&id) {
+                    return Err(Exception::throw_range(
+                        &ctx,
+                        "Invalid unit for Intl.NumberFormat",
+                    ));
+                }
+                if style == "unit" {
+                    unit = Some(id);
+                }
+            }
+            if let Some(display) = option("unitDisplay")? {
+                if !matches!(display.as_str(), "short" | "narrow" | "long") {
+                    return Err(Exception::throw_range(&ctx, "Invalid unitDisplay option"));
+                }
+                unit_display = display;
+            }
             if let Ok(Some(n)) = obj.get::<_, Option<String>>("notation") {
                 notation = n;
             }
             if let Ok(Some(cd)) = obj.get::<_, Option<String>>("compactDisplay") {
                 compact_display = cd;
             }
-            if let Ok(Some(v)) = obj.get::<_, Option<usize>>("minimumIntegerDigits") {
-                min_int = v.max(1);
-            }
-            if let Ok(Some(v)) = obj.get::<_, Option<usize>>("minimumFractionDigits") {
-                min_frac = Some(v);
-            }
-            if let Ok(Some(v)) = obj.get::<_, Option<usize>>("maximumFractionDigits") {
-                max_frac = Some(v);
-            }
+            // Bound digit counts before allocating padding or formatting.
+            let digits = |key: &str, min: u32, max: u32| -> Result<Option<usize>> {
+                let value: Value = obj.get(key)?;
+                if value.is_undefined() {
+                    return Ok(None);
+                }
+                let n = value.get::<Coerced<f64>>()?.0;
+                if !(f64::from(min)..=f64::from(max)).contains(&n) {
+                    return Err(Exception::throw_range(
+                        &ctx,
+                        &format!("Invalid {key} option"),
+                    ));
+                }
+                Ok(Some(n as usize))
+            };
+            min_int = digits("minimumIntegerDigits", 1, 21)?.unwrap_or(1);
+            min_frac = digits("minimumFractionDigits", 0, 100)?;
+            max_frac = digits("maximumFractionDigits", 0, 100)?;
             if let Ok(Some(v)) = obj.get::<_, Option<bool>>("useGrouping") {
                 use_grouping = v;
             }
         }
 
+        if style == "unit" && unit.is_none() {
+            return Err(Exception::throw_type(
+                &ctx,
+                "Unit is required with unit style",
+            ));
+        }
         if style == "currency" && currency.is_none() {
             return Err(Exception::throw_type(
                 &ctx,
@@ -193,6 +242,8 @@ impl NumberFormat {
             opts: NumberFormatOptions {
                 locale,
                 style,
+                unit,
+                unit_display,
                 currency,
                 currency_display,
                 notation,
@@ -206,6 +257,13 @@ impl NumberFormat {
     }
 
     pub fn format(&self, value: Opt<Value<'_>>) -> Result<String> {
+        let (mut formatted, suffix) = self.render(value)?;
+        formatted.push_str(&suffix);
+        Ok(formatted)
+    }
+
+    #[qjs(skip)]
+    fn render(&self, value: Opt<Value<'_>>) -> Result<(String, String)> {
         let num = match value.0 {
             Some(v) if !v.is_undefined() => {
                 if let Some(n) = v.as_number() {
@@ -225,17 +283,20 @@ impl NumberFormat {
             _ => f64::NAN,
         };
 
-        if num.is_nan() {
-            return Ok("NaN".to_string());
-        }
-        let sign = if num.is_sign_negative() && num != 0.0 {
-            "-"
-        } else {
-            ""
+        let unit_suffix = |singular| {
+            self.opts
+                .unit
+                .as_deref()
+                .map(|unit| units::suffix(unit, &self.opts.unit_display, singular))
+                .unwrap_or_default()
         };
+        if num.is_nan() {
+            return Ok(("NaN".to_string(), unit_suffix(false)));
+        }
+        let sign = if num.is_sign_negative() { "-" } else { "" };
         let mut mag = num.abs();
         if mag.is_infinite() {
-            return Ok(format!("{sign}∞"));
+            return Ok((format!("{sign}∞"), unit_suffix(false)));
         }
 
         if self.opts.style == "percent" {
@@ -269,7 +330,8 @@ impl NumberFormat {
             "percent" => format!("{sign}{body}{compact_suffix}%"),
             _ => format!("{sign}{body}{compact_suffix}"),
         };
-        Ok(result)
+        let singular = body.trim_start_matches('0') == "1";
+        Ok((result, unit_suffix(singular)))
     }
 
     #[qjs(rename = "formatToParts")]
@@ -278,12 +340,74 @@ impl NumberFormat {
         ctx: Ctx<'js>,
         value: Opt<Value<'js>>,
     ) -> Result<Array<'js>> {
-        let formatted = self.format(value)?;
+        let (formatted, unit) = self.render(value)?;
         let arr = Array::new(ctx.clone())?;
-        let obj = Object::new(ctx)?;
-        obj.set("type", "literal")?;
-        obj.set("value", formatted)?;
-        arr.set(0, obj)?;
+        let mut index = 0;
+        let mut part = |kind: &str, text: &str| -> Result<()> {
+            let obj = Object::new(ctx.clone())?;
+            obj.set("type", kind)?;
+            obj.set("value", text)?;
+            arr.set(index, obj)?;
+            index += 1;
+            Ok(())
+        };
+        let mut number = formatted.as_str();
+        if let Some(rest) = number.strip_prefix('-') {
+            part("minusSign", "-")?;
+            number = rest;
+        }
+        if let Some(code) = self
+            .opts
+            .currency
+            .as_deref()
+            .filter(|_| self.opts.style == "currency")
+        {
+            let symbol = currency_symbol(code, &self.opts.currency_display);
+            if let Some(rest) = number.strip_prefix(&symbol) {
+                part("currency", &symbol)?;
+                number = rest;
+            }
+            if let Some(rest) = number.strip_prefix('\u{a0}') {
+                part("literal", "\u{a0}")?;
+                number = rest;
+            }
+        }
+        let mut fraction = false;
+        while !number.is_empty() {
+            let digits = number.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0 {
+                part(
+                    if fraction { "fraction" } else { "integer" },
+                    &number[..digits],
+                )?;
+                number = &number[digits..];
+            } else if let Some(rest) = number.strip_prefix(',') {
+                part("group", ",")?;
+                number = rest;
+            } else if let Some(rest) = number.strip_prefix('.') {
+                part("decimal", ".")?;
+                fraction = true;
+                number = rest;
+            } else if let Some(rest) = number.strip_prefix(' ') {
+                part("literal", " ")?;
+                number = rest;
+            } else {
+                let kind = match number {
+                    "NaN" => "nan",
+                    "∞" => "infinity",
+                    "%" => "percentSign",
+                    _ => "compact",
+                };
+                part(kind, number)?;
+                break;
+            }
+        }
+        if !unit.is_empty() {
+            if unit.starts_with(' ') {
+                part("literal", " ")?;
+            }
+            part("unit", unit.trim_start())?;
+        }
         Ok(arr)
     }
 
@@ -293,6 +417,10 @@ impl NumberFormat {
         obj.set("locale", self.opts.locale.as_str())?;
         obj.set("numberingSystem", "latn")?;
         obj.set("style", self.opts.style.as_str())?;
+        if let Some(unit) = &self.opts.unit {
+            obj.set("unit", unit.as_str())?;
+            obj.set("unitDisplay", self.opts.unit_display.as_str())?;
+        }
         if let Some(ref c) = self.opts.currency {
             obj.set("currency", c.as_str())?;
             obj.set("currencyDisplay", self.opts.currency_display.as_str())?;

@@ -167,7 +167,7 @@ describe("dns and dns/promises Node.js parity", () => {
       expect(err?.code).toBe("ERR_INVALID_IP_ADDRESS");
     }
 
-    // Invalid local address also throws ERR_INVALID_IP_ADDRESS
+    // Local endpoint validation accepts either address family in either slot.
     expect(() => resolver.setLocalAddress("127.0.0.1")).not.toThrow();
     let localErr: any;
     try {
@@ -175,7 +175,9 @@ describe("dns and dns/promises Node.js parity", () => {
     } catch (e) {
       localErr = e;
     }
-    expect(localErr?.code).toBe("ERR_INVALID_IP_ADDRESS");
+    expect(localErr?.code).toBe("ERR_INVALID_ARG_VALUE");
+    expect(() => resolver.setLocalAddress("::1", "127.0.0.1")).not.toThrow();
+    expect(() => resolver.setLocalAddress("::1", "::2")).toThrow(TypeError);
   });
 
   it("supports getDefaultResultOrder / setDefaultResultOrder and lookup hints", async () => {

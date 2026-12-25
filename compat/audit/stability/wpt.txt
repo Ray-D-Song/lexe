@@ -1,0 +1,7 @@
+wpt/encoding.test.js/should pass api-replacement-encodings.any.js tests
+wpt/encoding.test.js/should pass api-surrogates-utf8.any.js tests
+wpt/encoding.test.js/should pass encodeInto.any.js tests
+wpt/encoding.test.js/should pass textdecoder-arguments.any.js tests
+wpt/encoding.test.js/should pass textencoder-utf16-surrogates.any.js tests
+wpt/url.test.js/should pass url-setters-lone-surrogates.any.js tests
+wpt/url.test.js/should pass urlsearchparams-constructor.any.js tests

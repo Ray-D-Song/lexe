@@ -49,14 +49,15 @@ use thread_state::{worker_is_main_thread, worker_thread_id};
 pub struct WorkerIsolateStart {
     pub thread_id: u64,
     pub script: String,
+    pub argv: Vec<String>,
+    pub exec_argv: Vec<String>,
+    pub env_flags: Vec<String>,
     /// When set, `script` is source code to evaluate instead of a file path.
     pub eval: bool,
     pub worker_data: CloneWirePayload,
     pub env_snapshot: CloneWirePayload,
     pub env_mode: WorkerEnvMode,
     pub piped_stdin: bool,
-    pub piped_stdout: bool,
-    pub piped_stderr: bool,
     pub resource_limits: WorkerResourceLimits,
     pub to_main: UnboundedSender<WorkerToMain>,
     pub from_main: UnboundedReceiver<MainToWorker>,
@@ -195,7 +196,7 @@ fn registry() -> &'static WorkerRegistry {
 }
 
 fn resolve_worker_filename(ctx: &Ctx<'_>, filename: String) -> Result<String> {
-    if filename.len() >= 5 && filename[..5].eq_ignore_ascii_case("data:") {
+    if lexe_utils::string::is_data_url(&filename) {
         return Ok(filename);
     }
     if let Some(path) = filename.strip_prefix("file://") {
@@ -244,6 +245,21 @@ fn spawn_worker<'js>(
     } else {
         resolve_worker_filename(&ctx, filename)?
     };
+    let mut argv = options
+        .get::<_, Option<Vec<String>>>("argv")?
+        .unwrap_or_default();
+    // Data URL entries have no script path in process.argv.
+    if is_eval {
+        argv.insert(0, "[worker eval]".into());
+    } else if !lexe_utils::string::is_data_url(&script) {
+        argv.insert(0, script.clone());
+    }
+    let exec_argv = options
+        .get::<_, Option<Vec<String>>>("execArgv")?
+        .unwrap_or_default();
+    let env_flags = options
+        .get::<_, Option<Vec<String>>>("envFlags")?
+        .unwrap_or_default();
     let worker_data: Value = options
         .get("workerData")
         .unwrap_or(Undefined.into_value(ctx.clone()));
@@ -268,8 +284,6 @@ fn spawn_worker<'js>(
     };
 
     let piped_stdin = options.get::<_, bool>("stdin").unwrap_or(false);
-    let piped_stdout = options.get::<_, bool>("stdout").unwrap_or(false);
-    let piped_stderr = options.get::<_, bool>("stderr").unwrap_or(false);
 
     let resource_limits = if let Ok(rl_obj) = options.get::<_, Object>("lexeResourceLimits") {
         WorkerResourceLimits {
@@ -333,12 +347,13 @@ fn spawn_worker<'js>(
                     thread_id,
                     script,
                     eval: is_eval,
+                    argv,
+                    exec_argv,
+                    env_flags,
                     worker_data: worker_wire,
                     env_snapshot: env_wire,
                     env_mode,
                     piped_stdin,
-                    piped_stdout,
-                    piped_stderr,
                     resource_limits,
                     to_main: to_main_tx,
                     from_main: to_worker_rx,

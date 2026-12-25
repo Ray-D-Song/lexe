@@ -37,6 +37,16 @@ enum Outgoing {
     Close(u16, Vec<u8>),
 }
 
+impl Outgoing {
+    fn data_len(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Binary(bytes) => bytes.len(),
+            Self::Close(..) => 0,
+        }
+    }
+}
+
 #[rquickjs::class(rename = "WebSocket")]
 pub struct WebSocket<'js> {
     emitter: EventEmitter<'js>,
@@ -44,6 +54,7 @@ pub struct WebSocket<'js> {
     state: i32,
     binary_type: String,
     protocol: String,
+    buffered_amount: usize,
     outgoing: Option<mpsc::UnboundedSender<Outgoing>>,
     /// Set when a `message`/`close`/`error` payload could not be delivered
     /// because the runtime was already tearing down.
@@ -158,6 +169,10 @@ impl<'js> WebSocket<'js> {
         key: String,
         outgoing: mpsc::UnboundedReceiver<Outgoing>,
     ) -> Result<Ended> {
+        let offered = request
+            .headers()
+            .get(header::SEC_WEBSOCKET_PROTOCOL)
+            .cloned();
         let response = client
             .request(request.map(|body| {
                 body.map_err(|never: std::convert::Infallible| match never {})
@@ -210,6 +225,36 @@ impl<'js> WebSocket<'js> {
             },
         }
 
+        // The client does not offer any extensions. Never accept frames using
+        // an unnegotiated extension or a subprotocol the client did not offer.
+        if response
+            .headers()
+            .contains_key(header::SEC_WEBSOCKET_EXTENSIONS)
+        {
+            return Err(Exception::throw_message(
+                &ctx,
+                "Unexpected WebSocket extension",
+            ));
+        }
+        let protocol = response.headers().get(header::SEC_WEBSOCKET_PROTOCOL);
+        match (offered.as_ref(), protocol) {
+            (Some(list), Some(selected))
+                if list.to_str().is_ok_and(|s| {
+                    s.split(',')
+                        .any(|p| p.trim().as_bytes() == selected.as_bytes())
+                }) =>
+            {
+                this.borrow_mut().protocol = selected.to_str().unwrap_or_default().to_owned();
+            },
+            (None, None) => {},
+            _ => {
+                return Err(Exception::throw_message(
+                    &ctx,
+                    "Invalid WebSocket subprotocol",
+                ))
+            },
+        }
+
         let upgraded = hyper::upgrade::on(response).await.map_err(|err| {
             Exception::throw_message(&ctx, &format!("WebSocket upgrade failed: {err}"))
         })?;
@@ -222,8 +267,10 @@ impl<'js> WebSocket<'js> {
         socket.set_auto_pong(true);
         socket.set_max_message_size(64 * 1024 * 1024);
 
-        this.borrow_mut().set_state(OPEN);
-        Self::emit_str(this.clone(), &ctx, "open", vec![], false)?;
+        if this.borrow().state == CONNECTING {
+            this.borrow_mut().set_state(OPEN);
+            Self::emit_str(this.clone(), &ctx, "open", vec![], false)?;
+        }
 
         Self::pump(this, ctx, socket, outgoing).await
     }
@@ -248,10 +295,6 @@ impl<'js> WebSocket<'js> {
                 clean,
             }) => {
                 let event = close_event(ctx, code, &reason, clean)?;
-                Self::emit_str(this.clone(), ctx, "close", vec![event.into_value()], false)?;
-            },
-            Ok(Ended::LocallyClosed { code, reason }) => {
-                let event = close_event(ctx, code, &reason, true)?;
                 Self::emit_str(this.clone(), ctx, "close", vec![event.into_value()], false)?;
             },
             Ok(Ended::TransportEnded) => {
@@ -291,18 +334,12 @@ impl<'js> WebSocket<'js> {
                     let Some(item) = maybe else { break };
                     // Owned payloads: the frame borrows its body and has to
                     // outlive the `write_frame` call below.
-                    let (frame, closing) = match item {
-                        Outgoing::Text(text) => {
-                            (Frame::text(Payload::Owned(text.into_bytes())), None)
-                        },
-                        Outgoing::Binary(bytes) => (Frame::binary(Payload::Owned(bytes)), None),
-                        Outgoing::Close(code, reason) => {
-                            let reason_text = String::from_utf8_lossy(&reason).into_owned();
-                            (
-                                Frame::close(code, &reason),
-                                Some((code, reason_text)),
-                            )
-                        },
+                    let size = item.data_len();
+                    let closing = matches!(item, Outgoing::Close(..));
+                    let frame = match item {
+                        Outgoing::Text(text) => Frame::text(Payload::Owned(text.into_bytes())),
+                        Outgoing::Binary(bytes) => Frame::binary(Payload::Owned(bytes)),
+                        Outgoing::Close(code, reason) => Frame::close(code, &reason),
                     };
                     socket
                         .write_frame(frame)
@@ -310,8 +347,18 @@ impl<'js> WebSocket<'js> {
                         .map_err(|err| {
                             Exception::throw_message(&ctx, &format!("WebSocket write failed: {err}"))
                         })?;
-                    if let Some((code, reason)) = closing {
-                        return Ok(Ended::LocallyClosed { code, reason });
+                    this.borrow_mut().buffered_amount -= size;
+                    if closing {
+                        // Await the peer's close frame. Dropping the socket here
+                        // can reset the connection while the peer is replying.
+                        let limit = std::time::Duration::from_secs(5);
+                        if let Ok(Ok(reply)) = tokio::time::timeout(limit, socket.read_frame()).await {
+                            if reply.opcode == OpCode::Close {
+                                let (code, reason) = parse_close(&reply.payload);
+                                return Ok(Ended::PeerClosed { code, reason, clean: true });
+                            }
+                        }
+                        return Ok(Ended::TransportEnded);
                     }
                 }
                 frame = socket.read_frame() => {
@@ -435,10 +482,25 @@ impl<'js> WebSocket<'js> {
             _ => {},
         }
 
-        let (request, key) = match Self::handshake_request(&url) {
+        let (mut request, key) = match Self::handshake_request(&url) {
             Ok(pair) => pair,
             Err(err) => return Err(Exception::throw_message(&ctx, &err)),
         };
+
+        if !protocols.is_empty() {
+            for (i, protocol) in protocols.iter().enumerate() {
+                if protocols[..i].contains(protocol)
+                    || hyper::Method::from_bytes(protocol.as_bytes()).is_err()
+                {
+                    return Err(Exception::throw_type(&ctx, "Invalid WebSocket subprotocol"));
+                }
+            }
+            let header = header::HeaderValue::from_str(&protocols.join(", "))
+                .map_err(|_| Exception::throw_type(&ctx, "Invalid WebSocket subprotocol"))?;
+            request
+                .headers_mut()
+                .insert(header::SEC_WEBSOCKET_PROTOCOL, header);
+        }
 
         let client = match crate::HTTP_CLIENT.as_ref() {
             Ok(client) => client.clone(),
@@ -453,7 +515,8 @@ impl<'js> WebSocket<'js> {
                 url,
                 state: CONNECTING,
                 binary_type: "blob".to_string(),
-                protocol: protocols.first().cloned().unwrap_or_default(),
+                protocol: String::new(),
+                buffered_amount: 0,
                 outgoing: Some(outgoing_tx),
                 closed_notified: false,
             },
@@ -503,12 +566,22 @@ impl<'js> WebSocket<'js> {
         self.protocol.clone()
     }
 
+    #[qjs(get, rename = "bufferedAmount", enumerable)]
+    pub fn buffered_amount(&self) -> usize {
+        self.buffered_amount
+    }
+
+    #[qjs(get, enumerable)]
+    pub fn extensions(&self) -> &'static str {
+        ""
+    }
+
     pub fn send(this: This<Class<'js, Self>>, ctx: Ctx<'js>, value: Value<'js>) -> Result<()> {
         if this.borrow().state != OPEN {
             return Err(Exception::throw_message(&ctx, "WebSocket is not open"));
         }
-        let item = if let Some(text) = value.as_string() {
-            Outgoing::Text(text.to_string()?)
+        let item = if value.is_string() {
+            Outgoing::Text(lexe_utils::string::usv_string(&ctx, &value)?)
         } else {
             // Buffer, TypedArray, DataView and ArrayBuffer all decode through
             // the same helper the HTTP client uses for request bodies.
@@ -516,7 +589,10 @@ impl<'js> WebSocket<'js> {
         };
         let sender = this.borrow().outgoing.clone();
         if let Some(sender) = sender {
-            let _ = sender.send(item);
+            let size = item.data_len();
+            if sender.send(item).is_ok() {
+                this.borrow_mut().buffered_amount += size;
+            }
         }
         Ok(())
     }
@@ -562,10 +638,6 @@ enum Ended {
         code: u16,
         reason: String,
         clean: bool,
-    },
-    LocallyClosed {
-        code: u16,
-        reason: String,
     },
     #[allow(clippy::enum_variant_names)]
     TransportEnded,

@@ -11,39 +11,12 @@ use tokio::fs::OpenOptions;
 use super::file_handle::{crt_flags, crt_flags_for_node_open, FileHandle};
 
 fn parse_open_mode(ctx: &Ctx<'_>, mode: Opt<Value<'_>>) -> Result<u32> {
-    let Some(val) = mode.0 else {
-        return Ok(0o666);
-    };
-    if val.is_undefined() {
-        return Ok(0o666);
+    match mode.0 {
+        Some(value) if !value.is_undefined() && !value.is_null() => {
+            crate::validate::mode(ctx, &value)
+        },
+        _ => Ok(0o666),
     }
-    if let Some(n) = val.as_number() {
-        if n.is_finite() && n.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(&n) {
-            return Ok(n as u32);
-        }
-        return Err(throw_invalid_arg_value(
-            ctx,
-            &format!("The argument 'mode' is invalid. Received {n}"),
-        ));
-    }
-    if let Some(js_str) = val.as_string() {
-        let s = js_str.to_string()?;
-        let trimmed = s.trim();
-        let digits = trimmed
-            .strip_prefix("0o")
-            .or_else(|| trimmed.strip_prefix("0O"))
-            .unwrap_or(trimmed);
-        return u32::from_str_radix(digits, 8).map_err(|_| {
-            throw_invalid_arg_value(
-                ctx,
-                &format!("The argument 'mode' is invalid. Received '{s}'"),
-            )
-        });
-    }
-    Err(throw_invalid_arg_type(
-        ctx,
-        "The \"mode\" argument must be of type integer",
-    ))
 }
 
 fn configure_string_flags(
@@ -230,13 +203,7 @@ pub(crate) fn build_std_open_options(
             configure_string_flags(ctx, &s, &mut options)?
         },
         Some(v) if v.is_number() => {
-            let n = v.as_number().unwrap();
-            if !n.is_finite() || n.fract() != 0.0 || n < i32::MIN as f64 || n > u32::MAX as f64 {
-                return Err(throw_invalid_arg_value(
-                    ctx,
-                    &format!("The argument 'flags' is invalid. Received {n}"),
-                ));
-            }
+            let n = crate::validate::integer(ctx, &v, "flags", i32::MIN as f64, u32::MAX as f64)?;
             configure_numeric_flags(ctx, (n as i64) as i32, &mut options)?
         },
         Some(_) => {
@@ -270,21 +237,59 @@ pub(crate) fn build_std_open_options(
 
 pub async fn open<'js>(
     ctx: Ctx<'js>,
-    path: String,
+    path: Value<'js>,
     flags: Opt<Value<'js>>,
     mode: Opt<Value<'js>>,
 ) -> Result<FileHandle> {
-    let path_buf = PathBuf::from(&path);
-    let path_str = path_buf.to_string_lossy().into_owned();
-    let (std_options, crt) = build_std_open_options(&ctx, &path_str, flags, mode)?;
-    let options: OpenOptions = std_options.into();
+    prepare_open(&ctx, path, flags, mode)?.execute(ctx).await
+}
 
-    let file = options
-        .open(&path_buf)
-        .await
-        .map_err(|err| throw_fs_error(&ctx, err, "open", &path_str))?;
+pub fn open_callback<'js>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    flags: Opt<Value<'js>>,
+    mode: Opt<Value<'js>>,
+) -> Result<rquickjs::Promise<'js>> {
+    let open = prepare_open(&ctx, path, flags, mode)?;
+    rquickjs::Promise::wrap_future(&ctx, open.execute(ctx.clone()))
+}
 
-    FileHandle::new_with_crt_flags(file, path_buf, crt).or_throw_msg(&ctx, "Cannot open file")
+struct Open {
+    path: String,
+    options: OpenOptions,
+    crt: i32,
+}
+
+fn prepare_open<'js>(
+    ctx: &Ctx<'js>,
+    path: Value<'js>,
+    flags: Opt<Value<'js>>,
+    mode: Opt<Value<'js>>,
+) -> Result<Open> {
+    let path = crate::realpath::validated_path(ctx, path)?;
+    let (options, crt) = build_std_open_options(ctx, &path, flags, mode)?;
+    Ok(Open {
+        path,
+        options: options.into(),
+        crt,
+    })
+}
+
+impl Open {
+    async fn execute(self, ctx: Ctx<'_>) -> Result<FileHandle> {
+        let Self {
+            path: path_str,
+            options,
+            crt,
+        } = self;
+        let path_buf = PathBuf::from(&path_str);
+        let file = options
+            .open(&path_buf)
+            .await
+            .map_err(|err| throw_fs_error(&ctx, err, "open", &path_str))?;
+
+        FileHandle::new_with_crt_flags(file, path_buf, crt).or_throw_msg(&ctx, "Cannot open file")
+    }
 }
 
 #[cfg(test)]

@@ -83,7 +83,7 @@ impl<'js> JsClass<'js> for DOMException {
 
 impl<'js> IntoJs<'js> for DOMException {
     fn into_js(self, ctx: &rquickjs::Ctx<'js>) -> Result<Value<'js>> {
-        let cls = Class::<Self>::instance(ctx.clone(), self)?;
+        let cls = self.into_instance(ctx)?;
         rquickjs::IntoJs::into_js(cls, ctx)
     }
 }
@@ -104,12 +104,12 @@ where
 #[rquickjs::methods]
 impl DOMException {
     #[qjs(constructor)]
-    pub fn new(
-        ctx: Ctx<'_>,
-        this: This<Value<'_>>,
+    pub fn new<'js>(
+        ctx: Ctx<'js>,
+        this: This<Value<'js>>,
         message: Opt<Undefined<Coerced<String>>>,
         name: Opt<Undefined<Coerced<String>>>,
-    ) -> Result<Self> {
+    ) -> Result<Class<'js, Self>> {
         if this.0.is_undefined() {
             return Err(Exception::throw_type(
                 &ctx,
@@ -127,7 +127,18 @@ impl DOMException {
             _ => DOMExceptionName::Error,
         };
 
-        Self::new_with_name(&ctx, name, message)
+        Self::new_with_name(&ctx, name, message)?.into_instance(&ctx)
+    }
+
+    #[qjs(skip)]
+    fn into_instance<'js>(mut self, ctx: &Ctx<'js>) -> Result<Class<'js, Self>> {
+        let stack = std::mem::take(&mut self.stack);
+        let instance = Class::<Self>::instance(ctx.clone(), self)?;
+        instance.prop(
+            PredefinedAtom::Stack,
+            Property::from(stack).writable().configurable(),
+        )?;
+        Ok(instance)
     }
 
     #[qjs(skip)]
@@ -159,11 +170,6 @@ impl DOMException {
     #[qjs(get, enumerable, configurable)]
     pub fn code(&self) -> u8 {
         self.code
-    }
-
-    #[qjs(get)]
-    fn stack(&self) -> String {
-        self.stack.clone()
     }
 
     #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
@@ -347,11 +353,17 @@ fn extract_dom_exception_handle(
     let Ok(cls) = Class::<DOMException>::from_value(value) else {
         return Ok(None);
     };
+    let stack = cls
+        .get::<_, Value>(PredefinedAtom::Stack)?
+        .as_string()
+        .map(|s| s.to_string())
+        .transpose()?
+        .unwrap_or_default();
     let borrow = cls.borrow();
     Ok(Some(std::sync::Arc::new(ClonedDomException {
         name: borrow.name.clone(),
         message: borrow.message.clone(),
-        stack: borrow.stack.clone(),
+        stack,
         code: borrow.code,
     })))
 }

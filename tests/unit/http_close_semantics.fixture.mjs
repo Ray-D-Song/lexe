@@ -27,7 +27,10 @@ const log = (...a) => console.log(...a);
   let threw = false;
   s.close((e) => { first = e === undefined ? "undefined" : e.code; });
   try {
-    s.close((e) => { second = e === undefined ? "undefined" : e.code; });
+    s.close((e) => {
+      second = e === undefined ? "undefined" : e.code;
+      if (e) log("enumerable-message=" + Object.prototype.propertyIsEnumerable.call(e, "message"));
+    });
   } catch {
     threw = true;
   }

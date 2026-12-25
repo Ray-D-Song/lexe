@@ -7,6 +7,7 @@ use std::ptr::NonNull;
 use rquickjs::{qjs, Ctx, Error, FromJs, IntoJs, Result, Value};
 
 use crate::Buffer;
+use lexe_utils::primordials::{BasePrimordials, Primordial};
 
 pub struct ArrayBufferView<'js> {
     value: Value<'js>,
@@ -54,6 +55,30 @@ impl<'js> ArrayBufferView<'js> {
     pub fn from_buffer(ctx: &Ctx<'js>, buffer: Buffer) -> Result<Self> {
         let value = buffer.into_js(ctx)?;
         Self::from_js(ctx, value)
+    }
+
+    /// Whether this is an actual view, rather than its bare backing store.
+    pub fn is_view(&self) -> bool {
+        let raw = self.value.as_raw();
+        unsafe { qjs::JS_IsDataView(raw) || qjs::JS_GetTypedArrayType(raw) >= 0 }
+    }
+
+    /// Describe empty inputs without executing a user-defined constructor getter.
+    pub fn class_name(&self) -> Result<String> {
+        let ctx = self.value.ctx();
+        if crate::buffer::is_buffer(ctx.clone(), self.value.clone())? {
+            return Ok("Buffer".into());
+        }
+        if unsafe { qjs::JS_IsDataView(self.value.as_raw()) } {
+            return Ok("DataView".into());
+        }
+        BasePrimordials::get(ctx)?
+            .typed_array_get_tag
+            .call((rquickjs::function::This(self.value.clone()),))
+    }
+
+    pub fn as_value(&self) -> &Value<'js> {
+        &self.value
     }
 
     pub fn len(&self) -> usize {

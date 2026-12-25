@@ -23,6 +23,8 @@ socket2 = { version = "0.6", default-features = false }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"], default-features = false }
 tracing = { version = "0.1", default-features = false }
 
+url = { version = "2", features = ["std"], default-features = false }
+
 [dev-dependencies]
 lexe_test = { path = "../../libs/lexe_test" }
 lexe_test_net = { path = "../../libs/lexe_test_net" }

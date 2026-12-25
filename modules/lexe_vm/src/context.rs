@@ -643,7 +643,7 @@ pub fn create_context_with_prefix<'js>(
     };
     let child_ctx = unsafe { Ctx::from_raw(child_nonnull) };
 
-    if let Err(err) = install_wasm_in_child(&child_ctx, opts.codegen_wasm) {
+    if let Err(err) = install_child_globals(&child_ctx, opts.codegen_wasm) {
         let transferred = if matches!(err, Error::Exception) {
             unsafe { transfer_exception(child_raw, ctx) }
         } else {
@@ -721,7 +721,30 @@ pub fn create_context_with_prefix<'js>(
     Ok(returned_obj)
 }
 
-fn install_wasm_in_child(child_ctx: &Ctx<'_>, codegen_wasm: bool) -> Result<()> {
+fn install_child_globals(child_ctx: &Ctx<'_>, codegen_wasm: bool) -> Result<()> {
+    // Context consoles have no output sink until one is provided by the
+    // sandbox. Create the functions inside this realm, with no host references.
+    child_ctx.eval::<(), _>(r#"(() => {
+        delete globalThis[Symbol.toStringTag];
+        const makeConsole = () => {
+            const sink = {};
+            for (const name of [
+                "debug", "error", "info", "log", "warn", "dir", "dirxml", "table", "trace",
+                "group", "groupCollapsed", "groupEnd", "clear", "count", "countReset", "assert",
+                "profile", "profileEnd", "time", "timeLog", "timeEnd", "timeStamp"
+            ]) {
+                sink[name] = { [name]() {} }[name];
+            }
+            sink.context = () => makeConsole();
+            sink.createTask = () => ({ run(callback) { return callback(); } });
+            Object.defineProperty(sink, Symbol.toStringTag, { value: "console", configurable: true });
+            return sink;
+        };
+        Object.defineProperty(globalThis, "console", {
+            value: makeConsole(), writable: true, configurable: true
+        });
+    })()"#)?;
+
     if let Some(wasm_init) = WASM_INITIALIZER.get() {
         wasm_init(child_ctx)?;
         let _: () = child_ctx.eval(

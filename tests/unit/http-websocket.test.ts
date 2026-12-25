@@ -45,9 +45,10 @@ it("round-trips text through open/message/close", async () => {
       ws.onopen = () => {
         seen.push("open:" + ws.readyState);
         ws.send("hello");
+        seen.push("queued:" + ws.bufferedAmount + ":" + ws.extensions);
       };
       ws.onmessage = (ev: any) => {
-        seen.push("message:" + ev.data);
+        seen.push("message:" + ev.data + ":" + ws.bufferedAmount);
         ws.close(1000, "done");
       };
       ws.onclose = (ev: any) =>
@@ -67,7 +68,8 @@ it("round-trips text through open/message/close", async () => {
         );
       ws.onerror = (ev: any) => settle("ERROR:" + (ev && ev.message));
     });
-    expect(out).toBe("open:1|message:hello|close:1000:done:true:3");
+    // The peer acknowledges the code but omits our local "done" reason.
+    expect(out).toBe("open:1|queued:5:|message:hello:0|close:1000::true:3");
   } finally {
     fixture.stop();
   }

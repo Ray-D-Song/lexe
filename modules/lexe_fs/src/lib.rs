@@ -11,6 +11,7 @@ mod file_transfer;
 mod fs_extra;
 mod mkdir;
 mod open;
+mod read;
 mod read_dir;
 mod read_file;
 mod read_stream;
@@ -19,6 +20,7 @@ mod rename;
 mod rm;
 mod stats;
 mod symlink;
+mod validate;
 mod watch;
 mod write_file;
 mod write_stream;
@@ -55,7 +57,7 @@ use self::read_file::{read_file, read_file_sync};
 use self::read_stream::create_create_read_stream;
 use self::realpath::{path_from_value, realpath, realpath_promises, realpath_sync};
 use self::rename::{rename, rename_sync};
-use self::rm::{rmdir, rmdir_sync, rmfile, rmfile_sync, unlink, unlink_sync};
+use self::rm::{unlink, unlink_sync};
 use self::stats::{
     lstat_callback, lstat_fn, lstat_fn_sync, stat_callback, stat_fn, stat_fn_sync, zeroed_stats,
     BigIntStats, Stats,
@@ -83,6 +85,7 @@ const FS_BASE_CLASSES_JS: &str = r#"(function () {
 
   class Dir {
     constructor(path, entries) {
+      if (arguments.length === 0) throw Object.assign(new TypeError('The "handle" argument must be specified'), {code:"ERR_MISSING_ARGS"});
       this.path = path;
       this._entries = entries || [];
       this._index = 0;
@@ -174,7 +177,6 @@ const FS_STREAM_CLASSES_JS: &str = r#"(function () {
       options = options || {};
       super(options);
       this.path = path;
-      this.pending = true;
       this.fd = options.fd == null ? null : options.fd;
       this.flags = options.flags == null ? "r" : options.flags;
       this.mode = options.mode == null ? 0o666 : options.mode;
@@ -194,7 +196,6 @@ const FS_STREAM_CLASSES_JS: &str = r#"(function () {
       options = options || {};
       super(options);
       this.path = path;
-      this.pending = true;
       this.fd = options.fd == null ? null : options.fd;
       this.flags = options.flags == null ? "w" : options.flags;
       this.mode = options.mode == null ? 0o666 : options.mode;
@@ -204,6 +205,14 @@ const FS_STREAM_CLASSES_JS: &str = r#"(function () {
     }
   }
 
+  for (const Stream of [ReadStream, WriteStream]) {
+    // The deprecated open method is a no-op. Construction opens the stream.
+    Stream.prototype.open = function open() {};
+    Object.defineProperty(Stream.prototype, "pending", {
+      configurable: true,
+      get() { return this.fd === null; },
+    });
+  }
   return { ReadStream, WriteStream };
 })()"#;
 
@@ -231,6 +240,8 @@ const FS_CP_HELPER_JS: &str = r#"(function (api, conflict, replaceFile) {
   function makeCpError(code, message) {
     const err = new Error(message);
     err.code = code;
+    // Node's native cpSync and the async JS copier expose different error names.
+    if (!api.statSync && code.startsWith("ERR_FS_")) err.name = "SystemError";
     return err;
   }
 
@@ -260,17 +271,29 @@ const FS_CP_HELPER_JS: &str = r#"(function (api, conflict, replaceFile) {
   }
 
   function normalizeCpOptions(options) {
-    const opts = options || {};
-    return {
-      dereference: Boolean(opts.dereference),
-      errorOnExist: Boolean(opts.errorOnExist),
-      filter: typeof opts.filter === "function" ? opts.filter : null,
-      force: opts.force === undefined ? true : Boolean(opts.force),
-      mode: typeof opts.mode === "number" ? opts.mode : 0,
-      preserveTimestamps: Boolean(opts.preserveTimestamps),
-      recursive: Boolean(opts.recursive),
-      verbatimSymlinks: Boolean(opts.verbatimSymlinks),
+    function invalid(name, type) {
+      throw Object.assign(new TypeError('The "' + name + '" argument must be of type ' + type), { code: "ERR_INVALID_ARG_TYPE" });
+    }
+    if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {
+      invalid("options", "object");
+    }
+    const opts = {
+      dereference: false, errorOnExist: false, filter: undefined, force: true, mode: 0,
+      preserveTimestamps: false, recursive: false, verbatimSymlinks: false, ...options,
     };
+    for (const key of ["dereference", "errorOnExist", "force", "preserveTimestamps", "recursive", "verbatimSymlinks"]) {
+      if (typeof opts[key] !== "boolean") invalid("options." + key, "boolean");
+    }
+    opts.mode ??= 0;
+    if (typeof opts.mode !== "number") invalid("mode", "number");
+    if (!Number.isInteger(opts.mode) || opts.mode < 0 || opts.mode > 7) {
+      throw Object.assign(new RangeError('The value of "mode" is out of range'), { code: "ERR_OUT_OF_RANGE" });
+    }
+    if (opts.dereference && opts.verbatimSymlinks) {
+      throw Object.assign(new TypeError("Cannot combine dereference and verbatimSymlinks"), { code: "ERR_INCOMPATIBLE_OPTION_PAIR" });
+    }
+    if (opts.filter !== undefined && typeof opts.filter !== "function") invalid("options.filter", "function");
+    return opts;
   }
 
   function existsSyncNoThrow(p) {
@@ -429,7 +452,7 @@ const FS_CP_HELPER_JS: &str = r#"(function (api, conflict, replaceFile) {
     await copyEntry(src, dest, srcStat, true);
   }
 
-  return { copySync, copyAsync };
+  return { copySync, copyAsync, normalizeCpOptions };
 })"#;
 
 /// JS helper creating `fs/promises.watch(filename[, options])` AsyncIterable.
@@ -949,8 +972,8 @@ impl ModuleDef for FsModule {
             default.set("readFileSync", Func::from(read_file_sync))?;
             default.set("writeFileSync", Func::from(write_file_sync))?;
             default.set("appendFileSync", Func::from(append_file_sync))?;
-            default.set("rmdirSync", Func::from(rmdir_sync))?;
-            default.set("rmSync", Func::from(rmfile_sync))?;
+            default.set("rmdirSync", Func::from(rm::remove_sync::<true>))?;
+            default.set("rmSync", Func::from(rm::remove_sync::<false>))?;
             default.set("unlinkSync", Func::from(unlink_sync))?;
             default.set(
                 "copyFileSync",
@@ -1047,7 +1070,7 @@ impl ModuleDef for FsModule {
             // Callback helpers (open, close, readFile, writeFile, appendFile, exists,
             // glob, and wrappers around all `promises.*` operations).
             let cb_factory: Function = ctx.eval(
-                r#"(function(fsp, closeSyncFn, existsSyncFn, globSyncFn){
+                r#"(function(fsp, closeSyncFn, existsSyncFn, globSyncFn, checked, io){
   const handles = new Map();
 
   function validateCallback(callback) {
@@ -1086,7 +1109,7 @@ impl ModuleDef for FsModule {
     }
     validateCallback(callback);
     const cb = onceCallback(callback);
-    fsp.open(path, flags, mode).then(
+    checked.open(path, flags, mode).then(
       (handle) => {
         const fd = handle.fd;
         if (typeof fd !== "number" || !Number.isFinite(fd)) {
@@ -1138,6 +1161,20 @@ impl ModuleDef for FsModule {
     };
   }
 
+  for (const [method, countKey, bufferKey] of [
+    ["readv", "bytesRead", "buffers"], ["writev", "bytesWritten", "buffers"],
+    ["read", "bytesRead", "buffer"], ["write", "bytesWritten", "buffer"],
+  ]) {
+    const call = io[method];
+    Object.defineProperty(call, Symbol.for("nodejs.util.promisify.custom"), {
+      configurable: true,
+      value(...args) {
+        return new Promise((resolve, reject) => call(...args, (err, n, buf) =>
+          err ? reject(err) : resolve({ [countKey]: n, [bufferKey]: buf })));
+      },
+    });
+  }
+
   function exists(path, callback) {
     validateCallback(callback);
     queueMicrotask(() => callback(existsSyncFn(path)));
@@ -1174,15 +1211,15 @@ impl ModuleDef for FsModule {
     glob,
     _toUnixTimestamp,
     readFile: wrap((path, opts) => fsp.readFile(path, opts)),
-    writeFile: wrap((path, data, opts) => fsp.writeFile(path, data, opts)),
-    appendFile: wrap((path, data, opts) => fsp.appendFile(path, data, opts)),
+    writeFile: wrap((path, data, opts) => checked.write(false, path, data, opts)),
+    appendFile: wrap((path, data, opts) => checked.write(true, path, data, opts)),
     unlink: wrap((path) => fsp.unlink(path)),
     chmod: wrap((path, mode) => fsp.chmod(path, mode)),
     lchmod: wrap((path, mode) => fsp.lchmod(path, mode)),
     chown: wrap((path, uid, gid) => fsp.chown(path, uid, gid)),
     lchown: wrap((path, uid, gid) => fsp.lchown(path, uid, gid)),
     copyFile: wrap((src, dest, mode) => fsp.copyFile(src, dest, mode)),
-    cp: wrap((src, dest, opts) => fsp.cp(src, dest, opts)),
+    cp: wrap((src, dest, opts) => fsp.cp(src, dest, checked.cp(opts))),
     link: wrap((existing, target) => fsp.link(existing, target)),
     lutimes: wrap((path, a, m) => fsp.lutimes(path, a, m)),
     mkdir: wrap((path, opts) => fsp.mkdir(path, opts)),
@@ -1190,11 +1227,16 @@ impl ModuleDef for FsModule {
     opendir: wrap((path, opts) => fsp.opendir(path, opts)),
     readlink: wrap((path, opts) => fsp.readlink(path, opts)),
     rename: wrap((oldPath, newPath) => fsp.rename(oldPath, newPath)),
-    rm: wrap((path, opts) => fsp.rm(path, opts)),
-    rmdir: wrap((path, opts) => fsp.rmdir(path, opts)),
+    rm: wrap((path, opts) => checked.remove(false, path, opts)),
+    rmdir: wrap((path, opts) => checked.remove(true, path, opts)),
     statfs: wrap((path, opts) => fsp.statfs(path, opts)),
     symlink: wrap((target, path, type) => fsp.symlink(target, path, type)),
-    truncate: wrap((path, len) => fsp.truncate(path, len)),
+    truncate(path, len, callback) {
+      if (typeof len === "function") { callback = len; len = 0; }
+      checked.length(len);
+      validateCallback(callback);
+      fsp.truncate(path, len).then(() => callback(null), callback);
+    },
     utimes: wrap((path, a, m) => fsp.utimes(path, a, m)),
   };
 })"#,
@@ -1202,11 +1244,22 @@ impl ModuleDef for FsModule {
             let close_sync_val: Value = default.get("closeSync")?;
             let exists_sync_val: Value = default.get("existsSync")?;
             let glob_sync_val: Value = default.get("globSync")?;
+            let checked = Object::new(ctx.clone())?;
+            checked.set("open", Func::from(open::open_callback))?;
+            checked.set("remove", Func::from(rm::remove_callback))?;
+            checked.set("write", Func::from(write_file::write_callback))?;
+            checked.set("cp", cp_fns.get::<_, Value>("normalizeCpOptions")?)?;
+            checked.set(
+                "length",
+                Func::from(|ctx: Ctx, len: Value| validate::length(&ctx, Some(&len))),
+            )?;
             let cb_helpers: Object = cb_factory.call((
                 promises.clone(),
                 close_sync_val,
                 exists_sync_val,
                 glob_sync_val,
+                checked,
+                default.clone(),
             ))?;
 
             for key in [
@@ -1285,8 +1338,8 @@ fn export_promises<'js>(ctx: &Ctx<'js>, exports: &Object<'js>) -> Result<()> {
     exports.set("readdir", Func::from(Async(read_dir)))?;
     exports.set("mkdir", Func::from(Async(mkdir)))?;
     exports.set("mkdtemp", Func::from(Async(mkdtemp)))?;
-    exports.set("rm", Func::from(Async(rmfile)))?;
-    exports.set("rmdir", Func::from(Async(rmdir)))?;
+    exports.set("rm", Func::from(Async(rm::remove::<false>)))?;
+    exports.set("rmdir", Func::from(Async(rm::remove::<true>)))?;
     exports.set("unlink", Func::from(Async(unlink)))?;
     exports.set("stat", Func::from(Async(stat_fn)))?;
     exports.set("lstat", Func::from(Async(lstat_fn)))?;
@@ -1775,9 +1828,13 @@ fn lutimes_async<'js>(
 async fn opendir<'js>(ctx: Ctx<'js>, path: String) -> Result<Value<'js>> {
     let opts = Object::new(ctx.clone())?;
     opts.set("withFileTypes", true)?;
-    let entries: Value = read_dir(ctx.clone(), path.clone(), Opt(Some(opts.into_value())))
-        .await?
-        .into_js(&ctx)?;
+    let entries: Value = read_dir(
+        ctx.clone(),
+        path.clone().into_js(&ctx)?,
+        Opt(Some(opts.into_value())),
+    )
+    .await?
+    .into_js(&ctx)?;
     let ctor: Value = ctx.globals().get("__lexeFsDirClass")?;
     let Some(ctor) = ctor.as_constructor().cloned() else {
         return Err(Exception::throw_message(&ctx, "fs.Dir is not registered"));
@@ -1789,8 +1846,12 @@ async fn opendir<'js>(ctx: Ctx<'js>, path: String) -> Result<Value<'js>> {
 fn opendir_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<Value<'js>> {
     let opts = Object::new(ctx.clone())?;
     opts.set("withFileTypes", true)?;
-    let entries: Value =
-        read_dir_sync(ctx.clone(), path.clone(), Opt(Some(opts.into_value())))?.into_js(&ctx)?;
+    let entries: Value = read_dir_sync(
+        ctx.clone(),
+        path.clone().into_js(&ctx)?,
+        Opt(Some(opts.into_value())),
+    )?
+    .into_js(&ctx)?;
     let ctor: Value = ctx.globals().get("__lexeFsDirClass")?;
     let Some(ctor) = ctor.as_constructor().cloned() else {
         return Err(Exception::throw_message(&ctx, "fs.Dir is not registered"));

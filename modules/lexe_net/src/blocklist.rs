@@ -10,6 +10,9 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
+use std::sync::{Arc, RwLock};
+
+use lexe_utils::clone_wire::{register_native_codec, NativeCloneCodec};
 
 use lexe_utils::primordials::{BasePrimordials, Primordial};
 use rquickjs::{
@@ -236,10 +239,11 @@ fn parse_addr_for_check(text: &str, family: FamilyArg) -> Option<Addr> {
     }
 }
 
-#[derive(Default, Debug, JsLifetime)]
+#[derive(Clone, Default, Debug, JsLifetime)]
 #[rquickjs::class]
 pub struct BlockList {
-    rules: Vec<Rule>,
+    // Node clones the wrapper and shares the rule table, including across workers.
+    rules: Arc<RwLock<Vec<Rule>>>,
 }
 
 // Every field is plain Rust data (no JS values), so there is nothing to trace.
@@ -295,7 +299,7 @@ impl BlockList {
         // Node's `rules` order comes from its internal tables and is not part of
         // the contract (v4-only lists come back reversed, mixed lists do not),
         // so this keeps insertion order — stable and documented in the tests.
-        self.rules.push(rule);
+        self.rules.write().unwrap().push(rule);
     }
 }
 
@@ -352,12 +356,12 @@ impl BlockList {
             return Err(invalid_address(&ctx));
         };
         // Node dedupes identical addresses; subnets and ranges are not deduped.
-        if !self
-            .rules
+        let mut rules = self.rules.write().unwrap();
+        if !rules
             .iter()
             .any(|r| matches!(r, Rule::Address(a) if addr_eq(*a, addr)))
         {
-            self.rules.push(Rule::Address(addr));
+            rules.push(Rule::Address(addr));
         }
         Ok(())
     }
@@ -396,7 +400,7 @@ impl BlockList {
                 ),
             ));
         }
-        self.rules.push(Rule::Subnet {
+        self.push_rule(Rule::Subnet {
             base: addr,
             prefix: prefix as u8,
         });
@@ -433,7 +437,7 @@ impl BlockList {
                 "The argument 'start' must come before end",
             ));
         }
-        self.rules.push(Rule::Range {
+        self.push_rule(Rule::Range {
             start: start_addr,
             end: end_addr,
         });
@@ -459,6 +463,8 @@ impl BlockList {
         };
         Ok(self
             .rules
+            .read()
+            .unwrap()
             .iter()
             .any(|r| r.matches(addr) || mapped.is_some_and(|ip| r.matches(ip))))
     }
@@ -467,8 +473,15 @@ impl BlockList {
     #[qjs(get, rename = "rules")]
     pub fn rules<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         let out = rquickjs::Array::new(ctx.clone())?;
-        for (i, rule) in self.rules.iter().enumerate() {
-            out.set(i, rule.describe())?;
+        let rules: Vec<_> = self
+            .rules
+            .read()
+            .unwrap()
+            .iter()
+            .map(Rule::describe)
+            .collect();
+        for (i, rule) in rules.into_iter().enumerate() {
+            out.set(i, rule)?;
         }
         Ok(out.into_value())
     }
@@ -513,19 +526,64 @@ pub struct SocketAddress {
 
 #[rquickjs::methods(rename_all = "camelCase")]
 impl SocketAddress {
+    #[qjs(static, rename = "isSocketAddress")]
+    pub fn is_socket_address(value: rquickjs::prelude::Opt<Value<'_>>) -> bool {
+        value
+            .0
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|obj| obj.instance_of::<Self>())
+    }
+
+    #[qjs(static)]
+    pub fn parse<'js>(
+        ctx: Ctx<'js>,
+        input: rquickjs::prelude::Opt<Value<'js>>,
+    ) -> Result<Value<'js>> {
+        let text = input
+            .0
+            .and_then(Value::into_string)
+            .ok_or_else(|| {
+                throw_coded(
+                    &ctx,
+                    CodedError::Type,
+                    "ERR_INVALID_ARG_TYPE",
+                    "The input argument must be of type string",
+                )
+            })?
+            .to_string()?;
+        // The URL parser handles IPv4 abbreviations, IPv6 brackets and the
+        // implicit HTTP port exactly as in Node's SocketAddress.parse.
+        let Ok(url) = url::Url::parse(&format!("http://{text}")) else {
+            return Ok(Value::new_undefined(ctx));
+        };
+        let (address, family) = match url.host() {
+            Some(url::Host::Ipv4(ip)) => (ip.to_string(), "ipv4"),
+            Some(url::Host::Ipv6(ip)) => (ip.to_string(), "ipv6"),
+            _ => return Ok(Value::new_undefined(ctx)),
+        };
+        let address = Self {
+            address,
+            family: family.into(),
+            port: url.port().unwrap_or(0),
+            flowlabel: 0,
+        };
+        Ok(Class::instance(ctx, address)?.into_value())
+    }
+
     #[qjs(constructor)]
     pub fn new(ctx: Ctx<'_>, options: rquickjs::prelude::Opt<Object<'_>>) -> Result<Self> {
-        let mut address = String::from("127.0.0.1");
+        let mut address = None;
         let mut family = String::from("ipv4");
         let mut port: u16 = 0;
         let mut flowlabel: u32 = 0;
 
         if let Some(options) = options.0 {
             if let Some(a) = options.get::<_, Option<String>>("address")? {
-                address = a;
+                address = Some(a);
             }
             if let Some(f) = options.get::<_, Option<String>>("family")? {
-                family = f;
+                family = f.to_ascii_lowercase();
             }
             if let Some(p) = options.get::<_, Option<u32>>("port")? {
                 port = u16::try_from(p)
@@ -538,6 +596,13 @@ impl SocketAddress {
 
         // Node validates that the address matches the declared family, and only
         // an explicit `family: "ipv6"` makes an IPv6 address acceptable.
+        let address = address.unwrap_or_else(|| {
+            if family == "ipv6" {
+                "::".into()
+            } else {
+                "127.0.0.1".into()
+            }
+        });
         match family.as_str() {
             "ipv4" => {
                 if Ipv4Addr::from_str(&address).is_err() {
@@ -593,9 +658,35 @@ impl SocketAddress {
     }
 }
 
-pub fn export(ctx: &Ctx<'_>, default: &Object<'_>) -> Result<()> {
+fn register_address_codec<T>(name: &'static str)
+where
+    T: for<'js> rquickjs::class::JsClass<'js> + Clone + Send + Sync + 'static,
+{
+    register_native_codec(NativeCloneCodec {
+        name,
+        transfer_only: false,
+        try_extract: |_, value, _| {
+            let Ok(instance) = Class::<T>::from_value(value) else {
+                return Ok(None);
+            };
+            let handle = instance.try_borrow()?.clone();
+            Ok(Some(Arc::new(handle)))
+        },
+        try_rebuild: |ctx, handle| {
+            let Some(value) = handle.downcast_ref::<T>() else {
+                return Ok(None);
+            };
+            Ok(Some(
+                Class::instance(ctx.clone(), value.clone())?.into_value(),
+            ))
+        },
+    });
+}
+
+pub fn export(_ctx: &Ctx<'_>, default: &Object<'_>) -> Result<()> {
+    register_address_codec::<BlockList>("BlockList");
+    register_address_codec::<SocketAddress>("SocketAddress");
     Class::<BlockList>::define(default)?;
     Class::<SocketAddress>::define(default)?;
-    let _ = ctx;
     Ok(())
 }

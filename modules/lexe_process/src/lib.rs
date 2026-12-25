@@ -42,7 +42,9 @@ pub static TRACE_WARNINGS: AtomicBool = AtomicBool::new(false);
 pub mod lifecycle;
 mod stats;
 
-pub use stats::{exec_argv, set_exec_argv, set_source_maps_default};
+pub use stats::{
+    exec_argv, has_exec_flag, set_exec_argv, set_source_maps_default, set_worker_args,
+};
 
 fn process_id() -> u32 {
     #[cfg(target_family = "wasm")]
@@ -63,17 +65,9 @@ pub fn no_warnings() -> bool {
     NO_WARNINGS.load(Ordering::Relaxed)
 }
 
-fn print_warning(name: String, message: String, code: Option<String>) {
-    if !no_warnings() {
-        let code = code.map_or_else(String::new, |code| format!("[{code}] "));
-        eprintln!("(node:{pid}) {code}{name}: {message}", pid = process_id());
-    }
-}
-
 pub fn argv() -> Vec<String> {
-    PROCESS_ARGV
-        .get()
-        .cloned()
+    stats::worker_argv()
+        .or_else(|| PROCESS_ARGV.get().cloned())
         .unwrap_or_else(|| env::args().collect())
 }
 
@@ -168,13 +162,26 @@ const PROCESS_UNIX_EXPORTS: &[&str] = &[
 ];
 
 #[cfg(feature = "napi")]
+pub fn ensure_addon(ctx: &Ctx<'_>) -> Result<()> {
+    if has_exec_flag("--no-addons") {
+        let err = Exception::from_message(
+            ctx.clone(),
+            "Cannot load native addon because loading addons is disabled",
+        )?;
+        err.set("code", "ERR_DLOPEN_DISABLED")?;
+        return Err(ctx.throw(err.into_value()));
+    }
+    lexe_utils::permissions::ensure_addon(ctx)
+}
+
+#[cfg(feature = "napi")]
 fn dlopen<'js>(
     ctx: Ctx<'js>,
     module: Object<'js>,
     filename: String,
     flags: Opt<u32>,
 ) -> Result<()> {
-    lexe_utils::permissions::ensure_addon(&ctx)?;
+    ensure_addon(&ctx)?;
     let exports: Object = module.get("exports")?;
     let exports_val = exports.clone().into_value().as_raw();
     let ctx_ptr = ctx.as_raw();
@@ -653,9 +660,10 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     release.prop("name", Property::from("lexe").enumerable())?;
 
     let mut args: Vec<String> = argv();
+    let is_worker = stats::worker_argv().is_some();
 
     if let Some(arg) = args.get(1) {
-        if arg == "-e" || arg == "--eval" {
+        if !is_worker && args.len() >= 3 && (arg == "-e" || arg == "--eval") {
             args.remove(1);
             args.remove(1);
         }
@@ -672,6 +680,19 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     process.set("argv0", initial_argv0.clone())?;
     process.set("execPath", stats::exec_path(&initial_argv0))?;
     process.set("execArgv", stats::exec_argv())?;
+    if is_worker {
+        process.set(
+            "execve",
+            Func::from(|ctx: Ctx<'_>| -> Result<()> {
+                Err(stats::throw_coded(
+                    &ctx,
+                    true,
+                    "ERR_WORKER_UNSUPPORTED_OPERATION",
+                    "process.execve() is not supported in workers",
+                ))
+            }),
+        )?;
+    }
     // Lexe-legacy name kept for compatibility (ordinary writable data property).
     // Prefer process.pid for Node compatibility.
     process.set("id", process_id())?;
@@ -778,24 +799,69 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     process.set("openStdin", Func::from(open_stdin))?;
     let warning: Function = ctx.eval(
         r#"
-        ((proc, print) => function emitWarning(warning, type, code) {
-            const opts = typeof type === "object" && type || {};
-            const error = warning instanceof Error ? warning : new Error(warning);
-            if (error !== warning) {
-                error.name = (typeof type === "string" ? type : opts.type) || "Warning";
-                if (typeof code === "string" || opts.code) error.code = opts.code || code;
-                if (typeof opts.detail === "string") error.detail = opts.detail;
+        ((proc, silent, trace) => function emitWarning(warning, type, code) {
+            if (proc.noDeprecation && type === "DeprecationWarning") return;
+            let detail;
+            if (type !== null && typeof type === "object" && !Array.isArray(type)) {
+                detail = type.detail;
+                code = type.code;
+                type = type.type || "Warning";
+            } else if (typeof type === "function") {
+                type = code = undefined;
+            }
+            if (typeof code === "function") code = undefined;
+            const invalid = (key, expected) => {
+                const err = new TypeError('The "' + key + '" argument must be ' + expected);
+                err.code = "ERR_INVALID_ARG_TYPE";
+                throw err;
+            };
+            if (type !== undefined && typeof type !== "string") invalid("type", "a string");
+            if (code !== undefined && typeof code !== "string") invalid("code", "a string");
+            let error = warning;
+            if (typeof warning === "string") {
+                error = new Error(warning);
+                error.name = type || "Warning";
+                if (code !== undefined) error.code = code;
+                if (typeof detail === "string") error.detail = detail;
+            } else if (!(warning instanceof Error)) {
+                invalid("warning", "a string or an Error");
+            }
+            // Capture the policy before yielding. User code can reset both
+            // flags between emitWarning() and the next tick.
+            const deprecated = error.name === "DeprecationWarning";
+            if (deprecated && proc.noDeprecation) return;
+            if (deprecated && proc.throwDeprecation) {
+                return proc.nextTick(() => { throw error; });
             }
             proc.nextTick(() => {
-                if (proc.env.NODE_NO_WARNINGS !== "1") {
-                    print(String(error.name), String(error.message), error.code == null ? undefined : String(error.code));
+                if (!silent && proc.env.NODE_NO_WARNINGS !== "1" && !(deprecated && proc.noDeprecation)) {
+                    const code = error.code == null ? "" : "[" + error.code + "] ";
+                    let text = "(node:" + proc.pid + ") " + code + error.name + ": " + error.message;
+                    if (trace && typeof error.stack === "string") {
+                        const frames = error.stack.split("\n").filter(line =>
+                            /^\s+at /.test(line) && !/^\s+at emitWarning /.test(line));
+                        for (const frame of frames) {
+                            text += "\n" + frame.replace(/at <anonymous> \((.+\.c?js:\d+:\d+)\)/, "at Object.<anonymous> ($1)");
+                        }
+                    }
+                    proc.stderr.write(text + "\n");
                 }
                 proc.emit("warning", error);
             });
         })
     "#,
     )?;
-    let emit_warning: Function = warning.call((process.clone(), Func::from(print_warning)))?;
+    let silent = if is_worker {
+        has_exec_flag("--no-warnings")
+    } else {
+        no_warnings()
+    };
+    let trace = if is_worker {
+        has_exec_flag("--trace-warnings")
+    } else {
+        TRACE_WARNINGS.load(Ordering::Relaxed)
+    };
+    let emit_warning: Function = warning.call((process.clone(), silent, trace))?;
     process.set("emitWarning", emit_warning)?;
     process.set(
         "kill",

@@ -15,7 +15,7 @@ declare global {
         onEvent: (event: string, arg?: unknown) => void
       ) => {
         threadId: number;
-        postMessage: (data: unknown, transfer?: unknown[]) => void;
+        postMessage: (data: unknown, transfer?: { transfer: TransferList }) => void;
         getHeapSnapshot: (filename: string) => Promise<string>;
         terminate: () => void;
         ref: () => void;
@@ -23,7 +23,7 @@ declare global {
       })
     | undefined;
   var __lexeWorkerParentPostMessage:
-    | ((data: unknown, transfer?: unknown[]) => void)
+    | ((data: unknown, transfer?: { transfer: TransferList }) => void)
     | undefined;
   var __lexeWorkerBroadcastEnv:
     | ((key: unknown, value: unknown) => void)
@@ -39,7 +39,7 @@ declare global {
   var __lexePortReceive: (id: number) => { message: unknown } | undefined;
   var __lexePortClose: ((id: number) => void) | undefined;
   var __lexePortSend:
-    | ((id: number, data: unknown, transfer?: { transfer: unknown[] }) => void)
+    | ((id: number, data: unknown, transfer?: { transfer: TransferList }) => void)
     | undefined;
   var __lexePortAttach:
     | ((id: number, onMsg: (data: unknown, closed: boolean) => void) => void)
@@ -50,7 +50,7 @@ declare global {
     | ((sandbox: unknown, script: string, bridge: unknown) => unknown)
     | undefined;
   var __lexeWorkerPostToThread:
-    | ((threadId: number, value: unknown, transfer?: { transfer: unknown[] }, timeout?: number) => Promise<void>)
+    | ((threadId: number, value: unknown, transfer?: { transfer: TransferList }, timeout?: number) => Promise<void>)
     | undefined;
   var __lexeWorkerResourceLimits: Record<string, number> | undefined;
 }
@@ -123,13 +123,43 @@ function environmentSnapshotForSpawn(): Record<string, unknown> {
   return out;
 }
 
-function transferOptions(transfer?: unknown[]): { transfer: unknown[] } | undefined {
-  if (transfer == null) return undefined;
-  if (!Array.isArray(transfer)) {
-    throw new TypeError('The "transferList" argument must be an instance of Array.');
+type TransferList = Iterable<unknown>;
+type MessageTransfer = TransferList | { transfer?: TransferList };
+
+function argumentError(name: string, expected: string): TypeError {
+  return Object.assign(new TypeError('The "' + name + '" argument must be ' + expected), {
+    code: "ERR_INVALID_ARG_TYPE",
+  });
+}
+
+function transferOptions(input?: MessageTransfer): { transfer: TransferList } | undefined {
+  if (input == null) return undefined;
+  if (typeof input !== "object") throw argumentError("transferList", "an object");
+  const transfer = Symbol.iterator in input ? input : input.transfer;
+  if (transfer === undefined) return undefined;
+  if (transfer === null || typeof transfer !== "object" || !(Symbol.iterator in transfer)) {
+    throw argumentError("transfer", "iterable");
   }
-  if (transfer.length === 0) return undefined;
   return { transfer };
+}
+
+const workerFlags = new Set([
+  "--no-warnings", "--trace-warnings", "--enable-source-maps", "--no-addons",
+  "--no-experimental-sqlite", "--experimental-vm-modules",
+]);
+
+function validateExecArgv(flags: string[]): string[] {
+  const result = flags.map(String);
+  for (let i = 0; i < result.length; i++) {
+    const flag = result[i];
+    if (workerFlags.has(flag)) continue;
+    if (flag === "--import" && result[i + 1]) { i++; continue; }
+    if (flag.startsWith("--import=") && flag.length > 9) continue;
+    throw Object.assign(new Error("Invalid Worker option " + flag), {
+      code: "ERR_WORKER_INVALID_EXEC_ARGV",
+    });
+  }
+  return result;
 }
 
 export interface ResourceLimits {
@@ -142,13 +172,14 @@ export interface ResourceLimits {
 export interface WorkerOptions {
   workerData?: unknown;
   env?: Record<string, string> | typeof SHARE_ENV;
-  argv?: string[];
+  argv?: unknown[];
+  execArgv?: string[];
   name?: string;
   eval?: boolean;
   stdin?: boolean;
   stdout?: boolean;
   stderr?: boolean;
-  transferList?: unknown[];
+  transferList?: TransferList;
   resourceLimits?: ResourceLimits;
 }
 
@@ -310,14 +341,10 @@ export class MessagePort {
     this.#dispatch("close", undefined);
   }
 
-  postMessage(message: unknown, transfer?: unknown[]): void {
+  postMessage(message: unknown, transfer?: MessageTransfer): void {
     if (this.#closed || this.#detached) return;
 
-    try {
-      globalThis.__lexePortSend?.(this.#portId, message, transferOptions(transfer));
-    } catch (err) {
-      throw toDataCloneError(err);
-    }
+    globalThis.__lexePortSend?.(this.#portId, message, transferOptions(transfer));
   }
 
   #messageEvent(data: unknown) {
@@ -434,18 +461,11 @@ export class MessagePort {
 
 /** Worker-side port talking to the parent over process IPC. */
 class WorkerParentPort extends MessagePort {
-  postMessage(message: unknown, transfer?: unknown[]): void {
+  postMessage(message: unknown, transfer?: MessageTransfer): void {
     if (typeof globalThis.__lexeWorkerParentPostMessage !== "function") {
       throw new Error("worker parent IPC is unavailable");
     }
-    try {
-      globalThis.__lexeWorkerParentPostMessage(
-        message,
-        transferOptions(transfer)
-      );
-    } catch (err) {
-      throw toDataCloneError(err);
-    }
+    globalThis.__lexeWorkerParentPostMessage(message, transferOptions(transfer));
   }
 }
 
@@ -470,7 +490,7 @@ export class Worker extends EventEmitter {
   #resourceLimits: Required<ResourceLimits>;
   #handle: {
     threadId: number;
-    postMessage: (data: unknown, transfer?: { transfer?: unknown[] }) => void;
+    postMessage: (data: unknown, transfer?: { transfer?: TransferList }) => void;
     getHeapSnapshot: (filename: string) => Promise<string>;
     terminate: () => void;
     writeStdin: (chunk: unknown) => void;
@@ -492,7 +512,15 @@ export class Worker extends EventEmitter {
     const resolvedLimits = normalizeResourceLimits(options.resourceLimits);
     this.#resourceLimits = resolvedLimits;
 
+    if (options.argv !== undefined && !Array.isArray(options.argv)) {
+      throw argumentError("options.argv", "an Array");
+    }
+    if (options.execArgv !== undefined && !Array.isArray(options.execArgv)) {
+      throw argumentError("options.execArgv", "an Array");
+    }
     const spawnOptions: Record<string, unknown> = {
+      argv: options.argv?.map(String),
+      execArgv: options.execArgv === undefined ? process.execArgv : validateExecArgv(options.execArgv),
       workerData: options.workerData ?? null,
       lexeEnvironmentSnapshot: environmentSnapshotForSpawn(),
       lexeResourceLimits: resolvedLimits,
@@ -504,61 +532,50 @@ export class Worker extends EventEmitter {
       for (const [k, v] of Object.entries(options.env)) {
         envCopy[k] = String(v);
       }
+      if (envCopy.NODE_OPTIONS) {
+        spawnOptions.envFlags = validateExecArgv(envCopy.NODE_OPTIONS.trim().split(/\s+/).filter(Boolean));
+      }
       spawnOptions.lexeEnvMap = envCopy;
     }
-    if (options.argv != null) spawnOptions.argv = options.argv;
     if (options.name != null) spawnOptions.name = options.name;
     if (options.eval) spawnOptions.eval = true;
     if (options.stdin) spawnOptions.stdin = true;
-    if (options.stdout) spawnOptions.stdout = true;
-    if (options.stderr) spawnOptions.stderr = true;
     const transferObj = transferOptions(options.transferList);
     if (transferObj) spawnOptions.lexeWorkerDataTransfer = transferObj;
 
-    let stdoutStream: { push(chunk: unknown): void } | null = null;
-    let stderrStream: { push(chunk: unknown): void } | null = null;
-    let stdinStream: unknown = null;
-    if (options.stdin || options.stdout || options.stderr) {
-      const streamMod = require("node:stream") as {
-        PassThrough: new () => { push(chunk: unknown): void };
-        Writable: new (opts: {
-          write(chunk: unknown, enc: unknown, cb: () => void): void;
-          final?(cb: () => void): void;
-        }) => unknown;
-      };
-      if (options.stdout) stdoutStream = new streamMod.PassThrough();
-      if (options.stderr) stderrStream = new streamMod.PassThrough();
-      if (options.stdin) {
-        stdinStream = new streamMod.Writable({
-          write(chunk, _enc, cb) {
-            handle.writeStdin(chunk);
-            cb();
-          },
-          final(cb) {
-            handle.endStdin();
-            cb();
-          },
-        });
-      }
-    }
+    const { PassThrough, Writable } = require("node:stream");
+    const stdoutStream = new PassThrough();
+    const stderrStream = new PassThrough();
+    if (!options.stdout) stdoutStream.on("data", (chunk: Uint8Array) => process.stdout.write(chunk));
+    if (!options.stderr) stderrStream.on("data", (chunk: Uint8Array) => process.stderr.write(chunk));
+    const stdinStream = options.stdin ? new Writable({
+      write(chunk: unknown, _enc: unknown, cb: () => void) {
+        handle.writeStdin(chunk);
+        cb();
+      },
+      final(cb: () => void) {
+        handle.endStdin();
+        cb();
+      },
+    }) : null;
     this.stdin = stdinStream;
     this.stdout = stdoutStream;
     this.stderr = stderrStream;
 
     const handle = globalThis.__lexeWorkerSpawn(path, spawnOptions, (event, arg) => {
       if (event === "stdout") {
-        stdoutStream?.push(arg);
+        stdoutStream.push(arg);
         return;
       }
       if (event === "stderr") {
-        stderrStream?.push(arg);
+        stderrStream.push(arg);
         return;
       }
       if (event === "exit") {
         if (this.#exited) return;
         this.#exited = true;
-        stdoutStream?.push(null);
-        stderrStream?.push(null);
+        stdoutStream.push(null);
+        stderrStream.push(null);
         this.emit("exit", arg);
         this.removeAllListeners();
         return;
@@ -570,12 +587,8 @@ export class Worker extends EventEmitter {
     if (dc?.hasSubscribers("worker_threads")) dc.publish("worker_threads", { worker: this });
   }
 
-  postMessage(value: unknown, transfer?: unknown[]): void {
-    try {
-      this.#handle.postMessage(value, transferOptions(transfer));
-    } catch (err) {
-      throw toDataCloneError(err);
-    }
+  postMessage(value: unknown, transfer?: MessageTransfer): void {
+    this.#handle.postMessage(value, transferOptions(transfer));
   }
 
   async getHeapSnapshot(): Promise<unknown> {

@@ -773,56 +773,40 @@ impl NativeResolver {
         ipv4: Opt<Value<'_>>,
         ipv6: Opt<Value<'_>>,
     ) -> Result<()> {
-        let v4 = match ipv4.0 {
-            None => Ipv4Addr::UNSPECIFIED,
-            Some(v) if v.is_null() || v.is_undefined() => Ipv4Addr::UNSPECIFIED,
-            Some(v) => {
-                let s = v
-                    .as_string()
-                    .ok_or_else(|| {
-                        throw_coded_error(
-                            &ctx,
-                            "TypeError",
-                            "ERR_INVALID_ARG_TYPE",
-                            "The \"ipv4\" argument must be of type string",
-                        )
-                    })?
-                    .to_string()?;
-                s.parse::<Ipv4Addr>().map_err(|_| {
+        let string = |arg: Option<Value>, name: &str| {
+            arg.and_then(Value::into_string)
+                .ok_or_else(|| {
                     throw_coded_error(
                         &ctx,
                         "TypeError",
-                        "ERR_INVALID_IP_ADDRESS",
-                        &format!("Invalid IP address: '{s}'"),
+                        "ERR_INVALID_ARG_TYPE",
+                        &format!("The \"{name}\" argument must be of type string"),
                     )
                 })?
-            },
+                .to_string()
         };
-        let v6 = match ipv6.0 {
-            None => Ipv6Addr::UNSPECIFIED,
-            Some(v) if v.is_null() || v.is_undefined() => Ipv6Addr::UNSPECIFIED,
-            Some(v) => {
-                let s = v
-                    .as_string()
-                    .ok_or_else(|| {
-                        throw_coded_error(
-                            &ctx,
-                            "TypeError",
-                            "ERR_INVALID_ARG_TYPE",
-                            "The \"ipv6\" argument must be of type string",
-                        )
-                    })?
-                    .to_string()?;
-                s.parse::<Ipv6Addr>().map_err(|_| {
-                    throw_coded_error(
-                        &ctx,
-                        "TypeError",
-                        "ERR_INVALID_IP_ADDRESS",
-                        &format!("Invalid IP address: '{s}'"),
-                    )
-                })?
-            },
-        };
+        // Node validates both JS argument types before it parses either IP.
+        let first = string(ipv4.0, "ipv4")?;
+        let second = ipv6
+            .0
+            .filter(|v| !v.is_undefined())
+            .map(|v| string(Some(v), "ipv6"))
+            .transpose()?;
+        let mut v4 = None;
+        let mut v6 = None;
+        for text in std::iter::once(first).chain(second) {
+            let invalid =
+                |message| throw_coded_error(&ctx, "TypeError", "ERR_INVALID_ARG_VALUE", message);
+            match text.parse::<IpAddr>() {
+                Ok(IpAddr::V4(addr)) if v4.is_none() => v4 = Some(addr),
+                Ok(IpAddr::V6(addr)) if v6.is_none() => v6 = Some(addr),
+                Ok(IpAddr::V4(_)) => return Err(invalid("Cannot specify two IPv4 addresses.")),
+                Ok(IpAddr::V6(_)) => return Err(invalid("Cannot specify two IPv6 addresses.")),
+                Err(_) => return Err(invalid("Invalid IP address.")),
+            }
+        }
+        let v4 = v4.unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let v6 = v6.unwrap_or(Ipv6Addr::UNSPECIFIED);
         self.state.set_local_address(v4, v6);
         Ok(())
     }

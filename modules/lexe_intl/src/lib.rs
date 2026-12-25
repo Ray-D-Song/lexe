@@ -18,6 +18,7 @@ mod pattern_formatter;
 mod plural_rules;
 mod relative_time_format;
 mod segmenter;
+mod units;
 
 pub use collator::Collator;
 pub use date_time_format::{
@@ -64,6 +65,38 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     Class::<RelativeTimeFormat>::define(&intl)?;
     Class::<DisplayNames>::define(&intl)?;
     Class::<DurationFormat>::define(&intl)?;
+
+    let canonical = rquickjs::Function::new(ctx.clone(), locale::get_canonical_locales)?
+        .with_name("getCanonicalLocales")?
+        .with_length(1)?;
+    intl.prop(
+        "getCanonicalLocales",
+        rquickjs::object::Property::from(canonical)
+            .writable()
+            .configurable(),
+    )?;
+    for name in [
+        "Collator",
+        "DateTimeFormat",
+        "NumberFormat",
+        "Segmenter",
+        "ListFormat",
+        "PluralRules",
+        "RelativeTimeFormat",
+        "DisplayNames",
+        "DurationFormat",
+    ] {
+        let ctor: Object = intl.get(name)?;
+        let method = rquickjs::Function::new(ctx.clone(), locale::supported_locales_of)?
+            .with_name("supportedLocalesOf")?
+            .with_length(1)?;
+        ctor.prop(
+            "supportedLocalesOf",
+            rquickjs::object::Property::from(method)
+                .writable()
+                .configurable(),
+        )?;
+    }
 
     // Set Intl global
     globals.set("Intl", intl)?;
@@ -305,56 +338,7 @@ fn supported_values_of<'js>(ctx: Ctx<'js>, key: String) -> Result<Array<'js>> {
             }
         },
         "unit" => {
-            for (i, u) in [
-                "acre",
-                "bit",
-                "byte",
-                "celsius",
-                "centimeter",
-                "day",
-                "degree",
-                "fahrenheit",
-                "fluid-ounce",
-                "foot",
-                "gallon",
-                "gigabit",
-                "gigabyte",
-                "gram",
-                "hectare",
-                "hour",
-                "inch",
-                "kilobit",
-                "kilobyte",
-                "kilogram",
-                "kilometer",
-                "liter",
-                "megabit",
-                "megabyte",
-                "meter",
-                "microsecond",
-                "mile",
-                "mile-scandinavian",
-                "milliliter",
-                "millimeter",
-                "millisecond",
-                "minute",
-                "month",
-                "nanosecond",
-                "ounce",
-                "percent",
-                "petabyte",
-                "pound",
-                "second",
-                "stone",
-                "terabit",
-                "terabyte",
-                "week",
-                "yard",
-                "year",
-            ]
-            .iter()
-            .enumerate()
-            {
+            for (i, (u, _)) in units::UNITS.iter().enumerate() {
                 array.set(i, *u)?;
             }
         },

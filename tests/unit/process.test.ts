@@ -414,6 +414,28 @@ describe("extended Node process APIs", () => {
     });
   });
 
+  it("captures deprecation policy before dispatching warnings on the next tick", async () => {
+    const { code, stdout, stderr } = await spawnCapture(process.argv[0], ["-e", `
+      const seen = [];
+      process.on("warning", w => seen.push([w.name, w.code, w.detail]));
+      process.once("uncaughtException", err => seen.push(err.message));
+      process.noDeprecation = true;
+      process.emitWarning("hidden", "DeprecationWarning");
+      process.noDeprecation = false;
+      process.emitWarning("shown", { code: "TEST", detail: "details" });
+      process.throwDeprecation = true;
+      process.emitWarning("thrown", { type: "DeprecationWarning" });
+      process.throwDeprecation = false;
+      seen.push("sync");
+      setImmediate(() => console.log(JSON.stringify(seen)));
+    `]);
+    expect(code).toBe(0);
+    expect(stderr).not.toContain("hidden");
+    expect(stderr).toContain("Warning: shown");
+    expect(JSON.parse(stdout)).toEqual(["sync", ["Warning", "TEST", "details"], "thrown"]);
+    expect(() => process.emitWarning(1 as any)).toThrow(TypeError);
+  });
+
   it("reports memoryUsage(), memoryUsage.rss(), cpuUsage(), resourceUsage(), constrainedMemory(), availableMemory()", () => {
     const mem = process.memoryUsage();
     expect(mem.rss).toBeGreaterThan(0);

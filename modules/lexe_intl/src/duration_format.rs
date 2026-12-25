@@ -3,7 +3,7 @@
 
 use rquickjs::{atom::PredefinedAtom, function::Opt, Array, Ctx, Exception, Object, Result, Value};
 
-use crate::locale::{parse_bcp47_tag, resolve_locale_arg, supported_locales_of_impl};
+use crate::locale::{parse_bcp47_tag, resolve_locale_arg};
 use crate::plural_rules::select_cardinal_for_locale;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -237,6 +237,74 @@ fn parse_unit_option(
     Ok(UnitConfig { style, display })
 }
 
+fn serbian_label(unit: DurationUnit, style: UnitStyle, plural: &str, latin: bool) -> &'static str {
+    use DurationUnit::*;
+    let form = match plural {
+        "one" => 0,
+        "few" => 1,
+        _ => 2,
+    };
+    let script = usize::from(latin);
+    if style == UnitStyle::Narrow {
+        return match unit {
+            Years => ["г", "g"],
+            Months | Minutes => ["м", "m"],
+            Weeks => ["н", "n"],
+            Days => ["д", "d"],
+            Hours => ["ч", "č"],
+            Seconds => ["с", "s"],
+            Milliseconds => return "ms",
+            Microseconds => return "μs",
+            Nanoseconds => return "ns",
+        }[script];
+    }
+    if style == UnitStyle::Short {
+        match unit {
+            Years if form == 0 => return ["год", "god"][script],
+            Years => return ["год.", "god."][script],
+            Months => return ["мес.", "mes."][script],
+            Weeks => return ["нед.", "ned."][script],
+            Minutes => return ["мин", "min"][script],
+            Seconds => return ["сек", "sek"][script],
+            Milliseconds => return "ms",
+            Microseconds => return "μs",
+            Nanoseconds => return "ns",
+            Days | Hours => {},
+        }
+    }
+    let forms = match unit {
+        Years => [
+            ["година", "године", "година"],
+            ["godina", "godine", "godina"],
+        ],
+        Months => [["месец", "месеца", "месеци"], ["mesec", "meseca", "meseci"]],
+        Weeks => [
+            ["недеља", "недеље", "недеља"],
+            ["nedelja", "nedelje", "nedelja"],
+        ],
+        Days => [["дан", "дана", "дана"], ["dan", "dana", "dana"]],
+        Hours => [["сат", "сата", "сати"], ["sat", "sata", "sati"]],
+        Minutes => [["минут", "минута", "минута"], ["minut", "minuta", "minuta"]],
+        Seconds => [
+            ["секунда", "секунде", "секунди"],
+            ["sekunda", "sekunde", "sekundi"],
+        ],
+        Milliseconds => [
+            ["милисекунда", "милисекунде", "милисекунди"],
+            ["milisekunda", "milisekunde", "milisekundi"],
+        ],
+        Microseconds => [
+            ["микросекунда", "микросекунде", "микросекунди"],
+            ["mikrosekunda", "mikrosekunde", "mikrosekundi"],
+        ],
+        Nanoseconds => [
+            ["наносекунда", "наносекунде", "наносекунди"],
+            ["nanosekunda", "nanosekunde", "nanosekundi"],
+        ],
+    };
+    forms[script][form]
+}
+
 fn unit_label(lang: &str, unit: DurationUnit, style: UnitStyle, singular: bool) -> &'static str {
     if lang == "zh" {
         return match (unit, style) {
@@ -319,22 +387,22 @@ fn push_grouped_int(
     val: i64,
     unit_name: &'static str,
     pad_two: bool,
-    grouping: bool,
+    separator: Option<&str>,
 ) {
     let s = if pad_two && val < 10 {
         format!("0{val}")
     } else {
         val.to_string()
     };
-    if !grouping || s.len() <= 3 {
+    let Some(group) = separator.filter(|_| s.len() > 3) else {
         parts.push(("integer", s, Some(unit_name)));
         return;
-    }
+    };
     let rem = s.len() % 3;
     let first = if rem == 0 { 3 } else { rem };
     parts.push(("integer", s[..first].to_string(), Some(unit_name)));
     for chunk in s.as_bytes()[first..].chunks(3) {
-        parts.push(("group", ",".to_string(), Some(unit_name)));
+        parts.push(("group", group.to_string(), Some(unit_name)));
         parts.push((
             "integer",
             std::str::from_utf8(chunk).unwrap_or("").to_string(),
@@ -417,6 +485,8 @@ impl DurationFormat {
         val: &Value<'_>,
     ) -> Result<Vec<(&'static str, String, Option<&'static str>)>> {
         let mut vals = self.extract_duration(ctx, val)?;
+        let serbian = self.language == "sr";
+        let latin = self.locale.starts_with("sr-Latn");
 
         // Determine if digital fractional collapse applies: seconds numeric/2-digit with sub-second units
         let sec_cfg = self.configs[6];
@@ -489,7 +559,8 @@ impl DurationFormat {
                 int_val,
                 unit_name,
                 pad_two,
-                cfg.style != UnitStyle::TwoDigit && cfg.style != UnitStyle::Numeric,
+                (!matches!(cfg.style, UnitStyle::TwoDigit | UnitStyle::Numeric))
+                    .then_some(if serbian { "." } else { "," }),
             );
 
             if idx == 6 && collapse_subseconds {
@@ -504,7 +575,8 @@ impl DurationFormat {
                         slice.trim_end_matches('0')
                     };
                     if !final_frac.is_empty() {
-                        unit_parts.push(("decimal", ".".to_string(), Some(unit_name)));
+                        let decimal = if serbian { "," } else { "." };
+                        unit_parts.push(("decimal", decimal.to_string(), Some(unit_name)));
                         unit_parts.push(("fraction", final_frac.to_string(), Some(unit_name)));
                     }
                 }
@@ -514,9 +586,16 @@ impl DurationFormat {
                 cfg.style,
                 UnitStyle::Long | UnitStyle::Short | UnitStyle::Narrow
             ) {
-                let singular = select_cardinal_for_locale(&self.locale, int_val as f64) == "one";
-                let label = unit_label(&self.language, *unit, cfg.style, singular);
-                unit_parts.push(("unit", label.to_string(), Some(unit_name)));
+                let plural = select_cardinal_for_locale(&self.locale, int_val as f64);
+                let label = if serbian {
+                    serbian_label(*unit, cfg.style, plural, latin)
+                } else {
+                    unit_label(&self.language, *unit, cfg.style, plural == "one")
+                };
+                if serbian || label.starts_with(' ') {
+                    unit_parts.push(("literal", " ".to_string(), Some(unit_name)));
+                }
+                unit_parts.push(("unit", label.trim_start().to_string(), Some(unit_name)));
             }
 
             segments.push((*unit, cfg, unit_parts));
@@ -524,13 +603,23 @@ impl DurationFormat {
 
         let mut out: Vec<(&'static str, String, Option<&'static str>)> = Vec::new();
         let len = segments.len();
+        // The clock portion of a digital duration is one list element.
+        let clock_start = segments
+            .iter()
+            .position(|(_, cfg, _)| matches!(cfg.style, UnitStyle::Numeric | UnitStyle::TwoDigit));
         for (idx, (unit, cfg, mut seg_parts)) in segments.into_iter().enumerate() {
             if idx == 0 && is_negative {
                 out.push(("minusSign", "-".to_string(), Some(unit.singular_name())));
             } else if idx > 0 {
-                let prev_numeric = matches!(cfg.style, UnitStyle::Numeric | UnitStyle::TwoDigit);
-                let sep = if prev_numeric {
+                let numeric = matches!(cfg.style, UnitStyle::Numeric | UnitStyle::TwoDigit);
+                let sep = if numeric && clock_start != Some(idx) {
                     ":"
+                } else if serbian && idx == clock_start.unwrap_or(len - 1) {
+                    if latin {
+                        " i "
+                    } else {
+                        " и "
+                    }
                 } else if self.style == DurationStyle::Long && self.language == "en" {
                     if idx + 1 == len && len > 2 {
                         ", and "
@@ -628,15 +717,6 @@ impl DurationFormat {
             configs,
             fractional_digits,
         })
-    }
-
-    #[qjs(static, rename = "supportedLocalesOf")]
-    pub fn supported_locales_of<'js>(
-        ctx: Ctx<'js>,
-        locales: Opt<Value<'js>>,
-        options: Opt<Object<'js>>,
-    ) -> Result<Array<'js>> {
-        supported_locales_of_impl(&ctx, locales.into_inner(), options.into_inner())
     }
 
     pub fn format(&self, ctx: Ctx<'_>, duration: Value<'_>) -> Result<String> {

@@ -184,9 +184,10 @@ impl<'js> IntoJs<'js> for ReadDir {
 
 pub async fn read_dir<'js>(
     ctx: Ctx<'js>,
-    path: String,
+    path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<ReadDir> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
     let opts = process_options_and_create_directory_walker(&path, options);
     read_entries(&path, opts)
         .await
@@ -212,7 +213,12 @@ async fn read_entries(
 }
 
 /// Callback-style `fs.readdir(path[, options], callback)`.
-pub fn readdir_callback<'js>(ctx: Ctx<'js>, path: String, args: Rest<Value<'js>>) -> Result<()> {
+pub fn readdir_callback<'js>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    args: Rest<Value<'js>>,
+) -> Result<()> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
     let mut args = args.0;
     let (options, callback) = match args.len() {
         0 => {
@@ -270,9 +276,10 @@ pub fn readdir_callback<'js>(ctx: Ctx<'js>, path: String, args: Rest<Value<'js>>
 
 pub fn read_dir_sync<'js>(
     ctx: Ctx<'js>,
-    path: String,
+    path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<ReadDir> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
     let (with_file_types, encoding, mut walker) =
         process_options_and_create_directory_walker(&path, options);
     let mut items = Vec::with_capacity(64);

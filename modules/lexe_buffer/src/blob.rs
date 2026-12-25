@@ -11,8 +11,8 @@ use rquickjs::{
     Exception, Function, Result, Symbol, TypedArray, Value,
 };
 
-use super::codec::string_units;
 use super::file::File;
+pub(crate) use lexe_utils::string::usv_string as usv_string_from_js;
 
 static CONSTRUCT_ERROR: &str =
     "Failed to construct 'Blob': The provided value cannot be converted to a sequence.";
@@ -66,22 +66,6 @@ pub struct Blob {
     #[qjs(skip_trace)]
     data: Vec<u8>,
     mime_type: String,
-}
-
-/// Convert any JS value to a WebIDL `USVString` (replacing lone surrogates with U+FFFD).
-pub(crate) fn usv_string_from_js<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<String> {
-    let raw = unsafe { qjs::JS_ToString(ctx.as_raw().as_ptr(), value.as_raw()) };
-    let js_val = unsafe { Value::from_raw(ctx.clone(), raw) };
-    if js_val.is_exception() {
-        return Err(rquickjs::Error::Exception);
-    }
-    let js_str = js_val
-        .into_string()
-        .ok_or_else(|| Exception::throw_type(ctx, "Expected string"))?;
-    let units = string_units(&js_str)?;
-    Ok(char::decode_utf16(units)
-        .map(|r| r.unwrap_or('\u{FFFD}'))
-        .collect())
 }
 
 /// Convert a JS value using WebIDL `[Clamp] long long`.

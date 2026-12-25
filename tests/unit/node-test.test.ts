@@ -185,3 +185,41 @@ it("supports async tests and done callbacks", async () => {
   expect(result.fail).toBe(0);
   expect(result.pass).toBe(2);
 });
+
+it("marks node:test children and prevents a child runner from spawning a nested test tree", async () => {
+  const fs = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const dir = fs.mkdtempSync(join(tmpdir(), "lexe-test-context-"));
+  try {
+    const entry = join(dir, "entry.cjs");
+    const nested = join(dir, "nested.cjs");
+    const marker = join(dir, "unexpected");
+    fs.writeFileSync(nested, `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran")`);
+    fs.writeFileSync(entry, `
+      const { run, test } = require("node:test");
+      const assert = require("node:assert/strict");
+      test("child context", async () => {
+        assert.equal(process.env.NODE_TEST_CONTEXT, "child-v8");
+        for await (const event of run({ files: [${JSON.stringify(nested)}] })) {
+          assert.notEqual(event.type, "test:pass");
+        }
+      });
+      test("skip precedes todo", { skip: true, todo: true }, () => assert.fail());
+    `);
+    const passes = [];
+    for await (const event of run({ files: [entry] })) {
+      if (event.type === "test:fail") throw event.data.details.error;
+      if (event.type === "test:pass") {
+        passes.push([event.data.name, event.data.skip, event.data.todo]);
+      }
+    }
+    expect(passes).toEqual([
+      ["child context", undefined, undefined],
+      ["skip precedes todo", true, undefined],
+    ]);
+    expect(fs.existsSync(marker)).toBe(false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

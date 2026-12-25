@@ -7,7 +7,7 @@
 use lexe_utils::result::ResultExt;
 use rquickjs::{function::Opt, Ctx, IntoJs, Result};
 
-use crate::fd_sync::throw_out_of_range;
+use crate::errors::throw_fs_error;
 
 fn throw_copyfile_error(
     ctx: &Ctx<'_>,
@@ -25,29 +25,11 @@ fn throw_copyfile_error(
 }
 
 fn validate_copyfile_mode(ctx: &Ctx<'_>, mode: Opt<rquickjs::Value<'_>>) -> Result<i32> {
-    let val = match mode.0 {
-        None => 0,
-        Some(v) if v.is_null() || v.is_undefined() => 0,
-        Some(v) => v
-            .as_number()
-            .filter(|n| n.is_finite() && n.fract() == 0.0)
-            .map(|n| n as i32)
-            .ok_or_else(|| {
-                crate::fd_sync::throw_invalid_arg_type(
-                    ctx,
-                    "The \"mode\" argument must be of type number",
-                )
-            })?,
-    };
-    if !(0..=7).contains(&val) {
-        return Err(throw_out_of_range(
-            ctx,
-            &format!(
-                "The value of \"mode\" is out of range. It must be >= 0 && <= 7. Received {val}"
-            ),
-        ));
+    match mode.0 {
+        None => Ok(0),
+        Some(v) if v.is_null() || v.is_undefined() => Ok(0),
+        Some(v) => Ok(crate::validate::integer(ctx, &v, "mode", 0., 7.)? as i32),
     }
-    Ok(val)
 }
 
 #[cfg(target_os = "macos")]
@@ -293,26 +275,40 @@ pub fn readlink_sync(ctx: Ctx<'_>, path: String, as_buffer: bool) -> Result<rqui
 }
 
 /// `fs.promises.truncate(path[, len])`.
-pub async fn truncate(ctx: Ctx<'_>, path: String, len: Option<u64>) -> Result<()> {
+pub async fn truncate<'js>(
+    ctx: Ctx<'js>,
+    path: rquickjs::Value<'js>,
+    len: Opt<rquickjs::Value<'js>>,
+) -> Result<()> {
+    let len = crate::validate::length(&ctx, len.0.as_ref())?;
+    let path = crate::realpath::validated_path(&ctx, path)?;
+    lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
     let file = tokio::fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .open(&path)
         .await
-        .or_throw_msg(&ctx, &format!("truncate {path}"))?;
-    file.set_len(len.unwrap_or(0))
+        .map_err(|e| throw_fs_error(&ctx, e, "open", &path))?;
+    file.set_len(len)
         .await
-        .or_throw_msg(&ctx, &format!("truncate {path}"))?;
-    Ok(())
+        .map_err(|e| throw_fs_error(&ctx, e, "ftruncate", &path))
 }
 
-pub fn truncate_sync(ctx: Ctx<'_>, path: String, len: Option<u64>) -> Result<()> {
+pub fn truncate_sync<'js>(
+    ctx: Ctx<'js>,
+    path: rquickjs::Value<'js>,
+    len: Opt<rquickjs::Value<'js>>,
+) -> Result<()> {
+    let len = crate::validate::length(&ctx, len.0.as_ref())?;
+    let path = crate::realpath::validated_path(&ctx, path)?;
+    lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
     let file = std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .open(&path)
-        .or_throw_msg(&ctx, &format!("truncate {path}"))?;
-    file.set_len(len.unwrap_or(0))
-        .or_throw_msg(&ctx, &format!("truncate {path}"))?;
-    Ok(())
+        .map_err(|e| throw_fs_error(&ctx, e, "open", &path))?;
+    file.set_len(len)
+        .map_err(|e| throw_fs_error(&ctx, e, "ftruncate", &path))
 }
 
 /// `fs.promises.chown(path, uid, gid)`.

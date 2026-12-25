@@ -16,7 +16,7 @@ use rquickjs::{
     Value,
 };
 
-use crate::clone::structured_clone;
+use crate::clone::{structured_clone, ErrorData};
 use crate::primordials::{BasePrimordials, Primordial};
 use crate::shared_array_buffer;
 
@@ -38,7 +38,8 @@ enum WireNode {
         source: String,
         flags: String,
     },
-    Error(String),
+    Error(String), // Legacy message-only tag 12.
+    ErrorWithDetails(ErrorData, Option<u32>),
     ArrayBufferCopy(Vec<u8>),
     // Older payloads store only the visible bytes (tag 19).
     ArrayBufferView {
@@ -330,10 +331,11 @@ fn encode_node_inner<'js>(
                 }
             }
             if object.is_instance_of(&primordials.constructor_error) {
-                let message: String = object
-                    .get(PredefinedAtom::Message)
-                    .unwrap_or_else(|_| String::new());
-                return Ok(WireNode::Error(message));
+                let (data, cause) = ErrorData::capture(&primordials, object)?;
+                let cause = cause
+                    .map(|value| encode_index(ctx, &value, nodes, memo, handles))
+                    .transpose()?;
+                return Ok(WireNode::ErrorWithDetails(data, cause));
             }
             if unsafe { rquickjs::qjs::JS_IsArrayBuffer(value.as_raw()) } {
                 let ab = ArrayBuffer::from_value(value.clone())
@@ -443,6 +445,16 @@ fn decode_at<'js>(
                 .constructor_regexp
                 .construct((source.clone(), flags.clone()))?;
             obj.into_js(ctx)?
+        },
+        WireNode::ErrorWithDetails(data, cause) => {
+            let p = BasePrimordials::get(ctx)?;
+            let object = data.restore(&p)?;
+            cache[idx] = Some(object.clone().into_value());
+            if let Some(cause) = cause {
+                let value = decode_at(ctx, nodes, handles, *cause as usize, cache)?;
+                object.prop("cause", Property::from(value).writable().configurable())?;
+            }
+            object.into_value()
         },
         WireNode::Error(message) => {
             let primordials = BasePrimordials::get(ctx)?;
@@ -639,6 +651,23 @@ fn write_node(out: &mut Vec<u8>, node: &WireNode) {
             write_bytes(out, source.as_bytes());
             write_bytes(out, flags.as_bytes());
         },
+        WireNode::ErrorWithDetails(data, cause) => {
+            out.push(21);
+            write_bytes(out, data.name.as_bytes());
+            let flags = u8::from(data.message.is_some())
+                | (u8::from(data.stack.is_some()) << 1)
+                | (u8::from(cause.is_some()) << 2);
+            out.push(flags);
+            if let Some(message) = &data.message {
+                write_bytes(out, message.as_bytes());
+            }
+            if let Some(stack) = &data.stack {
+                write_bytes(out, stack.as_bytes());
+            }
+            if let Some(cause) = cause {
+                write_u32(out, *cause);
+            }
+        },
         WireNode::Error(msg) => {
             out.push(12);
             write_bytes(out, msg.as_bytes());
@@ -764,6 +793,25 @@ fn read_node(data: &[u8], pos: &mut usize) -> Result<WireNode> {
         19 => WireNode::ArrayBufferView {
             bytes: read_vec(data, pos)?,
             view_name: read_string(data, pos)?,
+        },
+        21 => {
+            let name = read_string(data, pos)?;
+            let flags = read_u8(data, pos)?;
+            let message = (flags & 1 != 0)
+                .then(|| read_string(data, pos))
+                .transpose()?;
+            let stack = (flags & 2 != 0)
+                .then(|| read_string(data, pos))
+                .transpose()?;
+            let cause = (flags & 4 != 0).then(|| read_u32(data, pos)).transpose()?;
+            WireNode::ErrorWithDetails(
+                ErrorData {
+                    name,
+                    message,
+                    stack,
+                },
+                cause,
+            )
         },
         20 => WireNode::BufferView {
             buffer: read_u32(data, pos)?,

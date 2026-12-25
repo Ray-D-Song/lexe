@@ -1,10 +1,12 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 use lexe_encoding::{Encoder, IncrementalDecoder};
-use lexe_utils::{bytes::ObjectBytes, object::ObjectExt, result::ResultExt};
-use rquickjs::{
-    atom::PredefinedAtom, function::Opt, prelude::Coerced, Ctx, FromJs, Object, Result, Value,
+use lexe_utils::{
+    error::{invalid_arg, with_code},
+    object::ObjectExt,
+    string::usv_string,
 };
+use rquickjs::{atom::PredefinedAtom, function::Opt, qjs, Ctx, Exception, Object, Result, Value};
 
 #[rquickjs::class]
 #[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
@@ -16,6 +18,7 @@ pub struct TextDecoder {
     #[qjs(skip_trace)]
     decoder: IncrementalDecoder,
     do_not_flush: bool,
+    fast_latin1: bool,
 }
 
 #[rquickjs::methods]
@@ -29,12 +32,25 @@ impl<'js> TextDecoder {
         let mut fatal = false;
         let mut ignore_bom = false;
 
-        let label_str: Option<String> = match label.0 {
-            None => None,
-            Some(v) if v.is_undefined() => None,
-            Some(v) => Some(Coerced::<String>::from_js(&ctx, v)?.0),
+        let label = match label.0 {
+            Some(v) if !v.is_undefined() => usv_string(&ctx, &v)?,
+            _ => "utf-8".to_owned(),
         };
-        let encoder = Encoder::from_optional_str(label_str.as_deref()).or_throw_range(&ctx, "")?;
+        let encoder = Encoder::from_str(&label)
+            .ok()
+            .filter(|e| {
+                !matches!(
+                    e.as_label(),
+                    "replacement" | "x-user-defined" | "hex" | "base64"
+                )
+            })
+            .ok_or_else(|| {
+                let err = Exception::throw_range(
+                    &ctx,
+                    &format!("The \"{label}\" encoding is not supported"),
+                );
+                with_code(&ctx, err, "ERR_ENCODING_NOT_SUPPORTED")
+            })?;
 
         if let Some(options) = options.0.flatten() {
             if let Some(opt) = options.get_optional("fatal")? {
@@ -46,6 +62,7 @@ impl<'js> TextDecoder {
         }
 
         Ok(TextDecoder {
+            fast_latin1: encoder == Encoder::Windows1252,
             encoder,
             fatal,
             ignore_bom,
@@ -78,49 +95,78 @@ impl<'js> TextDecoder {
         &mut self,
         ctx: Ctx<'js>,
         input: Opt<Value<'js>>,
-        options: Opt<Object<'js>>,
+        options: Opt<Option<Object<'js>>>,
     ) -> Result<String> {
-        let mut stream = false;
-        if let Some(options) = options.0 {
-            if let Some(value) = options.get_optional("stream")? {
-                stream = value;
-            }
-        }
-
-        let bytes = match input.0 {
-            None => Vec::new(),
-            Some(value) if value.is_undefined() => Vec::new(),
-            Some(value) => ObjectBytes::from(&ctx, &value)?.as_bytes(&ctx)?.to_vec(),
+        let stream = match options.0.flatten() {
+            Some(opts) => opts.get_optional::<_, bool>("stream")?.unwrap_or(false),
+            None => false,
+        };
+        // An options getter can transfer or resize the source. Snapshot only
+        // after conversion and keep the JS value rooted while reading it.
+        let bytes = match input.0.as_ref().filter(|v| !v.is_undefined()) {
+            None => &[][..],
+            Some(v) => unsafe {
+                let raw = v.as_raw();
+                let mut data = std::ptr::null_mut();
+                let mut len = 0;
+                if qjs::JS_GetBufferRange(raw, &mut data, &mut len) {
+                    if len == 0 {
+                        &[][..]
+                    } else {
+                        std::slice::from_raw_parts(data, len)
+                    }
+                } else if qjs::JS_IsArrayBuffer(raw)
+                    || qjs::JS_IsDataView(raw)
+                    || qjs::JS_GetTypedArrayType(raw) >= 0
+                {
+                    &[][..]
+                } else {
+                    return Err(invalid_arg(
+                        &ctx,
+                        "input",
+                        "ArrayBuffer or ArrayBufferView",
+                        Some(v),
+                    ));
+                }
+            },
         };
 
+        // Node 24 uses byte-to-code-point Latin-1 until streaming selects
+        // the stateful Windows-1252 decoder for this instance.
+        self.fast_latin1 &= !stream;
+        if self.fast_latin1 {
+            return Ok(bytes.iter().map(|&b| char::from(b)).collect());
+        }
+
         let lossy = !self.fatal;
-
-        if stream {
-            self.do_not_flush = true;
-            return self
-                .decoder
-                .decode_chunk(&self.encoder, &bytes, lossy, true, self.ignore_bom)
-                .or_throw_type(&ctx, "");
+        let continuing = self.do_not_flush;
+        self.do_not_flush = stream;
+        if !continuing {
+            self.decoder.reset();
         }
-
-        if self.do_not_flush {
+        let decoded = self
+            .decoder
+            .decode_chunk(
+                &self.encoder,
+                bytes,
+                lossy,
+                stream || continuing,
+                self.ignore_bom,
+            )
+            .and_then(|mut text| {
+                if continuing && !stream {
+                    text.push_str(&self.decoder.flush(&self.encoder, lossy, self.ignore_bom)?);
+                }
+                Ok(text)
+            });
+        decoded.map_err(|message| {
+            self.decoder.reset();
             self.do_not_flush = false;
-            let mut output = self
-                .decoder
-                .decode_chunk(&self.encoder, &bytes, lossy, true, self.ignore_bom)
-                .or_throw_type(&ctx, "")?;
-            output.push_str(
-                &self
-                    .decoder
-                    .flush(&self.encoder, lossy, self.ignore_bom)
-                    .or_throw_type(&ctx, "")?,
-            );
-            return Ok(output);
-        }
-
-        self.decoder.reset();
-        self.decoder
-            .decode_chunk(&self.encoder, &bytes, lossy, false, self.ignore_bom)
-            .or_throw_type(&ctx, "")
+            with_code(
+                &ctx,
+                Exception::throw_type(&ctx, &message),
+                "ERR_ENCODING_INVALID_ENCODED_DATA",
+            )
+        })
     }
 }

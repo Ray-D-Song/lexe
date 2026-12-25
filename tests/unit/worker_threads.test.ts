@@ -162,6 +162,25 @@ describe("worker_threads MessageChannel", () => {
 });
 
 describe("worker_threads Worker spawn", () => {
+  it("keeps user argv separate and awaits preloads for module workers", async () => {
+    const { Worker } = await import("node:worker_threads");
+    const preload = "data:text/javascript,globalThis.preloaded=await%20Promise.resolve(7)";
+    const execArgv = ["--import", preload];
+    const argv = ["--no-addons", "value"];
+    const run = (entry: string | URL, evalCode: boolean) => new Promise((resolve, reject) => {
+      const worker = new Worker(entry, { eval: evalCode, execArgv, argv });
+      worker.once("message", resolve);
+      worker.once("error", reject);
+    });
+    const send = "parentPort.postMessage([globalThis.preloaded, process.execArgv, process.argv.slice(1)])";
+    const source = 'import { parentPort } from "node:worker_threads";' + send;
+    const moduleURL = new URL("data:text/javascript," + encodeURIComponent(source));
+    expect(await run(moduleURL, false)).toEqual([7, execArgv, argv]);
+    const code = 'const { parentPort } = require("node:worker_threads");' + send;
+    expect(await run(code, true)).toEqual([undefined, execArgv, ["[worker eval]", ...argv]]);
+    expect((globalThis as any).preloaded).toBeUndefined();
+  });
+
   it("exchanges messages with workerData", async () => {
     const { Worker } = await import("node:worker_threads");
     const { join } = await import("node:path");
@@ -496,14 +515,14 @@ describe("worker_threads Worker spawn", () => {
     await expect(postMessageToThread(w.threadId, "gone")).rejects.toThrow();
   });
 
-  it("supports piped worker stdio (stdin, stdout, stderr) and null default stdio", async () => {
+  it("exposes worker output streams by default and supports explicit stdio pipes", async () => {
     const { Worker } = await import("node:worker_threads");
 
     const wNull = new Worker(`export {}`, { eval: true });
     const wNullExited = new Promise<void>((resolve) => wNull.once("exit", () => resolve()));
     expect(wNull.stdin).toBeNull();
-    expect(wNull.stdout).toBeNull();
-    expect(wNull.stderr).toBeNull();
+    expect(typeof wNull.stdout?.on).toBe("function");
+    expect(typeof wNull.stderr?.on).toBe("function");
     await wNullExited;
 
     const code = `
@@ -632,4 +651,41 @@ describe("worker_threads Worker spawn", () => {
     await wExited;
     expect(w.resourceLimits).toEqual({});
   });
+});
+
+it("transfers iterable entries only after successful traversal", () => {
+  const { port1, port2 } = new MessageChannel();
+  try {
+    const buffer = new ArrayBuffer(3);
+    function* interrupted() {
+      yield buffer;
+      throw new Error("stop");
+    }
+    expect(() => port1.postMessage(buffer, { transfer: interrupted() } as any)).toThrow("stop");
+    expect(buffer.byteLength).toBe(3);
+    port1.postMessage(buffer, { transfer: new Set([buffer]) } as any);
+    expect(buffer.byteLength).toBe(0);
+    expect(receiveMessageOnPort(port2)?.message.byteLength).toBe(3);
+  } finally {
+    port1.close();
+    port2.close();
+  }
+});
+
+it("accepts file names with a Unicode character crossing the data URL prefix boundary", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const os = await import("node:os");
+  const { spawnSync } = await import("node:child_process");
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "worker-utf8-"));
+  try {
+    const filename = "./a中文.cjs";
+    fs.writeFileSync(path.join(cwd, filename), 'require("node:worker_threads").parentPort.postMessage(42)');
+    const code = 'new (require("node:worker_threads").Worker)("./a中文.cjs").on("message", console.log)';
+    const child = spawnSync(process.execPath, ["-e", code], { cwd, encoding: "utf8" });
+    expect(child.status).toBe(0);
+    expect(child.stdout.trim()).toBe("42");
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
 });

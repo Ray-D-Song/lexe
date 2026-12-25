@@ -2583,6 +2583,7 @@ dependencies = [
  "socket2",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
