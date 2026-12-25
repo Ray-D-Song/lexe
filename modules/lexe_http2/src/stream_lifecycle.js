@@ -1,11 +1,8 @@
-(function (proto, installFileResponses, retain) {
-  // Keep the native emitter and I/O methods on Http2Stream. The stream
-  // prototypes supply the standard Duplex state, pipe and iteration APIs.
-  let Duplex;
-  if (typeof require === "function") {
-    Duplex = require("node:stream").Duplex;
-    Object.setPrototypeOf(proto, Duplex.prototype);
-  }
+(function (proto, installFileResponses, retain, closeReader) {
+  // Duplex owns readable buffering, encoding, flow mode and iteration. Native
+  // events and inherited stream methods use the same listener table.
+  const Duplex = typeof require === "function" && require("node:stream").Duplex;
+  if (Duplex) Object.setPrototypeOf(proto, Duplex.prototype);
 
   class ServerHttp2Stream {}
   class ClientHttp2Stream {}
@@ -21,6 +18,7 @@
   installFileResponses(ServerHttp2Stream.prototype, retain);
   const inspect = Symbol.for("nodejs.util.inspect.custom");
   const cleanup = Symbol("removeAbortListener");
+  const streams = Symbol("session streams");
 
   Object.defineProperties(proto, {
     [Symbol.for("lexe.http2.init")]: {
@@ -29,6 +27,16 @@
         if (Duplex) Duplex.call(this, { autoDestroy: false, highWaterMark: this.writableHighWaterMark });
         this.session = session;
         this.id = id;
+        // A blocked reader cannot observe transport EOF until it resumes.
+        // Wake it on actual session teardown, never on graceful close().
+        if (!session[streams]) {
+          const active = session[streams] = new Set();
+          session.prependOnceListener("close", () => {
+            for (const stream of active) closeReader(stream);
+            active.clear();
+          });
+        }
+        session[streams].add(this);
         if (signal) {
           const abort = () => {
             const error = new Error("The operation was aborted", { cause: signal.reason });
@@ -46,6 +54,7 @@
     },
     [Symbol.for("lexe.http2.release")]: {
       value() {
+        this.session[streams].delete(this);
         this[cleanup]?.();
         this[cleanup] = undefined;
       },
@@ -76,4 +85,5 @@
       },
     },
   });
+  return !!Duplex;
 })

@@ -248,6 +248,19 @@ pub struct EventEmitter<'js> {
 }
 
 impl EventEmitter<'_> {
+    /// Share one listener table between native dispatch and the inherited
+    /// methods of a JS stream. The class instance owns and traces the callbacks.
+    pub fn bind_to<'js>(
+        ctx: &Ctx<'js>,
+        target: &Object<'js>,
+        emitter: Class<'js, EventEmitter<'js>>,
+    ) -> Result<()> {
+        target.prop(
+            events_symbol(ctx)?,
+            rquickjs::object::Property::from(emitter),
+        )
+    }
+
     /// Notify native consumers of the first and last listener for each name.
     /// Observers must not retain JS values or call back into the emitter.
     pub fn observe_event_names(

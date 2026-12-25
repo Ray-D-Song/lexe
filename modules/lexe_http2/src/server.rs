@@ -666,6 +666,30 @@ async fn drive_server_respond(
                     let _ = reply_tx.send(Err(e.to_string()));
                 },
             },
+            ServerStreamMsg::ResetAfterWrite(body) => {
+                if let Some(ref mut s) = send_stream {
+                    // send_reset discards unsent HEADERS. The owner is dropped
+                    // once h2 has sent the DATA or discarded it on failure.
+                    struct LastWrite {
+                        body: Bytes,
+                        _done: oneshot::Sender<()>,
+                    }
+                    impl AsRef<[u8]> for LastWrite {
+                        fn as_ref(&self) -> &[u8] {
+                            &self.body
+                        }
+                    }
+                    let (tx, rx) = oneshot::channel();
+                    let data = Bytes::from_owner(LastWrite { body, _done: tx });
+                    if send_h2_bytes(s, data, false).await {
+                        let _ = rx.await;
+                        s.send_reset(h2::Reason::INTERNAL_ERROR);
+                    }
+                } else {
+                    responder.send_reset(h2::Reason::INTERNAL_ERROR);
+                }
+                break;
+            },
             ServerStreamMsg::Reset(code) => {
                 let reason = h2::Reason::from(code);
                 if let Some(ref mut s) = send_stream {
@@ -958,7 +982,7 @@ fn dispatch_stream<'js>(
         .unwrap_or_else(|| "localhost".into());
 
     let (server_tx, server_rx) = mpsc::unbounded_channel();
-    let (stream, paused, resume_notify) = Http2Stream::new_server_stream(
+    let stream = Http2Stream::new_server_stream(
         ctx,
         method,
         path,
@@ -1027,8 +1051,7 @@ fn dispatch_stream<'js>(
 
     let ctx_s = ctx.clone();
     ctx.spawn_exit_simple(async move {
-        let (bytes_read, _) =
-            pump_h2_recv_stream(&ctx_s, &stream, &mut recv, &paused, &resume_notify, true).await?;
+        let (bytes_read, _) = pump_h2_recv_stream(&ctx_s, &stream, &mut recv, true).await?;
 
         let (resp_status, bytes_sent, reset) = send_handle.await.unwrap_or((200, 0, Some(2)));
         if let Some(code) = reset {
@@ -1429,7 +1452,6 @@ impl ModuleDef for Http2Module {
             Class::<Http2Server>::define(default)?;
             Http2Server::add_event_emitter_prototype(ctx)?;
             Class::<Http2Stream>::define(default)?;
-            Http2Stream::add_event_emitter_prototype(ctx)?;
             crate::client::ClientHttp2Session::define_module(ctx, default)?;
             ServerHttp2Session::define_module(ctx, default)?;
             crate::compat::init_compat_classes(ctx, default)?;

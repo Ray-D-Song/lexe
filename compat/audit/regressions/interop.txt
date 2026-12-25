@@ -1,3 +1,15 @@
+h2-async/both
+h2-async/client
+h2-before-connect/both
+h2-before-connect/client
+h2-late-write/both
+h2-late-write/server
+h2-late/both
+h2-late/client
+h2-push/both
+h2-push/client
+h2-slow-fast/both
+h2-slow-fast/client
 http-custom-unix/both
 http-custom-unix/client
 tcp-client-blocklist/both

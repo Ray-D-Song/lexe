@@ -131,6 +131,8 @@ function serve() {
     server.on("request", (req, res) => {
       count++;
       let synchronous = true;
+      req.on("error", err("requestError"));
+      req.stream.on("error", err("streamError"));
       res.on("finish", () => observe("synchronousFinish", synchronous));
       res.on("close", () => observe("synchronousClose", synchronous));
       res.on("error", err("error"));
@@ -219,6 +221,7 @@ function h2Client(url) {
   };
   for (let i = 0; i < total; i++) {
     const req = session.request({ ":path": "/" + i });
+    if (scenario === "h2-late-write") req.on("aborted", () => observe("aborted", true));
     req.on("error", (e) => {
       err("req-error." + i)(e);
       session.close();
@@ -268,8 +271,15 @@ function h2Client(url) {
         finish();
         slow.resume();
       });
-    } else if (scenario === "h2-late") req.once("response", () => setTimeout(consume, 40));
-    else if (scenario === "h2-push")
+    } else if (scenario === "h2-late") {
+      req.once("close", () => observe("closedAfterEnd", req.readableEnded && req.destroyed));
+      req.once("response", () =>
+        setTimeout(() => {
+          req.setEncoding("utf8");
+          consume();
+        }, 40)
+      );
+    } else if (scenario === "h2-push")
       session.once("stream", (s) => read(s, "asset", () => setImmediate(consume)));
     else consume();
     req.end();

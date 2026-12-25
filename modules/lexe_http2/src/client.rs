@@ -312,7 +312,7 @@ impl<'js> ClientHttp2Session<'js> {
         let end_stream = !wait_for_trailers
             && end_stream.unwrap_or(matches!(method.as_str(), "GET" | "HEAD" | "DELETE"));
         let (write_tx, mut write_rx) = mpsc::unbounded_channel::<ClientStreamMsg>();
-        let (req_stream, paused, resume_notify) = Http2Stream::new_client_request(
+        let req_stream = Http2Stream::new_client_request(
             &ctx,
             method.clone(),
             path.clone(),
@@ -320,6 +320,7 @@ impl<'js> ClientHttp2Session<'js> {
             authority.clone(),
             write_tx,
         )?;
+        let pending_connect = this.get::<_, bool>("connecting")?;
 
         req_stream.borrow_mut().session_idle = this.borrow().idle.clone();
         req_stream.borrow().activity();
@@ -364,6 +365,12 @@ impl<'js> ClientHttp2Session<'js> {
             if stream.borrow().closed {
                 let _ = next_tx.send(sender);
                 return Ok(());
+            }
+            // Before connect, close() cancels streams that have not yet been
+            // assigned an ID. Do not submit a request and then reset it.
+            if pending_connect && session.borrow().closed && sender.is_ok() {
+                let _ = next_tx.send(sender);
+                return Http2Stream::reject_pending(&stream, &ctx2);
             }
             let uri: Uri = format!("{scheme}://{authority}{path}")
                 .parse()
@@ -459,16 +466,14 @@ impl<'js> ClientHttp2Session<'js> {
                         .authority()
                         .map(|a| a.as_str().to_string())
                         .unwrap_or_default();
-                    let Ok((p_stream, p_paused, p_resume, p_headers)) =
-                        Http2Stream::new_client_push_stream(
-                            &push_ctx,
-                            p_method,
-                            p_path,
-                            p_scheme,
-                            p_authority,
-                            push_req.headers(),
-                        )
-                    else {
+                    let Ok((p_stream, p_headers)) = Http2Stream::new_client_push_stream(
+                        &push_ctx,
+                        p_method,
+                        p_path,
+                        p_scheme,
+                        p_authority,
+                        push_req.headers(),
+                    ) else {
                         continue;
                     };
                     p_stream.borrow_mut().session_idle = push_session.borrow().idle.clone();
@@ -516,15 +521,8 @@ impl<'js> ClientHttp2Session<'js> {
                             "push",
                             vec![p_resp_hdrs.into_value(), flags.into_js(&push_ctx2)?],
                         )?;
-                        let (_, completed) = pump_h2_recv_stream(
-                            &push_ctx2,
-                            &p_stream,
-                            &mut p_body,
-                            &p_paused,
-                            &p_resume,
-                            false,
-                        )
-                        .await?;
+                        let (_, completed) =
+                            pump_h2_recv_stream(&push_ctx2, &p_stream, &mut p_body, false).await?;
                         if completed {
                             Http2Stream::complete(&p_stream, &push_ctx2)?;
                         }
@@ -542,8 +540,11 @@ impl<'js> ClientHttp2Session<'js> {
             }
             let response = loop {
                 let outcome = poll_fn(|cx| {
-                    if let Poll::Ready(Some(info)) = resp_future.poll_informational(cx) {
-                        return Poll::Ready(info.map(ResponseHead::Informational));
+                    // A reset can arrive in the same read as final HEADERS.
+                    // The interim poll reports the reset even when the final
+                    // response is queued. Let the final poll decide errors.
+                    if let Poll::Ready(Some(Ok(info))) = resp_future.poll_informational(cx) {
+                        return Poll::Ready(Ok(ResponseHead::Informational(info)));
                     }
                     Pin::new(&mut resp_future)
                         .poll(cx)
@@ -603,8 +604,7 @@ impl<'js> ClientHttp2Session<'js> {
             )?;
 
             let (bytes_read, completed) =
-                pump_h2_recv_stream(&ctx2, &stream, &mut body, &paused, &resume_notify, false)
-                    .await?;
+                pump_h2_recv_stream(&ctx2, &stream, &mut body, false).await?;
             let _ = push_stop_tx.send(());
             if completed {
                 Http2Stream::complete(&stream, &ctx2)?;

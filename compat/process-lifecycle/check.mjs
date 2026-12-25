@@ -284,6 +284,31 @@ test("an idle HTTP agent does not wait for the peer's keep-alive timeout", async
   }
 });
 
+test("destroying a session releases a backpressured HTTP/2 reader without resuming it", () => {
+  const entry = fixture("http2-stop.cjs", `
+    const http2 = require('node:http2')
+    const server = http2.createServer()
+    server.on('stream', stream => {
+      stream.on('error', () => {})
+      stream.respond()
+      stream.end(Buffer.alloc(512 * 1024))
+    })
+    server.listen(0, '127.0.0.1', () => {
+      const session = http2.connect('http://127.0.0.1:' + server.address().port)
+      const req = session.request()
+      req.on('aborted', () => console.log('unexpected abort'))
+      req.on('close', () => console.log('stream'))
+      session.on('close', () => { console.log('session'); server.close() })
+      req.once('readable', function check() {
+        if (req.readableLength < req.readableHighWaterMark) return setImmediate(check)
+        session.destroy()
+      })
+      req.end()
+    })
+  `);
+  assert.equal(run(entry), "stream\nsession");
+});
+
 test("an HTTP/2 handler exception reaches uncaughtException and resets only the failed stream", () => {
   const entry = fixture("http2-throw.cjs", `
     const http2 = require('node:http2')

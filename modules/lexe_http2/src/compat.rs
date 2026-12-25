@@ -75,9 +75,8 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
         this._aborted = true;
         if (typeof this.emit === "function") this.emit("aborted");
       });
-      stream.on("error", (err) => {
-        if (typeof this.emit === "function") this.emit("error", err);
-      });
+      // The compatibility objects do not re-emit underlying stream errors.
+      stream.on("error", () => {});
       stream.on("close", () => {
         if (typeof this.emit === "function") this.emit("close");
       });
@@ -236,7 +235,14 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
     this._writableEnded = false;
     this._writableFinished = false;
     this._writableCorked = 0;
-    if (stream) stream.on("drain", () => this.emit("drain"));
+    if (stream) {
+      stream.on("drain", () => this.emit("drain"));
+      stream.once("finish", () => { this._writableFinished = true; });
+      stream.once("close", () => {
+        if (this._writableEnded) this.emit("finish");
+        this.emit("close");
+      });
+    }
   }
 
   if (StreamBase) {
@@ -472,14 +478,11 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
       this.flushHeaders();
     }
     const buf = toBufferChunk(chunk, enc);
-    let ok = true;
     if (buf !== null && this._stream && typeof this._stream.write === "function") {
-      ok = this._stream.write(buf) !== false;
+      return this._stream.write(buf, cb);
     }
-    if (typeof cb === "function") {
-      queueMicrotask(cb);
-    }
-    return ok;
+    if (typeof cb === "function") queueMicrotask(cb);
+    return !this._writableEnded;
   };
 
   Http2ServerResponse.prototype.end = function end(chunk, encoding, callback) {
@@ -507,21 +510,20 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
     }
 
     this._writableEnded = true;
-    this._writableFinished = true;
 
     if (this._trailers && this._stream && typeof this._stream.addTrailers === "function") {
       this._stream.addTrailers(this._trailers);
     }
     if (this._stream && typeof this._stream.end === "function") {
+      if (typeof cb === "function") this._stream.once("finish", cb);
       this._stream.end(lastBuf === null ? undefined : lastBuf);
-    }
-
-    if (typeof cb === "function") {
-      queueMicrotask(cb);
-    }
-    if (typeof this.emit === "function") {
-      this.emit("finish");
-      this.emit("close");
+    } else {
+      process.nextTick(() => {
+        this._writableFinished = true;
+        if (typeof cb === "function") cb();
+        this.emit("finish");
+        this.emit("close");
+      });
     }
     return this;
   };
@@ -534,9 +536,7 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
     if (err && typeof this.emit === "function") {
       this.emit("error", err);
     }
-    if (typeof this.emit === "function") {
-      this.emit("close");
-    }
+    if (!this._stream) process.nextTick(() => this.emit("close"));
     return this;
   };
 
@@ -604,11 +604,18 @@ pub fn init_compat_classes<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result
     let proto = Class::<Http2Stream>::prototype(ctx)?
         .ok_or_else(|| Exception::throw_type(ctx, "Http2Stream prototype missing"))?;
     let files: Function = ctx.eval(include_str!("file_response.js"))?;
-    init.call::<_, ()>((
-        proto,
+    let has_duplex = init.call::<_, bool>((
+        proto.clone(),
         files,
         rquickjs::prelude::Func::from(retain_file_transfer),
+        rquickjs::prelude::Func::from(Http2Stream::close_reader),
     ))?;
+    if !has_duplex {
+        // Embedded ESM contexts can install the native module without a
+        // CommonJS loader. Keep their event-only interface available.
+        use lexe_events::{Emitter, EventEmitter};
+        proto.set_prototype(Some(&EventEmitter::add_event_emitter_prototype(ctx)?))?;
+    }
     let helper: Object = factory.call((default.clone(), stream_ctor))?;
     let wrap_fn: Function = helper.get("wrapRequestResponse")?;
     if let Some(proto) = Class::<Http2Server>::prototype(ctx)? {

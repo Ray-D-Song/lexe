@@ -8,6 +8,11 @@ use rquickjs::{prelude::This, Ctx, Function, Object, Result, Symbol, Value};
 use std::{cell::RefCell, rc::Rc};
 use tokio::io::AsyncWrite;
 
+// h2 couples stream and connection credit. Leave room for other streams when
+// a slow reader occupies its full stream window. This grants credit only, it
+// does not allocate a buffer or enlarge the individual stream windows.
+const CONNECTION_WINDOW: u32 = 1024 * 1024;
+
 pub(crate) struct Control<'js> {
     link: Rc<Link>,
     notify: Function<'js>,
@@ -68,7 +73,7 @@ impl<'js> Control<'js> {
         let state = link.clone();
         let snapshot = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Object<'js>> {
             let out = Object::new(ctx)?;
-            let effective = i64::from(state.target_window.get().unwrap_or(65_535));
+            let effective = i64::from(state.target_window.get().unwrap_or(CONNECTION_WINDOW));
             let window = state.local_window.get();
             out.set("effectiveLocalWindowSize", effective)?;
             out.set("effectiveRecvDataLength", (effective - window).max(0))?;
@@ -111,6 +116,7 @@ impl<'js> Control<'js> {
 
     pub fn client_builder(&self, cap: u32) -> h2::client::Builder {
         let mut builder = h2::client::Builder::new();
+        builder.initial_connection_window_size(CONNECTION_WINDOW);
         builder.initial_max_send_streams(cap as usize);
         for (id, value) in pairs(&self.initial) {
             match id {
@@ -128,6 +134,7 @@ impl<'js> Control<'js> {
 
     pub fn server_builder(&self) -> h2::server::Builder {
         let mut builder = h2::server::Builder::new();
+        builder.initial_connection_window_size(CONNECTION_WINDOW);
         for (id, value) in pairs(&self.initial) {
             match id {
                 3 => builder.max_concurrent_streams(value),
