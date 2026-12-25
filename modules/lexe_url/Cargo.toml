@@ -1,7 +1,7 @@
 [package]
 name = "lexe_url"
 description = "lexe Module url"
-version = "0.1.18"
+version = "0.1.19"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/Ray-D-Song/lexe"
@@ -12,9 +12,9 @@ name = "lexe_url"
 path = "src/lib.rs"
 
 [dependencies]
-lexe_path = { version = "0.1.18", path = "../lexe_path", default-features = false }
+lexe_path = { version = "0.1.19", path = "../lexe_path", default-features = false }
 idna = { version = "1", features = ["std", "compiled_data"], default-features = false }
-lexe_utils = { version = "0.1.18", path = "../../libs/lexe_utils", default-features = false }
+lexe_utils = { version = "0.1.19", path = "../../libs/lexe_utils", default-features = false }
 rquickjs = { version = "=0.12.1", default-features = false }
 url = { version = "2", features = ["std"], default-features = false }
 

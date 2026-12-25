@@ -4,6 +4,18 @@ All notable changes to Lexe are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.19] - 2026-12-25
+
+- Apply BlockList rules to resolved TCP and UDP addresses before connecting, sending or delivering incoming data. Respect server connection limits when several clients arrive together.
+- Return directory entries relative to the requested root. Preserve the shared file cursor for positional writes and follow platform append semantics on macOS and Linux.
+- Resolve dynamic imports from the supplied VM script filename with the main loader. Preserve the referrer through direct eval and handle circular module graphs during linking.
+- Honor view offsets and lengths in randomFill and randomFillSync. Accept standard RSA-OAEP JWK labels, reject mismatches with DataError and preserve CryptoKey property identity.
+- Transfer custom Unix and TCP sockets to HTTP without losing buffered data. Preserve response trailers, handle early responses and allow getConnections callbacks to close the server.
+- Report worker stack overflows as RangeError without stopping the parent. Release callbacks and pending jobs when workers terminate during file operations.
+- Restore Buffer.from behavior for wrappers around shared memory and queue zlib flush callbacks behind pending writes and drain events.
+- Emit spawn before child process output and preserve submitted TLS writes when a write callback destroys the socket.
+- Add a Node.js 24.3.0 differential audit and gate 84 regression cases in CI.
+
 ## [0.1.18] - 2026-12-24
 
 - Protect file contents when copying through hard links or symbolic links. Reject conflicting directory copies and invalid write options before changing the destination. Honor `flush` and Buffer-compatible encodings.
