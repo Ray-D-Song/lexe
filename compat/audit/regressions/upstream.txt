@@ -1,5 +1,10 @@
 test/parallel/test-buffer-sharedarraybuffer.js
 test/parallel/test-crypto-randomfillsync-regression.js
+test/parallel/test-fs-promises-write-optional-params.js
+test/parallel/test-fs-write-buffer.js
+test/parallel/test-fs-write-negativeoffset.js
+test/parallel/test-fs-write-optional-params.js
+test/parallel/test-fs-write-sync-optional-params.js
 test/parallel/test-http-client-with-create-connection.js
 test/parallel/test-http-malformed-request.js
 test/parallel/test-http-unix-socket-keep-alive.js

@@ -8,12 +8,11 @@
 //! opened through either path is visible to both and they share one file offset.
 
 use lexe_buffer::{ArrayBufferView, Buffer};
-use lexe_utils::bytes::ObjectBytes;
 use rquickjs::{prelude::Rest, Ctx, Exception, FromJs, Function, IntoJs, Result, Value};
 
 use crate::errors::{defer_fs_callback, defer_fs_callback_2};
 use crate::fd_sync::{
-    collect_views, encode_string_bytes, parse_position, parse_position_lenient, read_at,
+    collect_views, parse_position_lenient, parse_read_position, prepare_fd_write, read_at,
     set_file_times_fd, throw_einval, throw_invalid_arg_type, throw_out_of_range,
     utimes_value_to_secs, write_at,
 };
@@ -77,16 +76,9 @@ fn take_callback<'js>(ctx: &Ctx<'js>, args: &mut Vec<Value<'js>>) -> Result<Func
 /// `fs.read(fd, ...[, options], cb)` supporting all Node overloads.
 pub fn read_callback<'js>(ctx: Ctx<'js>, fd: i32, mut args: Rest<Value<'js>>) -> Result<()> {
     let callback = take_callback(&ctx, &mut args.0)?;
-    let res = read_callback_inner(&ctx, fd, args.0);
-    report_2(&ctx, callback, res)
-}
-
-fn read_callback_inner<'js>(
-    ctx: &Ctx<'js>,
-    fd: i32,
-    mut rest: Vec<Value<'js>>,
-) -> Result<(Value<'js>, Value<'js>)> {
-    let (mut buffer_val, mut buffer, offset, length, pos) = if rest.is_empty() {
+    let ctx = &ctx;
+    let mut rest = args.0;
+    let (buffer_val, mut buffer, offset, length, pos) = if rest.is_empty() {
         let buf = Buffer::alloc(16384).into_js(ctx)?;
         let view = ArrayBufferView::from_js(ctx, buf.clone())?;
         let total = view.len();
@@ -120,7 +112,7 @@ fn read_callback_inner<'js>(
                     .transpose()?
                     .unwrap_or(total - off);
                 let pos_val = obj.get::<_, Option<Value>>("position")?;
-                let pos = parse_position(ctx, &pos_val)?;
+                let pos = parse_read_position(ctx, pos_val.as_ref(), len)?;
                 (off, len, pos)
             } else {
                 let off = match rest.first() {
@@ -141,7 +133,7 @@ fn read_callback_inner<'js>(
                     },
                     _ => total - off,
                 };
-                let pos = parse_position(ctx, &rest.get(2).cloned())?;
+                let pos = parse_read_position(ctx, rest.get(2), len)?;
                 (off, len, pos)
             };
             (first, view, off, len, pos)
@@ -176,7 +168,7 @@ fn read_callback_inner<'js>(
                 .transpose()?
                 .unwrap_or(total - off);
             let pos_val = obj.get::<_, Option<Value>>("position")?;
-            let pos = parse_position(ctx, &pos_val)?;
+            let pos = parse_read_position(ctx, pos_val.as_ref(), len)?;
             (buf_val, view, off, len, pos)
         } else {
             return Err(throw_invalid_arg_type(
@@ -186,29 +178,11 @@ fn read_callback_inner<'js>(
         }
     };
 
-    let total = buffer.len();
-    if offset + length > total {
-        return Err(throw_out_of_range(
-            ctx,
-            &format!(
-                "The value of \"length\" is out of range. It must be <= {}. Received {length}",
-                total - offset
-            ),
-        ));
-    }
-
-    let mut chunk = vec![0u8; length];
-    let read = crate::fd_sync::with_fd(ctx, fd, "read", |entry| {
-        read_at(&mut entry.file, &mut chunk, pos)
-    })?;
-
-    let dst = buffer
-        .as_bytes_mut()
-        .ok_or_else(|| throw_invalid_arg_type(ctx, "Buffer is detached"))?;
-    dst[offset..offset + read].copy_from_slice(&chunk[..read]);
-    // Ensure `buffer_val` is returned unmodified as the 3rd callback arg
-    let _ = &mut buffer_val;
-    Ok((Value::new_int(ctx.clone(), read as i32), buffer_val))
+    let dst = crate::fd_sync::read_target(ctx, &mut buffer, offset, length)?;
+    let result =
+        crate::fd_sync::with_fd(ctx, fd, "read", |entry| read_at(&mut entry.file, dst, pos))
+            .map(|read| (Value::new_int(ctx.clone(), read as i32), buffer_val));
+    report_2(ctx, callback, result)
 }
 
 /// `fs.write(fd, buffer[, offset[, length[, position]]], cb)` /
@@ -216,109 +190,18 @@ fn read_callback_inner<'js>(
 /// `fs.write(fd, string[, position[, encoding]], cb)`.
 pub fn write_callback<'js>(ctx: Ctx<'js>, fd: i32, mut args: Rest<Value<'js>>) -> Result<()> {
     let callback = take_callback(&ctx, &mut args.0)?;
-    let res = write_callback_inner(&ctx, fd, args.0);
-    report_2(&ctx, callback, res)
-}
-
-fn write_callback_inner<'js>(
-    ctx: &Ctx<'js>,
-    fd: i32,
-    mut rest: Vec<Value<'js>>,
-) -> Result<(Value<'js>, Value<'js>)> {
-    if rest.is_empty() {
-        return Err(throw_invalid_arg_type(
-            ctx,
-            "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView.",
-        ));
-    }
-    let data = rest.remove(0);
-
-    // String overload: fs.write(fd, string[, position[, encoding]], cb)
-    if let Some(s) = data.as_string() {
-        let pos = parse_position_lenient(ctx, &rest.first().cloned());
-        let encoding = match rest.get(1) {
-            Some(v) if !v.is_null() && !v.is_undefined() => {
-                v.as_string().map(|s| s.to_string()).transpose()?
-            },
-            _ => None,
-        };
-        let text = s.to_string()?;
-        let bytes = encode_string_bytes(ctx, text, encoding.as_deref())?;
-        let written = crate::fd_sync::with_fd(ctx, fd, "write", |entry| {
-            write_at(&mut entry.file, &bytes, pos)
-        })?;
-        return Ok((Value::new_int(ctx.clone(), written as i32), data));
-    }
-
-    let raw_bytes = ObjectBytes::from(ctx, &data)?;
-    let bytes = raw_bytes.as_bytes(ctx)?.to_vec();
-
-    let (offset, length, pos) = if rest
-        .first()
-        .is_some_and(|v| !v.is_null() && !v.is_undefined() && v.is_object())
-    {
-        let obj = rest.remove(0).into_object().unwrap();
-        let off = obj
-            .get::<_, Option<Value>>("offset")?
-            .filter(|v| !v.is_null() && !v.is_undefined())
-            .map(|v| {
-                v.get::<rquickjs::Coerced<i32>>()
-                    .map(|c| c.0.max(0) as usize)
-            })
-            .transpose()?
-            .unwrap_or(0);
-        let len = obj
-            .get::<_, Option<Value>>("length")?
-            .filter(|v| !v.is_null() && !v.is_undefined())
-            .map(|v| {
-                v.get::<rquickjs::Coerced<i32>>()
-                    .map(|c| c.0.max(0) as usize)
-            })
-            .transpose()?
-            .unwrap_or_else(|| bytes.len().saturating_sub(off));
-        let pos_val = obj.get::<_, Option<Value>>("position")?;
-        let p = parse_position_lenient(ctx, &pos_val);
-        (off, len, p)
-    } else {
-        let off = match rest.first() {
-            Some(v) if !v.is_null() && !v.is_undefined() => {
-                v.get::<rquickjs::Coerced<i32>>()?.0.max(0) as usize
-            },
-            _ => 0,
-        };
-        let len = match rest.get(1) {
-            Some(v) if !v.is_null() && !v.is_undefined() => {
-                v.get::<rquickjs::Coerced<i32>>()?.0.max(0) as usize
-            },
-            _ => bytes.len().saturating_sub(off),
-        };
-        let p = parse_position_lenient(ctx, &rest.get(2).cloned());
-        (off, len, p)
-    };
-
-    if offset > bytes.len() {
-        return Err(throw_out_of_range(
-            ctx,
-            &format!(
-                "The value of \"offset\" is out of range. It must be <= {}. Received {offset}",
-                bytes.len()
-            ),
-        ));
-    }
-    if offset + length > bytes.len() {
-        return Err(throw_out_of_range(
-            ctx,
-            &format!(
-                "The value of \"length\" is out of range. It must be <= {}. Received {length}",
-                bytes.len() - offset
-            ),
-        ));
-    }
-    let slice = bytes[offset..offset + length].to_vec();
-    let written = crate::fd_sync::with_fd(ctx, fd, "write", |entry| {
-        write_at(&mut entry.file, &slice, pos)
-    })?;
-    Ok((Value::new_int(ctx.clone(), written as i32), data))
+    let mut args = args.0.into_iter();
+    let data = args
+        .next()
+        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    // Argument errors throw before returning. Only descriptor and I/O failures
+    // go through the callback, just as a successful write does.
+    let (bytes, pos) = prepare_fd_write(&ctx, &data, args.next(), args.next(), args.next())?;
+    let result = crate::fd_sync::with_fd(&ctx, fd, "write", |entry| {
+        write_at(&mut entry.file, &bytes, pos)
+    })
+    .map(|n| (Value::new_int(ctx.clone(), n as i32), data));
+    report_2(&ctx, callback, result)
 }
 
 /// `fs.readv(fd, buffers[, position], cb)`.
@@ -346,7 +229,7 @@ fn readv_callback_inner<'js>(
         // with syscall "read" — measured on Node 24.
         return Err(throw_einval(ctx, "read"));
     }
-    let pos = parse_position(ctx, &rest.first().cloned())?;
+    let pos = parse_position_lenient(rest.first());
 
     let mut total = 0usize;
     for mut view in views {
@@ -387,7 +270,7 @@ fn writev_callback_inner<'js>(
         ));
     }
     let buffers = rest.remove(0);
-    let pos = parse_position_lenient(ctx, &rest.first().cloned());
+    let pos = parse_position_lenient(rest.first());
     let total = crate::fd_sync::writev_fd(ctx, fd, &buffers, pos)?;
     Ok((Value::new_int(ctx.clone(), total as i32), buffers))
 }

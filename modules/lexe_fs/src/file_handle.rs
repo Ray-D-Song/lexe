@@ -2,19 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 #![allow(clippy::uninlined_format_args)]
 
-use std::borrow::Cow;
 use std::io;
 use std::path::PathBuf;
 
 use either::Either;
 use lexe_buffer::{ArrayBufferView, Buffer};
-use lexe_encoding::Encoder;
 use lexe_utils::{
     object::ObjectExt,
     result::{OptionExt, ResultExt},
 };
 use rquickjs::function::Opt;
-use rquickjs::{Ctx, Error, Exception, FromJs, Null, Object, Result, Value};
+use rquickjs::{Ctx, Error, Exception, FromJs, Object, Result, Value};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
@@ -23,7 +21,6 @@ use crate::fd_sync::{collect_views, throw_einval, throw_invalid_arg_type, utimes
 use crate::stats::{metadata_to_stats, parse_stat_options};
 
 const DEFAULT_BUFFER_SIZE: usize = 16384;
-const DEFAULT_ENCODING: &str = "utf8";
 
 /// CRT open flags matching MSVC `<fcntl.h>` (used by `_open_osfhandle`).
 /// Defined on all platforms so unit tests can lock the mapping without Windows.
@@ -326,7 +323,7 @@ impl FileHandle {
         buffer_or_options: Opt<Option<Either<ArrayBufferView<'js>, ReadOptions<'js>>>>,
         options_or_offset: Opt<Option<Either<ReadOptions<'js>, usize>>>,
         length: Opt<Option<usize>>,
-        position: Opt<Option<i64>>,
+        position: Opt<Value<'js>>,
     ) -> Result<Object<'js>> {
         let options_1 = match buffer_or_options.0.flatten() {
             Some(Either::Left(buffer)) => ReadOptions {
@@ -357,13 +354,10 @@ impl FileHandle {
             .or(options_2.length)
             .or(length.0.flatten())
             .unwrap_or_else(|| buffer.len().saturating_sub(offset));
-        let position = options_1
-            .position
-            .or(options_2.position)
-            .or(position.0.flatten())
-            .filter(|&p| p >= 0)
-            .map(|p| p as u64);
         validate_length_offset(&ctx, length, offset, buffer.len())?;
+        let position = options_1.position.or(options_2.position).or(position.0);
+        let position = crate::fd_sync::parse_read_position(&ctx, position.as_ref(), length)?
+            .map(|pos| pos as u64);
 
         let mut buf = vec![0u8; length];
         let file = self.file_mut(&ctx)?;
@@ -545,79 +539,34 @@ impl FileHandle {
         &mut self,
         ctx: Ctx<'js>,
         input: Opt<Value<'js>>,
-        offset_or_options_or_position: Opt<Option<Either<Either<i64, Null>, WriteOptions>>>,
-        length_or_encoding: Opt<Option<Either<usize, String>>>,
-        position: Opt<Option<i64>>,
+        offset_or_options_or_position: Opt<Value<'js>>,
+        length_or_encoding: Opt<Value<'js>>,
+        position: Opt<Value<'js>>,
     ) -> Result<Object<'js>> {
-        let invalid = || {
-            throw_invalid_arg_type(&ctx, "The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, or DataView")
-        };
-        let input = input.0.ok_or_else(invalid)?;
-        let buffer_or_string = if let Some(s) = input.as_string() {
-            Either::Right(s.to_string()?)
+        use crate::fd_sync::{prepare_fd_write, prepare_view_write, write_view};
+
+        let input = input.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+        let first = offset_or_options_or_position.0;
+        let (bytes, position) = if input.is_string() {
+            // The string overload takes position and encoding, never view offsets.
+            prepare_fd_write(&ctx, &input, first, length_or_encoding.0, None)?
         } else {
-            Either::Left(ArrayBufferView::from_js(&ctx, input).map_err(|_| invalid())?)
-        };
-        let mut pos_from_str_arg2 = None;
-        let mut options = match offset_or_options_or_position.0.flatten() {
-            Some(Either::Left(Either::Left(offset_or_position))) => {
-                if buffer_or_string.is_left() {
-                    WriteOptions {
-                        offset: Some(offset_or_position.max(0) as usize),
-                        ..Default::default()
-                    }
-                } else {
-                    pos_from_str_arg2 = Some(offset_or_position);
-                    WriteOptions::default()
-                }
-            },
-            Some(Either::Right(options)) => options,
-            _ => WriteOptions::default(),
-        };
-        let length_or_encoding = length_or_encoding.0.flatten();
-        if let Some(Either::Left(length)) = length_or_encoding {
-            options.length = Some(length);
-        }
-
-        let buffer = match &buffer_or_string {
-            Either::Left(buffer) => {
-                let buffer = buffer.as_bytes().or_throw_msg(&ctx, "Buffer is detached")?;
-                Cow::Borrowed(buffer)
-            },
-            Either::Right(string) => {
-                let encoding = length_or_encoding
-                    .and_then(|e| e.right())
-                    .unwrap_or_else(|| DEFAULT_ENCODING.to_string());
-                let buffer = Encoder::from_str(&encoding)
-                    .and_then(|enc| enc.decode_from_string(string.clone()))
-                    .or_throw(&ctx)?;
-                Cow::Owned(buffer)
-            },
-        };
-
-        let offset = options.offset.unwrap_or(0);
-        let length = options
-            .length
-            .unwrap_or_else(|| buffer.len().saturating_sub(offset));
-        let position = options
-            .position
-            .or(position.0.flatten())
-            .or(pos_from_str_arg2)
-            .filter(|&p| p >= 0);
-        validate_length_offset(&ctx, length, offset, buffer.len())?;
-
-        // JS may detach or transfer this view while the write is awaiting I/O.
-        let bytes = match buffer {
-            Cow::Borrowed(view) => view[offset..offset + length].to_vec(),
-            Cow::Owned(bytes) if offset == 0 && length == bytes.len() => bytes,
-            Cow::Owned(bytes) => bytes[offset..offset + length].to_vec(),
+            let view = write_view(&ctx, &input)?;
+            // Node short-circuits empty FileHandle writes before options are read.
+            if view.is_empty() {
+                let result = Object::new(ctx)?;
+                result.set("bytesWritten", 0)?;
+                result.set("buffer", input)?;
+                return Ok(result);
+            }
+            prepare_view_write(&ctx, &view, first, length_or_encoding.0, position.0)?
         };
         let written = write_handle_chunks(self.file_mut(&ctx)?, [bytes], position)
             .await
             .or_throw_msg(&ctx, "Failed to write to file")?;
         let result = Object::new(ctx)?;
         result.set("bytesWritten", written)?;
-        result.set("buffer", buffer_or_string)?;
+        result.set("buffer", input)?;
         Ok(result)
     }
 
@@ -730,7 +679,7 @@ struct ReadOptions<'js> {
     buffer: Option<ArrayBufferView<'js>>,
     offset: Option<usize>,
     length: Option<usize>,
-    position: Option<i64>,
+    position: Option<Value<'js>>,
 }
 
 impl<'js> FromJs<'js> for ReadOptions<'js> {
@@ -743,36 +692,10 @@ impl<'js> FromJs<'js> for ReadOptions<'js> {
         let buffer = obj.get_optional::<_, ArrayBufferView<'js>>("buffer")?;
         let offset = obj.get_optional::<_, usize>("offset")?;
         let length = obj.get_optional::<_, usize>("length")?;
-        let position = obj.get_optional::<_, i64>("position")?;
+        let position = obj.get_optional("position")?;
 
         Ok(Self {
             buffer,
-            offset,
-            length,
-            position,
-        })
-    }
-}
-
-#[derive(Default)]
-struct WriteOptions {
-    offset: Option<usize>,
-    length: Option<usize>,
-    position: Option<i64>,
-}
-
-impl<'js> FromJs<'js> for WriteOptions {
-    fn from_js(_ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let ty_name = value.type_name();
-        let obj = value
-            .as_object()
-            .ok_or(Error::new_from_js(ty_name, "Object"))?;
-
-        let offset = obj.get_optional::<_, usize>("offset")?;
-        let length = obj.get_optional::<_, usize>("length")?;
-        let position = obj.get_optional::<_, i64>("position")?;
-
-        Ok(Self {
             offset,
             length,
             position,
@@ -1118,7 +1041,7 @@ mod tests {
                     "test",
                     r#"
                         export async function test(filehandle) {
-                            const { bytesWritten } = await filehandle.write("Hello World", null, "utf8", 4);
+                            const { bytesWritten } = await filehandle.write("Hello World", 4, "utf8");
                             await filehandle.write("a", null, "utf8");
                             await filehandle.sync();
                             return bytesWritten;
@@ -1152,7 +1075,7 @@ mod tests {
                     "test",
                     r#"
                         export async function test(filehandle) {
-                            await filehandle.write("Hello World", { offset: 5, length: 20 });
+                            await filehandle.write(new Uint8Array(11), { offset: 5, length: 20 });
                         }
                     "#,
                 )
@@ -1171,7 +1094,14 @@ mod tests {
                     panic!("Expected exception");
                 };
 
-                assert_eq!(exception.message().unwrap(), "length (20) <= 6");
+                assert_eq!(
+                    exception.as_object().get::<_, String>("code").unwrap(),
+                    "ERR_OUT_OF_RANGE"
+                );
+                assert_eq!(
+                    exception.message().unwrap(),
+                    "The value of \"length\" is out of range. It must be <= 6. Received 20"
+                );
             })
         })
         .await;

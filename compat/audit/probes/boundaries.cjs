@@ -20,6 +20,65 @@ function lookup() {
   return { absolute: path.isAbsolute(entry), contents: fs.readFileSync(target, "utf8") };
 }
 
+// Check the descriptor itself. An error alone cannot prove that no bytes were
+// written or that the shared cursor stayed in place.
+async function writeRange(api) {
+  const file = "range-" + api;
+  fs.writeFileSync(file, "abcd");
+  const handle = api === "promise" ? await fs.promises.open(file, "r+") : null;
+  const fd = handle?.fd ?? fs.openSync(file, "r+");
+  const data = Buffer.from("_XYZ_").subarray(1, 4);
+  const byte = Buffer.alloc(1);
+  const errors = [];
+  let callbacks = 0;
+  try {
+    fs.readSync(fd, byte, 0, 1, null);
+    for (const args of [
+      [NaN, 1, 0],
+      [-1, 1],
+      [0.5, 1],
+      [2 ** 32, 1],
+      ["1", 1],
+      [0, -1],
+      [1, 3],
+      [{ offset: -1, length: 1, position: 2 }],
+      [{ offset: 2, length: 2 }],
+    ]) {
+      try {
+        if (handle) {
+          const pending = handle.write(data, ...args);
+          errors.push(
+            await pending.then(
+              () => "resolved",
+              (e) => ["reject", e.code]
+            )
+          );
+        } else if (api === "sync") {
+          errors.push(fs.writeSync(fd, data, ...args));
+        } else {
+          errors.push(
+            await new Promise((resolve) => {
+              fs.write(fd, data, ...args, (err) => {
+                callbacks++;
+                resolve(["callback", err?.code]);
+              });
+            })
+          );
+        }
+      } catch (e) {
+        errors.push(["throw", e.code]);
+      }
+    }
+    await new Promise(setImmediate);
+    const contents = fs.readFileSync(file, "utf8");
+    const cursor = fs.readSync(fd, byte, 0, 1, null) ? byte.toString() : "eof";
+    return { errors, callbacks, contents, cursor };
+  } finally {
+    if (handle) await handle.close();
+    else fs.closeSync(fd);
+  }
+}
+
 async function worker(mode) {
   const { Worker } = require("node:worker_threads");
   const code = {
@@ -244,6 +303,10 @@ module.exports = async function ({ api, mode, jwk }, check) {
     });
   if (api === "worker") return check(mode, () => worker(mode));
   if (api === "module") return check(mode, () => load(mode));
+  if (api === "fs" && mode === "write-range") {
+    for (const entry of ["sync", "callback", "promise"]) await check(entry, () => writeRange(entry));
+    return;
+  }
   if (api === "fs") return check(mode, lookup);
   if (api === "webcrypto") {
     return check(mode, async () => {

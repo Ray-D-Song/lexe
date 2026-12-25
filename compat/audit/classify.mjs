@@ -55,6 +55,10 @@ const crashes = [
 ];
 
 const contracts = {
+  "fs/boundary/write-range": [
+    "fs.write-range",
+    "Validate the view offset and length before writing or advancing the descriptor. Preserve error timing.",
+  ],
   "zlib/drain-esm": [
     "zlib.flush-order",
     "Dispatch flush callbacks after drain under ESM and CJS entry points. Read writableNeedDrain in the callback.",
@@ -154,6 +158,18 @@ function fatalCase(r) {
       "confirmed"
     );
   const name = r.kind === "upstream" ? r.id.split("/").at(-1) : r.id;
+  if (
+    r.id === "fs/boundary/write-range" &&
+    r.diff?.some(({ expected, actual }) =>
+      ["contents", "cursor"].some(
+        (key) =>
+          typeof actual?.[key] === "string" &&
+          typeof expected?.[key] === "string" &&
+          actual[key] !== expected[key]
+      )
+    )
+  )
+    return issue("P0", ...contracts[r.id], "confirmed");
   if (
     r.id === "fs/boundary/lookup" &&
     r.diff?.some((d) => d.actual?.contents === "neighbor" && d.expected?.contents === "expected")

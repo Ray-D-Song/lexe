@@ -309,6 +309,46 @@ describe("async fd family", () => {
     }
   });
 
+  it("uses byte offsets within the view and preserves the cursor for positioned I/O", async () => {
+    const { file, cleanup } = tmp("abcd");
+    const handle = await fs.promises.open(file, "r+");
+    try {
+      const fd = handle.fd;
+      const slice = Buffer.from("_XYZ_").subarray(1, 4);
+      const view = new DataView(slice.buffer, slice.byteOffset, slice.length);
+      const invalid = { offset: -1, length: 1, position: 1 };
+      let called = false;
+      expect(() => F.writeSync(fd, slice, NaN, 1, 1)).toThrow(RangeError);
+      expect(() => F.write(fd, view, invalid, () => { called = true; })).toThrow(RangeError);
+      await expect(handle.write(slice, invalid)).rejects.toThrow(RangeError);
+      expect(called).toBe(false);
+      expect(fs.readFileSync(file, "utf8")).toBe("abcd");
+
+      expect(F.writeSync(fd, view, 3, 0)).toBe(0);
+      const [count, original] = await call<any>((cb) =>
+        F.write(fd, view, { offset: 1, length: 1, position: 1 }, cb)
+      );
+      expect(count).toBe(1);
+      expect(original).toBe(view);
+      const result = await handle.write(slice, { offset: 2, position: 2 });
+      expect(result.bytesWritten).toBe(1);
+      expect(result.buffer).toBe(slice);
+      expect(fs.readFileSync(file, "utf8")).toBe("aYZd");
+
+      const out = Buffer.alloc(4);
+      F.readSync(fd, out, 0, 1, 1n);
+      await call((cb) => F.read(fd, out, 1, 1, 2n, cb));
+      await handle.read(out, { offset: 2, length: 1, position: 3n });
+      expect(() => F.readSync(fd, out, 3, 1, 2n ** 64n)).toThrow(RangeError);
+      expect(() => F.read(fd, out, 3, 1, 2n ** 64n, () => {})).toThrow(RangeError);
+      F.readSync(fd, out, 3, 1, null);
+      expect(out.toString()).toBe("YZda");
+    } finally {
+      await handle.close();
+      cleanup();
+    }
+  });
+
   it("fs.fstat supports { bigint: true } and fs.fchown sets owner", async () => {
     const { file, cleanup } = tmp("hello");
     const fd = fs.openSync(file, "r+");

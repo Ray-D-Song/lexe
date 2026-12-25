@@ -335,6 +335,13 @@ test("triage distinguishes peer crash, intentional abort, control errors and pat
     }).priority,
     "P0"
   );
+  const expected = { contents: "abcd", cursor: "b", callbacks: 0 };
+  const write = (actual) =>
+    classify({ ...item, id: "fs/boundary/write-range", diff: [{ expected, actual }] }).priority;
+  assert.equal(write({ ...expected, contents: "Xbcd" }), "P0");
+  assert.equal(write({ ...expected, cursor: "c" }), "P0");
+  assert.equal(write({ ...expected, callbacks: 1 }), "P1");
+  assert.equal(write({ error: "TypeError" }), "P1");
   assert.equal(classify({ ...item, status: "pass" }).priority, "pass");
 });
 

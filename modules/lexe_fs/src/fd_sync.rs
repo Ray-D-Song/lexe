@@ -14,7 +14,6 @@ use std::{
 };
 
 use lexe_buffer::ArrayBufferView;
-use lexe_utils::bytes::ObjectBytes;
 use rquickjs::{function::Opt, Ctx, Exception, FromJs, Function, Result, Value};
 
 use crate::errors::throw_fs_error;
@@ -120,21 +119,40 @@ pub(crate) fn throw_invalid_arg_value<'js>(ctx: &Ctx<'js>, message: &str) -> rqu
     throw_with_code(ctx, "ERR_INVALID_ARG_VALUE", "TypeError", message)
 }
 
-/// Resolve a `position` argument the way Node does.
-///
-/// `null` and `undefined` mean "use the shared offset", and so does any negative
-/// integer — measured against Node 24: `readSync(fd, pos=-1)` reads from the
-/// current offset and advances it, exactly like `null`. A non-integer number
-/// is `ERR_OUT_OF_RANGE`; any other type is `ERR_INVALID_ARG_TYPE`.
-pub(crate) fn parse_position<'js>(
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+/// Single-buffer reads accept an exact BigInt position. Reserve room for
+/// the entire read before converting to the signed offset used by the OS.
+pub(crate) fn parse_read_position<'js>(
     ctx: &Ctx<'js>,
-    value: &Option<Value<'js>>,
+    value: Option<&Value<'js>>,
+    length: usize,
 ) -> Result<Option<i64>> {
     let Some(value) = value else {
         return Ok(None);
     };
     if value.is_null() || value.is_undefined() {
         return Ok(None);
+    }
+    if let Some(big) = value.as_big_int() {
+        // JS_ToBigInt64 wraps modulo 2^64. Reject aliases of valid offsets.
+        let n = big.clone().to_i64()?;
+        let exact = rquickjs::BigInt::from_i64(ctx.clone(), n)?;
+        let same = unsafe {
+            rquickjs::qjs::JS_IsStrictEqual(
+                ctx.as_raw().as_ptr(),
+                value.as_raw(),
+                exact.as_value().as_raw(),
+            )
+        };
+        let max = i64::MAX - length as i64;
+        if !same || !(-1..=max).contains(&n) {
+            return Err(throw_out_of_range(
+                ctx,
+                &format!("The value of \"position\" is out of range. It must be >= -1 && <= {max}"),
+            ));
+        }
+        return Ok((n >= 0).then_some(n));
     }
     if let Some(n) = value.as_number() {
         if !n.is_finite() || n.fract() != 0.0 {
@@ -143,8 +161,13 @@ pub(crate) fn parse_position<'js>(
                 &format!("The value of \"position\" is out of range. It must be an integer. Received {n}"),
             ));
         }
-        let pos = n as i64;
-        return Ok(if pos < 0 { None } else { Some(pos) });
+        if !(-1.0..=MAX_SAFE_INTEGER).contains(&n) {
+            return Err(throw_out_of_range(
+                ctx,
+                &format!("The value of \"position\" is out of range. It must be >= -1 && <= {MAX_SAFE_INTEGER}. Received {n}"),
+            ));
+        }
+        return Ok((n >= 0.0).then_some(n as i64));
     }
     Err(throw_invalid_arg_type(
         ctx,
@@ -155,20 +178,11 @@ pub(crate) fn parse_position<'js>(
     ))
 }
 
-/// `writeSync`'s `position`, which Node does *not* validate strictly.
-pub(crate) fn parse_position_lenient<'js>(
-    _ctx: &Ctx<'js>,
-    value: &Option<Value<'js>>,
-) -> Option<i64> {
-    let value = value.as_ref()?;
-    if value.is_null() || value.is_undefined() {
-        return None;
-    }
-    let n = value.as_number()?;
-    if !n.is_finite() || n.fract() != 0.0 || n < 0.0 {
-        return None;
-    }
-    Some(n as i64)
+/// Node uses the shared cursor for a write or vector I/O whose file
+/// position is not a safe JS integer. This does not apply to view offsets.
+pub(crate) fn parse_position_lenient(value: Option<&Value<'_>>) -> Option<i64> {
+    let n = value?.as_number()?;
+    (n.fract() == 0.0 && (0.0..=MAX_SAFE_INTEGER).contains(&n)).then_some(n as i64)
 }
 
 /// Node's wording for the rejected `position` type.
@@ -454,99 +468,134 @@ pub fn close_sync(ctx: Ctx<'_>, fd: i32) -> Result<()> {
 pub fn write_sync<'js>(
     ctx: Ctx<'js>,
     fd: i32,
-    data: Value<'js>,
+    data: Opt<Value<'js>>,
     arg2: Opt<Value<'js>>,
     arg3: Opt<Value<'js>>,
     position: Opt<Value<'js>>,
 ) -> Result<i64> {
-    // String form: writeSync(fd, string[, position[, encoding]])
-    if let Some(s) = data.as_string() {
-        let pos = parse_position_lenient(&ctx, &arg2.0);
-        let encoding = match &arg3.0 {
-            Some(value) if !value.is_null() && !value.is_undefined() => {
-                value.as_string().map(|s| s.to_string()).transpose()?
-            },
-            _ => None,
-        };
-        let text = s.to_string()?;
-        let bytes = encode_string_bytes(&ctx, text, encoding.as_deref())?;
-        return with_fd(&ctx, fd, "write", |entry| {
-            write_at(&mut entry.file, &bytes, pos)
-        })
-        .map(|n| n as i64);
-    }
-
-    let bytes = ObjectBytes::from(&ctx, &data)?;
-    let bytes = bytes.as_bytes(&ctx)?.to_vec();
-
-    // Options object overload: writeSync(fd, buffer, { offset, length, position })
-    let (offset, length, pos) = if let Some(obj) = arg2
-        .0
-        .as_ref()
-        .filter(|v| !v.is_null() && !v.is_undefined())
-        .and_then(|v| v.as_object())
-    {
-        let off = obj
-            .get::<_, Option<Value>>("offset")?
-            .filter(|v| !v.is_null() && !v.is_undefined())
-            .map(|v| {
-                v.get::<rquickjs::Coerced<i32>>()
-                    .map(|c| c.0.max(0) as usize)
-            })
-            .transpose()?
-            .unwrap_or(0);
-        let len = obj
-            .get::<_, Option<Value>>("length")?
-            .filter(|v| !v.is_null() && !v.is_undefined())
-            .map(|v| {
-                v.get::<rquickjs::Coerced<i32>>()
-                    .map(|c| c.0.max(0) as usize)
-            })
-            .transpose()?
-            .unwrap_or_else(|| bytes.len().saturating_sub(off));
-        let pos_val = obj.get::<_, Option<Value>>("position")?;
-        let p = parse_position_lenient(&ctx, &pos_val);
-        (off, len, p)
-    } else {
-        let off = match &arg2.0 {
-            Some(value) if !value.is_null() && !value.is_undefined() => {
-                value.get::<rquickjs::Coerced<i32>>()?.0.max(0) as usize
-            },
-            _ => 0,
-        };
-        let len = match &arg3.0 {
-            Some(value) if !value.is_null() && !value.is_undefined() => {
-                value.get::<rquickjs::Coerced<i32>>()?.0.max(0) as usize
-            },
-            _ => bytes.len().saturating_sub(off),
-        };
-        let p = parse_position_lenient(&ctx, &position.0);
-        (off, len, p)
-    };
-
-    if offset > bytes.len() {
-        return Err(throw_out_of_range(
-            &ctx,
-            &format!(
-                "The value of \"offset\" is out of range. It must be <= {}. Received {offset}",
-                bytes.len()
-            ),
-        ));
-    }
-    if offset + length > bytes.len() {
-        return Err(throw_out_of_range(
-            &ctx,
-            &format!(
-                "The value of \"length\" is out of range. It must be <= {}. Received {length}",
-                bytes.len() - offset
-            ),
-        ));
-    }
-    let slice = bytes[offset..offset + length].to_vec();
+    let data = data.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    let (bytes, pos) = prepare_fd_write(&ctx, &data, arg2.0, arg3.0, position.0)?;
     with_fd(&ctx, fd, "write", |entry| {
-        write_at(&mut entry.file, &slice, pos)
+        write_at(&mut entry.file, &bytes, pos)
     })
     .map(|n| n as i64)
+}
+
+pub(crate) fn prepare_fd_write<'js>(
+    ctx: &Ctx<'js>,
+    data: &Value<'js>,
+    offset: Option<Value<'js>>,
+    length: Option<Value<'js>>,
+    position: Option<Value<'js>>,
+) -> Result<(Vec<u8>, Option<i64>)> {
+    if let Some(s) = data.as_string() {
+        let pos = parse_position_lenient(offset.as_ref());
+        let encoding = length
+            .as_ref()
+            .and_then(Value::as_string)
+            .map(|s| s.to_string())
+            .transpose()?;
+        let bytes = encode_string_bytes(ctx, s.to_string()?, encoding.as_deref())?;
+        return Ok((bytes, pos));
+    }
+    let view = write_view(ctx, data)?;
+    prepare_view_write(ctx, &view, offset, length, position)
+}
+
+pub(crate) fn write_view<'js>(ctx: &Ctx<'js>, data: &Value<'js>) -> Result<ArrayBufferView<'js>> {
+    // ArrayBufferView::from_js also accepts bare backing stores. fs.write
+    // accepts only a view, never an ArrayBuffer or an array-like object.
+    let invalid = || {
+        throw_invalid_arg_type(
+            ctx,
+            "The \"buffer\" argument must be of type string or an instance of Buffer, TypedArray, or DataView",
+        )
+    };
+    let raw = data.as_raw();
+    if unsafe { rquickjs::qjs::JS_IsArrayBuffer(raw) || rquickjs::qjs::JS_IsSharedArrayBuffer(raw) }
+    {
+        return Err(invalid());
+    }
+    ArrayBufferView::from_js(ctx, data.clone()).map_err(|_| invalid())
+}
+
+/// Validate the original JS numbers before any integer conversion, allocation
+/// or I/O. The source byte offset and the file position have different rules.
+pub(crate) fn prepare_view_write<'js>(
+    ctx: &Ctx<'js>,
+    view: &ArrayBufferView<'js>,
+    offset: Option<Value<'js>>,
+    length: Option<Value<'js>>,
+    position: Option<Value<'js>>,
+) -> Result<(Vec<u8>, Option<i64>)> {
+    let (offset, length, position) = match offset {
+        Some(v) if v.is_null() => (None, None, None),
+        Some(v) if v.is_object() && !v.is_function() => {
+            let opts = v.as_object().unwrap();
+            (
+                opts.get("offset")?,
+                opts.get("length")?,
+                opts.get("position")?,
+            )
+        },
+        _ => (offset, length, position),
+    };
+    let range_error = |key: &str, limit: &str, n: f64| {
+        let received = match n {
+            f64::INFINITY => "Infinity".into(),
+            f64::NEG_INFINITY => "-Infinity".into(),
+            _ => n.to_string(),
+        };
+        throw_out_of_range(
+            ctx,
+            &format!(
+                "The value of \"{key}\" is out of range. It must be {limit}. Received {received}"
+            ),
+        )
+    };
+    let offset = match offset {
+        Some(v) if !v.is_undefined() && !v.is_null() => v.as_number().ok_or_else(|| {
+            throw_invalid_arg_type(ctx, "The \"offset\" argument must be of type number")
+        })?,
+        _ => 0.0,
+    };
+    if offset.fract() != 0.0 {
+        return Err(range_error("offset", "an integer", offset));
+    }
+    if !(0.0..=MAX_SAFE_INTEGER).contains(&offset) {
+        return Err(range_error("offset", ">= 0 && <= 9007199254740991", offset));
+    }
+    // Option getters can detach or resize a view. Take its range only after
+    // reading all properties, and copy only the selected bytes for async I/O.
+    let bytes = view
+        .as_bytes()
+        .ok_or_else(|| throw_invalid_arg_type(ctx, "Buffer is detached"))?;
+    if offset > bytes.len() as f64 {
+        return Err(range_error(
+            "offset",
+            &format!("<= {}", bytes.len()),
+            offset,
+        ));
+    }
+    let offset = offset as usize;
+    let remaining = bytes.len() - offset;
+    let length = length
+        .and_then(|v| v.as_number())
+        .unwrap_or(remaining as f64);
+    if length > remaining as f64 {
+        return Err(range_error("length", &format!("<= {remaining}"), length));
+    }
+    if length < 0.0 {
+        return Err(range_error("length", ">= 0", length));
+    }
+    if length.fract() != 0.0 {
+        return Err(range_error("length", "an integer", length));
+    }
+    if length > i32::MAX as f64 {
+        return Err(range_error("length", ">= 0 && <= 2147483647", length));
+    }
+    let pos = parse_position_lenient(position.as_ref());
+    Ok((bytes[offset..offset + length as usize].to_vec(), pos))
 }
 
 pub(crate) fn encode_string_bytes(
@@ -606,7 +655,7 @@ pub fn read_sync<'js>(
             .transpose()?
             .unwrap_or(total - off);
         let pos_val = obj.get::<_, Option<Value>>("position")?;
-        let p = parse_position(&ctx, &pos_val)?;
+        let p = parse_read_position(&ctx, pos_val.as_ref(), len)?;
         (off, len, p)
     } else {
         let off = match &arg2.0 {
@@ -625,30 +674,36 @@ pub fn read_sync<'js>(
             Some(v) if !v.is_null() && !v.is_undefined() => u32::from_js(&ctx, v.clone())? as usize,
             _ => total - off,
         };
-        let p = parse_position(&ctx, &arg4.0)?;
+        let p = parse_read_position(&ctx, arg4.0.as_ref(), len)?;
         (off, len, p)
     };
 
-    if offset + length > total {
-        return Err(throw_out_of_range(
-            &ctx,
-            &format!(
-                "The value of \"length\" is out of range. It must be <= {}. Received {length}",
-                total - offset
-            ),
-        ));
-    }
+    let dst = read_target(&ctx, &mut buffer, offset, length)?;
+    with_fd(&ctx, fd, "read", |entry| read_at(&mut entry.file, dst, pos)).map(|read| read as i64)
+}
 
-    let mut chunk = vec![0u8; length];
-    let read = with_fd(&ctx, fd, "read", |entry| {
-        read_at(&mut entry.file, &mut chunk, pos)
-    })?;
-
+// Recheck the live view after options getters have run. Both fd APIs read
+// synchronously while the runtime is locked, then fs.read defers the callback.
+pub(crate) fn read_target<'a>(
+    ctx: &Ctx<'_>,
+    buffer: &'a mut ArrayBufferView<'_>,
+    offset: usize,
+    length: usize,
+) -> Result<&'a mut [u8]> {
     let dst = buffer
         .as_bytes_mut()
-        .ok_or_else(|| throw_invalid_arg_type(&ctx, "Buffer is detached"))?;
-    dst[offset..offset + read].copy_from_slice(&chunk[..read]);
-    Ok(read as i64)
+        .ok_or_else(|| throw_invalid_arg_type(ctx, "Buffer is detached"))?;
+    let available = dst.len().saturating_sub(offset);
+    dst.get_mut(offset..)
+        .and_then(|tail| tail.get_mut(..length))
+        .ok_or_else(|| {
+            throw_out_of_range(
+                ctx,
+                &format!(
+                    "The value of \"length\" is out of range. It must be <= {available}. Received {length}",
+                ),
+            )
+        })
 }
 
 /// `fs.fstatSync(fd[, options])`.
@@ -748,7 +803,7 @@ pub fn readv_sync<'js>(
     if views.is_empty() {
         return Err(throw_einval(&ctx, "read"));
     }
-    let pos = parse_position(&ctx, &position.0)?;
+    let pos = parse_position_lenient(position.0.as_ref());
     let mut total = 0usize;
     for mut view in views {
         let len = view.len();
@@ -776,7 +831,7 @@ pub fn writev_sync<'js>(
     buffers: Value<'js>,
     position: Opt<Value<'js>>,
 ) -> Result<usize> {
-    let pos = parse_position_lenient(&ctx, &position.0);
+    let pos = parse_position_lenient(position.0.as_ref());
     writev_fd(&ctx, fd, &buffers, pos)
 }
 

@@ -115,7 +115,7 @@ export function cases({ seed }) {
   ])
     add(api + "/contracts", "contracts", { api });
   const boundaries = {
-    fs: ["lookup"],
+    fs: ["lookup", "write-range"],
     buffer: ["shared-view"],
     http: ["response-pressure"],
     process: ["preload-argv", "async-throw"],
