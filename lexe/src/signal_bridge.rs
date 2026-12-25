@@ -103,6 +103,7 @@ fn spawn_unix_listeners(
     if crate::diagnostics_cli::snapshot_signal() {
         forward(SignalKind::user_defined2(), "SIGUSR2", tx.clone())?;
     }
+    forward(SignalKind::user_defined1(), "SIGUSR1", tx.clone())?;
     forward(SignalKind::interrupt(), "SIGINT", tx.clone())?;
     forward(SignalKind::terminate(), "SIGTERM", tx.clone())?;
     forward(SignalKind::hangup(), "SIGHUP", tx.clone())?;

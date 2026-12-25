@@ -10,6 +10,8 @@ test/parallel/test-http-malformed-request.js
 test/parallel/test-http-unix-socket-keep-alive.js
 test/parallel/test-net-server-blocklist.js
 test/parallel/test-net-server-drop-connections.js
+test/parallel/test-process-exit-handler.js
+test/parallel/test-signal-handler.js
 test/parallel/test-tls-invoke-queued.js
 test/parallel/test-webcrypto-export-import-rsa.js
 test/parallel/test-worker-stack-overflow-stack-size.js

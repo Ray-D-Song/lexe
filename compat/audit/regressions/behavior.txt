@@ -1,5 +1,6 @@
 buffer/boundary/shared-view
 crypto-randomfill/contracts
+exit-timer/contracts
 fs/boundary/lookup
 fs/boundary/write-range
 fs/open/a+/existing

@@ -407,8 +407,8 @@ pub fn set_timeout_interval<'js>(
         EventLoopRef::new_unreferenced(rt_key)
     };
 
-    // A file operation may settle while a terminated worker drains its
-    // native tasks. Its continuation must not pin the JS runtime again.
+    // Exit handlers and pending worker continuations can still run during
+    // teardown. Return inert handles without retaining JS callbacks.
     let stopping = loop_ref.is_stopping();
     let cancelled = (!is_immediate).then(|| Rc::new(Cell::new(stopping)));
     if stopping {
@@ -896,7 +896,9 @@ fn create_spawn_loop(
 
         loop {
             select! {
-                _ = timer_abort.notified() => {}
+                // A recursive setImmediate can notify this task on every
+                // turn. Let ready socket and stream tasks run between batches.
+                _ = timer_abort.notified() => tokio::task::yield_now().await,
                 _ = sleep.as_mut() => {}
                 _ = driver_wake.notified() => {}
             }

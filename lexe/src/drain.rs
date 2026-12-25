@@ -67,6 +67,9 @@ pub async fn run_until_process_exit(
             continue;
         }
 
+        // beforeExit can restart the loop. Once it has settled, neither exit
+        // listeners nor finalizer jobs may arm or refresh a timer.
+        lexe_utils::event_loop::stop_runtime(rt_key);
         vm.ctx
             .with(|ctx| {
                 let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };

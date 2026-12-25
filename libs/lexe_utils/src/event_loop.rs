@@ -104,7 +104,8 @@ pub unsafe fn run_runtime_cleanups(rt: *mut std::ffi::c_void) {
     }
 }
 
-pub fn stop_worker(rt: RtKey) {
+/// Enter terminal shutdown. Cleanup may still run JS but must not restart the loop.
+pub fn stop_runtime(rt: RtKey) {
     let state = state_for(rt);
     state.stopping.store(true, Ordering::Release);
     state.quiescent.notify_waiters();
@@ -244,7 +245,7 @@ impl EventLoopRef {
         self.rt
     }
 
-    /// Terminal worker shutdown is different from a temporarily idle loop.
+    /// Terminal shutdown is different from a temporarily idle loop.
     pub fn is_stopping(&self) -> bool {
         self.state.stopping.load(Ordering::Acquire)
     }

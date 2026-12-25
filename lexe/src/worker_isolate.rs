@@ -94,7 +94,7 @@ async fn run_worker_isolate_async(
             // A job can be interrupted inside AsyncRuntime::idle, before
             // the outer select regains control. Stop native dispatch too.
             if !*cancel_tasks.borrow() {
-                lexe_utils::event_loop::stop_worker(rt_key);
+                lexe_utils::event_loop::stop_runtime(rt_key);
                 cancel_tasks.send_replace(true);
             }
             true
@@ -354,7 +354,7 @@ delete globalThis.__lexeWorkerBootstrapData;
     }
     let code = if terminated { 1 } else { exit.code() };
     lexe_worker_threads::shutdown_workers();
-    lexe_utils::event_loop::stop_worker(rt_key);
+    lexe_utils::event_loop::stop_runtime(rt_key);
     stop.send_replace(true);
     drop(alive_ref);
 

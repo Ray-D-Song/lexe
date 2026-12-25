@@ -5,7 +5,7 @@ import { execFile, spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { promisify } from "node:util";
 import { closeSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, test } from "node:test";
 
@@ -33,6 +33,19 @@ function run(file, options = {}) {
   assert.equal(result.status, 0, [file, result.signal, result.stdout, result.stderr].join("\n"));
   return result.stdout.trim();
 }
+
+test("SIGUSR1 dispatches to current listeners with the platform signal number", unix, () => {
+  const entry = fixture("usr1.cjs", `
+    const signal = 'SIGUSR1'
+    const hold = setInterval(() => {}, 1000)
+    process.on(signal, () => { throw Error('removed') })
+    process.removeAllListeners(signal)
+    process.once(signal, (name, number) => console.log(name, number))
+    process.on(signal, () => { console.log('second'); clearInterval(hold) })
+    process.kill(process.pid, signal)
+  `);
+  assert.equal(run(entry), `SIGUSR1 ${constants.signals.SIGUSR1}\nsecond`);
+});
 
 test("SIGTERM reaches the current listener exactly once with its name and number", unix, () => {
   const entry = fixture(
@@ -149,6 +162,22 @@ test("beforeExit repeats only when callbacks create referenced work", () => {
     process.on('exit', code => console.log('exit', code))
   `);
   assert.equal(run(entry), "1\ntask\n2\ntick\nexit 0");
+});
+
+test("exit cannot restart timers after beforeExit has finished", () => {
+  const body = `
+    const timer = setTimeout(() => console.log('allowed'), 1)
+    process.once('beforeExit', () => setImmediate(() => console.log('before')))
+    process.on('exit', () => {
+      console.log('exit')
+      timer.refresh()
+      setTimeout(() => console.log('late timer'), 0)
+      setImmediate(() => console.log('late immediate'))
+      Promise.resolve().then(() => setInterval(() => console.log('late interval'), 10))
+    })
+  `;
+  assert.equal(run(fixture("natural-exit.cjs", body)), "allowed\nbefore\nexit");
+  assert.equal(run(fixture("forced-exit.cjs", body + "process.exit(0)")), "exit");
 });
 
 test("unsettled entry and unhandled rejection stop without running later effects", () => {
