@@ -6,7 +6,7 @@ See the [0.1.18 baseline](BASELINE.md) for audited totals, platform differences 
 
 ## Run the regression suite
 
-The Linux compatibility job runs three [reviewed ID lists](regressions/) alongside the existing Node manifest. The 84 distinct IDs cover 77 P0 cases across Linux and macOS, four Buffer and zlib P1 observations, and three controls for connection limits, HTTP half-close and queued TLS writes. They include the macOS append cases on both systems. Each run compares with the host's Node v24.3.0, including platform-specific file behavior.
+The Linux compatibility job runs three [reviewed ID lists](regressions/) alongside the existing Node manifest. The 108 distinct IDs retain the original 84 checks and add 23 cases from the 0.1.19 review plus `fs/boundary/write-range`. Each run compares with the host's Node v24.3.0, including platform-specific append behavior.
 
 ```sh
 git submodule update --init --depth 1 refs/node
@@ -18,7 +18,22 @@ done
 node compat/process-lifecycle/check.mjs target/debug/lexe
 ```
 
-`--require-pass` returns a nonzero exit status for any result other than `pass`, including a skip or failed Node control. The runner still writes the whole selected lane and its end record. Without this flag, completed scans can contain differences. The [61 behavior cases](regressions/behavior.txt), [10 peer roles](regressions/interop.txt) and [13 upstream files](regressions/upstream.txt) reuse the frozen probes. The separate process checks cover typed worker failures and termination during file I/O with explicit message barriers.
+`--require-pass` returns a nonzero exit status for any result other than `pass`, including a skip or failed Node control. The runner still writes the whole selected lane and its end record. Without this flag, completed scans can contain differences. The lists contain [66 behavior cases](regressions/behavior.txt), [22 peer roles](regressions/interop.txt) and [20 upstream files](regressions/upstream.txt). The process checks exercise exit handlers, signal delivery, HTTP/2 teardown and worker termination in disposable child processes.
+
+`fs/boundary/write-range` checks the file bytes and shared cursor after invalid writes through all three APIs. It also records whether an error was thrown, delivered to the callback or returned as a rejected promise. A changed file or cursor is a P0 even when an error was reported.
+
+### Run pressure tests separately
+
+First run the bounded behavior cases above. The [four large upstream cases](regressions/pressure.txt) include producers that write until they encounter backpressure and a Brotli stream with 16 GiB of decoded output. Use the Linux release binary and a fresh memory-limited container per case. This keeps an unbounded producer out of the regular CI process.
+
+```sh
+bin=/path/to/lexe-linux-arm64-gnu
+while IFS= read -r id; do
+  printf '%s\n' "$id" | bash compat/audit/isolated.sh "$bin" refs/node \
+    --lane upstream --select - --jobs 1 --timeout-ms 30000 --require-pass \
+    > "target/pressure-$(basename "$id").jsonl" || exit 1
+done < compat/audit/regressions/pressure.txt
+```
 
 ## Run the frozen scope
 
@@ -35,7 +50,7 @@ compat/audit/full.sh /path/to/lexe-linux-arm64-gnu refs/node target/audit-018
 | Lane | Unit in [scope.json](scope.json) | Coverage |
 | --- | ---: | --- |
 | upstream | 4,160 files | All top-level `test-*.[cm]js` and `test-*.js` files in parallel, sequential, es-module, async-hooks and module-hooks. The sequential suite runs alone. |
-| behavior | 310 cases | Includes 96 readdir combinations, side effects, offsets, package scopes, mutable array iterators, Worker/process boundaries and 64 seeded operation sequences with reduction on differences. |
+| behavior | 311 cases | Includes 96 readdir combinations, write ranges and side effects, offsets, package scopes, mutable array iterators, Worker/process boundaries and 64 seeded operation sequences with reduction on differences. |
 | surface | 59 inventories | 58 public Node builtins and the global environment. Checks CJS, ESM, builtin lookup, own descriptors, prototypes, selected constants and well-known symbols. Extra or inherited members require review. |
 | interop | 72 roles | 24 loopback scenarios, including inbound and outbound BlockList enforcement over TCP and UDP. Compare a Node-only control with Lexe as client, server and both peers. The ID describes Lexe's role. |
 | wpt | 215 records, optional | Registered cases in Lexe's bundled WPT wrappers, plus an explicit record for each blocked or empty registration. |

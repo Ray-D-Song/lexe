@@ -5,7 +5,7 @@
 >
 > The table excludes internal names. The Node 24.3 entry points `node:test/reporters`, `node:trace_events`, `node:domain`, `node:punycode` and `node:sys` are currently unavailable.
 >
-> The [0.1.18 audit](../compat/audit/BASELINE.md) records the original failures. The [regression suite](../compat/audit/README.md#run-the-regression-suite) covers all 10 P0 groups and the two confirmed P1 regressions in Buffer and zlib. It checks 81 affected cases and three additional controls for TCP admission, HTTP half-close and queued TLS writes. Other differences in the audit remain separate.
+> The [0.1.18 audit](../compat/audit/BASELINE.md) records the original failures. The [108 regular regression checks](../compat/audit/README.md#run-the-regression-suite) retain coverage of the original 10 P0 groups and the two Buffer and zlib regressions. The 0.1.19 follow-up covers 27 cases across file I/O, process lifecycle, backpressure and HTTP/2. Of these, 23 run in the regular suite alongside a new file corruption check. The [four large pressure tests](../compat/audit/README.md#run-pressure-tests-separately) run in isolated containers.
 
 | [Node.js API](https://nodejs.org/api/index.html) | Node.js | lexe | Key differences from Node.js |
 | --- | --- | --- | --- |
@@ -180,6 +180,7 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:child_process`
 
+- `child.stdin.write()` counts queued and in-flight bytes. After it returns `false`, wait for `drain` before resuming. The exact threshold depends on the platform and how quickly the child reads. Calling `end()` with pending data flushes those writes before `finish`.
 - A successful `spawn` event precedes pipe data and exit events, even for short-lived commands. A failed spawn emits `error` followed by `close` without an `exit` event. `spawnSync` preserves the chunk that triggers `ENOBUFS`.
 - `util.promisify(execFile)` and `util.promisify(exec)` expose `.child` on the promise. Both output streams are available on the result or the rejection error.
 
@@ -191,7 +192,7 @@ All previously tracked architectural/product decisions have been resolved: Quick
 ### `node:zlib`
 
 - `flush()` runs in the writable queue, including while corked. After a write returns `false`, the `drain` event precedes the flush callback and `writableNeedDrain` is clear.
-
+- `createBrotliDecompress()` decodes in 16 KiB steps. When the readable queue fills, both the C and Rust decoders retain their state and wait for demand. Destroying a paused decoder releases its pending input.
 - The buffer helpers enforce `maxOutputLength` during decompression, including Brotli and Zstandard. The exact limit is allowed. Excess output fails with `ERR_BUFFER_TOO_LARGE`. The limit applies across concatenated gzip members. Trailing zero padding is accepted.
 - With `info: true` the result contains `buffer` and `engine`. The engine exposes `bytesWritten`.
 
@@ -201,6 +202,8 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:fs/promises`
 
+- `fs.writeSync`, `fs.write` and `FileHandle.write` validate byte offsets and lengths against the supplied view before writing. An invalid range leaves file contents and the shared cursor unchanged. The sync and callback APIs throw at the call site without invoking the callback. `FileHandle.write` rejects its promise. An empty view passed to `FileHandle.write` returns zero before reading options.
+- Single-buffer reads accept BigInt file positions, including `-1n` for the current cursor. Positions outside the supported signed 64-bit range fail without wrapping.
 - `readdir` and `readdirSync` return names relative to the requested directory for both `.` and `./`. A Dirent reports its basename and the containing `parentPath`. Recursive Buffer encoding still differs from Node 24.3.0 on some inputs.
 - Positional writes preserve the shared cursor on Unix, including vector writes and FileHandle calls. On append descriptors, macOS honors the explicit offset and Linux appends. Both behaviors follow the host Node runtime.
 
@@ -245,7 +248,8 @@ All previously tracked architectural/product decisions have been resolved: Quick
 - `server.getConnections(callback)` returns the server and reports `(null, count)` on a later tick. The callback can close the server. HTTP/1.1 chunked responses support `addTrailers()` after data has been sent.
 
 - `IncomingMessage.headersDistinct` and `trailersDistinct` expose arrays of values. An idle keep-alive connection returned to the pool can be unreferenced so the process can exit.
-- `ClientRequest` streams responses as data arrives. When `write()` returns `false`, wait for `drain` before writing more data. Continuing to write queues additional bytes.
+- `ClientRequest` and `ServerResponse` expose `writableLength`, `writableHighWaterMark` and `writableNeedDrain`. After `write()` returns `false`, wait for `drain` before writing more. A streaming response waits for the body queue and socket writer to drain. The byte count tracks body data and can differ from Node's count including HTTP framing.
+- Calling `end()` under pressure runs queued write callbacks before `finish` and suppresses further `drain` events. With rejection capture enabled, a rejected listener destroys the outgoing message with the original error.
 - HTTP/1 agents enforce per-origin and total socket limits. A keep-alive agent can reuse a socket after the response has been consumed. Request-specific TLS verification options prevent reuse. Custom connection factories can supply TCP, Unix domain or TLS sockets. Buffered bytes are passed to the HTTP parser before further reads. A peer that closes without a response causes a request error with `ECONNRESET`. Arbitrary JS transports and Node's private agent internals have limited support.
 - Request callbacks preserve `AsyncLocalStorage` context, including when a request waits for an agent slot. The global `WebSocket` constructor loads on first access.
 
@@ -275,6 +279,8 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:http2`
 
+- Late readers, pushed responses, `pause()`/`resume()` and async iterators use the same per-stream readable queue. When the queue fills, Lexe withholds stream credit. A separate 1 MiB connection window lets other streams progress while one reader is paused. Destroying the session releases blocked readers.
+- Closing a session before connection rejects queued requests with `ERR_HTTP2_GOAWAY_SESSION` before the server receives them. A compatibility response written immediately after `end()` returns `false` and calls back with `ERR_STREAM_WRITE_AFTER_END`. The peer receives `ERR_HTTP2_STREAM_ERROR`.
 - Server streams support `respondWithFile`, `respondWithFD`, informational `additionalHeaders` and trailing headers. With `waitForTrailers` enabled, call `sendTrailers` from `wantTrailers` after the last DATA frame. Clients receive informational responses such as 103 via `headers`.
 - Concurrent client streams preserve their own `AsyncLocalStorage` context for `response`, `data` and `end`. A thrown server handler reaches the process exception handler. If the application catches it, Lexe resets the affected stream.
 - `session.request()` defaults to `GET /` using the connected authority. Stream and session timeouts measure inactivity. Setting the duration to zero disables the timer.
@@ -304,6 +310,7 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:process`
 
+- `beforeExit` handlers can schedule more work. Once final exit starts, timers and immediates created or refreshed by `exit` handlers cannot restart the event loop. On Unix, `SIGUSR1` listeners receive the signal name and platform signal number.
 - The CLI drains `nextTick` callbacks at host callback boundaries and reports unhandled promise rejections before the next timer turn. Referenced work started in `beforeExit` can cause a later `beforeExit` event. An otherwise idle entry module with an unsettled top-level `await` exits with code 13. The [process tests](../compat/process-lifecycle/check.mjs) check the exit code and absence of a terminating signal for the entry point, a static dependency and an awaited dynamic import, including macOS debug builds.
 - For process RSS and live buffer accounting, see [Memory diagnostics](memory-diagnostics.md#process-memory).
 - `process.version` (`v24.3.0`) and `process.versions.node` (`24.3.0`) advertise Node 24.3 compatibility while `process.release.name` is `"lexe"` and V8/libuv/OpenSSL-specific keys (`v8`, `uv`, `openssl`) are replaced by Lexe runtime keys (`lexe`, `node`, `sqlite`).
