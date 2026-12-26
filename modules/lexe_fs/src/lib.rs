@@ -9,6 +9,8 @@ pub mod fd_sync;
 mod file_handle;
 mod file_transfer;
 mod fs_extra;
+mod glob;
+use glob::{glob_entries, glob_sync};
 mod mkdir;
 mod open;
 mod read;
@@ -25,14 +27,11 @@ mod watch;
 mod write_file;
 mod write_stream;
 
-use std::collections::HashSet;
-
 use lexe_events::Emitter;
-use lexe_utils::module::{export_default, ModuleInfo};
+use lexe_utils::module::ModuleInfo;
 #[cfg(unix)]
 use lexe_utils::result::ResultExt;
 use rquickjs::{
-    atom::PredefinedAtom,
     module::{Declarations, Exports, ModuleDef},
     prelude::{Async, Func, Opt},
     Array, BigInt, Class, Ctx, Exception, Function, IntoJs, Object, Result, Value,
@@ -219,6 +218,8 @@ const FS_CP_HELPER_JS: &str = r#"(function (api, conflict, replaceFile, pathStri
   }
 
   function shouldCopy(src, dest, from, to, opts, follow) {
+    if (from.isSocket()) throw makeCpError("ERR_FS_CP_SOCKET", "Cannot copy a socket: " + src);
+    if (from.isFIFO()) throw makeCpError("ERR_FS_CP_FIFO_PIPE", "Cannot copy a FIFO: " + src);
     const dir = from.isDirectory();
     const mismatch = to && dir !== to.isDirectory();
     if (to || dir) {
@@ -314,8 +315,10 @@ const FS_CP_HELPER_JS: &str = r#"(function (api, conflict, replaceFile, pathStri
       if (!runFilter(curSrc, curDest)) return;
       const destStat = statFn(curDest, { throwIfNoEntry: false });
 
-      // Node's synchronous equivalent-file check also follows symlinks.
-      if (!shouldCopy(curSrc, curDest, curStat, destStat, opts, true)) return;
+      // When preserving two links we replace the directory entry, not its
+      // target. Distinct links may legitimately refer to the same file.
+      const follow = !(curStat.isSymbolicLink() && destStat?.isSymbolicLink());
+      if (!shouldCopy(curSrc, curDest, curStat, destStat, opts, follow)) return;
       if (curStat.isSymbolicLink()) {
         let linkTarget = api.readlinkSync(curSrc);
         if (!opts.verbatimSymlinks) {
@@ -452,15 +455,30 @@ const FS_PROMISES_WATCH_JS: &str = r#"(function (watchFn) {
       opts = { encoding: options };
     } else if (options != null) {
       if (typeof options !== "object") {
-        throw new TypeError('The "options" argument must be of type object. Received type ' + typeof options);
+        throw Object.assign(new TypeError('The "options" argument must be of type object. Received type ' + typeof options), { code: "ERR_INVALID_ARG_TYPE" });
       }
       opts = options;
     }
 
+    function invalid(name, value = false) {
+      throw Object.assign(new TypeError("Invalid options." + name), {
+        code: value ? "ERR_INVALID_ARG_VALUE" : "ERR_INVALID_ARG_TYPE",
+      });
+    }
+    for (const option of ["persistent", "recursive"]) {
+      if (opts[option] !== undefined && typeof opts[option] !== "boolean") invalid(option);
+    }
+    if (opts.signal !== undefined && (opts.signal == null || typeof opts.signal.aborted !== "boolean")) invalid("signal");
+    if (opts.encoding && !Buffer.isEncoding(opts.encoding) && opts.encoding !== "buffer") invalid("encoding", true);
+    const { maxQueue = 2048, overflow = "ignore" } = opts;
+    if (typeof maxQueue !== "number") invalid("maxQueue");
+    if (!Number.isSafeInteger(maxQueue)) throw Object.assign(new RangeError("Invalid maxQueue"), { code: "ERR_OUT_OF_RANGE" });
+    if (overflow !== "ignore" && overflow !== "error") invalid("overflow", true);
     const signal = opts.signal || null;
 
-    return {
-      [Symbol.asyncIterator]() {
+    // A watch is one iterator. Re-entering after break cannot start a new handle.
+    let current;
+    function start() {
         if (signal && signal.aborted) {
           let rejectedOnce = false;
           return {
@@ -505,7 +523,12 @@ const FS_PROMISES_WATCH_JS: &str = r#"(function (watchFn) {
           if (waiters.length > 0) {
             waiters.shift().resolve({ value: item, done: false });
           } else {
-            queue.push(item);
+            if (queue.length < maxQueue) queue.push(item);
+            else if (overflow === "error") {
+              flushError(Object.assign(new Error("fs.watch maxQueue exceeded"), {
+                code: "ERR_FS_WATCH_QUEUE_OVERFLOW",
+              }));
+            } else process.emitWarning("fs.watch maxQueue exceeded");
           }
         });
 
@@ -541,6 +564,7 @@ const FS_PROMISES_WATCH_JS: &str = r#"(function (watchFn) {
           return() {
             if (!closed) {
               closed = true;
+              queue.length = 0;
               try { watcher.close(); } catch (_) {}
               while (waiters.length > 0) {
                 waiters.shift().resolve({ value: undefined, done: true });
@@ -549,7 +573,17 @@ const FS_PROMISES_WATCH_JS: &str = r#"(function (watchFn) {
             return Promise.resolve({ value: undefined, done: true });
           },
         };
-      },
+    }
+    return {
+      [Symbol.asyncIterator]() { return this; },
+      async next() { return (current ??= start()).next(); },
+      async return() {
+        if (!current) current = {
+          next: () => ({ done: true }),
+          return: () => ({ done: true }),
+        };
+        return current.return();
+      }
     };
   };
 })"#;
@@ -567,6 +601,15 @@ const FS_WATCH_FILE_JS: &str = r#"(function (statSync, zeroedStats, checkedPath)
       this._timer = null;
       this._prev = null;
       this._stopped = false;
+    }
+
+    stop() {
+      if (this._stopped) return;
+      this._stopped = true;
+      if (this._timer) clearInterval(this._timer);
+      this._timer = null;
+      statWatchers.delete(this._path);
+      process.nextTick(() => this.emit("stop"));
     }
 
     ref() {
@@ -627,7 +670,13 @@ const FS_WATCH_FILE_JS: &str = r#"(function (statSync, zeroedStats, checkedPath)
     let watcher = statWatchers.get(resolved);
     if (!watcher) {
       watcher = new StatWatcher(bigint);
+      watcher._path = resolved;
       watcher._prev = safeStat(resolved, bigint);
+      if (Number(watcher._prev.nlink) === 0) {
+        process.nextTick(() => {
+          if (!watcher._stopped) watcher.emit("change", watcher._prev, watcher._prev);
+        });
+      }
       watcher._timer = setInterval(() => {
         if (watcher._stopped) return;
         const curr = safeStat(resolved, watcher._bigint);
@@ -659,13 +708,7 @@ const FS_WATCH_FILE_JS: &str = r#"(function (statSync, zeroedStats, checkedPath)
     }
 
     if (watcher.listenerCount("change") === 0) {
-      watcher._stopped = true;
-      if (watcher._timer) {
-        clearInterval(watcher._timer);
-        watcher._timer = null;
-      }
-      statWatchers.delete(resolved);
-      watcher.emit("stop");
+      watcher.stop();
     }
   }
 
@@ -899,9 +942,11 @@ impl ModuleDef for FsModule {
             .and_then(|p| p.get::<_, Value>("constructor").ok())
             .and_then(|c| c.as_function().cloned());
 
-        export_default(ctx, exports, |default| {
+        let module = Object::new(ctx.clone())?;
+        {
+            let default = &module;
             let promises = promises_object(ctx)?;
-            export_constants(ctx, default)?;
+            default.set("constants", promises.get::<_, Object>("constants")?)?;
             default.set("F_OK", CONSTANT_F_OK)?;
             default.set("R_OK", CONSTANT_R_OK)?;
             default.set("W_OK", CONSTANT_W_OK)?;
@@ -982,13 +1027,13 @@ impl ModuleDef for FsModule {
             default.set("utimesSync", Func::from(utimes_sync))?;
             default.set("lutimesSync", Func::from(lutimes_sync))?;
 
-            let realpath_sync_fn = Function::new(ctx.clone(), realpath_sync)?;
-            let realpath_sync_native = Function::new(ctx.clone(), realpath_sync)?;
+            let realpath_sync_fn = Function::new(ctx.clone(), realpath_sync::<false>)?;
+            let realpath_sync_native = Function::new(ctx.clone(), realpath_sync::<true>)?;
             realpath_sync_fn.set("native", realpath_sync_native)?;
             default.set("realpathSync", realpath_sync_fn)?;
 
-            let realpath_fn = Function::new(ctx.clone(), realpath)?;
-            let realpath_native = Function::new(ctx.clone(), realpath)?;
+            let realpath_fn = Function::new(ctx.clone(), realpath::<false>)?;
+            let realpath_native = Function::new(ctx.clone(), realpath::<true>)?;
             realpath_fn.set("native", realpath_native)?;
             default.set("realpath", realpath_fn)?;
 
@@ -1088,6 +1133,8 @@ impl ModuleDef for FsModule {
   }
 
   function close(fd, callback) {
+    checked.fd(fd);
+    if (callback === undefined) callback = err => { if (err) throw err; };
     validateCallback(callback);
     queueMicrotask(() => {
       try {
@@ -1154,12 +1201,13 @@ impl ModuleDef for FsModule {
     validateCallback(callback);
     const cb = onceCallback(callback);
     queueMicrotask(() => {
+      let result;
       try {
-        const result = options === undefined ? globSyncFn(pattern) : globSyncFn(pattern, options);
-        cb(null, result);
+        result = options === undefined ? globSyncFn(pattern) : globSyncFn(pattern, options);
       } catch (err) {
-        cb(err);
+        return cb(err);
       }
+      cb(null, result);
     });
   }
 
@@ -1193,7 +1241,7 @@ impl ModuleDef for FsModule {
       }
       checked.opendir(path, opts).then(dir => cb(null, dir), cb);
     },
-    readlink: wrap((path, opts) => fsp.readlink(checked.path(path), opts)),
+    readlink: wrap(checked.readlink),
     rename: wrap((oldPath, newPath) => checked.rename(oldPath, newPath)),
     rm: wrap((path, opts) => checked.remove(false, path, opts)),
     rmdir: wrap((path, opts) => checked.remove(true, path, opts)),
@@ -1217,7 +1265,12 @@ impl ModuleDef for FsModule {
                 "mode",
                 Func::from(|ctx: Ctx, mode: Value| validate::mode(&ctx, &mode)),
             )?;
+            checked.set(
+                "fd",
+                Func::from(|ctx: Ctx, fd: Value| validate::fd(&ctx, &fd)),
+            )?;
             checked.set("opendir", Func::from(opendir_callback))?;
+            checked.set("readlink", Func::from(readlink_callback))?;
             checked.set("mkdir", Func::from(mkdir::mkdir_callback))?;
             checked.set("mkdtemp", Func::from(mkdir::mkdtemp_callback))?;
             checked.set("read", Func::from(read_file::read_callback))?;
@@ -1286,9 +1339,26 @@ impl ModuleDef for FsModule {
             ] {
                 default.set(key, cb_helpers.get::<_, Value>(key)?)?;
             }
-
-            Ok(())
-        })
+        }
+        write_file::FlushHooks::install(ctx, &module)?;
+        lexe_utils::module::export_object(exports, module.clone())?;
+        // Named exports above are snapshots. Only reads of deprecated aliases
+        // on the default fs object should trigger the runtime warning.
+        let aliases: Function = ctx.eval(r#"(fs => {
+          let warned = false;
+          for (const name of ["F_OK", "R_OK", "W_OK", "X_OK"]) {
+            const value = fs[name];
+            Object.defineProperty(fs, name, { get() {
+              if (!warned) {
+                warned = true;
+                process.emitWarning("fs." + name + " is deprecated, use fs.constants." + name + " instead",
+                  "DeprecationWarning", "DEP0176");
+              }
+              return value;
+            } });
+          }
+        })"#)?;
+        aliases.call((module,))
     }
 }
 
@@ -1301,7 +1371,10 @@ fn path_argument<'js>(ctx: Ctx<'js>, path: Value<'js>, name: Opt<String>) -> Res
 }
 
 fn exists_sync<'js>(ctx: Ctx<'js>, path: Value<'js>) -> bool {
-    match path_from_value(&ctx, path) {
+    match realpath::file_path(&ctx, path).and_then(|p| {
+        realpath::authorize(&ctx, &p, false)?;
+        Ok(p)
+    }) {
         Ok(resolved) => std::fs::metadata(resolved).is_ok(),
         Err(err) => {
             if err.is_exception() {
@@ -1417,260 +1490,6 @@ async fn open_as_blob<'js>(
     blob_ctor.construct((parts, blob_opts))
 }
 
-/// `fs.promises.glob(pattern[, options])` — an async iterator over matches.
-fn glob_entries<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
-    Function::new(
-        ctx.clone(),
-        |ctx: Ctx<'js>, pattern: Value<'js>, options: Opt<Value<'js>>| -> Result<Value<'js>> {
-            glob_run(&ctx, pattern, options)
-        },
-    )
-}
-
-fn parse_glob_patterns<'js>(ctx: &Ctx<'js>, pattern: Value<'js>) -> Result<Vec<String>> {
-    if let Some(s) = pattern.as_string() {
-        return Ok(vec![s.to_string()?]);
-    }
-    if let Some(arr) = pattern.as_array() {
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr.iter::<String>() {
-            out.push(item?);
-        }
-        return Ok(out);
-    }
-    Err(Exception::throw_type(
-        ctx,
-        "The \"pattern\" argument must be a string or string[]",
-    ))
-}
-
-enum GlobExclude<'js> {
-    None,
-    Patterns(Vec<fs_extra::GlobMatcher>),
-    Func(Function<'js>),
-}
-
-fn glob_collect<'js>(
-    ctx: &Ctx<'js>,
-    pattern: Value<'js>,
-    options: Opt<Value<'js>>,
-) -> Result<Array<'js>> {
-    let patterns = parse_glob_patterns(ctx, pattern)?;
-    let mut cwd_explicit = false;
-    let mut cwd = None;
-    let mut with_file_types = false;
-    let mut exclude = GlobExclude::None;
-
-    if let Some(opts) = options.0.as_ref().and_then(|v| v.as_object()) {
-        if let Ok(Some(cwd_val)) = opts.get::<_, Option<Value>>("cwd") {
-            if !cwd_val.is_null() && !cwd_val.is_undefined() {
-                cwd = Some(path_from_value(ctx, cwd_val)?);
-                cwd_explicit = true;
-            }
-        }
-        if let Ok(Some(wft)) = opts.get::<_, Option<bool>>("withFileTypes") {
-            with_file_types = wft;
-        }
-        if let Ok(Some(excl)) = opts.get::<_, Option<Value>>("exclude") {
-            if let Some(f) = excl.as_function() {
-                exclude = GlobExclude::Func(f.clone());
-            } else if let Some(arr) = excl.as_array() {
-                let mut matchers = Vec::with_capacity(arr.len());
-                for item in arr.iter::<String>() {
-                    matchers.push(fs_extra::glob_pattern_to_matcher(&item?));
-                }
-                exclude = GlobExclude::Patterns(matchers);
-            } else if !excl.is_null() && !excl.is_undefined() {
-                return Err(Exception::throw_type(
-                    ctx,
-                    "The \"options.exclude\" property must be a function or string[]",
-                ));
-            }
-        }
-    }
-
-    let root_str = cwd
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-        })
-        .unwrap_or_else(|| ".".to_string());
-    let root_path = std::path::PathBuf::from(&root_str);
-    let display_root = if cwd_explicit {
-        root_str.clone()
-    } else {
-        ".".to_string()
-    };
-
-    let matchers: Vec<fs_extra::GlobMatcher> = patterns
-        .iter()
-        .map(|p| fs_extra::glob_pattern_to_matcher(p))
-        .collect();
-    let mut seen = HashSet::new();
-    let mut matches: Vec<(String, std::path::PathBuf)> = Vec::new();
-    collect_glob_matches(
-        ctx,
-        &root_path,
-        &root_path,
-        &display_root,
-        &matchers,
-        &exclude,
-        with_file_types,
-        &mut seen,
-        &mut matches,
-    )?;
-    matches.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let array = Array::new(ctx.clone())?;
-    for (index, (rel, full_path)) in matches.into_iter().enumerate() {
-        if with_file_types {
-            let meta = std::fs::symlink_metadata(&full_path)
-                .map_err(|err| crate::errors::throw_fs_error(ctx, err, "lstat", &rel))?;
-            let dirent = build_glob_dirent(ctx, meta, &rel, &display_root)?;
-            array.set(index, dirent)?;
-        } else {
-            array.set(index, rel)?;
-        }
-    }
-    Ok(array)
-}
-
-fn build_glob_dirent<'js>(
-    ctx: &Ctx<'js>,
-    metadata: std::fs::Metadata,
-    relative: &str,
-    display_root: &str,
-) -> Result<Value<'js>> {
-    let p = std::path::Path::new(relative);
-    let name = p
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| relative.to_string());
-    let parent_rel = p
-        .parent()
-        .map(|par| par.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_default();
-    let parent_path = if parent_rel.is_empty() {
-        display_root.to_string()
-    } else if display_root == "." {
-        parent_rel
-    } else if display_root.ends_with('/') {
-        format!("{display_root}{parent_rel}")
-    } else {
-        format!("{display_root}/{parent_rel}")
-    };
-
-    let dirent = Class::instance(ctx.clone(), Dirent::new(metadata.file_type()))?;
-    dirent.set(PredefinedAtom::Name, name)?;
-    dirent.set("parentPath", parent_path)?;
-    dirent.into_js(ctx)
-}
-
-fn glob_sync<'js>(
-    ctx: Ctx<'js>,
-    pattern: Value<'js>,
-    options: Opt<Value<'js>>,
-) -> Result<Array<'js>> {
-    glob_collect(&ctx, pattern, options)
-}
-
-fn glob_run<'js>(
-    ctx: &Ctx<'js>,
-    pattern: Value<'js>,
-    options: Opt<Value<'js>>,
-) -> Result<Value<'js>> {
-    let array = glob_collect(ctx, pattern, options)?;
-    // Node's `glob` returns an async-iterable `Glob`, so wrap the matches.
-    let make: Function = ctx.eval(
-        r#"(function (paths) {
-  return {
-    [Symbol.asyncIterator]() {
-      let i = 0;
-      return {
-        next: () => Promise.resolve(
-          i < paths.length
-            ? { value: paths[i++], done: false }
-            : { value: undefined, done: true }
-        ),
-      };
-    },
-  };
-})"#,
-    )?;
-    let out: Value = make.call((array,))?;
-    Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_glob_matches<'js>(
-    ctx: &Ctx<'js>,
-    root: &std::path::Path,
-    dir: &std::path::Path,
-    display_root: &str,
-    matchers: &[fs_extra::GlobMatcher],
-    exclude: &GlobExclude<'js>,
-    with_file_types: bool,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<(String, std::path::PathBuf)>,
-) -> Result<()> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let relative = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-
-        let excluded = match exclude {
-            GlobExclude::None => false,
-            GlobExclude::Patterns(pats) => pats.iter().any(|m| m.is_match(&relative)),
-            GlobExclude::Func(f) => {
-                if with_file_types {
-                    let meta = entry
-                        .metadata()
-                        .or_else(|_| std::fs::symlink_metadata(&path));
-                    if let Ok(m) = meta {
-                        let dirent = build_glob_dirent(ctx, m, &relative, display_root)?;
-                        f.call::<_, Value>((dirent,))?.as_bool().unwrap_or(false)
-                    } else {
-                        false
-                    }
-                } else {
-                    f.call::<_, Value>((relative.clone(),))?
-                        .as_bool()
-                        .unwrap_or(false)
-                }
-            },
-        };
-        if excluded {
-            continue;
-        }
-
-        if matchers.iter().any(|m| m.is_match(&relative)) && seen.insert(relative.clone()) {
-            out.push((relative, path.clone()));
-        }
-        if is_dir {
-            collect_glob_matches(
-                ctx,
-                root,
-                &path,
-                display_root,
-                matchers,
-                exclude,
-                with_file_types,
-                seen,
-                out,
-            )?;
-        }
-    }
-    Ok(())
-}
-
 fn statfs_impl<'js>(ctx: &Ctx<'js>, path: &str, bigint: bool) -> Result<Object<'js>> {
     #[cfg(unix)]
     {
@@ -1752,21 +1571,30 @@ fn statfs_sync<'js>(
     statfs_impl(&ctx, &path, parse_statfs_bigint(options.0))
 }
 
-/// `readlink` takes `options.encoding === "buffer"` to return a Buffer.
 async fn readlink_async<'js>(
     ctx: Ctx<'js>,
     path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
-    let path = realpath::validated_path(&ctx, path)?;
-    let as_buffer = options
-        .0
-        .as_ref()
-        .and_then(|v| v.as_object())
-        .and_then(|o| o.get::<_, Option<String>>("encoding").ok().flatten())
-        .map(|enc| enc == "buffer")
-        .unwrap_or(false);
-    fs_extra::readlink(ctx, path, as_buffer).await
+    let pending = readlink_callback(ctx, path, options)?;
+    lexe_utils::result::mark_handled(&pending);
+    pending.into_future().await
+}
+
+fn readlink_callback<'js>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    options: Opt<Value<'js>>,
+) -> Result<rquickjs::Promise<'js>> {
+    let path = realpath::file_path(&ctx, path)?;
+    let encoding = realpath::parse_options(&ctx, options.0)?;
+    realpath::authorize(&ctx, &path, false)?;
+    rquickjs::Promise::wrap_future(&ctx.clone(), async move {
+        let target = tokio::fs::read_link(&path).await.map_err(|err| {
+            errors::throw_fs_error(&ctx, err, "readlink", &path.to_string_lossy())
+        })?;
+        encoding.encode_path(&ctx, target)
+    })
 }
 
 fn readlink_sync_call<'js>(
@@ -1774,15 +1602,12 @@ fn readlink_sync_call<'js>(
     path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
-    let path = realpath::validated_path(&ctx, path)?;
-    let as_buffer = options
-        .0
-        .as_ref()
-        .and_then(|v| v.as_object())
-        .and_then(|o| o.get::<_, Option<String>>("encoding").ok().flatten())
-        .map(|enc| enc == "buffer")
-        .unwrap_or(false);
-    fs_extra::readlink_sync(ctx, path, as_buffer)
+    let path = realpath::file_path(&ctx, path)?;
+    let encoding = realpath::parse_options(&ctx, options.0)?;
+    realpath::authorize(&ctx, &path, false)?;
+    let target = std::fs::read_link(&path)
+        .map_err(|err| errors::throw_fs_error(&ctx, err, "readlink", &path.to_string_lossy()))?;
+    encoding.encode_path(&ctx, target)
 }
 
 fn utimes_sync<'js>(

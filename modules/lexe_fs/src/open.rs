@@ -190,7 +190,7 @@ fn configure_numeric_flags(
 /// Shared flag/mode parsing and permission enforcement for `fs.promises.open` and `fs.openSync`.
 pub(crate) fn build_std_open_options(
     ctx: &Ctx<'_>,
-    path: &str,
+    path: &std::path::Path,
     flags: Opt<Value<'_>>,
     mode: Opt<Value<'_>>,
 ) -> Result<(std::fs::OpenOptions, i32)> {
@@ -228,10 +228,10 @@ pub(crate) fn build_std_open_options(
     }
 
     if needs_read {
-        lexe_utils::permissions::ensure_fs_read(ctx, path)?;
+        crate::realpath::authorize(ctx, path, false)?;
     }
     if needs_write {
-        lexe_utils::permissions::ensure_fs_write(ctx, path)?;
+        crate::realpath::authorize(ctx, path, true)?;
     }
 
     Ok((options, crt))
@@ -261,18 +261,13 @@ pub fn open_callback<'js>(
             .options
             .open(&open.path)
             .await
-            .map_err(|err| throw_fs_error(&js, err, "open", &open.path))?;
-        crate::fd_sync::register_raw(
-            &js,
-            file.into_std().await,
-            PathBuf::from(open.path),
-            open.crt,
-        )
+            .map_err(|err| throw_fs_error(&js, err, "open", &open.path.to_string_lossy()))?;
+        crate::fd_sync::register_raw(&js, file.into_std().await, open.path, open.crt)
     })
 }
 
 struct Open {
-    path: String,
+    path: PathBuf,
     options: OpenOptions,
     crt: i32,
 }
@@ -283,7 +278,7 @@ fn prepare_open<'js>(
     flags: Opt<Value<'js>>,
     mode: Opt<Value<'js>>,
 ) -> Result<Open> {
-    let path = crate::realpath::validated_path(ctx, path)?;
+    let path = crate::realpath::file_path(ctx, path)?;
     let (options, crt) = build_std_open_options(ctx, &path, flags, mode)?;
     Ok(Open {
         path,
@@ -295,15 +290,14 @@ fn prepare_open<'js>(
 impl Open {
     async fn execute(self, ctx: Ctx<'_>) -> Result<FileHandle> {
         let Self {
-            path: path_str,
+            path: path_buf,
             options,
             crt,
         } = self;
-        let path_buf = PathBuf::from(&path_str);
         let file = options
             .open(&path_buf)
             .await
-            .map_err(|err| throw_fs_error(&ctx, err, "open", &path_str))?;
+            .map_err(|err| throw_fs_error(&ctx, err, "open", &path_buf.to_string_lossy()))?;
 
         FileHandle::new_with_crt_flags(file, path_buf, crt).or_throw_msg(&ctx, "Cannot open file")
     }

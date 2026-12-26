@@ -425,12 +425,76 @@ fn duplicate_stdio(fd: i32) -> std::io::Result<std::fs::File> {
 /// Pin the file at submission. A concurrent close may remove its table entry,
 /// but cannot redirect pending I/O to a reused fd. Never hold the global table
 /// lock across a potentially blocking syscall (e.g. the other end of a FIFO).
+#[derive(Clone)]
 pub(crate) struct FdRef {
     fd: i32,
     entry: Option<Arc<FdEntry>>,
 }
 
+/// A path-based flush borrows a registered descriptor so that the public
+/// fsync hook sees a real, usable fd. Release only our own registration even
+/// if that hook closes the file and opens another one at the same number.
+pub(crate) struct FlushFile<'js> {
+    ctx: Ctx<'js>,
+    handle: FdRef,
+}
+
+impl<'js> FlushFile<'js> {
+    pub(crate) fn register(
+        ctx: &Ctx<'js>,
+        file: std::fs::File,
+        path: PathBuf,
+        crt: i32,
+    ) -> Result<Self> {
+        let fd = register_raw(ctx, file, path, crt)?;
+        Ok(Self {
+            ctx: ctx.clone(),
+            handle: FdRef::new(fd, "fsync"),
+        })
+    }
+
+    pub(crate) fn fd(&self) -> i32 {
+        self.handle.fd
+    }
+}
+
+impl Drop for FlushFile<'_> {
+    fn drop(&mut self) {
+        let fd = self.fd();
+        let removed = {
+            let mut fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(table) = fds.as_mut() else {
+                return;
+            };
+            if !table
+                .get(&fd)
+                .zip(self.handle.entry.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            {
+                return;
+            }
+            table.remove(&fd)
+        };
+        if let Some(entry) = removed {
+            release(fd, entry);
+            track(&self.ctx, fd, false);
+        }
+    }
+}
+
 impl FdRef {
+    pub(crate) fn is_current(&self) -> bool {
+        FDS.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|table| table.get(&self.fd))
+            .zip(self.entry.as_ref())
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+    }
+    pub(crate) fn number(&self) -> i32 {
+        self.fd
+    }
+
     pub(crate) fn new(fd: i32, syscall: &str) -> Self {
         let entry = FDS
             .lock()
@@ -498,15 +562,14 @@ pub fn open_sync<'js>(
     flags: Opt<Value<'js>>,
     mode: Opt<Value<'js>>,
 ) -> Result<i32> {
-    let path = crate::realpath::validated_path(&ctx, path)?;
+    let path = crate::realpath::file_path(&ctx, path)?;
     let (options, _crt) = crate::open::build_std_open_options(&ctx, &path, flags, mode)?;
 
-    let path_buf = PathBuf::from(&path);
     let file = options
-        .open(&path_buf)
-        .map_err(|err| throw_fs_error(&ctx, err, "open", &path))?;
+        .open(&path)
+        .map_err(|err| throw_fs_error(&ctx, err, "open", &path.to_string_lossy()))?;
 
-    register_raw(&ctx, file, path_buf, _crt)
+    register_raw(&ctx, file, path, _crt)
 }
 
 pub(crate) fn register_raw(
@@ -562,7 +625,8 @@ fn release(_fd: i32, entry: Arc<FdEntry>) {
 }
 
 /// `fs.closeSync(fd)`.
-pub fn close_sync(ctx: Ctx<'_>, fd: i32) -> Result<()> {
+pub fn close_sync(ctx: Ctx<'_>, fd: Value<'_>) -> Result<()> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
     let removed = FDS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -876,12 +940,14 @@ pub(crate) fn fchown(ctx: Ctx<'_>, fd: i32, uid: u32, gid: u32) -> Result<()> {
 }
 
 /// `fs.fdatasyncSync(fd)`.
-pub fn fdatasync_sync(ctx: Ctx<'_>, fd: i32) -> Result<()> {
+pub fn fdatasync_sync(ctx: Ctx<'_>, fd: Value<'_>) -> Result<()> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
     with_fd(&ctx, fd, "fdatasync", |entry| entry.file.sync_data())
 }
 
 /// `fs.fsyncSync(fd)`.
-pub fn fsync_sync(ctx: Ctx<'_>, fd: i32) -> Result<()> {
+pub fn fsync_sync(ctx: Ctx<'_>, fd: Value<'_>) -> Result<()> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
     with_fd(&ctx, fd, "fsync", |entry| entry.file.sync_all())
 }
 
@@ -1136,7 +1202,7 @@ mod windows_tests {
                 5
             );
             assert_eq!(&suffix, b"-sync");
-            close_sync(ctx, fd).unwrap();
+            close_sync(ctx.clone(), rquickjs::Value::new_int(ctx, fd)).unwrap();
             assert!(!is_open(fd));
         });
         std::fs::remove_file(path).unwrap();

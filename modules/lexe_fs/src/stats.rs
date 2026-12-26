@@ -10,8 +10,8 @@ use lexe_context::CtxExtension;
 #[cfg(not(unix))]
 use lexe_utils::result::ResultExt;
 use rquickjs::{
-    function::Rest, object::Property, prelude::Opt, BigInt, Ctx, Exception, FromJs, Function,
-    IntoJs, Object, Result, Value,
+    function::Rest, object::Property, prelude::Opt, BigInt, Ctx, FromJs, Function, IntoJs, Object,
+    Result, Value,
 };
 use tokio::fs;
 
@@ -489,7 +489,7 @@ fn parse_stat_callback_args<'js>(
 ) -> Result<(Option<Value<'js>>, Function<'js>)> {
     let mut args = args.0;
     match args.len() {
-        0 => Err(Exception::throw_type(
+        0 => Err(crate::fd_sync::throw_invalid_arg_type(
             ctx,
             "The \"cb\" argument must be of type function",
         )),
@@ -498,7 +498,7 @@ fn parse_stat_callback_args<'js>(
             if only.as_function().is_some() {
                 Ok((None, Function::from_js(ctx, only)?))
             } else {
-                Err(Exception::throw_type(
+                Err(crate::fd_sync::throw_invalid_arg_type(
                     ctx,
                     "The \"cb\" argument must be of type function",
                 ))
@@ -510,7 +510,10 @@ fn parse_stat_callback_args<'js>(
                 Ok((None, Function::from_js(ctx, options_or_cb)?))
             } else {
                 let callback = Function::from_js(ctx, args.remove(0)).map_err(|_| {
-                    Exception::throw_type(ctx, "The \"cb\" argument must be of type function")
+                    crate::fd_sync::throw_invalid_arg_type(
+                        ctx,
+                        "The \"cb\" argument must be of type function",
+                    )
                 })?;
                 Ok((Some(options_or_cb), callback))
             }

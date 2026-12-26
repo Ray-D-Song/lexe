@@ -78,3 +78,10 @@ pub(crate) fn mode(ctx: &Ctx<'_>, value: &Value<'_>) -> Result<u32> {
     }
     Ok(integer(ctx, value, "mode", 0., u32::MAX as f64)? as u32)
 }
+
+pub(crate) fn invalid_encoding(ctx: &Ctx<'_>, label: &str) -> rquickjs::Error {
+    throw_invalid_arg_value(
+        ctx,
+        &format!("The argument 'encoding' is invalid encoding. Received '{label}'"),
+    )
+}

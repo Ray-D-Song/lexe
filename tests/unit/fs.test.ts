@@ -842,20 +842,20 @@ describe("realpath", () => {
       `realpath-missing-encoding-${Date.now()}`
     );
 
-    expect(() => realpathSync(missing, "nope")).toThrow(/encoding is not supported/i);
+    expect(() => realpathSync(missing, "nope")).toThrow("The argument 'encoding' is invalid encoding. Received 'nope'");
     expect(() => realpathSync(".", { encoding: "nope" })).toThrow(
-      /encoding is not supported/i
+      "The argument 'encoding' is invalid encoding. Received 'nope'"
     );
 
     await expect(realpathPromise(missing, "nope")).rejects.toThrow(
-      /encoding is not supported/i
+      "The argument 'encoding' is invalid encoding. Received 'nope'"
     );
 
     expect(() =>
       realpath(".", "nope", () => {
         throw new Error("callback must not run for illegal encoding");
       })
-    ).toThrow(/encoding is not supported/i);
+    ).toThrow("The argument 'encoding' is invalid encoding. Received 'nope'");
   });
 
   it("should invoke callback asynchronously with (error, result)", async () => {

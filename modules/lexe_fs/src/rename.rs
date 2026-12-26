@@ -1,8 +1,5 @@
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use lexe_utils::bytes::ObjectBytes;
 use lexe_utils::result::ResultExt;
 use rquickjs::{Ctx, Promise, Result, Value};
 
@@ -17,32 +14,11 @@ pub(crate) fn rename_error(from: &str, to: &str) -> String {
     .concat()
 }
 
-fn path_like_to_pathbuf<'js>(ctx: &Ctx<'js>, val: Value<'js>, arg_name: &str) -> Result<PathBuf> {
-    // Preserve opaque Unix byte paths, but never coerce arbitrary views
-    // or an object's href property into the name of a file to replace.
-    #[cfg(unix)]
-    if let Some(obj) = val.as_object() {
-        if let Some(ObjectBytes::U8Array(view)) = ObjectBytes::from_array_buffer_view(obj)? {
-            let bytes = view.as_bytes().ok_or_else(|| {
-                crate::fd_sync::throw_invalid_arg_value(ctx, "Buffer is detached")
-            })?;
-            if bytes.contains(&0) {
-                return Err(crate::fd_sync::throw_invalid_arg_value(
-                    ctx,
-                    "Path must not contain null bytes",
-                ));
-            }
-            return Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
-        }
-    }
-    crate::realpath::named_path(ctx, val, arg_name).map(PathBuf::from)
-}
-
 fn paths<'js>(ctx: &Ctx<'js>, old: Value<'js>, new: Value<'js>) -> Result<(PathBuf, PathBuf)> {
-    let from = path_like_to_pathbuf(ctx, old, "oldPath")?;
-    let to = path_like_to_pathbuf(ctx, new, "newPath")?;
-    lexe_utils::permissions::ensure_fs_write(ctx, &from.to_string_lossy())?;
-    lexe_utils::permissions::ensure_fs_write(ctx, &to.to_string_lossy())?;
+    let from = crate::realpath::os_path(ctx, old, "oldPath")?;
+    let to = crate::realpath::os_path(ctx, new, "newPath")?;
+    crate::realpath::authorize(ctx, &from, true)?;
+    crate::realpath::authorize(ctx, &to, true)?;
     Ok((from, to))
 }
 

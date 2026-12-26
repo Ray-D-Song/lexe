@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 use lexe_buffer::Buffer;
 use lexe_context::CtxExtension;
-use lexe_encoding::Encoder;
+use lexe_encoding::NodeEncoding;
 use lexe_url::{file_path_from_url, url_class::URL};
-use lexe_utils::{bytes::ObjectBytes, object::ObjectExt, result::ResultExt};
+use lexe_utils::{bytes::ObjectBytes, object::ObjectExt};
 use rquickjs::{
     function::{Opt, Rest},
     Class, Ctx, Exception, FromJs, Function, IntoJs, Result, Value,
@@ -18,45 +18,34 @@ use crate::errors::{create_fs_error, defer_fs_callback, throw_fs_error};
 
 const SYSCALL: &str = "realpath";
 
+/// Convert raw OS names only at the JS boundary, after validation.
 #[derive(Clone, Default)]
-enum ParsedEncoding {
-    #[default]
-    Utf8,
-    Buffer,
-    Other(Encoder),
-}
+pub(crate) struct RealpathOptions(Option<String>);
 
-#[derive(Clone, Default)]
-pub(crate) struct RealpathOptions {
-    encoding: ParsedEncoding,
-}
-
-impl<'js> FromJs<'js> for RealpathOptions {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let ty_name = value.type_name();
-        let obj = value
-            .as_object()
-            .ok_or(rquickjs::Error::new_from_js(ty_name, "Object"))?;
-
-        let encoding = obj.get_optional::<_, String>("encoding")?;
-        Ok(Self {
-            encoding: validate_encoding(ctx, encoding)?,
-        })
-    }
-}
-
-fn validate_encoding(ctx: &Ctx<'_>, encoding: Option<String>) -> Result<ParsedEncoding> {
-    match encoding.as_deref() {
-        None | Some("") => Ok(ParsedEncoding::Utf8),
-        Some("buffer") => Ok(ParsedEncoding::Buffer),
-        Some(label) => {
-            let encoder = Encoder::from_str(label).or_throw(ctx)?;
-            if matches!(encoder, Encoder::Utf8) {
-                Ok(ParsedEncoding::Utf8)
-            } else {
-                Ok(ParsedEncoding::Other(encoder))
+impl RealpathOptions {
+    pub(crate) fn new(ctx: &Ctx<'_>, label: Option<String>) -> Result<Self> {
+        if let Some(enc) = &label {
+            if !enc.is_empty() && enc != "buffer" && NodeEncoding::parse(enc).is_none() {
+                return Err(crate::validate::invalid_encoding(ctx, enc));
             }
-        },
+        }
+        Ok(Self(label))
+    }
+
+    pub(crate) fn encode<'js>(&self, ctx: &Ctx<'js>, bytes: Vec<u8>) -> Result<Value<'js>> {
+        match self.0.as_deref() {
+            None | Some("") => String::from_utf8_lossy(&bytes).into_owned().into_js(ctx),
+            Some("buffer") => Buffer(bytes).into_js(ctx),
+            Some(label) => Buffer(bytes).to_string(ctx, label)?.into_js(ctx),
+        }
+    }
+
+    pub(crate) fn encode_path<'js>(&self, ctx: &Ctx<'js>, path: PathBuf) -> Result<Value<'js>> {
+        #[cfg(unix)]
+        let bytes = std::os::unix::ffi::OsStringExt::into_vec(path.into_os_string());
+        #[cfg(not(unix))]
+        let bytes = path.to_string_lossy().into_owned().into_bytes();
+        self.encode(ctx, bytes)
     }
 }
 
@@ -64,18 +53,25 @@ pub(crate) fn parse_options<'js>(
     ctx: &Ctx<'js>,
     value: Option<Value<'js>>,
 ) -> Result<RealpathOptions> {
-    match value {
-        None => Ok(RealpathOptions::default()),
-        Some(value) if value.is_undefined() || value.is_null() => Ok(RealpathOptions::default()),
+    let label = match value {
+        None => None,
+        Some(v) if v.is_null() || v.is_undefined() => None,
         Some(value) => {
             if let Some(encoding) = value.as_string() {
-                return Ok(RealpathOptions {
-                    encoding: validate_encoding(ctx, Some(encoding.to_string()?))?,
-                });
+                Some(encoding.to_string()?)
+            } else if let Some(obj) = value.as_object() {
+                obj.get_optional::<_, String>("encoding")?
+            } else {
+                return Err(lexe_utils::error::invalid_arg(
+                    ctx,
+                    "options",
+                    "string or Object",
+                    Some(&value),
+                ));
             }
-            RealpathOptions::from_js(ctx, value)
         },
-    }
+    };
+    RealpathOptions::new(ctx, label)
 }
 
 /// Coerce a path-like value to a filesystem string (Node-style broad accept list).
@@ -120,6 +116,50 @@ pub(crate) fn path_from_value<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<
         ctx,
         "The \"path\" argument must be of type string or an instance of Buffer or URL",
     ))
+}
+
+pub(crate) fn os_path<'js>(ctx: &Ctx<'js>, val: Value<'js>, arg_name: &str) -> Result<PathBuf> {
+    // Preserve opaque Unix byte paths, but never coerce arbitrary views
+    // or an object's href property into the name of a file to replace.
+    #[cfg(unix)]
+    if let Some(obj) = val.as_object() {
+        if let Some(ObjectBytes::U8Array(view)) = ObjectBytes::from_array_buffer_view(obj)? {
+            use std::os::unix::ffi::OsStrExt;
+            let bytes = view.as_bytes().ok_or_else(|| {
+                crate::fd_sync::throw_invalid_arg_value(ctx, "Buffer is detached")
+            })?;
+            if bytes.contains(&0) {
+                return Err(crate::fd_sync::throw_invalid_arg_value(
+                    ctx,
+                    "Path must not contain null bytes",
+                ));
+            }
+            return Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+        }
+    }
+    named_path(ctx, val, arg_name).map(PathBuf::from)
+}
+
+pub(crate) fn file_path<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<PathBuf> {
+    os_path(ctx, value, "path")
+}
+
+// Never authorize an opaque byte path against a different name containing
+// replacement characters. An unrestricted grant still covers all byte paths.
+pub(crate) fn authorize(ctx: &Ctx<'_>, path: &std::path::Path, write: bool) -> Result<()> {
+    use lexe_utils::permissions::{deny_error, has, is_enabled};
+    if !is_enabled() {
+        return Ok(());
+    }
+    let (scope, name) = if write {
+        ("fs.write", "FileSystemWrite")
+    } else {
+        ("fs.read", "FileSystemRead")
+    };
+    if !has(scope, path.to_str()) {
+        return Err(deny_error(ctx, name, path.to_str()));
+    }
+    Ok(())
 }
 
 /// Mutating entry points only accept strings, file URLs and Uint8Array paths.
@@ -190,35 +230,59 @@ pub(crate) fn encode_realpath_result<'js>(
     path: String,
     options: &RealpathOptions,
 ) -> Result<Value<'js>> {
-    match &options.encoding {
-        ParsedEncoding::Utf8 => path.into_js(ctx),
-        ParsedEncoding::Buffer => Buffer(path.into_bytes()).into_js(ctx),
-        ParsedEncoding::Other(encoder) => encoder
-            .encode_to_string(path.as_bytes(), true)
-            .or_throw(ctx)?
-            .into_js(ctx),
+    options.encode(ctx, path.into_bytes())
+}
+
+// Linux procfs exposes pipe and socket descriptors as magic symlinks.
+// The target is a label, not an actual path for canonicalize(3) to follow.
+// JS realpath resolves that final link once. The native variant propagates
+// the OS error unchanged.
+fn finish_canonicalize<const NATIVE: bool>(
+    _path: &str,
+    result: io::Result<PathBuf>,
+) -> io::Result<String> {
+    #[cfg(target_os = "linux")]
+    if !NATIVE
+        && result
+            .as_ref()
+            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+    {
+        use std::{fs, os::unix::fs::FileTypeExt, path::Path};
+        if fs::metadata(_path).is_ok_and(|m| m.file_type().is_fifo() || m.file_type().is_socket()) {
+            let mut link = PathBuf::from(_path);
+            for _ in 0..40 {
+                let parent = fs::canonicalize(
+                    link.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(Path::new(".")),
+                )?;
+                let target = fs::read_link(&link)?;
+                link = parent.join(&target);
+                if target
+                    .to_str()
+                    .is_some_and(|s| s.starts_with("pipe:[") || s.starts_with("socket:["))
+                {
+                    return Ok(normalize_canonical_path(link));
+                }
+            }
+        }
     }
+    result.map(normalize_canonical_path)
 }
 
-fn do_canonicalize_sync(path: &str) -> io::Result<String> {
-    std::fs::canonicalize(path).map(normalize_canonical_path)
-}
-
-async fn do_canonicalize_async(path: &str) -> io::Result<String> {
-    tokio_fs::canonicalize(path)
-        .await
-        .map(normalize_canonical_path)
+async fn do_canonicalize_async<const NATIVE: bool>(path: &str) -> io::Result<String> {
+    finish_canonicalize::<NATIVE>(path, tokio_fs::canonicalize(path).await)
 }
 
 /// `fs.realpathSync(path[, options])`
-pub fn realpath_sync<'js>(
+pub fn realpath_sync<'js, const NATIVE: bool>(
     ctx: Ctx<'js>,
     path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
     let options = parse_options(&ctx, options.0)?;
     let path = path_from_value(&ctx, path)?;
-    match do_canonicalize_sync(&path) {
+    match finish_canonicalize::<NATIVE>(&path, std::fs::canonicalize(&path)) {
         Ok(resolved) => encode_realpath_result(&ctx, resolved, &options),
         Err(err) => Err(throw_fs_error(&ctx, err, SYSCALL, &path)),
     }
@@ -232,14 +296,18 @@ pub async fn realpath_promises<'js>(
 ) -> Result<Value<'js>> {
     let options = parse_options(&ctx, options.0)?;
     let path = path_from_value(&ctx, path)?;
-    match do_canonicalize_async(&path).await {
+    match do_canonicalize_async::<true>(&path).await {
         Ok(resolved) => encode_realpath_result(&ctx, resolved, &options),
         Err(err) => Err(throw_fs_error(&ctx, err, SYSCALL, &path)),
     }
 }
 
 /// Callback-style `fs.realpath(path[, options], callback)`.
-pub fn realpath<'js>(ctx: Ctx<'js>, path: Value<'js>, args: Rest<Value<'js>>) -> Result<()> {
+pub fn realpath<'js, const NATIVE: bool>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    args: Rest<Value<'js>>,
+) -> Result<()> {
     let mut args = args.0;
     let (options_value, callback) = match args.len() {
         0 => {
@@ -278,7 +346,7 @@ pub fn realpath<'js>(ctx: Ctx<'js>, path: Value<'js>, args: Rest<Value<'js>>) ->
     let path = path_from_value(&ctx, path)?;
 
     ctx.clone().spawn_exit_simple(async move {
-        match do_canonicalize_async(&path).await {
+        match do_canonicalize_async::<NATIVE>(&path).await {
             Ok(resolved) => {
                 let result = encode_realpath_result(&ctx, resolved, &options)?;
                 defer_fs_callback(&ctx, callback, None, Some(result))?;

@@ -270,19 +270,35 @@ pub fn fchown_callback<'js>(
 }
 
 /// `fs.fsync(fd, cb)`.
-pub fn fsync_callback<'js>(ctx: Ctx<'js>, fd: i32, args: Rest<Value<'js>>) -> Result<()> {
+pub fn fsync_callback<'js>(ctx: Ctx<'js>, fd: Value<'js>, args: Rest<Value<'js>>) -> Result<()> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
     let mut rest = args.0;
     let callback = take_callback(&ctx, &mut rest)?;
-    let result = crate::fd_sync::with_fd(&ctx, fd, "fsync", |entry| entry.file.sync_all());
-    report(&ctx, callback, result.and_then(|v| into_cb_value(&ctx, v)))
+    let fd = FdRef::new(fd, "fsync");
+    ctx.clone().spawn_exit_simple(async move {
+        let result = fd.blocking(&ctx, "fsync", std::fs::File::sync_all).await;
+        report(&ctx, callback, result.and_then(|v| into_cb_value(&ctx, v)))
+    });
+    Ok(())
 }
 
 /// `fs.fdatasync(fd, cb)`.
-pub fn fdatasync_callback<'js>(ctx: Ctx<'js>, fd: i32, args: Rest<Value<'js>>) -> Result<()> {
+pub fn fdatasync_callback<'js>(
+    ctx: Ctx<'js>,
+    fd: Value<'js>,
+    args: Rest<Value<'js>>,
+) -> Result<()> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
     let mut rest = args.0;
     let callback = take_callback(&ctx, &mut rest)?;
-    let result = crate::fd_sync::with_fd(&ctx, fd, "fdatasync", |entry| entry.file.sync_data());
-    report(&ctx, callback, result.and_then(|v| into_cb_value(&ctx, v)))
+    let fd = FdRef::new(fd, "fdatasync");
+    ctx.clone().spawn_exit_simple(async move {
+        let result = fd
+            .blocking(&ctx, "fdatasync", std::fs::File::sync_data)
+            .await;
+        report(&ctx, callback, result.and_then(|v| into_cb_value(&ctx, v)))
+    });
+    Ok(())
 }
 
 /// `fs.futimes(fd, atime, mtime, cb)`.

@@ -57,6 +57,11 @@
     };
     Object.defineProperty(proto, Symbol.asyncDispose, { value: proto.close, configurable: true });
 
+    const syscalls = {
+      stat: "fstat", chmod: "fchmod", chown: "fchown", utimes: "futimes",
+      truncate: "ftruncate", datasync: "fdatasync", sync: "fsync",
+      readFile: "read", writeFile: "write", appendFile: "write",
+    };
     for (const name of ["read", "readv", "readFile", "write", "writev", "writeFile",
                         "appendFile", "stat", "truncate", "chmod", "chown", "utimes", "datasync", "sync"]) {
       const native = proto[name];
@@ -68,13 +73,72 @@
           }
         : native;
       proto[name] = function (...args) {
+        if (!Object.prototype.isPrototypeOf.call(proto, this)) {
+          return Promise.reject(Object.assign(new Error("handle must be an instance of FileHandle"), {
+            code: "ERR_INTERNAL_ASSERTION",
+          }));
+        }
         if (closing.has(this) && !streams.get(this)?.size) {
-          const syscall = name.endsWith("File") ? (name === "readFile" ? "read" : "write") : name;
+          const syscall = syscalls[name] || name;
           return Promise.reject(Object.assign(new Error("file closed"), { code: "EBADF", syscall }));
         }
         return run(this, operation, args);
       };
     }
+
+    proto.readLines = function readLines(options) {
+      return require("node:readline").createInterface({
+        input: this.createReadStream(options),
+        crlfDelay: Infinity,
+      });
+    };
+
+    const consumed = new WeakSet();
+    proto.readableWebStream = function readableWebStream(options = {}) {
+      if (closing.has(this) || consumed.has(this) || this.fd < 0) {
+        throw Object.assign(new Error("FileHandle is closed or already in use"), { code: "ERR_INVALID_STATE" });
+      }
+      const { type = "bytes", autoClose = false } = options;
+      if (type !== "bytes") {
+        process.emitWarning('A non-"bytes" options.type has no effect. A byte-oriented steam is always created.', "ExperimentalWarning");
+      }
+      const handle = this;
+      let release;
+      function finish(controller) {
+        if (!release) return;
+        release();
+        release = null;
+        if (controller) {
+          controller.close();
+          controller.byobRequest?.respond(0);
+        }
+        if (autoClose && !closing.has(handle)) return handle.close();
+      }
+      return new ReadableStream({
+        type: "bytes",
+        autoAllocateChunkSize: 16384,
+        start(controller) {
+          consumed.add(handle);
+          release = handle[Symbol.for("lexe.internal.fileHandleStream")]({
+            close() { finish(controller); },
+          });
+        },
+        async pull(controller) {
+          const request = controller.byobRequest;
+          try {
+            const { bytesRead } = await handle.read(request.view);
+            if (!release) return; // cancelled during I/O
+            if (!bytesRead) return finish(controller);
+            request.respond(bytesRead);
+          } catch (err) {
+            if (!release) return;
+            await finish();
+            throw err;
+          }
+        },
+        cancel() { return finish(); },
+      });
+    };
 
     proto.createReadStream = function (options) {
       return require("node:fs").createReadStream(null, { ...options, fd: this });

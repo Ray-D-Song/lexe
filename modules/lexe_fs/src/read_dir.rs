@@ -6,9 +6,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::{fs::FileType, path::PathBuf};
 
-use lexe_buffer::Buffer;
+use crate::realpath::RealpathOptions;
 use lexe_context::CtxExtension;
-use lexe_encoding::Encoder;
 use lexe_path::join_path;
 use lexe_utils::fs::DirectoryWalker;
 use rquickjs::{
@@ -91,38 +90,6 @@ impl Dirent {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-enum ReadDirEncoding {
-    #[default]
-    Utf8,
-    Buffer,
-    Other(String),
-}
-
-impl ReadDirEncoding {
-    fn from_str(enc: &str) -> Self {
-        match enc.to_ascii_lowercase().as_str() {
-            "buffer" => Self::Buffer,
-            "" | "utf8" | "utf-8" => Self::Utf8,
-            other => Self::Other(other.to_string()),
-        }
-    }
-
-    fn encode_name<'js>(&self, ctx: &Ctx<'js>, bytes: Vec<u8>) -> Result<Value<'js>> {
-        match self {
-            Self::Buffer => Buffer(bytes).into_js(ctx),
-            Self::Utf8 => String::from_utf8_lossy(&bytes).into_owned().into_js(ctx),
-            Self::Other(enc) => match Encoder::from_str(enc) {
-                Ok(encoder) => encoder
-                    .encode_to_string(&bytes, true)
-                    .map_err(|e| Exception::throw_type(ctx, &e.to_string()))?
-                    .into_js(ctx),
-                Err(_) => String::from_utf8_lossy(&bytes).into_owned().into_js(ctx),
-            },
-        }
-    }
-}
-
 struct ReadDirItem {
     path: PathBuf,
     file_type: Option<FileType>,
@@ -131,7 +98,7 @@ struct ReadDirItem {
 pub struct ReadDir {
     items: Vec<ReadDirItem>,
     root: String,
-    encoding: ReadDirEncoding,
+    encoding: RealpathOptions,
 }
 
 impl<'js> IntoJs<'js> for ReadDir {
@@ -157,7 +124,7 @@ impl<'js> IntoJs<'js> for ReadDir {
             let bytes = name.as_bytes().to_vec();
             #[cfg(not(unix))]
             let bytes = name.to_string_lossy().as_bytes().to_vec();
-            let name_val = self.encoding.encode_name(ctx, bytes)?;
+            let name_val = self.encoding.encode(ctx, bytes)?;
             if let Some(file_type) = item.file_type {
                 let dirent = Dirent { file_type };
 
@@ -188,7 +155,7 @@ pub async fn read_dir<'js>(
     options: Opt<Value<'js>>,
 ) -> Result<ReadDir> {
     let path = crate::realpath::validated_path(&ctx, path)?;
-    let opts = process_options_and_create_directory_walker(&path, options);
+    let opts = process_options_and_create_directory_walker(&ctx, &path, options)?;
     read_entries(&path, opts)
         .await
         .map_err(|err| throw_fs_error(&ctx, err, "scandir", &path))
@@ -256,7 +223,7 @@ pub fn readdir_callback<'js>(
         },
     };
 
-    let opts = process_options_and_create_directory_walker(&path, Opt(options));
+    let opts = process_options_and_create_directory_walker(&ctx, &path, Opt(options))?;
     ctx.clone().spawn_exit_simple(async move {
         match read_entries(&path, opts).await {
             Ok(entries) => {
@@ -281,7 +248,7 @@ pub fn read_dir_sync<'js>(
 ) -> Result<ReadDir> {
     let path = crate::realpath::validated_path(&ctx, path)?;
     let (with_file_types, encoding, mut walker) =
-        process_options_and_create_directory_walker(&path, options);
+        process_options_and_create_directory_walker(&ctx, &path, options)?;
     let mut items = Vec::with_capacity(64);
     while let Some((path, file_type)) = walker
         .walk_sync()
@@ -299,47 +266,31 @@ pub fn read_dir_sync<'js>(
     })
 }
 
-type OptionsAndDirectoryWalker = (bool, ReadDirEncoding, DirectoryWalker<fn(&str) -> bool>);
+type OptionsAndDirectoryWalker = (bool, RealpathOptions, DirectoryWalker<fn(&str) -> bool>);
 
-fn process_options_and_create_directory_walker(
+fn process_options_and_create_directory_walker<'js>(
+    ctx: &Ctx<'js>,
     path: &str,
-    options: Opt<Value<'_>>,
-) -> OptionsAndDirectoryWalker {
+    options: Opt<Value<'js>>,
+) -> Result<OptionsAndDirectoryWalker> {
     let mut with_file_types = false;
     let mut is_recursive = false;
-    let mut encoding = ReadDirEncoding::Utf8;
-
-    if let Some(options) = options.0 {
-        if let Some(enc_str) = options.as_string().and_then(|s| s.to_string().ok()) {
-            encoding = ReadDirEncoding::from_str(&enc_str);
-        } else if let Some(options) = options.as_object() {
-            with_file_types = options
-                .get("withFileTypes")
-                .ok()
-                .and_then(|file_types: Value| file_types.as_bool())
-                .unwrap_or_default();
-
-            is_recursive = options
-                .get("recursive")
-                .ok()
-                .and_then(|recursive: Value| recursive.as_bool())
-                .unwrap_or_default();
-
-            if let Some(enc_str) = options
-                .get::<_, Value>("encoding")
-                .ok()
-                .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
-            {
-                encoding = ReadDirEncoding::from_str(&enc_str);
-            }
-        }
-    };
-
+    if let Some(obj) = options.0.as_ref().and_then(Value::as_object) {
+        with_file_types = obj
+            .get::<_, Value>("withFileTypes")?
+            .as_bool()
+            .unwrap_or_default();
+        is_recursive = obj
+            .get::<_, Value>("recursive")?
+            .as_bool()
+            .unwrap_or_default();
+    }
+    let encoding = crate::realpath::parse_options(ctx, options.0)?;
     let mut directory_walker: DirectoryWalker<fn(&str) -> bool> =
         DirectoryWalker::new(PathBuf::from(path), |_| true);
 
     if is_recursive {
         directory_walker.set_recursive(true);
     }
-    (with_file_types, encoding, directory_walker)
+    Ok((with_file_types, encoding, directory_walker))
 }

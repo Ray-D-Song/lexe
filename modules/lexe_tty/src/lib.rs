@@ -1840,6 +1840,11 @@ impl<'js> WriteStream<'js> {
     }
 
     #[qjs(get)]
+    pub fn readable(&self) -> bool {
+        false
+    }
+
+    #[qjs(get)]
     pub fn writable(&self) -> bool {
         !self.ended
     }

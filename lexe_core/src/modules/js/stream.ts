@@ -1,6 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 import { EventEmitter as EE } from "node:events";
+import { WriteStream as TtyOutput } from "node:tty";
 // @ts-ignore
 import { Readable } from "readable-stream/lib/_stream_readable.js";
 // @ts-ignore
@@ -86,6 +87,13 @@ const _uint8ArrayToBuffer = (chunk: Uint8Array) =>
     : BufferCtor.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
 
 inherits(Stream, EE);
+// Native stdio exists before the JS stream module is loaded. Complete the
+// prototype chain here, retaining its synchronous write/end and event methods.
+Object.setPrototypeOf(TtyOutput.prototype, Writable.prototype);
+for (const output of [process.stdout, process.stderr]) {
+  if (output instanceof TtyOutput && !(output as any)._writableState)
+    Writable.call(output, { autoDestroy: false });
+}
 Stream.Readable = Readable;
 Stream.Writable = Writable;
 Stream.Duplex = Duplex;

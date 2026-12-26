@@ -4,20 +4,45 @@
 use std::io::Write;
 
 use crate::errors::throw_fs_error;
-use crate::fd_sync;
+use crate::fd_sync::{self, FlushFile};
 use crate::read_file::{check_abort, parse_file_target, signal_from_options, FileTarget};
 use lexe_encoding::NodeEncoding;
 use lexe_utils::bytes::ObjectBytes;
 use rquickjs::{function::Opt, Class, Ctx, Error, Exception, Object, Result, Value};
 use tokio::io::AsyncWriteExt;
 
-/// Default mode for a newly created file, matching Node.
-#[cfg(unix)]
-const DEFAULT_MODE: u32 = 0o666;
+#[derive(rquickjs::JsLifetime)]
+pub(crate) struct FlushHooks<'js>(rquickjs::Function<'js>);
 
-struct WriteOptions {
+impl<'js> FlushHooks<'js> {
+    pub(crate) fn install(ctx: &Ctx<'js>, fs: &Object<'js>) -> Result<()> {
+        let factory: rquickjs::Function = ctx.eval(r#"(fs => (fd, sync) => {
+          if (sync) return fs.fsyncSync(fd);
+          return new Promise((resolve, reject) => fs.fsync(fd, err => err ? reject(err) : resolve()));
+        })"#)?;
+        let hook: rquickjs::Function = factory.call((fs.clone(),))?;
+        let _ = ctx.store_userdata(Self(hook));
+        Ok(())
+    }
+
+    fn get(ctx: &Ctx<'js>) -> Result<rquickjs::Function<'js>> {
+        ctx.userdata::<Self>()
+            .map(|h| h.0.clone())
+            .ok_or_else(|| Exception::throw_type(ctx, "fs is not initialized"))
+    }
+    fn sync(ctx: &Ctx<'js>, fd: i32) -> Result<()> {
+        Self::get(ctx)?.call((fd, true))
+    }
+    async fn flush(ctx: &Ctx<'js>, fd: i32) -> Result<()> {
+        let pending: rquickjs::Promise = Self::get(ctx)?.call((fd, false))?;
+        lexe_utils::result::mark_handled(&pending);
+        pending.into_future().await
+    }
+}
+
+struct WriteOptions<'js> {
     mode: Option<u32>,
-    flag: String,
+    flag: Value<'js>,
     encoding: Option<String>,
     flush: bool,
 }
@@ -26,10 +51,10 @@ fn resolve_options<'js>(
     ctx: &Ctx<'js>,
     options: Opt<Value<'js>>,
     default_flag: &str,
-) -> Result<WriteOptions> {
+) -> Result<WriteOptions<'js>> {
     let mut opts = WriteOptions {
         mode: None,
-        flag: default_flag.to_owned(),
+        flag: rquickjs::String::from_str(ctx.clone(), default_flag)?.into_value(),
         encoding: None,
         flush: false,
     };
@@ -53,99 +78,12 @@ fn resolve_options<'js>(
         if let Some(mode) = obj.get::<_, Option<Value>>("mode")? {
             opts.mode = Some(crate::validate::mode(ctx, &mode)?);
         }
-        if let Some(flag) = obj.get::<_, Option<String>>("flag")? {
+        if let Some(flag) = obj.get::<_, Option<Value>>("flag")? {
             opts.flag = flag;
         }
         opts.encoding = obj.get("encoding")?;
     }
     Ok(opts)
-}
-
-/// The flag combinations `writeFile` accepts, mapped the same way `open` does.
-fn open_options(flag: &str) -> Option<tokio::fs::OpenOptions> {
-    let mut o = tokio::fs::OpenOptions::new();
-    match flag {
-        "a" => {
-            o.append(true).create(true);
-            Some(o)
-        },
-        "ax" => {
-            o.append(true).create_new(true);
-            Some(o)
-        },
-        "a+" => {
-            o.append(true).read(true).create(true);
-            Some(o)
-        },
-        "r" => {
-            o.read(true);
-            Some(o)
-        },
-        "r+" => {
-            o.read(true).write(true);
-            Some(o)
-        },
-        "w" => {
-            o.write(true).create(true).truncate(true);
-            Some(o)
-        },
-        "wx" => {
-            o.write(true).create_new(true);
-            Some(o)
-        },
-        "w+" => {
-            o.write(true).read(true).create(true).truncate(true);
-            Some(o)
-        },
-        "wx+" => {
-            o.write(true).read(true).create_new(true);
-            Some(o)
-        },
-        _ => None,
-    }
-}
-
-fn sync_open_options(flag: &str) -> Option<std::fs::OpenOptions> {
-    let mut o = std::fs::OpenOptions::new();
-    match flag {
-        "a" => {
-            o.append(true).create(true);
-            Some(o)
-        },
-        "ax" => {
-            o.append(true).create_new(true);
-            Some(o)
-        },
-        "a+" => {
-            o.append(true).read(true).create(true);
-            Some(o)
-        },
-        "r" => {
-            o.read(true);
-            Some(o)
-        },
-        "r+" => {
-            o.read(true).write(true);
-            Some(o)
-        },
-        "w" => {
-            o.write(true).create(true).truncate(true);
-            Some(o)
-        },
-        "wx" => {
-            o.write(true).create_new(true);
-            Some(o)
-        },
-        "w+" => {
-            o.write(true).read(true).create(true).truncate(true);
-            Some(o)
-        },
-        "wx+" => {
-            o.write(true).read(true).create_new(true);
-            Some(o)
-        },
-        _ => None,
-    }
 }
 
 /// Build a `TypeError` carrying `code`, the way Node reports argument errors.
@@ -163,15 +101,6 @@ fn throw_type_error_with_code<'js>(ctx: &Ctx<'js>, code: &str, message: &str) ->
         Ok(exception) => exception.throw(),
         Err(err) => err,
     }
-}
-
-fn invalid_flag<'js>(ctx: &Ctx<'js>, flag: &str) -> rquickjs::Error {
-    // Node reports an invalid `flag` through ERR_INVALID_ARG_VALUE.
-    throw_type_error_with_code(
-        ctx,
-        "ERR_INVALID_ARG_VALUE",
-        &format!("The argument 'flags' is invalid. Received '{flag}'"),
-    )
 }
 
 fn invalid_data_type<'js>(ctx: &Ctx<'js>, received: &str) -> rquickjs::Error {
@@ -330,7 +259,7 @@ pub(crate) struct PreparedWrite<'js> {
     pub flush: bool,
     pub signal: Option<Object<'js>>,
     mode: Option<u32>,
-    flag: String,
+    flag: Value<'js>,
 }
 
 pub async fn write_file<'js>(
@@ -356,8 +285,8 @@ async fn write_file_flagged<'js>(
             .await;
     }
     let write = prepare_write(&ctx, &data, options, default_flag)?;
-    let target = FileTarget::Path(crate::realpath::validated_path(&ctx, path)?);
-    execute_write(ctx, target, write).await
+    let target = FileTarget::Path(crate::realpath::file_path(&ctx, path)?);
+    execute_write(ctx, target, write, false).await
 }
 
 // Parse options once, before returning to the caller. Invalid callback arguments
@@ -371,13 +300,14 @@ pub fn write_callback<'js>(
 ) -> Result<rquickjs::Promise<'js>> {
     let write = prepare_write(&ctx, &data, options, if append { "a" } else { "w" })?;
     let target = parse_file_target(&ctx, path, "write")?;
-    rquickjs::Promise::wrap_future(&ctx, execute_write(ctx.clone(), target, write))
+    rquickjs::Promise::wrap_future(&ctx, execute_write(ctx.clone(), target, write, true))
 }
 
 async fn execute_write<'js>(
     ctx: Ctx<'js>,
     target: FileTarget,
     write: PreparedWrite<'js>,
+    callback: bool,
 ) -> Result<()> {
     let PreparedWrite {
         bytes,
@@ -389,36 +319,48 @@ async fn execute_write<'js>(
     check_abort(&ctx, signal.as_ref())?;
     let path = match target {
         FileTarget::Fd(fd) => {
-            return fd
-                .blocking(&ctx, "write", move |mut file| {
-                    file.write_all(&bytes)?;
-                    file.flush()?;
-                    if flush {
-                        file.sync_all()?;
-                    }
-                    Ok(())
-                })
-                .await;
+            let number = fd.number();
+            let pin = flush.then(|| fd.clone());
+            fd.blocking(&ctx, "write", move |mut file| {
+                file.write_all(&bytes)?;
+                file.flush()
+            })
+            .await?;
+            return if let Some(pin) = pin {
+                if !pin.is_current() {
+                    return Err(fd_sync::throw_ebadf(&ctx, number, "fsync"));
+                }
+                FlushHooks::flush(&ctx, number).await
+            } else {
+                Ok(())
+            };
         },
         FileTarget::Path(path) => path,
     };
 
-    lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
-
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut options = open_options(&flag).ok_or_else(|| invalid_flag(&ctx, &flag))?;
-
-    #[cfg(unix)]
-    options.mode(mode.unwrap_or(DEFAULT_MODE));
-    #[cfg(not(unix))]
-    let _ = mode;
-
+    let mode = mode.map(|m| Value::new_number(ctx.clone(), m.into()));
+    let (options, crt) =
+        crate::open::build_std_open_options(&ctx, &path, Opt(Some(flag)), Opt(mode))?;
+    let options = tokio::fs::OpenOptions::from(options);
     let mut file = options
         .open(&path)
         .await
-        .map_err(|err| throw_fs_error(&ctx, err, "open", &path))?;
+        .map_err(|err| throw_fs_error(&ctx, err, "open", &path.to_string_lossy()))?;
 
-    write_bytes(&ctx, &mut file, &path, &bytes, signal.as_ref(), flush).await
+    write_bytes(
+        &ctx,
+        &mut file,
+        &path.to_string_lossy(),
+        &bytes,
+        signal.as_ref(),
+        flush && !callback,
+    )
+    .await?;
+    if flush && callback {
+        let temp = FlushFile::register(&ctx, file.into_std().await, path, crt)?;
+        FlushHooks::flush(&ctx, temp.fd()).await?;
+    }
+    Ok(())
 }
 
 pub fn write_file_sync<'js>(
@@ -450,43 +392,33 @@ fn write_file_sync_flagged<'js>(
 
     let path = match parse_file_target(&ctx, path, "write")? {
         FileTarget::Fd(fd) => {
-            return fd.with(&ctx, "write", |entry| {
+            let number = fd.number();
+            fd.with(&ctx, "write", |entry| {
                 (&entry.file).write_all(&bytes)?;
-                (&entry.file).flush()?;
-                if flush {
-                    entry.file.sync_all()?;
-                }
+                (&entry.file).flush()
+            })?;
+            return if flush {
+                FlushHooks::sync(&ctx, number)
+            } else {
                 Ok(())
-            });
+            };
         },
         FileTarget::Path(path) => path,
     };
 
-    lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
-
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut options = sync_open_options(&flag).ok_or_else(|| invalid_flag(&ctx, &flag))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(mode.unwrap_or(DEFAULT_MODE));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = mode;
-    }
-
+    let mode = mode.map(|m| Value::new_number(ctx.clone(), m.into()));
+    let (options, crt) =
+        crate::open::build_std_open_options(&ctx, &path, Opt(Some(flag)), Opt(mode))?;
     let mut file = options
         .open(&path)
-        .map_err(|err| throw_fs_error(&ctx, err, "open", &path))?;
+        .map_err(|err| throw_fs_error(&ctx, err, "open", &path.to_string_lossy()))?;
     file.write_all(&bytes)
-        .map_err(|err| throw_fs_error(&ctx, err, "write", &path))?;
+        .map_err(|err| throw_fs_error(&ctx, err, "write", &path.to_string_lossy()))?;
     file.flush()
-        .map_err(|err| throw_fs_error(&ctx, err, "write", &path))?;
+        .map_err(|err| throw_fs_error(&ctx, err, "write", &path.to_string_lossy()))?;
     if flush {
-        file.sync_all()
-            .map_err(|err| throw_fs_error(&ctx, err, "fsync", &path))?;
+        let temp = FlushFile::register(&ctx, file, path, crt)?;
+        FlushHooks::sync(&ctx, temp.fd())?;
     }
 
     Ok(())

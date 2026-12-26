@@ -62,33 +62,7 @@ fn parse_mode_value(ctx: &Ctx<'_>, value: Option<Value<'_>>) -> Result<u32> {
         return Ok(CONSTANT_F_OK);
     }
 
-    let number = if let Some(n) = value.as_int() {
-        n as f64
-    } else if let Some(n) = value.as_number() {
-        n
-    } else {
-        return Err(crate::fd_sync::throw_invalid_arg_type(
-            ctx,
-            "The \"mode\" argument must be of type number",
-        ));
-    };
-
-    if !number.is_finite() || number.fract() != 0.0 || number < 0.0 {
-        return Err(Exception::throw_range(
-            ctx,
-            "The value of \"mode\" is out of range. It must be an integer >= 0",
-        ));
-    }
-
-    let mode = number as u32;
-    if mode & !MODE_MASK != 0 {
-        return Err(Exception::throw_range(
-            ctx,
-            "The value of \"mode\" is out of range. It must be a valid access mode mask",
-        ));
-    }
-
-    Ok(mode)
+    Ok(crate::validate::integer(ctx, &value, "mode", 0., MODE_MASK as f64)? as u32)
 }
 
 pub async fn access<'js>(ctx: Ctx<'js>, path: Value<'js>, mode: Opt<Value<'js>>) -> Result<()> {

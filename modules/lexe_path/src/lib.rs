@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 mod flavor;
 mod glob;
+pub use glob::{expand_braces, matches_glob};
 
 use flavor::{split_ext, Flavor, HOST};
 use lexe_utils::error::invalid_arg;

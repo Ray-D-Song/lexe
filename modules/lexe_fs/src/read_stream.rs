@@ -4,7 +4,7 @@
 //!
 //! The shared factory validates and snapshots options before opening the path.
 
-pub(crate) const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function createReadStreamImpl(path, opts, isFileHandle, openStream) {
+pub(crate) const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function createReadStreamImpl(stream, path, opts, isFileHandle, openStream) {
     const fdOpt = opts.fd ?? null;
     const flags = opts.flags === undefined ? "r" : opts.flags;
     const mode = opts.mode === undefined ? 0o666 : opts.mode;
@@ -21,28 +21,10 @@ pub(crate) const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function createReadStrea
       throw new RangeError('The value of "options.highWaterMark" is out of range. It must be a positive integer.');
     }
     if (start !== undefined && end !== undefined && end < start) {
-      throw Object.assign(new RangeError('The value of "start" is out of range. It must be <= end.'), {
+      throw Object.assign(new RangeError('The value of "start" is out of range. It must be <= "end" (here: ' + end + '). Received ' + start), {
         code: "ERR_OUT_OF_RANGE"
       });
     }
-    if (customFs !== null) {
-      if (typeof customFs !== "object" || typeof customFs.read !== "function") {
-        const err = new TypeError('The "options.fs.read" property must be of type function');
-        err.code = "ERR_INVALID_ARG_TYPE";
-        throw err;
-      }
-      if (fdOpt === null && typeof customFs.open !== "function") {
-        const err = new TypeError('The "options.fs.open" property must be of type function');
-        err.code = "ERR_INVALID_ARG_TYPE";
-        throw err;
-      }
-      if (autoClose && typeof customFs.close !== "function") {
-        const err = new TypeError('The "options.fs.close" property must be of type function');
-        err.code = "ERR_INVALID_ARG_TYPE";
-        throw err;
-      }
-    }
-
     const { Readable } = require("stream");
     const fs = require("fs");
     const { Buffer } = require("buffer");
@@ -92,9 +74,9 @@ pub(crate) const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function createReadStrea
       }
       if (stream.fd !== null) {
         const toClose = stream.fd;
-        stream.fd = null;
         const closeFn = customFs && typeof customFs.close === "function" ? customFs.close : fs.close;
-        closeFn(toClose, (e) => {
+        closeFn.call(customFs || fs, toClose, (e) => {
+          stream.fd = null;
           if (typeof cb === "function") cb(e || null);
         });
         return;
@@ -106,6 +88,11 @@ pub(crate) const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function createReadStrea
       highWaterMark,
       autoDestroy: autoClose,
       emitClose,
+      construct(cb) {
+        // Finish opening before servicing reads, writes or a queued destroy.
+        if (signal?.aborted) return cb(makeAbortError(signal));
+        ensureOpen().then(() => cb(), cb);
+      },
       read(n) {
         if (eof || stream.destroyed) return;
         ensureOpen().then(
@@ -124,7 +111,12 @@ pub(crate) const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function createReadStrea
             const buf = Buffer.allocUnsafe(toRead);
             const onRead = (err, bytesRead) => {
               if (err) {
-                stream.destroy(err);
+                if (autoClose) stream.destroy(err);
+                else if (!stream.destroyed) {
+                  eof = true;
+                  stream._readableState.errored = err;
+                  stream.emit("error", err);
+                }
                 return;
               }
               if (stream.destroyed) return;
@@ -161,7 +153,7 @@ pub(crate) const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function createReadStrea
               );
             } else {
               const readFn = customFs ? customFs.read : fs.read;
-              readFn(stream.fd, buf, 0, toRead, position, onRead);
+              readFn.call(customFs || fs, stream.fd, buf, 0, toRead, position, onRead);
             }
           }
         ).catch(err => {
@@ -182,7 +174,7 @@ pub(crate) const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function createReadStrea
       readableOpts.encoding = encoding;
     }
 
-    const stream = new Readable(readableOpts);
+    Readable.call(stream, readableOpts);
     stream.path = path;
     stream.flags = flags;
     stream.mode = mode;
@@ -205,23 +197,9 @@ pub(crate) const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function createReadStrea
     function ensureOpen() {
       if (openPromise !== null) return openPromise;
       openPromise = new Promise((resolve, reject) => {
-        if (stream.destroyed) {
-          resolve();
-          return;
-        }
         openStream(stream, customFs || fs, resolve, reject);
       });
       return openPromise;
-    }
-
-    if (fdOpt === null) {
-      queueMicrotask(() => {
-        if (!stream.destroyed && !(signal && signal.aborted)) {
-          ensureOpen().catch((err) => {
-            if (!stream.destroyed) stream.destroy(err);
-          });
-        }
-      });
     }
 
     stream.close = function (cb) {
@@ -243,11 +221,7 @@ pub(crate) const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function createReadStrea
     };
 
     if (signal !== null) {
-      if (signal.aborted) {
-        queueMicrotask(() => {
-          if (!stream.destroyed) stream.destroy(makeAbortError(signal));
-        });
-      } else if (typeof signal.addEventListener === "function") {
+      if (!signal.aborted && typeof signal.addEventListener === "function") {
         const onAbort = () => {
           if (!stream.destroyed) stream.destroy(makeAbortError(signal));
         };

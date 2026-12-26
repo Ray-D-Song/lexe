@@ -566,7 +566,7 @@ where
             .and_then(|s| s.to_string().ok())
             .map(|s| s == "data")
             .unwrap_or(false);
-        if is_data {
+        if is_data && this.0.get::<_, Value>("readableFlowing")?.as_bool() != Some(false) {
             // `Readable.prototype.on` starts flowing for a `data` listener by
             // calling `resume()`; do the same without double-registering.
             if let Some(resume) = this

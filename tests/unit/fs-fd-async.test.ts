@@ -521,3 +521,34 @@ it("keeps metadata operations bound to the open file when its path is renamed", 
     cleanup();
   }
 });
+
+describe("fs path bytes and flags", () => {
+  it("does not alias a byte path to its replacement-character spelling", async () => {
+    if (process.platform !== "linux") return;
+    const { dir, cleanup } = tmp();
+    try {
+      const prefix = Buffer.from(dir + path.sep);
+      const raw = Buffer.concat([prefix, Buffer.from([0xff])]);
+      const text = path.join(dir, "\ufffd");
+      fs.writeFileSync(text, "keep");
+      fs.writeFileSync(raw, "one");
+      await fs.promises.appendFile(raw, "two");
+      expect(fs.existsSync(raw)).toBe(true);
+      expect(await fs.promises.readFile(raw, "utf8")).toBe("onetwo");
+      expect(fs.readFileSync(text, "utf8")).toBe("keep");
+      expect(fs.readdirSync(dir, "hex")).toContain("ff");
+      await fs.promises.unlink(raw);
+      expect(fs.existsSync(text)).toBe(true);
+    } finally { cleanup(); }
+  });
+
+  it("uses the open flag parser for numeric write and read options", () => {
+    const { file, cleanup } = tmp("first");
+    try {
+      const { O_APPEND, O_WRONLY, O_RDONLY } = fs.constants;
+      fs.writeFileSync(file, "second", { flag: O_WRONLY | O_APPEND } as any);
+      expect(fs.readFileSync(file, { flag: O_RDONLY, encoding: "utf8" } as any)).toBe("firstsecond");
+      expect(fs.constants).toBe(fs.promises.constants);
+    } finally { cleanup(); }
+  });
+});

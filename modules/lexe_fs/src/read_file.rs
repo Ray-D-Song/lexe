@@ -10,11 +10,11 @@ use tokio::{fs, io::AsyncReadExt};
 
 use crate::errors::throw_fs_error;
 use crate::fd_sync;
-use crate::realpath::validated_path as path_from_value;
+use crate::realpath::file_path as path_from_value;
 
 pub(crate) enum FileTarget {
     Fd(fd_sync::FdRef),
-    Path(String),
+    Path(std::path::PathBuf),
 }
 
 pub(crate) fn parse_file_target<'js>(
@@ -75,7 +75,7 @@ pub(crate) fn read_signal<'a, 'js>(options: &'a ReadOptions<'js>) -> Option<&'a 
 
 fn open_options(
     ctx: &Ctx<'_>,
-    path: &str,
+    path: &std::path::Path,
     options: &ReadOptions<'_>,
 ) -> Result<std::fs::OpenOptions> {
     let flag = options
@@ -182,8 +182,8 @@ async fn execute_read<'js>(
             let mut file = fs::OpenOptions::from(options)
                 .open(&path)
                 .await
-                .map_err(|err| throw_fs_error(&ctx, err, "open", &path))?;
-            read_to_end(&ctx, &mut file, &path, signal).await?
+                .map_err(|err| throw_fs_error(&ctx, err, "open", &path.to_string_lossy()))?;
+            read_to_end(&ctx, &mut file, &path.to_string_lossy(), signal).await?
         },
     };
 
@@ -205,12 +205,12 @@ pub fn read_file_sync<'js>(
         FileTarget::Path(path) => {
             let mut file = open_options(&ctx, &path, &options)?
                 .open(&path)
-                .map_err(|err| throw_fs_error(&ctx, err, "open", &path))?;
+                .map_err(|err| throw_fs_error(&ctx, err, "open", &path.to_string_lossy()))?;
             let size = file.metadata().map_or(0, |meta| meta.len());
             check_size(&ctx, size)?;
             let mut buf = Vec::with_capacity(size.min(8 * 1024 * 1024) as usize);
             file.read_to_end(&mut buf)
-                .map_err(|err| throw_fs_error(&ctx, err, "read", &path))?;
+                .map_err(|err| throw_fs_error(&ctx, err, "read", &path.to_string_lossy()))?;
             buf
         },
     };

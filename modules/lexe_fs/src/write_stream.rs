@@ -4,7 +4,7 @@
 //!
 //! The shared factory validates and snapshots options before opening the path.
 
-pub(crate) const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function createWriteStreamImpl(path, opts, isFileHandle, openStream) {
+pub(crate) const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function createWriteStreamImpl(stream, path, opts, isFileHandle, openStream) {
     const fdOpt = opts.fd ?? null;
     const flags = opts.flags === undefined ? "w" : opts.flags;
     const encoding = opts.encoding || opts.defaultEncoding || "utf8";
@@ -25,32 +25,6 @@ pub(crate) const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function createWriteStr
     if (typeof highWaterMark !== "number" || !Number.isInteger(highWaterMark) || highWaterMark <= 0) {
       throw new RangeError('The value of "options.highWaterMark" is out of range. It must be a positive integer.');
     }
-    if (customFs !== null) {
-      if (
-        typeof customFs !== "object" ||
-        (typeof customFs.write !== "function" && typeof customFs.writev !== "function")
-      ) {
-        const err = new TypeError('The "options.fs.write" property must be of type function');
-        err.code = "ERR_INVALID_ARG_TYPE";
-        throw err;
-      }
-      if (fdOpt === null && typeof customFs.open !== "function") {
-        const err = new TypeError('The "options.fs.open" property must be of type function');
-        err.code = "ERR_INVALID_ARG_TYPE";
-        throw err;
-      }
-      if (flush && typeof customFs.fsync !== "function") {
-        const err = new TypeError('The "options.fs.fsync" property must be of type function');
-        err.code = "ERR_INVALID_ARG_TYPE";
-        throw err;
-      }
-      if (autoClose && typeof customFs.close !== "function") {
-        const err = new TypeError('The "options.fs.close" property must be of type function');
-        err.code = "ERR_INVALID_ARG_TYPE";
-        throw err;
-      }
-    }
-
     const { Writable } = require("stream");
     const fs = require("fs");
     const { Buffer } = require("buffer");
@@ -81,10 +55,6 @@ pub(crate) const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function createWriteStr
     function ensureOpen() {
       if (openPromise !== null) return openPromise;
       openPromise = new Promise((resolve, reject) => {
-        if (stream.destroyed) {
-          resolve();
-          return;
-        }
         openStream(stream, customFs || fs, resolve, reject);
       });
       return openPromise;
@@ -106,11 +76,10 @@ pub(crate) const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function createWriteStr
       const fh = fileHandle;
       const fd = stream.fd;
       fileHandle = null;
-      stream.fd = null;
       if (fd == null) return cb(null);
       const ops = customFs || fs;
       function close(syncErr) {
-        const done = (err) => cb(syncErr || err || null);
+        const done = (err) => { stream.fd = null; cb(syncErr || err || null); };
         if (fh) {
           releaseHandle?.();
           fh.close().then(() => done(), done);
@@ -193,6 +162,11 @@ pub(crate) const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function createWriteStr
       defaultEncoding: encoding,
       autoDestroy: autoClose,
       emitClose,
+      construct(cb) {
+        // Finish opening before servicing reads, writes or a queued destroy.
+        if (signal?.aborted) return cb(makeAbortError(signal));
+        ensureOpen().then(() => cb(), cb);
+      },
       write(chunk, enc, cb) {
         try {
           submit([toBuffer(chunk, enc)], !fileHandle && typeof ops.write !== "function", cb);
@@ -224,7 +198,7 @@ pub(crate) const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function createWriteStr
       };
     }
 
-    const stream = new Writable(writableOpts);
+    Writable.call(stream, writableOpts);
     stream.path = path;
     stream.flags = flags;
     stream.mode = mode;
@@ -241,13 +215,6 @@ pub(crate) const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function createWriteStr
       });
     } else {
       stream.fd = null;
-      queueMicrotask(() => {
-        if (!stream.destroyed && !(signal && signal.aborted)) {
-          ensureOpen().catch((err) => {
-            if (!stream.destroyed) stream.destroy(err);
-          });
-        }
-      });
     }
 
     stream.destroySoon = stream.end;
@@ -275,11 +242,7 @@ pub(crate) const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function createWriteStr
     };
 
     if (signal !== null) {
-      if (signal.aborted) {
-        queueMicrotask(() => {
-          if (!stream.destroyed) stream.destroy(makeAbortError(signal));
-        });
-      } else if (typeof signal.addEventListener === "function") {
+      if (!signal.aborted && typeof signal.addEventListener === "function") {
         const onAbort = () => {
           if (!stream.destroyed) stream.destroy(makeAbortError(signal));
         };

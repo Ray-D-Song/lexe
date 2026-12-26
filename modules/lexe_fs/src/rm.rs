@@ -8,24 +8,28 @@ use tokio::fs;
 
 /// `fs.promises.unlink(path)`.
 pub async fn unlink<'js>(ctx: Ctx<'js>, path: Value<'js>) -> Result<()> {
-    let path = crate::realpath::validated_path(&ctx, path)?;
-    lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
+    let path = crate::realpath::file_path(&ctx, path)?;
+    crate::realpath::authorize(&ctx, &path, true)?;
     fs::remove_file(&path)
         .await
-        .map_err(|err| throw_fs_error(&ctx, err, "unlink", &path))?;
+        .map_err(|err| throw_fs_error(&ctx, err, "unlink", &path.to_string_lossy()))?;
     Ok(())
 }
 
 /// `fs.unlinkSync(path)`.
 pub fn unlink_sync<'js>(ctx: Ctx<'js>, path: Value<'js>) -> Result<()> {
-    let path = crate::realpath::validated_path(&ctx, path)?;
-    lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
-    std::fs::remove_file(&path).map_err(|err| throw_fs_error(&ctx, err, "unlink", &path))?;
+    let path = crate::realpath::file_path(&ctx, path)?;
+    crate::realpath::authorize(&ctx, &path, true)?;
+    std::fs::remove_file(&path)
+        .map_err(|err| throw_fs_error(&ctx, err, "unlink", &path.to_string_lossy()))?;
     Ok(())
 }
 
 // Never follow a symlink when choosing between unlink and recursive removal.
 // In particular force only suppresses ENOENT, not EISDIR or access failures.
+#[derive(rquickjs::JsLifetime)]
+struct WarnedRecursive;
+
 struct Removal {
     path: String,
     dir_only: bool,
@@ -85,6 +89,12 @@ impl Removal {
                     _ => {},
                 }
             }
+        }
+        if dir_only && op.recursive && ctx.userdata::<WarnedRecursive>().is_none() {
+            let _ = ctx.store_userdata(WarnedRecursive);
+            let process: rquickjs::Object = ctx.globals().get("process")?;
+            let emit: rquickjs::Function = process.get("emitWarning")?;
+            emit.call::<_, ()>((rquickjs::function::This(process), "In future versions of Node.js, fs.rmdir(path, { recursive: true }) will be removed. Use fs.rm(path, { recursive: true }) instead", "DeprecationWarning", "DEP0147"))?;
         }
         lexe_utils::permissions::ensure_fs_write(ctx, &op.path)?;
         Ok(op)

@@ -6,6 +6,18 @@ use std::{fmt::Write, result::Result as StdResult};
 
 use rquickjs::{Ctx, Exception, Result};
 
+/// Rust takes responsibility for this promise. In particular, a
+/// Promise::into_future() that observes an already rejected promise can
+/// finish without calling then(), so QuickJS needs an explicit notification.
+pub fn mark_handled(promise: &rquickjs::Promise<'_>) {
+    unsafe {
+        rquickjs::qjs::JS_MarkPromiseHandled(
+            promise.ctx().as_raw().as_ptr(),
+            promise.as_value().as_raw(),
+        );
+    }
+}
+
 pub trait ResultExt<T> {
     fn or_throw_msg(self, ctx: &Ctx, msg: &str) -> Result<T>;
     fn or_throw_range(self, ctx: &Ctx, msg: &str) -> Result<T>;

@@ -87,7 +87,7 @@ pub fn matches_glob(path: &str, pattern: &str, is_windows: bool) -> bool {
 }
 
 /// Expand `{a,b}` brace groups (supports nesting and empty alternatives).
-fn expand_braces(pattern: &str) -> Vec<String> {
+pub fn expand_braces(pattern: &str) -> Vec<String> {
     let bytes = pattern.as_bytes();
     let mut open = None;
     let mut i = 0;

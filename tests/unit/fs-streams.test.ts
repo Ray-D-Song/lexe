@@ -284,3 +284,106 @@ it("keeps timers and writers running while a FIFO read is pending", () => {
   expect(child.status).toBe(0);
   expect(child.stdout.trim()).toBe(".ab..");
 });
+
+it("reads FileHandle web streams once, handles BYOB EOF, and honors autoClose", async () => {
+  const file = path.join(dir, "web-bytes");
+  fs.writeFileSync(file, "abc");
+  const handle = await fsp.open(file);
+  const stream = handle.readableWebStream({ autoClose: true });
+  const reader = stream.getReader({ mode: "byob" });
+  expect(() => handle.readableWebStream()).toThrow();
+  const chunk = await reader.read(new Uint8Array(9));
+  expect(Array.from(chunk.value!)).toEqual([97, 98, 99]);
+  expect((await reader.read(new Uint8Array(1))).done).toBe(true);
+  await expect(handle.stat()).rejects.toMatchObject({ code: "EBADF", syscall: "fstat" });
+
+  const other = await fsp.open(file);
+  const second = other.readableWebStream().getReader();
+  await other.close();
+  await second.closed;
+  expect((await second.read()).done).toBe(true);
+});
+
+it("preserves empty lines in the FileHandle line iterator", async () => {
+  const file = path.join(dir, "lines");
+  fs.writeFileSync(file, "hello\r\n\r\nworld\n");
+  const handle = await fsp.open(file);
+  try {
+    const lines = [];
+    for await (const line of handle.readLines()) lines.push(line);
+    expect(lines).toEqual(["hello", "", "world"]);
+  } finally {
+    await handle.close();
+  }
+});
+
+it("keeps paused streams paused when a once data listener is attached", async () => {
+  const file = path.join(dir, "paused");
+  fs.writeFileSync(file, "");
+  const stream = fs.createReadStream(file).pause();
+  stream.once("data", () => { throw Error("empty file produced data"); });
+  await once(stream, "open");
+  expect(stream.isPaused()).toBe(true);
+  const done = once(stream, "close");
+  stream.resume();
+  await done;
+});
+
+it("lets legacy stream constructors supply their own open method", async () => {
+  const file = path.join(dir, "legacy");
+  fs.writeFileSync(file, "keep");
+  function Legacy(this: any) {
+    (fs.WriteStream as any).call(this, file);
+  }
+  Object.setPrototypeOf(Legacy.prototype, fs.WriteStream.prototype);
+  Legacy.prototype.open = function () {
+    this.fd = fs.openSync(file, "a");
+    this.emit("open", this.fd);
+  };
+  const stream = new (Legacy as any)();
+  const done = once(stream, "close");
+  stream.end("!");
+  await done;
+  expect(fs.readFileSync(file, "utf8")).toBe("keep!");
+});
+
+it("propagates a flush failure and closes the owned descriptor", async () => {
+  const file = path.join(dir, "flush");
+  const saved = fs.fsync;
+  const error = new Error("flush failed");
+  let fd = -1;
+  try {
+    fs.fsync = (value, callback) => {
+      fd = value;
+      callback(error);
+    };
+    const err = await new Promise(resolve => fs.writeFile(file, "abc", { flush: true }, resolve));
+    expect(err).toBe(error);
+    expect(fd).toBeGreaterThanOrEqual(0);
+    expect(() => fs.fstatSync(fd)).toThrow();
+  } finally {
+    fs.fsync = saved;
+  }
+});
+
+it("stops a stat watcher once and emits stop after the current call", async () => {
+  const watcher = fs.watchFile(path.join(dir, "missing"), () => {});
+  let calls = 0;
+  watcher.on("stop", () => calls++);
+  watcher.stop();
+  watcher.stop();
+  expect(calls).toBe(0);
+  await new Promise(resolve => setImmediate(resolve));
+  expect(calls).toBe(1);
+});
+
+it("walks glob segments including absolute alternates and parent components", () => {
+  const root = fs.mkdtempSync(path.join(dir, "glob-"));
+  fs.mkdirSync(path.join(root, "a", "c"), { recursive: true });
+  fs.writeFileSync(path.join(root, "a", "c", "x"), "");
+  fs.writeFileSync(path.join(root, "z"), "");
+  const absolute = path.join(root, "z");
+  const values = fs.globSync("{a//+(b|c)/../c/*," + absolute + "}", { cwd: root });
+  expect(values.sort()).toEqual([absolute, path.join("a", "c", "x")].sort());
+  expect(fs.globSync("**/*", { cwd: root, exclude: ["a/**"] })).toEqual(["z"]);
+});

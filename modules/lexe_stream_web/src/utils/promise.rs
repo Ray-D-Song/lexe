@@ -10,16 +10,7 @@ use rquickjs::{
     Class, Ctx, Error, Function, IntoJs, JsLifetime, Promise, Result, Value,
 };
 
-/// Internal promises (e.g. a reader's closed promise) are handled by
-/// the stream algorithms. Do not create an observable .catch() reaction.
-pub fn mark_handled(promise: &Promise<'_>) {
-    unsafe {
-        rquickjs::qjs::JS_MarkPromiseHandled(
-            promise.ctx().as_raw().as_ptr(),
-            promise.as_value().as_raw(),
-        );
-    }
-}
+pub use lexe_utils::result::mark_handled;
 
 fn intrinsic_then<'js>(promise: &Promise<'js>) -> Result<Function<'js>> {
     Ok(PromisePrimordials::get(promise.ctx())?.promise_then.clone())

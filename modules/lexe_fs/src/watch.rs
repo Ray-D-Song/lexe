@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 enum WatchMessage {
     Event {
         event_type: &'static str,
-        filename: Option<String>,
+        filename: Option<PathBuf>,
     },
     Error(String),
 }
@@ -90,12 +90,15 @@ impl<'js> FSWatcher<'js> {
         options: WatchOptions,
         listener: Option<Function<'js>>,
     ) -> Result<Class<'js, Self>> {
-        let watch_path = PathBuf::from(path);
+        let watch_path = std::path::absolute(path)?;
+        let encoding = crate::realpath::RealpathOptions::new(&ctx, options.encoding)?;
         let base_path = base_path(&watch_path);
         let closed = Arc::new(AtomicBool::new(false));
         let closed_callback = closed.clone();
         let (tx, mut rx) = mpsc::unbounded_channel();
 
+        let recursive = options.recursive;
+        let scan_base = base_path.clone();
         let mut watcher = RecommendedWatcher::new(
             move |result: notify::Result<Event>| {
                 if closed_callback.load(Ordering::SeqCst) {
@@ -103,12 +106,14 @@ impl<'js> FSWatcher<'js> {
                 }
 
                 let message = match result {
+                    // inotify also reports reads by the watcher itself.
+                    Ok(event) if matches!(event.kind, EventKind::Access(_)) => return,
                     Ok(event) => map_event(event, &base_path),
                     Err(err) => WatchMessage::Error(err.to_string()),
                 };
                 let _ = tx.send(message);
             },
-            Config::default(),
+            Config::default().with_follow_symlinks(!recursive),
         )
         .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
 
@@ -129,7 +134,6 @@ impl<'js> FSWatcher<'js> {
         if !options.persistent {
             loop_ref.unreference();
         }
-        let encoding_is_buffer = options.encoding.as_deref() == Some("buffer");
 
         let instance = Class::instance(
             ctx.clone(),
@@ -146,6 +150,7 @@ impl<'js> FSWatcher<'js> {
         }
 
         let instance_for_task = instance.clone();
+        let mut pending = std::collections::VecDeque::new();
         let ctx_for_task = ctx.clone();
         let loop_ref = instance.borrow().loop_ref.clone();
         ctx.spawn_exit_simple(async move {
@@ -158,7 +163,12 @@ impl<'js> FSWatcher<'js> {
                     _ = event_loop::wait_until_io_unref(loop_ref.clone()) => {
                         break;
                     }
-                    message = rx.recv() => {
+                    message = async {
+                        match pending.pop_front() {
+                            Some(message) => Some(message),
+                            None => rx.recv().await,
+                        }
+                    } => {
                         let Some(message) = message else {
                             break;
                         };
@@ -172,12 +182,27 @@ impl<'js> FSWatcher<'js> {
                                 event_type,
                                 filename,
                             } => {
+                                // A new directory can already contain files by the time
+                                // inotify attaches a watch. Reconcile it once on creation.
+                                if recursive && event_type == "rename" {
+                                    if let Some(name) = &filename {
+                                        let dir = scan_base.join(name);
+                                        if dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                                            if let Ok(mut entries) = tokio::fs::read_dir(dir).await {
+                                                while let Ok(Some(entry)) = entries.next_entry().await {
+                                                    pending.push_back(WatchMessage::Event {
+                                                        event_type: "rename",
+                                                        filename: Some(name.join(entry.file_name())),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 let event_type = event_type.into_js(&ctx_for_task)?;
-                                let filename = match (encoding_is_buffer, filename) {
-                                    (true, Some(name)) => {
-                                        lexe_buffer::Buffer(name.into_bytes()).into_js(&ctx_for_task)?
-                                    },
-                                    (_, other) => other.into_js(&ctx_for_task)?,
+                                let filename = match filename {
+                                    Some(name) => encoding.encode_path(&ctx_for_task, name)?,
+                                    None => Value::new_null(ctx_for_task.clone()),
                                 };
                                 Self::emit_str(
                                     instance_for_task.clone(),
@@ -251,7 +276,17 @@ pub fn watch<'js>(
         } else if let Some(s) = value.as_string() {
             options.encoding = Some(s.to_string()?);
         } else if let Some(object) = value.as_object() {
-            options.recursive = object.get("recursive").unwrap_or_default();
+            let recursive: Value = object.get("recursive")?;
+            if !recursive.is_undefined() {
+                options.recursive = recursive.as_bool().ok_or_else(|| {
+                    lexe_utils::error::invalid_arg(
+                        &ctx,
+                        "options.recursive",
+                        "boolean",
+                        Some(&recursive),
+                    )
+                })?;
+            }
             if let Ok(Some(persistent)) = object.get::<_, Option<bool>>("persistent") {
                 options.persistent = persistent;
             }
@@ -325,10 +360,9 @@ fn map_event(event: Event, base_path: &Path) -> WatchMessage {
 
     let filename = event.paths.first().and_then(|path| {
         if let Ok(path) = path.strip_prefix(base_path) {
-            Some(path.to_string_lossy().to_string())
+            Some(path.to_path_buf())
         } else {
-            path.file_name()
-                .map(|filename| filename.to_string_lossy().to_string())
+            path.file_name().map(PathBuf::from)
         }
     });
 
