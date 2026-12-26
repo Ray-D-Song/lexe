@@ -157,7 +157,6 @@ async fn run_worker_isolate_async(
             unsafe {
                 let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
                 rquickjs::qjs::JS_SetWorkerId(rt, thread_id);
-                rquickjs::qjs::JS_SetCanBlock(rt, true);
             }
             attach_thread_inbox(thread_id, thread_inbox);
 

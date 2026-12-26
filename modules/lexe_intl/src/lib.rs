@@ -1,16 +1,16 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Minimal Intl module for lexe.
-//!
-//! Provides a subset of the `Intl` API focused on timezone support,
-//! enabling compatibility with libraries like dayjs.
+//! ECMAScript internationalization. The JS algorithms share the realm's
+//! intrinsic objects and delegate Unicode and timezone operations to Rust.
 
+mod calendar;
 mod cldr_data;
 mod collator;
 mod date_time_format;
 mod display_names;
 mod duration_format;
+mod ecma402;
 mod list_format;
 mod locale;
 mod number_format;
@@ -34,188 +34,20 @@ pub use plural_rules::PluralRules;
 pub use relative_time_format::RelativeTimeFormat;
 pub use segmenter::Segmenter;
 
-use cldr_data::get_locale_data;
-use jiff::{
-    tz::{TimeZone, TimeZoneDatabase},
-    Timestamp,
-};
-use pattern_formatter::{combine_datetime, format_with_pattern};
-use rquickjs::{
-    function::{Constructor, Opt, This},
-    prelude::Func,
-    Array, Class, Coerced, Ctx, Exception, Object, Result, Value,
-};
+// Native pattern helpers used by Rust embedders.
+pub use cldr_data::{get_locale_data, DateFormats, LocaleData, TimeFormats};
+pub use pattern_formatter::{combine_datetime, format_with_pattern};
 
-/// Initialize the Intl global object with DateTimeFormat
+use rquickjs::{Class, Ctx, Object, Result, Value};
+
+/// Keep native helpers private to this realm's Intl implementation.
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
-    let globals = ctx.globals();
-
-    // Create Intl object
-    let intl = Object::new(ctx.clone())?;
-    intl.set("supportedValuesOf", Func::from(supported_values_of))?;
-
-    // Add Intl constructors
-    Class::<DateTimeFormat>::define(&intl)?;
-    Class::<Segmenter>::define(&intl)?;
-    Class::<NumberFormat>::define(&intl)?;
-    Class::<ListFormat>::define(&intl)?;
-    Class::<Collator>::define(&intl)?;
-    Class::<Locale>::define(&intl)?;
-    Class::<PluralRules>::define(&intl)?;
-    Class::<RelativeTimeFormat>::define(&intl)?;
-    Class::<DisplayNames>::define(&intl)?;
-    Class::<DurationFormat>::define(&intl)?;
-
-    let canonical = rquickjs::Function::new(ctx.clone(), locale::get_canonical_locales)?
-        .with_name("getCanonicalLocales")?
-        .with_length(1)?;
-    intl.prop(
-        "getCanonicalLocales",
-        rquickjs::object::Property::from(canonical)
-            .writable()
-            .configurable(),
-    )?;
-    for name in [
-        "Collator",
-        "DateTimeFormat",
-        "NumberFormat",
-        "Segmenter",
-        "ListFormat",
-        "PluralRules",
-        "RelativeTimeFormat",
-        "DisplayNames",
-        "DurationFormat",
-    ] {
-        let ctor: Object = intl.get(name)?;
-        let method = rquickjs::Function::new(ctx.clone(), locale::supported_locales_of)?
-            .with_name("supportedLocalesOf")?
-            .with_length(1)?;
-        ctor.prop(
-            "supportedLocalesOf",
-            rquickjs::object::Property::from(method)
-                .writable()
-                .configurable(),
-        )?;
-    }
-
-    // Set Intl global
-    globals.set("Intl", intl)?;
-
-    // Patch Date.prototype.toLocaleString to support timeZone option
-    patch_date_to_locale_string(ctx)?;
-
-    Ok(())
-}
-
-/// Patch Date.prototype.toLocaleString to support the timeZone option
-fn patch_date_to_locale_string(ctx: &Ctx<'_>) -> Result<()> {
-    let globals = ctx.globals();
-    let date_ctor: Constructor = globals.get("Date")?;
-    let date_proto: Object = date_ctor.get("prototype")?;
-
-    // Replace toLocaleString with our implementation
-    date_proto.set("toLocaleString", Func::from(date_to_locale_string))?;
-
-    Ok(())
-}
-
-/// Custom Date.prototype.toLocaleString implementation with timezone and locale support
-fn date_to_locale_string<'js>(
-    ctx: Ctx<'js>,
-    this: This<Value<'js>>,
-    locale: Opt<Value<'js>>,
-    options: Opt<Object<'js>>,
-) -> Result<String> {
-    // Coerce Date to number (uses valueOf internally, same as getTime)
-    let epoch_ms = this
-        .0
-        .get::<Coerced<f64>>()
-        .map(|c| c.0)
-        .map_err(|_| Exception::throw_type(&ctx, "this is not a Date object"))?;
-
-    // Check for NaN (Invalid Date)
-    if epoch_ms.is_nan() {
-        return Ok("Invalid Date".to_string());
-    }
-
-    // Parse locale
-    let locale_str = parse_locale_arg(locale)?;
-    let locale_data = get_locale_data(&locale_str);
-
-    // Parse options
-    let (tz, opts) = parse_to_locale_string_options(&ctx, options.0)?;
-
-    let timezone = tz.unwrap_or(TimeZone::system());
-
-    // Convert epoch to DateTime
-    let utc_dt = Timestamp::from_millisecond(epoch_ms as i64)
-        .map_err(|_| Exception::throw_range(&ctx, "Invalid timestamp"))?;
-    let local_dt = utc_dt.to_zoned(timezone);
-
-    // Determine hour12 setting - use locale default if not explicitly set
-    let hour12 = if opts.hour12_set {
-        Some(opts.hour12)
-    } else {
-        Some(locale_data.hour12_default)
-    };
-
-    // Format using CLDR patterns based on dateStyle/timeStyle
-    let (date_style, time_style) = (opts.date_style.as_deref(), opts.time_style.as_deref());
-
-    match (date_style, time_style) {
-        (Some(ds), Some(ts)) => {
-            // Both date and time
-            let date_pattern = get_date_pattern(ds, locale_data);
-            let time_pattern = get_time_pattern(ts, locale_data);
-            let date_str = format_with_pattern(&local_dt, date_pattern, locale_data, hour12);
-            let time_str = format_with_pattern(&local_dt, time_pattern, locale_data, hour12);
-            Ok(combine_datetime(
-                &date_str,
-                &time_str,
-                locale_data.datetime_pattern,
-            ))
-        },
-        (Some(ds), None) => {
-            // Date only
-            let date_pattern = get_date_pattern(ds, locale_data);
-            Ok(format_with_pattern(
-                &local_dt,
-                date_pattern,
-                locale_data,
-                hour12,
-            ))
-        },
-        (None, Some(ts)) => {
-            // Time only
-            let time_pattern = get_time_pattern(ts, locale_data);
-            Ok(format_with_pattern(
-                &local_dt,
-                time_pattern,
-                locale_data,
-                hour12,
-            ))
-        },
-        (None, None) => {
-            // Default: short date and medium time (matching browser behavior)
-            let date_str = format_with_pattern(
-                &local_dt,
-                locale_data.date_formats.short,
-                locale_data,
-                hour12,
-            );
-            let time_str = format_with_pattern(
-                &local_dt,
-                locale_data.time_formats.medium,
-                locale_data,
-                hour12,
-            );
-            Ok(combine_datetime(
-                &date_str,
-                &time_str,
-                locale_data.datetime_pattern,
-            ))
-        },
-    }
+    let native = Object::new(ctx.clone())?;
+    Class::<calendar::DateZone>::define(&native)?;
+    Class::<Segmenter>::define(&native)?;
+    Class::<Collator>::define(&native)?;
+    Class::<DisplayNames>::define(&native)?;
+    ecma402::install(ctx, native)
 }
 
 /// Parse optional locale argument from JavaScript
@@ -236,119 +68,4 @@ pub(crate) fn parse_locale_value(val: Option<Value<'_>>) -> Result<String> {
         }
     }
     Ok("en-US".to_string())
-}
-
-/// Parse locale argument from JavaScript
-fn parse_locale_arg(locale: Opt<Value<'_>>) -> Result<String> {
-    parse_locale_value(locale.into_inner())
-}
-
-/// Get date pattern for a given style
-fn get_date_pattern<'a>(style: &str, locale_data: &'a cldr_data::LocaleData) -> &'a str {
-    match style {
-        "full" => locale_data.date_formats.full,
-        "long" => locale_data.date_formats.long,
-        "medium" => locale_data.date_formats.medium,
-        "short" => locale_data.date_formats.short,
-        _ => locale_data.date_formats.medium,
-    }
-}
-
-/// Get time pattern for a given style
-fn get_time_pattern<'a>(style: &str, locale_data: &'a cldr_data::LocaleData) -> &'a str {
-    match style {
-        "full" => locale_data.time_formats.full,
-        "long" => locale_data.time_formats.long,
-        "medium" => locale_data.time_formats.medium,
-        "short" => locale_data.time_formats.short,
-        _ => locale_data.time_formats.medium,
-    }
-}
-
-fn supported_values_of<'js>(ctx: Ctx<'js>, key: String) -> Result<Array<'js>> {
-    let array = Array::new(ctx.clone())?;
-    match key.as_ref() {
-        "timeZone" => {
-            let timezones = TimeZoneDatabase::from_env();
-
-            for (i, tz) in timezones.available().enumerate() {
-                array.set(i, tz.as_str())?;
-            }
-        },
-        "calendar" => {
-            for (i, cal) in [
-                "buddhist",
-                "chinese",
-                "coptic",
-                "dangi",
-                "ethioaa",
-                "ethiopic",
-                "gregory",
-                "hebrew",
-                "indian",
-                "islamic",
-                "islamic-civil",
-                "islamic-rgsa",
-                "islamic-tbla",
-                "islamic-umalqura",
-                "iso8601",
-                "japanese",
-                "persian",
-                "roc",
-            ]
-            .iter()
-            .enumerate()
-            {
-                array.set(i, *cal)?;
-            }
-        },
-        "collation" => {
-            for (i, co) in [
-                "big5han", "compat", "dict", "ducet", "emoji", "eor", "gb2312", "phonebk",
-                "phonetic", "pinyin", "reformed", "search", "searchjl", "stroke", "trad", "unihan",
-                "zhuyin",
-            ]
-            .iter()
-            .enumerate()
-            {
-                array.set(i, *co)?;
-            }
-        },
-        "currency" => {
-            for (i, cur) in [
-                "AED", "ARS", "AUD", "BDT", "BRL", "CAD", "CHF", "CLP", "CNY", "COP", "CZK", "DKK",
-                "EGP", "EUR", "GBP", "HKD", "HUF", "IDR", "ILS", "INR", "JPY", "KES", "KRW", "MXN",
-                "MYR", "NGN", "NOK", "NZD", "PEN", "PHP", "PKR", "PLN", "RON", "RUB", "SAR", "SEK",
-                "SGD", "THB", "TRY", "TWD", "UAH", "USD", "VND", "ZAR",
-            ]
-            .iter()
-            .enumerate()
-            {
-                array.set(i, *cur)?;
-            }
-        },
-        "numberingSystem" => {
-            for (i, nu) in [
-                "arab", "arabext", "beng", "deva", "fullwide", "hanidec", "latn", "thai",
-            ]
-            .iter()
-            .enumerate()
-            {
-                array.set(i, *nu)?;
-            }
-        },
-        "unit" => {
-            for (i, (u, _)) in units::UNITS.iter().enumerate() {
-                array.set(i, *u)?;
-            }
-        },
-        _ => {
-            return Err(Exception::throw_range(
-                &ctx,
-                "Unknown key for Intl.supportedValuesOf",
-            ))
-        },
-    }
-
-    Ok(array)
 }

@@ -4,7 +4,7 @@
 use rquickjs::{
     atom::PredefinedAtom,
     function::{Opt, This},
-    Class, Ctx, Exception, Object, Result, Value,
+    Class, Ctx, Exception, Object, Result, TypedArray, Value,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -44,21 +44,11 @@ struct SegmentEntry {
     is_word_like: Option<bool>,
 }
 
-fn build_segment_entries(input: &str, granularity: Granularity) -> (Vec<SegmentEntry>, usize) {
-    let mut entries = Vec::new();
-    let mut utf16_pos = 0usize;
-
-    let mut push_piece = |piece: &str, is_word_like: Option<bool>| {
-        let utf16_len = piece.encode_utf16().count();
-        entries.push(SegmentEntry {
-            segment: piece.to_string(),
-            utf16_index: utf16_pos,
-            utf16_len,
-            is_word_like,
-        });
-        utf16_pos += utf16_len;
-    };
-
+fn for_each_segment(
+    input: &str,
+    granularity: Granularity,
+    mut push_piece: impl FnMut(&str, Option<bool>),
+) {
     match granularity {
         Granularity::Grapheme => {
             for (_, g) in input.grapheme_indices(true) {
@@ -77,7 +67,22 @@ fn build_segment_entries(input: &str, granularity: Granularity) -> (Vec<SegmentE
             }
         },
     }
+}
 
+fn build_segment_entries(input: &str, granularity: Granularity) -> (Vec<SegmentEntry>, usize) {
+    let mut entries = Vec::new();
+    let mut utf16_pos = 0usize;
+
+    for_each_segment(input, granularity, |piece, is_word_like| {
+        let utf16_len = piece.encode_utf16().count();
+        entries.push(SegmentEntry {
+            segment: piece.to_string(),
+            utf16_index: utf16_pos,
+            utf16_len,
+            is_word_like,
+        });
+        utf16_pos += utf16_len;
+    });
     (entries, utf16_pos)
 }
 
@@ -208,6 +213,19 @@ impl Segmenter {
             locale,
             granularity,
         })
+    }
+
+    // A flat buffer of UTF-16 start offsets (low bit = isWordLike).
+    // Keep the original string on the JS side. Converting it per result
+    // during iteration would cost O(input length * number of segments).
+    pub fn boundaries<'js>(&self, ctx: Ctx<'js>, input: String) -> Result<TypedArray<'js, u32>> {
+        let mut offsets = Vec::new();
+        let mut start = 0;
+        for_each_segment(&input, self.granularity, |piece, word| {
+            offsets.push(start * 2 + u32::from(word.unwrap_or(false)));
+            start += piece.encode_utf16().count() as u32;
+        });
+        TypedArray::new(ctx, offsets)
     }
 
     pub fn segment<'js>(&self, ctx: Ctx<'js>, input: String) -> Result<Class<'js, Segments>> {

@@ -12,7 +12,8 @@ describe("Intl.supportedValuesOf", () => {
     expect(zones).toContain("Europe/London");
     expect(zones).toContain("Europe/Paris");
     expect(zones).toContain("Asia/Tokyo");
-    expect(zones).toContain("UTC");
+    expect(zones).not.toContain("UTC");
+    expect(new Intl.DateTimeFormat("en", { timeZone: "UTC" }).resolvedOptions().timeZone).toBe("UTC");
   });
 
   it("should return many timezones", () => {
@@ -347,12 +348,12 @@ describe("Intl.DurationFormat", () => {
     const longFmt = new Intl.DurationFormat("en-US", { style: "long" });
     expect(longFmt[Symbol.toStringTag]).toBe("Intl.DurationFormat");
     expect(longFmt.format({ hours: 1, minutes: 30, seconds: 5 })).toBe(
-      "1 hour, 30 minutes, and 5 seconds",
+      "1 hour, 30 minutes, 5 seconds",
     );
 
     const digitalFmt = new Intl.DurationFormat("en-US", { style: "digital" });
     expect(digitalFmt.format({ hours: 1, minutes: 5, seconds: 9 })).toBe("1:05:09");
-    expect(digitalFmt.format({ minutes: 5, seconds: 2, milliseconds: 450 })).toBe("05:02.45");
+    expect(digitalFmt.format({ minutes: 5, seconds: 2, milliseconds: 450 })).toBe("0:05:02.45");
 
     const parts = longFmt.formatToParts({ days: 2 });
     expect(parts[0]).toEqual({ type: "integer", value: "2", unit: "day" });
@@ -407,5 +408,58 @@ describe("Intl locale lists and units", () => {
     expect(() => format({ unit: "invalid" })).toThrow(RangeError);
     expect(() => format({ unit: "liter", unitDisplay: "full" })).toThrow(RangeError);
     expect(() => format({ unit: "liter", minimumIntegerDigits: 1e9 })).toThrow(RangeError);
+  });
+});
+
+describe("ECMA-402 shared operations", () => {
+  it("canonicalizes aliases and resolves locale-specific collation and plurals", () => {
+    expect(Intl.getCanonicalLocales(["sh", "en-us-u-nu-latn-ca-islamicc"])).toEqual([
+      "sr-Latn", "en-US-u-ca-islamic-civil-nu-latn",
+    ]);
+    expect(() => Intl.getCanonicalLocales("de-1901-1901")).toThrow(RangeError);
+    const phonebook = new Intl.Collator("de-u-co-phonebk", { sensitivity: "base" });
+    expect(phonebook.compare("ä", "ae")).toBe(0);
+    expect(new Intl.PluralRules("gv").select(2)).toBe("two");
+    const fr = new Intl.Locale("fr-FR");
+    const first = fr.getWeekInfo();
+    first.weekend.length = 0;
+    expect(fr.getWeekInfo().weekend).toEqual([6, 7]);
+  });
+
+  it("rounds exact decimal strings and BigInts without a binary64 intermediate", () => {
+    const formatter = new Intl.NumberFormat("en", {
+      minimumFractionDigits: 2, maximumFractionDigits: 2,
+      roundingIncrement: 5, roundingMode: "halfEven",
+    } as any) as any;
+    expect(formatter.format("9007199254740993.025")).toBe("9,007,199,254,740,993.00");
+    expect(formatter.format("9007199254740993.075")).toBe("9,007,199,254,740,993.10");
+    expect(formatter.format(9007199254740993n)).toBe("9,007,199,254,740,993.00");
+    expect(formatter.formatRange("4", "4.005")).toBe("~4.00");
+    expect(() => formatter.formatRange(1, NaN)).toThrow(RangeError);
+  });
+
+  it("tracks shared date fields after applying the time-zone offset", () => {
+    const fmt = new Intl.DateTimeFormat("en", {
+      month: "short", day: "numeric", year: "numeric", timeZone: "+05:30",
+    });
+    const start = Date.UTC(2024, 0, 1, 19);
+    const end = Date.UTC(2024, 0, 4);
+    expect(fmt.formatRange(start, end)).toBe("Jan 2\u2009–\u20094, 2024");
+    expect(fmt.formatRangeToParts(start, end).filter(p => p.source !== "shared")).toEqual([
+      { type: "day", value: "2", source: "startRange" },
+      { type: "day", value: "4", source: "endRange" },
+    ]);
+    expect(fmt.formatRange(start, start)).toBe(fmt.format(start));
+    expect(() => fmt.formatToParts.call({})).toThrow(TypeError);
+  });
+
+  it("addresses original UTF-16 code units in independent segment iterators", () => {
+    const input = "💐 schön\udc00";
+    const segments = new Intl.Segmenter("de", { granularity: "word" }).segment(input);
+    const a = segments[Symbol.iterator]();
+    expect(a.next().value.segment).toBe("💐");
+    expect(segments.containing(5)).toEqual({ segment: "schön", index: 3, input, isWordLike: true });
+    expect(Array.from(segments, s => s.segment).join("")).toBe(input);
+    expect(a.next().value.index).toBe(2);
   });
 });

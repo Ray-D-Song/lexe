@@ -11,7 +11,6 @@ use crate::libs::{
     context::set_spawn_error_handler,
     json,
     logging::print_error_and_exit,
-    numbers,
     utils::{
         clone::structured_clone,
         primordials::{BasePrimordials, Primordial},
@@ -129,11 +128,13 @@ impl Vm {
                 let rt = unsafe {
                     let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
                     lexe_utils::shared_array_buffer::install_on_runtime(rt);
+                    rquickjs::qjs::JS_SetCanBlock(rt, true);
                     lexe_utils::perf::install_gc_hook(rt);
                     rt
                 };
                 let initialized = (|| {
                     BasePrimordials::init(&ctx)?;
+                    lexe_utils::atomics::install(&ctx)?;
                     global_attachment.attach(&ctx)?;
                     self::init(&ctx)?;
                     #[cfg(feature = "process")]
@@ -499,7 +500,6 @@ fn init(ctx: &Ctx<'_>) -> Result<()> {
         Func::from(|ctx, value, options| structured_clone(&ctx, value, options)),
     )?;
 
-    numbers::redefine_prototype(ctx)?;
     json::redefine_static_methods(ctx)?;
 
     Ok(())

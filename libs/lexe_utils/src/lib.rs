@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pub mod accept;
 pub mod any_of;
+pub mod atomics;
 #[cfg(feature = "bytearray-buffer")]
 pub mod bytearray_buffer;
 pub mod bytes;

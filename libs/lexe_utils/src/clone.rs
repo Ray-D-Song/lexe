@@ -362,7 +362,7 @@ impl<'js> CloneGraph<'_, 'js> {
         if let Some(cloned) = try_clone_native(ctx, source.as_value())? {
             return Ok(cloned);
         }
-        if source.is_instance_of(&p.constructor_error) {
+        if source.is_error() {
             let (data, cause) = ErrorData::capture(p, source)?;
             let target = data.restore(p)?;
             if let Some(cause) = cause {

@@ -333,7 +333,7 @@ fn encode_node_inner<'js>(
                     return Ok(WireNode::SharedHandle(id));
                 }
             }
-            if object.is_instance_of(&primordials.constructor_error) {
+            if object.is_error() {
                 let (data, cause) = ErrorData::capture(&primordials, object)?;
                 let cause = cause
                     .map(|value| encode_index(ctx, &value, nodes, memo, handles))

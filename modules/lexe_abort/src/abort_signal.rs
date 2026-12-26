@@ -395,7 +395,7 @@ fn get_reason_or_dom_exception<'js>(
         reason.clone()
     } else {
         let ex = DOMException::new_with_name(ctx, name, String::new())?;
-        Class::instance(ctx.clone(), ex)?.into_value()
+        ex
     };
     Ok(reason)
 }
@@ -453,7 +453,7 @@ fn build_transferred_signal<'js>(ctx: &Ctx<'js>, shared_id: u64) -> Result<Value
             None => {
                 let ex =
                     DOMException::new_with_name(ctx, DOMExceptionName::AbortError, String::new())?;
-                Class::instance(ctx.clone(), ex)?.into_value()
+                ex
             },
         };
         sig.reason = Some(reason_val);
@@ -476,7 +476,7 @@ fn build_transferred_signal<'js>(ctx: &Ctx<'js>, shared_id: u64) -> Result<Value
                         DOMExceptionName::AbortError,
                         String::new(),
                     )?;
-                    Class::instance(ctx.clone(), ex)?.into_value()
+                    ex
                 },
             };
             instance.borrow_mut().set_reason(Opt(Some(reason_val)));
@@ -613,8 +613,9 @@ mod tests {
 
                 assert!(signal.borrow().aborted());
                 let reason = signal.borrow().reason().unwrap();
-                let reason = Class::<DOMException>::from_value(&reason).unwrap();
-                assert_eq!(reason.borrow().name(), "TimeoutError");
+                let reason = reason.as_object().unwrap();
+                assert_eq!(reason.get::<_, String>("name").unwrap(), "TimeoutError");
+                assert_eq!(reason.get::<_, u8>("code").unwrap(), 23);
 
                 let clear_timeout: Function = ctx.globals().get("clearTimeout").unwrap();
                 clear_timeout.call::<_, ()>((keep_alive,)).unwrap();

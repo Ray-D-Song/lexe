@@ -14,13 +14,13 @@ pub fn redefine_static_methods(ctx: &Ctx<'_>) -> Result<()> {
         r#"(function(json, fastParse, threshold) {
         const parseJSON = json.parse;
         const wellFormed = Function.prototype.call.bind(String.prototype.isWellFormed);
-        json.parse = function parse(text, reviver) {
+        json.parse = { parse(text, reviver) {
             // Keep the original UTF-16 input for callbacks, ToString
             // coercion, lone surrogates and the direct large-input parser.
             if (typeof reviver === "function" || typeof text !== "string" ||
                 text.length >= threshold || !wellFormed(text)) return parseJSON(text, reviver);
             return fastParse(text);
-        };
+        } }.parse;
     })"#,
     )?;
     install.call((

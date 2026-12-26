@@ -544,6 +544,8 @@ JS_EXTERN int JS_AddIntrinsicBigInt(JSContext *ctx);
 JS_EXTERN int JS_AddIntrinsicWeakRef(JSContext *ctx);
 JS_EXTERN int JS_AddPerformance(JSContext *ctx);
 JS_EXTERN int JS_AddIntrinsicDOMException(JSContext *ctx);
+JS_EXTERN JSValue JS_NewDOMException(JSContext *ctx, JSValueConst message, JSValueConst name);
+JS_EXTERN bool JS_GetDOMExceptionInfo(JSValueConst val, JSValue *message, JSValue *name);
 JS_EXTERN int JS_AddIntrinsicAToB(JSContext *ctx);
 
 /* for equality comparisons and sameness */
@@ -1175,6 +1177,12 @@ JS_EXTERN void JS_SetVMInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb);
 JS_EXTERN void JS_SetCanBlock(JSRuntime *rt, bool can_block);
 JS_EXTERN void JS_SetWorkerId(JSRuntime *rt, uint64_t id);
 JS_EXTERN void JS_WakeWorker(uint64_t id);
+/* The host keeps argv[0] and opaque alive until Finish, including on
+   cancellation. wake is called under the wait-list lock and may only signal. */
+JS_EXTERN JSValue JS_AtomicsWaitAsync(JSContext *ctx, JSValueConst *argv,
+                            void (*wake)(void *), void *opaque,
+                            void **ticket, uint64_t *duration_ns);
+JS_EXTERN bool JS_FinishAtomicsWait(JSContext *ctx, void *ticket);
 /* set the [IsHTMLDDA] internal slot */
 JS_EXTERN void JS_SetIsHTMLDDA(JSContext *ctx, JSValueConst obj);
 
@@ -1432,6 +1440,7 @@ typedef struct JSCFunctionListEntry {
 #define JS_CGETSET_DEF(name, fgetter, fsetter) { name, JS_PROP_CONFIGURABLE, JS_DEF_CGETSET, 0, { .getset = { .get = { .getter = fgetter }, .set = { .setter = fsetter } } } }
 #define JS_CGETSET_DEF2(name, fgetter, fsetter, prop_flags) { name, prop_flags, JS_DEF_CGETSET, 0, { .getset = { .get = { .getter = fgetter }, .set = { .setter = fsetter } } } }
 #define JS_CGETSET_MAGIC_DEF(name, fgetter, fsetter, magic) { name, JS_PROP_CONFIGURABLE, JS_DEF_CGETSET_MAGIC, magic, { .getset = { .get = { .getter_magic = fgetter }, .set = { .setter_magic = fsetter } } } }
+#define JS_CGETSET_MAGIC_DEF2(name, fgetter, fsetter, magic, flags) { name, flags, JS_DEF_CGETSET_MAGIC, magic, { .getset = { .get = { .getter_magic = fgetter }, .set = { .setter_magic = fsetter } } } }
 #define JS_PROP_STRING_DEF(name, cstr, prop_flags) { name, prop_flags, JS_DEF_PROP_STRING, 0, { .str = cstr } }
 #define JS_PROP_INT32_DEF(name, val, prop_flags) { name, prop_flags, JS_DEF_PROP_INT32, 0, { .i32 = val } }
 #define JS_PROP_INT64_DEF(name, val, prop_flags) { name, prop_flags, JS_DEF_PROP_INT64, 0, { .i64 = val } }

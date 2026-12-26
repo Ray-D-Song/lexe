@@ -1,6 +1,6 @@
 [package]
 name = "lexe_intl"
-description = "lexe Intl module - minimal internationalization support"
+description = "lexe Intl module - ECMAScript internationalization"
 version = "0.1.19"
 edition = "2021"
 license = "Apache-2.0"
@@ -12,8 +12,18 @@ name = "lexe_intl"
 path = "src/lib.rs"
 
 [dependencies]
+icu_collator = "=2.1.1"
+icu_casemap = "~2.1.1"
+icu_calendar = "~2.1.1"
+icu_locale = "~2.1.1"
 itoa = "1.0"
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-concatenated"] }
 rquickjs = { version = "=0.12.1", default-features = false }
 unicode-segmentation = "1.12"
 lexe_utils = { version = "0.1.19", path = "../../libs/lexe_utils" }
+
+zstd = { version = "0.13", default-features = false }
+
+[build-dependencies]
+serde_json = { version = "1", features = ["raw_value"] }
+zstd = { version = "0.13", default-features = false }

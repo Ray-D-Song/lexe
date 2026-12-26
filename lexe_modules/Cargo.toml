@@ -132,7 +132,7 @@ https = [
   "lexe_http?/http2",
 ]
 inspector = ["dep:lexe_inspector"]
-intl = ["lexe_intl"]
+intl = ["lexe_intl", "lexe_vm?/lexe_intl"]
 navigator = ["lexe_navigator"]
 net = ["lexe_net"]
 os = ["lexe_os/default"]

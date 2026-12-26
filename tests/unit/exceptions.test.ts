@@ -111,3 +111,30 @@ describe("DOMException('abc', 'def')", () => {
     }
   });
 });
+
+describe("DOMException intrinsic brand", () => {
+  it("requires construction and shares the native brand with atob and abort", () => {
+    expect(() => (DOMException as any)()).toThrow(TypeError);
+    expect(() => atob("⚓")).toThrow(DOMException);
+    const reason = AbortSignal.abort().reason;
+    expect(reason).toBeInstanceOf(DOMException);
+    expect((Error as any).isError(reason)).toBe(true);
+    expect((Error as any).isError(Object.create(DOMException.prototype))).toBe(false);
+    expect((Error as any).isError(DOMException.prototype)).toBe(false);
+  });
+
+  it("distinguishes an absent cause and clones only branded exceptions", () => {
+    const opts = { name: "AbortError", cause: undefined };
+    const ex = new DOMException("cancelled", opts as any);
+    expect(Object.getOwnPropertyDescriptor(ex, "cause")).toEqual({
+      value: undefined, writable: true, enumerable: false, configurable: true,
+    });
+    expect(ex.code).toBe(20);
+    const copy = structuredClone(ex);
+    expect(copy).toBeInstanceOf(DOMException);
+    expect(copy.stack).toBe(ex.stack);
+    expect(copy.name).toBe("AbortError");
+    const fake = structuredClone(Object.create(DOMException.prototype));
+    expect(fake).not.toBeInstanceOf(DOMException);
+  });
+});

@@ -870,39 +870,3 @@ pub(crate) fn resolve_locale_arg<'js>(
         .next()
         .unwrap_or_else(|| "en-US".to_string()))
 }
-
-pub(super) fn supported_locales_of<'js>(
-    ctx: Ctx<'js>,
-    locales: Opt<Value<'js>>,
-    options: Opt<Value<'js>>,
-) -> Result<Vec<String>> {
-    let mut list = canonicalize_locale_list(&ctx, locales.0)?;
-    if let Some(options) = options.0 {
-        if options.is_null() {
-            return Err(Exception::throw_type(
-                &ctx,
-                "Cannot convert null to options",
-            ));
-        }
-        if let Some(opts) = options.as_object() {
-            let matcher: Value = opts.get("localeMatcher")?;
-            if !matcher.is_undefined()
-                && !matches!(
-                    matcher.get::<Coerced<String>>()?.as_str(),
-                    "lookup" | "best fit"
-                )
-            {
-                return Err(Exception::throw_range(&ctx, "Invalid localeMatcher option"));
-            }
-        }
-    }
-    list.retain(|tag| crate::cldr_data::lookup_locale(tag).is_some());
-    Ok(list)
-}
-
-pub(super) fn get_canonical_locales<'js>(
-    ctx: Ctx<'js>,
-    locales: Opt<Value<'js>>,
-) -> Result<Vec<String>> {
-    canonicalize_locale_list(&ctx, locales.0)
-}

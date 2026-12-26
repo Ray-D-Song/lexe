@@ -328,6 +328,43 @@ describe("worker_threads Worker spawn", () => {
     expect(getEnvironmentData("lexe-worker-env-key")).toEqual({ v: 42 });
   });
 
+  it("handles immediate results, FIFO signalling and deadlines for waitAsync", async () => {
+    const data = new Int32Array(new SharedArrayBuffer(8));
+    const wait = (Atomics as any).waitAsync;
+    expect(Atomics.wait(data, 0, 0, 0)).toBe("timed-out");
+    expect(wait(data, 0, 1)).toEqual({ async: false, value: "not-equal" });
+    expect(wait(data, 0, 0, 0)).toEqual({ async: false, value: "timed-out" });
+    const first = wait(data, 0, 0);
+    const second = wait(data, 0, 0, 10);
+    expect(first.async).toBe(true);
+    expect(Atomics.notify(data, 1)).toBe(0);
+    expect(Atomics.notify(data, 0, 1)).toBe(1);
+    expect(await first.value).toBe("ok");
+    const keepAlive = setTimeout(() => {}, 1000);
+    try {
+      expect(await second.value).toBe("timed-out");
+      expect(Atomics.notify(data, 0)).toBe(0);
+    } finally {
+      clearTimeout(keepAlive);
+    }
+  });
+
+  it("wakes a queued BigInt wait from a worker sharing the same byte address", async () => {
+    const { Worker } = await import("node:worker_threads");
+    const buffer = new SharedArrayBuffer(16);
+    const waiter = (Atomics as any).waitAsync(new BigInt64Array(buffer), 1, 0n, 5000);
+    const worker = new Worker(`
+      const { workerData, parentPort } = require("node:worker_threads");
+      parentPort.postMessage(Atomics.notify(new Int32Array(workerData, 8), 0));
+    `, { eval: true, workerData: buffer });
+    const result = await new Promise((resolve, reject) => {
+      worker.once("message", resolve);
+      worker.once("error", reject);
+    });
+    expect(result).toBe(1);
+    expect(await waiter.value).toBe("ok");
+  });
+
   it("shares SharedArrayBuffer and Atomics across workers", async () => {
     const { Worker } = await import("node:worker_threads");
     const { join } = await import("node:path");

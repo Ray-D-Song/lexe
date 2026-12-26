@@ -170,6 +170,17 @@ extern "C" {
     pub fn JS_SetWorkerId(rt: *mut JSRuntime, id: u64);
     pub fn JS_SetVMInterruptHandler(rt: *mut JSRuntime, cb: JSInterruptHandler);
     pub fn JS_WakeWorker(id: u64);
+    pub fn JS_NewDOMException(ctx: *mut JSContext, message: JSValueConst, name: JSValueConst) -> JSValue;
+    pub fn JS_GetDOMExceptionInfo(val: JSValueConst, message: *mut JSValue, name: *mut JSValue) -> bool;
+    pub fn JS_AtomicsWaitAsync(
+        ctx: *mut JSContext,
+        argv: *mut JSValueConst,
+        wake: unsafe extern "C" fn(*mut core::ffi::c_void),
+        opaque: *mut core::ffi::c_void,
+        ticket: *mut *mut core::ffi::c_void,
+        duration_ns: *mut u64,
+    ) -> JSValue;
+    pub fn JS_FinishAtomicsWait(ctx: *mut JSContext, ticket: *mut core::ffi::c_void) -> bool;
     pub fn JS_ValueToModule(val: JSValueConst) -> *mut JSModuleDef;
     pub fn JS_ModuleToValue(ctx: *mut JSContext, m: *mut JSModuleDef) -> JSValue;
     pub fn JS_GetModuleReqCount(m: *mut JSModuleDef) -> c_int;

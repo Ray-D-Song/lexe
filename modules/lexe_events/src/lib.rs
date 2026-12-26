@@ -1288,8 +1288,9 @@ impl ModuleDef for EventsModule {
   // Keep the JS dispatch site in listener stacks. Native callbacks alone
   // would attribute an exception in a listener to the caller of emit().
   const dispatch = EventEmitter.prototype.emit;
+  const apply = Reflect.apply;
   EventEmitter.prototype.emit = function emit(event) {
-    return Reflect.apply(dispatch, this, arguments);
+    return apply(dispatch, this, arguments);
   };
   Object.defineProperty(nativeCtor.prototype, "constructor", {
     value: EventEmitter,

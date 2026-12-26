@@ -102,3 +102,39 @@ describe("ES2024 RegExp /v (unicodeSets)", () => {
     expect(() => new RegExp("\\p{RGI_Emoji}", "u")).toThrow(SyntaxError);
   });
 });
+
+describe("RegExp modifiers and capture lifetime", () => {
+  it("scopes flag changes across alternatives, quantifiers and lookbehind", () => {
+    const re = new RegExp("^(?i:a(?-i:b)|c)+D$");
+    expect(re.test("AbcCD")).toBe(true);
+    expect(re.test("ABD")).toBe(false);
+    expect(re.test("Abd")).toBe(false);
+    expect(new RegExp("(?<=a)(?m:^b)|(?s-:c.d)").test("c\nd")).toBe(true);
+    expect(new RegExp("(?m:^a)(?s:.)b").test("x\na\nb")).toBe(true);
+    expect(new RegExp("(?i:\\p{Lu})", "u").test("z")).toBe(true);
+    expect(new RegExp("(?i:\\b\\w\\b)", "u").test("ſ")).toBe(true);
+    for (const flags of ["i-i", "ii", "-", "u", "g"]) {
+      expect(() => new RegExp(`(?${flags}:a)`)).toThrow(SyntaxError);
+    }
+  });
+
+  it("shares names only across disjoint branches and clears skipped captures", () => {
+    const re = new RegExp("(?:(?:(?<x>a)|(?<x>b))\\k<x>){2}", "d");
+    const match = re.exec("aabb")!;
+    expect(match[1]).toBeUndefined();
+    expect(match.groups!.x).toBe("b");
+    expect(match.indices!.groups!.x).toEqual([2, 3]);
+    expect(re.exec("bbaa")!.groups!.x).toBe("a");
+    expect(/(?:(a)|(b)){2}/.exec("ab")![1]).toBeUndefined();
+    expect(() => new RegExp("(?<x>a)(?:b|(?<x>c))")).toThrow(SyntaxError);
+  });
+
+  it("advances empty global matches by full code points for v and u", () => {
+    for (const flags of ["gv", "gu"]) {
+      const pattern = new RegExp("", flags);
+      expect(Array.from("😀a".matchAll(pattern), (m) => m.index)).toEqual([0, 2, 3]);
+      expect("😀a".replace(pattern, "|")).toBe("|😀|a|");
+      expect("😀a".split(pattern)).toEqual(["😀", "a"]);
+    }
+  });
+});

@@ -1,22 +1,12 @@
 # lexe_intl
 
-Minimal internationalization support for lexe. Provides a subset of `Intl` functionality focused on timezone support.
+Each realm installs its own ECMA-402 constructors and locale-sensitive built-ins. JavaScript handles observable conversions, options, prototypes and formatting parts. ICU4X supplies collation, case mapping, locale expansion and calendars. Jiff supplies time-zone rules. Segment boundaries use UTF-16 indexes over the original input.
 
-## Features
+## Data
 
-- **Intl.DateTimeFormat** - Minimal implementation supporting `format()`, `formatToParts()`, and `resolvedOptions()`
-- **Date.prototype.toLocaleString** - Enhanced to support the `timeZone` option
-- **dayjs compatibility** - Enables the dayjs timezone plugin without polyfills
+Normal builds use the checked-in CLDR tables under `src/ecma402/data`. The build script compresses them and separates localized patterns into individual rows for lazy loading. A formatter only materializes the rows it uses. Selected date, unit, currency, relative-time and compact-number patterns cover 35 locale families with parent and English fallback. This is not a complete ICU data distribution. See `generate.mjs` for the exact coverage.
 
-## API
-
-### `Intl.DateTimeFormat`
-
-Minimal implementation for timezone-aware date formatting.
-
-### `Date.prototype.toLocaleString`
-
-Enhanced to support the `timeZone` option for timezone conversion.
+To refresh the data, unpack version 47.0.0 of the cldr-core, cldr-bcp47, cldr-numbers-full, cldr-misc-full, cldr-units-full, cldr-dates-full and cldr-localenames-full npm packages into matching directories under one parent directory. Run `node generate.mjs /path/to/parent` here with Node 24.3.0 and ICU 77.1. Retain the [Unicode license](src/ecma402/data/UNICODE-LICENSE). The generator uses ICU at generation time for matching available identifiers, supported values and preferences. Neither npm packages nor Node are required by Lexe at runtime.
 
 ## Examples
 

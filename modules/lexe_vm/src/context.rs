@@ -687,6 +687,9 @@ pub fn create_context_with_prefix<'js>(
 }
 
 fn install_child_globals(child_ctx: &Ctx<'_>, codegen_wasm: bool) -> Result<()> {
+    lexe_utils::atomics::install(child_ctx)?;
+    #[cfg(feature = "lexe_intl")]
+    lexe_intl::init(child_ctx)?;
     // Context consoles have no output sink until one is provided by the
     // sandbox. Create the functions inside this realm, with no host references.
     child_ctx.eval::<(), _>(r#"(() => {
