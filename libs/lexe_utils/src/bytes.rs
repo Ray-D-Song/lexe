@@ -359,7 +359,7 @@ impl<'js> ObjectBytes<'js> {
     ) -> Result<Option<(ArrayBuffer<'js>, usize, usize)>> {
         match typed_array_view_bounds(ta) {
             Ok(b) => Ok(Some(b)),
-            Err(msg) => Err(Exception::throw_message(ta.ctx(), msg.as_ref())),
+            Err(msg) => Err(Exception::throw_type(ta.ctx(), msg.as_ref())),
         }
     }
 }

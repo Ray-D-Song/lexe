@@ -485,35 +485,21 @@ impl<'js> WritableStream<'js> {
         let objects_class = objects.into_inner();
 
         // Upon fulfillment of promise,
-        let _ = upon_promise::<Value<'js>, _>(ctx.clone(), promise, {
-            let objects_class = objects_class.clone();
-            move |_, result| {
+        let _ = upon_promise(
+            ctx.clone(),
+            promise,
+            (objects_class.clone(), abort_request.promise),
+            |(objects_class, abort_promise), _, result| {
                 let objects =
                     WritableStreamObjects::from_class_no_writer(objects_class).refresh_writer();
                 match result {
-                    // Upon fulfillment of promise,
-                    Ok(_) => {
-                        // Resolve abortRequest’s promise with undefined.
-                        let () = abort_request.promise.resolve_undefined()?;
-                        // Perform ! WritableStreamRejectCloseAndClosedPromiseIfNeeded(stream).
-                        WritableStream::writable_stream_reject_close_and_closed_promise_if_needed(
-                            objects,
-                        )?;
-                        Ok(())
-                    },
-                    // Upon rejection of promise with reason reason,
-                    Err(reason) => {
-                        // Reject abortRequest’s promise with reason.
-                        let () = abort_request.promise.reject(reason)?;
-                        // Perform ! WritableStreamRejectCloseAndClosedPromiseIfNeeded(stream).
-                        WritableStream::writable_stream_reject_close_and_closed_promise_if_needed(
-                            objects,
-                        )?;
-                        Ok(())
-                    },
+                    Ok(_) => abort_promise.resolve_undefined()?,
+                    Err(reason) => abort_promise.reject(reason)?,
                 }
-            }
-        })?;
+                WritableStream::writable_stream_reject_close_and_closed_promise_if_needed(objects)?;
+                Ok(())
+            },
+        )?;
 
         Ok(WritableStreamObjects::from_class(objects_class))
     }

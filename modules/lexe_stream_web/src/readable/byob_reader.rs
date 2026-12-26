@@ -284,11 +284,12 @@ impl<'js> ReadableStreamBYOBReader<'js> {
                     objects: ReadableStreamBYOBObjects<'js>,
                     chunk: Value<'js>,
                 ) -> Result<ReadableStreamBYOBObjects<'js>> {
+                    let classes = objects.into_inner();
                     self.promise.resolve(ReadableStreamReadResult {
                         value: Some(chunk),
                         done: false,
                     })?;
-                    Ok(objects)
+                    Ok(ReadableStreamObjects::from_class(classes))
                 }
 
                 // close steps, given chunk
@@ -298,11 +299,12 @@ impl<'js> ReadableStreamBYOBReader<'js> {
                     objects: ReadableStreamBYOBObjects<'js>,
                     chunk: Value<'js>,
                 ) -> Result<ReadableStreamBYOBObjects<'js>> {
+                    let classes = objects.into_inner();
                     self.promise.resolve(ReadableStreamReadResult {
                         value: Some(chunk),
                         done: true,
                     })?;
-                    Ok(objects)
+                    Ok(ReadableStreamObjects::from_class(classes))
                 }
 
                 // error steps, given e

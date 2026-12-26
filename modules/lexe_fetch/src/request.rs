@@ -127,6 +127,7 @@ impl<'js> Request<'js> {
             agent: None,
         };
 
+        let mut source = None;
         if input.is_string() {
             request.url = usv_string(&ctx, &input)?;
         } else if let Ok(url) = URL::from_js(&ctx, input.clone()) {
@@ -135,13 +136,7 @@ impl<'js> Request<'js> {
             let obj = input.as_object().expect("input is an object");
             // Check if input is a Request - if so, transfer body (mark original as used)
             if let Some(input_request) = Class::<Request>::from_object(obj) {
-                let input_req = input_request.borrow_mut();
-                if input_req.has_unusable_body() {
-                    return Err(Exception::throw_type(
-                        &ctx,
-                        "Cannot construct Request from a Request with an already used or locked body",
-                    ));
-                }
+                let input_req = input_request.borrow();
                 request.url = input_req.url.clone();
                 request.method = input_req.method.clone();
                 request.mode = input_req.mode.clone();
@@ -157,27 +152,8 @@ impl<'js> Request<'js> {
                         headers.borrow().clone(),
                     )?);
                 }
-                // Transfer body only when caller options do not override the body.
-                let caller_overrides_body = options
-                    .0
-                    .as_ref()
-                    .and_then(|v| v.as_object())
-                    .and_then(|o| o.get_optional::<_, Value>("body").ok().flatten())
-                    .is_some();
-                if !caller_overrides_body {
-                    let mut body_guard = input_req.body.write().unwrap();
-                    if let BodyVariant::Provided(ref mut provided) = &mut *body_guard {
-                        if let Some(body_value) = provided.take() {
-                            request.body = RwLock::new(BodyVariant::Provided(Some(body_value)));
-                        }
-                    }
-                    drop(body_guard);
-                    let stream = input_req.body_stream.write().unwrap().take();
-                    if stream.is_some() {
-                        *request.body_stream.write().unwrap() = stream;
-                    }
-                }
                 drop(input_req);
+                source = Some(input_request);
             } else {
                 assign_request(&mut request, ctx.clone(), obj)?;
             }
@@ -185,6 +161,30 @@ impl<'js> Request<'js> {
         if let Some(options) = options.0 {
             if let Some(obj) = options.as_object() {
                 assign_request(&mut request, ctx.clone(), obj)?;
+            }
+        }
+        // Resolve overrides once before disturbing the input. A used source
+        // is still a valid template if the caller supplies a new body.
+        if let Some(source) = source {
+            if matches!(*request.body.read().unwrap(), BodyVariant::Empty) {
+                let input_req = source.borrow();
+                if input_req.has_unusable_body() {
+                    return Err(Exception::throw_type(
+                        &ctx,
+                        "Cannot construct Request from a Request with an already used or locked body",
+                    ));
+                }
+                let mut body_guard = input_req.body.write().unwrap();
+                if let BodyVariant::Provided(ref mut provided) = &mut *body_guard {
+                    if let Some(body_value) = provided.take() {
+                        request.body = RwLock::new(BodyVariant::Provided(Some(body_value)));
+                    }
+                }
+                drop(body_guard);
+                let stream = input_req.body_stream.write().unwrap().take();
+                if stream.is_some() {
+                    *request.body_stream.write().unwrap() = stream;
+                }
             }
         }
         if request.headers.is_none() {
@@ -264,7 +264,7 @@ impl<'js> Request<'js> {
 
         let body = self.body.read().unwrap();
         match &*body {
-            BodyVariant::Provided(value) => value.is_none(),
+            BodyVariant::Provided(value) => crate::body_helpers::provided_body_used(value),
             BodyVariant::Empty => false,
         }
     }

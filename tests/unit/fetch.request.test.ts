@@ -451,3 +451,14 @@ it("preserves request policy and repairs lone surrogates when cloning a string b
   expect(() => new Request(url, { credentials: "bad" as any })).toThrow(TypeError);
   expect(() => new Request(url, { referrer: "bad" })).toThrow(TypeError);
 });
+
+it("overrides a consumed Request body without reading the initializer twice", async () => {
+  const request = new Request("https://example.test", { method: "POST", body: "original" });
+  expect(await request.text()).toBe("original");
+  let calls = 0;
+  const next = new Request(request, { get body() { calls++; return "new"; } });
+  expect(calls).toBe(1);
+  expect(await next.text()).toBe("new");
+  expect(() => new Request(request)).toThrow(TypeError);
+  await expect(fetch("https://example.test", { method: "HEAD", body: "x" })).rejects.toThrow(TypeError);
+});

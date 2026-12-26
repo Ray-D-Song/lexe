@@ -2,18 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 #![allow(clippy::uninlined_format_args)]
 
-use std::{collections::BTreeMap, rc::Rc};
+use std::rc::Rc;
 
 use hyper::HeaderMap;
 use lexe_utils::{
-    class::{CustomInspect, IteratorDef},
-    object::map_to_entries,
+    class::CustomInspect,
     primordials::{BasePrimordials, Primordial},
-    result::ResultExt,
 };
 use rquickjs::{
-    atom::PredefinedAtom, class::Trace, methods, prelude::Opt, Array, Coerced, Ctx, Exception,
-    FromJs, Function, IntoJs, Iterable, JsLifetime, Null, Object, Result, Symbol, Value,
+    atom::PredefinedAtom,
+    class::Trace,
+    methods,
+    prelude::{Func, Opt, This},
+    Array, Class, Coerced, Ctx, Exception, FromJs, Function, IntoJs, JsLifetime, Null, Object,
+    Result, Symbol, Value,
 };
 
 const HEADERS_KEY_COOKIE: &str = "cookie";
@@ -47,7 +49,10 @@ impl Headers {
     #[qjs(constructor)]
     pub fn new<'js>(ctx: Ctx<'js>, init: Opt<Value<'js>>) -> Result<Self> {
         if let Some(init) = init.into_inner() {
-            if init.is_null() || init.is_number() {
+            if init.is_undefined() {
+                return Ok(Self::default());
+            }
+            if !init.is_object() {
                 return Err(Exception::throw_type(&ctx, "Invalid argument"));
             }
             return Self::from_value(&ctx, init, HeadersGuard::None);
@@ -60,13 +65,14 @@ impl Headers {
     }
 
     pub fn append<'js>(&mut self, ctx: Ctx<'js>, key: String, value: Value<'js>) -> Result<()> {
-        let key: ImmutableString = key.to_lowercase().into();
+        let key: ImmutableString = key.to_ascii_lowercase().into();
         if !is_http_header_name(&key) {
             return Err(Exception::throw_type(&ctx, "Invalid key"));
         }
 
-        let mut value = coerce_to_string(&ctx, value)?;
+        let mut value = byte_string(&ctx, value)?;
         normalize_header_value_inplace(&ctx, &mut value)?;
+        self.ensure_mutable(&ctx)?;
         if self.guard == HeadersGuard::RequestNoCors {
             let val = value.split(',').next().unwrap_or("").trim();
             if !is_cors_safelisted_request_header(&key, val) {
@@ -77,16 +83,13 @@ impl Headers {
             }
             value = val.into();
         };
-        if !is_http_header_value(&value) {
-            return Err(Exception::throw_type(&ctx, "Invalid value of key"));
-        }
 
         self.append_value(key, value.into());
         Ok(())
     }
 
     pub fn get<'js>(&self, ctx: Ctx<'js>, key: String) -> Result<Value<'js>> {
-        let key: ImmutableString = key.to_lowercase().into();
+        let key: ImmutableString = key.to_ascii_lowercase().into();
         if !is_http_header_name(&key) {
             return Err(Exception::throw_type(&ctx, "Invalid key"));
         }
@@ -124,7 +127,7 @@ impl Headers {
     }
 
     pub fn has<'js>(&self, ctx: Ctx<'js>, key: String) -> Result<bool> {
-        let key: ImmutableString = key.to_lowercase().into();
+        let key: ImmutableString = key.to_ascii_lowercase().into();
         if !is_http_header_name(&key) {
             return Err(Exception::throw_type(&ctx, "Invalid key"));
         }
@@ -133,13 +136,14 @@ impl Headers {
     }
 
     pub fn set<'js>(&mut self, ctx: Ctx<'js>, key: String, value: Value<'js>) -> Result<()> {
-        let key: ImmutableString = key.to_lowercase().into();
+        let key: ImmutableString = key.to_ascii_lowercase().into();
         if !is_http_header_name(&key) {
             return Err(Exception::throw_type(&ctx, "Invalid key"));
         }
 
-        let mut value = coerce_to_string(&ctx, value)?;
+        let mut value = byte_string(&ctx, value)?;
         normalize_header_value_inplace(&ctx, &mut value)?;
+        self.ensure_mutable(&ctx)?;
         if self.guard == HeadersGuard::RequestNoCors {
             let val = value.split(',').next().unwrap_or("").trim();
             if !is_cors_safelisted_request_header(&key, val) {
@@ -147,65 +151,20 @@ impl Headers {
             }
             value = val.into();
         }
-        if !is_http_header_value(&value) {
-            return Err(Exception::throw_type(&ctx, "Invalid value of key"));
-        }
 
-        if key.as_ref() == HEADERS_KEY_SET_COOKIE {
-            self.headers.retain(|(k, _)| k != &key);
-            self.headers.push((key, value.into()));
-        } else {
-            match self.headers.iter_mut().find(|(k, _)| k == &key) {
-                Some((_, existing_value)) => *existing_value = value.into(),
-                None => self.headers.push((key, value.into())),
-            }
-        }
+        self.headers.retain(|(k, _)| k != &key);
+        self.append_value(key, value.into());
         Ok(())
     }
 
     pub fn delete<'js>(&mut self, ctx: Ctx<'js>, key: String) -> Result<()> {
-        let key: ImmutableString = key.to_lowercase().into();
+        let key: ImmutableString = key.to_ascii_lowercase().into();
         if !is_http_header_name(&key) {
             return Err(Exception::throw_type(&ctx, "Invalid key"));
         }
 
+        self.ensure_mutable(&ctx)?;
         self.headers.retain(|(k, _)| k != &key);
-        Ok(())
-    }
-
-    pub fn keys<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        Iterable::from(
-            self.headers
-                .iter()
-                .map(|(k, _)| k.to_string())
-                .collect::<Vec<_>>(),
-        )
-        .into_js(&ctx)
-    }
-
-    pub fn values<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        Iterable::from(
-            self.headers
-                .iter()
-                .map(|(_, v)| v.to_string())
-                .collect::<Vec<_>>(),
-        )
-        .into_js(&ctx)
-    }
-
-    pub fn entries<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        self.js_iterator(ctx)
-    }
-
-    #[qjs(rename = PredefinedAtom::SymbolIterator)]
-    pub fn iterator<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        self.js_iterator(ctx)
-    }
-
-    pub fn for_each(&self, callback: Function<'_>) -> Result<()> {
-        for (k, v) in &self.headers {
-            () = callback.call((v.as_ref(), k.as_ref()))?;
-        }
         Ok(())
     }
 
@@ -216,27 +175,51 @@ impl Headers {
 }
 
 impl Headers {
+    pub(crate) fn init_iteration<'js>(ctx: &Ctx<'js>) -> Result<()> {
+        fn read<'js>(ctx: Ctx<'js>, this: Value<'js>, index: Opt<usize>) -> Result<Value<'js>> {
+            let class = Class::<Headers>::from_value(&this)
+                .map_err(|_| Exception::throw_type(&ctx, "Invalid Headers receiver"))?;
+            if let Some(index) = index.0 {
+                let headers = class.borrow();
+                if let Some((key, value)) = headers.headers.get(index) {
+                    return vec![key.as_ref(), value.as_ref()].into_js(&ctx);
+                }
+            }
+            Ok(Value::new_undefined(ctx))
+        }
+        let install: Function = ctx.eval(include_str!("headers.js"))?;
+        install.call((Class::<Headers>::prototype(ctx)?, Func::from(read)))
+    }
+
+    pub(crate) fn make_immutable(&mut self) {
+        self.guard = HeadersGuard::Immutable;
+    }
+
+    fn ensure_mutable(&self, ctx: &Ctx<'_>) -> Result<()> {
+        if self.guard == HeadersGuard::Immutable {
+            return Err(Exception::throw_type(ctx, "Headers are immutable"));
+        }
+        Ok(())
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.headers.iter().map(|(k, v)| (k.as_ref(), v.as_ref()))
     }
 
     fn append_value(&mut self, key: ImmutableString, value: ImmutableString) {
-        let str_key = key.as_ref();
-        if str_key == HEADERS_KEY_SET_COOKIE {
-            self.headers.push((key, value));
-            return;
-        }
-        if let Some((_, existing_value)) = self.headers.iter_mut().find(|(k, _)| k == &key) {
-            let mut new_value = String::with_capacity(existing_value.len() + 2 + value.len());
-            new_value.push_str(existing_value);
-            match str_key {
-                HEADERS_KEY_COOKIE => new_value.push_str("; "),
-                _ => new_value.push_str(", "),
-            }
-            new_value.push_str(&value);
-            *existing_value = new_value.into();
+        // Iteration is live. Keep the list sorted by normalized name, with
+        // stable insertion order for the separate Set-Cookie fields.
+        let at = self.headers.partition_point(|(k, _)| k <= &key);
+        if key.as_ref() != HEADERS_KEY_SET_COOKIE && at > 0 && self.headers[at - 1].0 == key {
+            let old = &mut self.headers[at - 1].1;
+            let sep = if key.as_ref() == HEADERS_KEY_COOKIE {
+                "; "
+            } else {
+                ", "
+            };
+            *old = [old.as_ref(), sep, value.as_ref()].concat().into();
         } else {
-            self.headers.push((key, value));
+            self.headers.insert(at, (key, value));
         }
     }
 
@@ -245,26 +228,9 @@ impl Headers {
             headers: Vec::with_capacity(header_map.len()),
             guard,
         };
-        for name in header_map.keys() {
-            let mut values = header_map.get_all(name).iter();
-            let Some(first) = values.next() else { continue };
-            let mut combined = String::from_utf8_lossy(first.as_bytes());
-            for value in values {
-                let next = String::from_utf8_lossy(value.as_bytes());
-                if name == HEADERS_KEY_SET_COOKIE {
-                    result.headers.push((name.as_str().into(), combined.into()));
-                    combined = next;
-                } else {
-                    let text = combined.to_mut();
-                    text.push_str(if name == HEADERS_KEY_COOKIE {
-                        "; "
-                    } else {
-                        ", "
-                    });
-                    text.push_str(&next);
-                }
-            }
-            result.headers.push((name.as_str().into(), combined.into()));
+        for (name, value) in header_map {
+            let value: String = value.as_bytes().iter().copied().map(char::from).collect();
+            result.append_value(name.as_str().into(), value.into());
         }
         Ok(result)
     }
@@ -281,106 +247,56 @@ impl Headers {
     }
 
     pub fn from_value<'js>(ctx: &Ctx<'js>, value: Value<'js>, guard: HeadersGuard) -> Result<Self> {
-        if value.is_array() {
-            let array = unsafe { value.into_array().unwrap_unchecked() };
-            return Self::from_array(ctx, array, guard);
-        }
-
-        if let Some(obj) = value.as_object() {
-            if obj.contains_key(Symbol::iterator(ctx.clone()))? {
-                let array: Array = BasePrimordials::get(ctx)?
-                    .function_array_from
-                    .call((value,))?;
-                return Self::from_array(ctx, array, guard);
-            } else if obj.instance_of::<Headers>() {
-                return Headers::from_js(ctx, value);
-            } else {
-                let map: BTreeMap<String, Coerced<String>> = value.get().unwrap_or_default();
-                return Ok(Self::from_map(ctx, map, guard));
-            }
-        }
-
-        Ok(Self {
-            headers: vec![],
+        let mut result = Self {
+            headers: Vec::new(),
             guard,
-        })
-    }
-
-    pub fn from_map(
-        ctx: &Ctx<'_>,
-        map: BTreeMap<String, Coerced<String>>,
-        guard: HeadersGuard,
-    ) -> Self {
-        let headers = map
-            .into_iter()
-            .filter_map(|(k, v)| {
-                if !is_http_header_name(&k) {
-                    return None;
-                }
-                let mut value = v.0;
-                let _ = normalize_header_value_inplace(ctx, &mut value);
-                Some((k.to_lowercase().into(), value.into()))
-            })
-            .collect::<Vec<(Rc<str>, Rc<str>)>>();
-
-        Self { headers, guard }
-    }
-
-    fn from_array<'js>(ctx: &Ctx<'js>, array: Array<'js>, guard: HeadersGuard) -> Result<Self> {
-        let mut headers: Vec<(ImmutableString, ImmutableString)> = Vec::new();
-
-        for entry in array.into_iter().flatten() {
-            if let Some(array_entry) = entry.as_array() {
-                if array_entry.len() % 2 != 0 {
-                    return Err(Exception::throw_type(ctx, "Header arrays are not paired"));
-                }
-
-                let raw_key = array_entry.get::<String>(0)?.to_lowercase();
-                let key: Rc<str> = ImmutableString::from(raw_key.clone());
-                if !is_http_header_name(&key) {
-                    return Err(Exception::throw_type(ctx, "Invalid key"));
-                }
-
-                let raw_value = array_entry.get::<Value>(1)?;
-                let value: ImmutableString = coerce_to_string(ctx, raw_value)?.into();
-                if !is_http_header_value(&value) {
-                    return Err(Exception::throw_type(ctx, "Invalid value of key"));
-                }
-
-                if raw_key == HEADERS_KEY_SET_COOKIE {
-                    headers.push((key, value));
-                    continue;
-                }
-
-                if let Some((_, existing_value)) = headers.iter_mut().find(|(k, _)| *k == key) {
-                    let mut new_value = existing_value.to_string();
-
-                    match raw_key.as_str() {
-                        HEADERS_KEY_COOKIE => new_value.push_str("; "),
-                        _ => new_value.push_str(", "),
-                    }
-
-                    new_value.push_str(&value);
-                    *existing_value = ImmutableString::from(new_value);
-                } else {
-                    headers.push((key, value));
-                }
-            }
+        };
+        if value.is_null() || value.is_undefined() {
+            return Ok(result);
         }
-
-        headers.sort_by(|a, b| a.0.cmp(&b.0));
-
-        Ok(Self { headers, guard })
+        let Some(obj) = value.as_object() else {
+            return Err(Exception::throw_type(ctx, "Invalid HeadersInit"));
+        };
+        let iterator: Value = obj.get(Symbol::iterator(ctx.clone()))?;
+        if !iterator.is_null() && !iterator.is_undefined() {
+            let entries = sequence(ctx, value, iterator)?;
+            for entry in entries.iter::<Value>() {
+                let entry = entry?;
+                let pair = entry
+                    .as_object()
+                    .ok_or_else(|| Exception::throw_type(ctx, "Expected a header pair"))?;
+                let iterator = pair.get(Symbol::iterator(ctx.clone()))?;
+                let pair = sequence(ctx, entry, iterator)?;
+                if pair.len() != 2 {
+                    return Err(Exception::throw_type(ctx, "Expected a header pair"));
+                }
+                let key = byte_string(ctx, pair.get(0)?)?;
+                result.append(ctx.clone(), key, pair.get(1)?)?;
+            }
+        } else {
+            lexe_utils::primordials::for_each_record_key(obj, |key| {
+                let name = byte_string(ctx, key.clone())?;
+                result.append(ctx.clone(), name, obj.get(key)?)
+            })?;
+        }
+        Ok(result)
     }
 }
 
-impl<'js> IteratorDef<'js> for Headers {
-    fn js_entries(&self, ctx: Ctx<'js>) -> Result<Array<'js>> {
-        map_to_entries(
-            &ctx,
-            self.headers.iter().map(|(k, v)| (k.as_ref(), v.as_ref())),
-        )
-    }
+// The sequence overload already did GetMethod. Avoid a second observable
+// Symbol.iterator lookup while still using the intrinsic iterator protocol.
+fn sequence<'js>(ctx: &Ctx<'js>, receiver: Value<'js>, method: Value<'js>) -> Result<Array<'js>> {
+    let method = method
+        .into_function()
+        .ok_or_else(|| Exception::throw_type(ctx, "Expected an iterable"))?;
+    let iter: Value = method.call((This(receiver),))?;
+    let holder = Object::new(ctx.clone())?;
+    holder.set(
+        Symbol::iterator(ctx.clone()),
+        Func::from(move || iter.clone()),
+    )?;
+    let from = BasePrimordials::get(ctx)?.function_array_from.clone();
+    from.call((holder,))
 }
 
 impl<'js> CustomInspect<'js> for Headers {
@@ -394,22 +310,15 @@ impl<'js> CustomInspect<'js> for Headers {
     }
 }
 
-fn coerce_to_string<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<String> {
-    if value.is_null() {
-        Ok("null".into())
-    } else if value.is_undefined() {
-        Ok("undefined".into())
-    } else if let Some(v) = value.as_bool() {
-        Ok(v.to_string())
-    } else if let Some(v) = value.as_number() {
-        Ok(v.to_string())
-    } else if let Some(s) = value.as_string() {
-        s.to_string()
-    } else {
-        // fallback: try JSON.stringify or [object Object]
-        let base_primordials = BasePrimordials::get(ctx)?;
-        base_primordials.constructor_string.construct((value,))
+fn byte_string<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<String> {
+    let text = Coerced::<String>::from_js(ctx, value)?.0;
+    if text.chars().any(|ch| ch as u32 > 255) {
+        return Err(Exception::throw_type(
+            ctx,
+            "Cannot convert value to ByteString",
+        ));
     }
+    Ok(text)
 }
 
 // 3.2.6.  Field Value Components
@@ -428,71 +337,16 @@ fn is_http_header_name(name: &str) -> bool {
     })
 }
 
-fn is_http_header_value(value: &str) -> bool {
-    value.chars().all(|c| {
-        c == '\t'                // HTAB
-        || c == ' '              // SP
-        || (('\u{21}'..='\u{7E}').contains(&c)) // VCHAR range
-        || c == '\u{0C}'         // Form Feed
-        || c == '\u{00A0}' // NBSP
-    })
-}
-
 fn normalize_header_value_inplace(ctx: &Ctx<'_>, text: &mut String) -> Result<()> {
-    let mut input = std::mem::take(text).into_bytes();
-    let mut read_idx = 0;
-    let mut write_idx = 0;
-
-    // Skip leading SP or HTAB
-    while read_idx < input.len() && (input[read_idx] == b' ' || input[read_idx] == b'\t') {
-        read_idx += 1;
+    // Fetch trims only the edges. Interior HTTP whitespace is significant,
+    // and CR, LF and NUL must never be silently dropped or unfolded.
+    let trimmed = text.trim_matches([' ', '\t', '\r', '\n']);
+    if trimmed.contains(['\0', '\r', '\n']) {
+        return Err(Exception::throw_type(ctx, "Invalid header value"));
     }
-
-    // Store the last whitespace byte if any (space or tab)
-    let mut pending_whitespace: Option<u8> = None;
-
-    while read_idx < input.len() {
-        match input[read_idx] {
-            // obs-fold: CRLF followed by SP or HTAB
-            b'\r'
-                if read_idx + 2 < input.len()
-                    && input[read_idx + 1] == b'\n'
-                    && (input[read_idx + 2] == b' ' || input[read_idx + 2] == b'\t') =>
-            {
-                pending_whitespace = Some(input[read_idx + 2]);
-                read_idx += 3;
-            },
-            b'\r' | b'\n' => {
-                // skip bare CR or LF
-                read_idx += 1;
-            },
-            b' ' | b'\t' => {
-                // keep the last whitespace char to write later (collapse multiple)
-                pending_whitespace = Some(input[read_idx]);
-                read_idx += 1;
-            },
-            byte => {
-                // write pending whitespace if any
-                if let Some(ws) = pending_whitespace.take() {
-                    if write_idx > 0 {
-                        input[write_idx] = ws;
-                        write_idx += 1;
-                    }
-                }
-                input[write_idx] = byte;
-                write_idx += 1;
-                read_idx += 1;
-            },
-        }
+    if trimmed.len() != text.len() {
+        *text = trimmed.to_owned();
     }
-
-    // Trim trailing SP or HTAB
-    while write_idx > 0 && (input[write_idx - 1] == b' ' || input[write_idx - 1] == b'\t') {
-        write_idx -= 1;
-    }
-
-    input.truncate(write_idx);
-    *text = String::from_utf8(input).or_throw(ctx)?;
     Ok(())
 }
 

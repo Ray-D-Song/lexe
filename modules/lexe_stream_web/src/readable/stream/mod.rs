@@ -291,10 +291,11 @@ impl<'js> ReadableStream<'js> {
     // ReadableStream pipeThrough(ReadableWritablePair transform, optional StreamPipeOptions options = {});
     fn pipe_through(
         ctx: Ctx<'js>,
-        stream: This<OwnedBorrowMut<'js, Self>>,
+        stream: This<ReadableStreamClass<'js>>,
         transform: ReadableWritablePair<'js>,
         options: Opt<Null<Undefined<StreamPipeOptions<'js>>>>,
     ) -> Result<ReadableStreamClass<'js>> {
+        let stream = ReadableStreamOwned::from_class(stream.0);
         // If ! IsReadableStreamLocked(this) is true, throw a TypeError exception.
         if stream.is_readable_stream_locked() {
             return Err(Exception::throw_type(
@@ -324,7 +325,7 @@ impl<'js> ReadableStream<'js> {
         // Let promise be ! ReadableStreamPipeTo(this, transform["writable"], options["preventClose"], options["preventAbort"], options["preventCancel"], signal).
         let promise = ReadableStream::readable_stream_pipe_to(
             ctx.clone(),
-            stream.0,
+            stream,
             writable,
             options.prevent_close,
             options.prevent_abort,
@@ -333,9 +334,7 @@ impl<'js> ReadableStream<'js> {
         )?;
 
         // Set promise.[[PromiseIsHandled]] to true.
-        let () = promise
-            .catch()?
-            .call((This(promise.clone()), Function::new(ctx, || {})))?;
+        crate::utils::promise::mark_handled(&promise);
 
         // Return transform["readable"].
         Ok(readable_class)
@@ -349,21 +348,22 @@ impl<'js> ReadableStream<'js> {
         options: Opt<Value<'js>>,
     ) -> Result<Promise<'js>> {
         with_promise_result(&ctx, || {
-            let stream =
-                ReadableStreamOwned::from_class(Class::from_value(&stream.0).or_throw_type(
-                    &ctx,
-                    "'pipeTo' called on an object that is not a valid instance of ReadableStream.",
-                )?);
+            let stream = Class::from_value(&stream.0).or_throw_type(
+                &ctx,
+                "'pipeTo' called on an object that is not a valid instance of ReadableStream.",
+            )?;
 
-            let destination = WritableStreamOwned::from_class(
-                Class::from_value(&destination).or_throw_type(&ctx,"'pipeTo' instructed to pipe to an object that is not a valid instance of WritableStream.")?,
-            );
+            let destination = Class::from_value(&destination).or_throw_type(&ctx,"'pipeTo' instructed to pipe to an object that is not a valid instance of WritableStream.")?;
 
             let options = match options.0 {
                 Some(options) => StreamPipeOptions::from_js(&ctx, options)?,
                 None => StreamPipeOptions::default(),
             };
 
+            // Option getters can acquire a reader or writer. Acquire native
+            // borrows and check the lock state only once conversion is over.
+            let stream = ReadableStreamOwned::from_class(stream);
+            let destination = WritableStreamOwned::from_class(destination);
             // If ! IsReadableStreamLocked(this) is true, return a promise rejected with a TypeError exception.
             if stream.is_readable_stream_locked() {
                 return promise_rejected_with_constructor(
@@ -526,11 +526,11 @@ impl<'js> ReadableStream<'js> {
     ) -> Result<ReadableStreamDefaultReaderObjects<'js, C>> {
         // Let readRequest be reader.[[readRequests]][0].
         // Remove readRequest from reader.[[readRequests]].
-        let read_request = objects
-            .reader
-            .read_requests
-            .pop_front()
-            .expect("ReadableStreamFulfillReadRequest called with empty readRequests");
+        // A previous result's then getter may have released the reader and
+        // rejected the remaining requests while committing a batch.
+        let Some(read_request) = objects.reader.read_requests.pop_front() else {
+            return Ok(objects);
+        };
 
         if done {
             // If done is true, perform readRequest’s close steps.
@@ -549,11 +549,11 @@ impl<'js> ReadableStream<'js> {
     ) -> Result<ReadableStreamBYOBObjects<'js>> {
         // Let readIntoRequest be reader.[[readIntoRequests]][0].
         // Remove readIntoRequest from reader.[[readIntoRequests]].
-        let read_into_request = objects
-            .reader
-            .read_into_requests
-            .pop_front()
-            .expect("ReadableStreamFulfillReadIntoRequest called with empty readIntoRequests");
+        // A previous result's then getter may have released the reader and
+        // rejected the remaining requests while committing a batch.
+        let Some(read_into_request) = objects.reader.read_into_requests.pop_front() else {
+            return Ok(objects);
+        };
 
         if done {
             // If done is true, perform readIntoRequest’s close steps, given chunk.

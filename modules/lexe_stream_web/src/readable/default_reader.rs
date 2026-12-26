@@ -126,8 +126,6 @@ impl<'js> ReadableStreamDefaultReader<'js> {
     pub(super) fn readable_stream_default_reader_release<C: ReadableStreamController<'js>>(
         mut objects: ReadableStreamDefaultReaderObjects<'js, C>,
     ) -> Result<ReadableStreamDefaultReaderObjects<'js, C>> {
-        // Clear cached native_pull to release captured resources
-        objects.reader.read_requests.clear();
         // Perform ! ReadableStreamReaderGenericRelease(reader).
         objects
             .reader
@@ -342,11 +340,12 @@ fn read_default<'js>(
             objects: ReadableStreamDefaultReaderObjects<'js>,
             chunk: Value<'js>,
         ) -> Result<ReadableStreamDefaultReaderObjects<'js>> {
+            let classes = objects.into_inner();
             self.promise.resolve(ReadableStreamReadResult {
                 value: Some(chunk),
                 done: false,
             })?;
-            Ok(objects)
+            Ok(ReadableStreamObjects::from_class(classes))
         }
 
         // close steps
@@ -356,11 +355,12 @@ fn read_default<'js>(
             _: &Ctx<'js>,
             objects: ReadableStreamDefaultReaderObjects<'js>,
         ) -> Result<ReadableStreamDefaultReaderObjects<'js>> {
+            let classes = objects.into_inner();
             self.promise.resolve(ReadableStreamReadResult {
                 value: None,
                 done: true,
             })?;
-            Ok(objects)
+            Ok(ReadableStreamObjects::from_class(classes))
         }
 
         fn error_steps(

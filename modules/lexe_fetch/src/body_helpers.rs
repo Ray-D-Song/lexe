@@ -83,6 +83,9 @@ pub(crate) async fn collect_readable_stream<'js>(
 
     loop {
         let promise: Promise = read_fn.call((This(reader.clone()),))?;
+        // rquickjs can return an already rejected promise's result directly,
+        // without installing the reaction that would mark it handled.
+        lexe_stream_web::utils::promise::mark_handled(&promise);
         let read_result: Object = promise.into_future().await?;
 
         let done: bool = read_result.get("done").unwrap_or(true);
@@ -91,11 +94,13 @@ pub(crate) async fn collect_readable_stream<'js>(
         }
 
         let value: Value = read_result.get("value")?;
-        if let Ok(typed_array) = TypedArray::<u8>::from_value(value) {
-            if let Some(bytes) = typed_array.as_bytes() {
-                result.extend_from_slice(bytes);
-            }
-        }
+        let chunk = TypedArray::<u8>::from_value(value).map_err(|_| {
+            Exception::throw_type(stream.ctx(), "Body stream must yield Uint8Array chunks")
+        })?;
+        let bytes = chunk
+            .as_bytes()
+            .ok_or_else(|| Exception::throw_type(stream.ctx(), "Detached body chunk"))?;
+        result.extend_from_slice(bytes);
     }
 
     Ok(result)
@@ -117,6 +122,14 @@ pub(crate) fn strip_bom<'a>(bytes: impl Into<Cow<'a, [u8]>>) -> Cow<'a, [u8]> {
 }
 
 /// Returns true if the cached body stream has been disturbed (read from).
+pub(crate) fn provided_body_used(value: &Option<Value<'_>>) -> bool {
+    value.as_ref().is_none_or(|v| {
+        v.as_object()
+            .and_then(Class::<ReadableStream>::from_object)
+            .is_some_and(|stream| stream.borrow().disturbed)
+    })
+}
+
 pub(crate) fn is_body_stream_disturbed(body_stream: &RwLock<Option<Value<'_>>>) -> bool {
     if let Some(stream_value) = body_stream.read().unwrap().as_ref() {
         if let Some(stream) = stream_value

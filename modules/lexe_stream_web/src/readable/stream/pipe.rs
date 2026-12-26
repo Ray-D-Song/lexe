@@ -505,10 +505,7 @@ impl<'js> TracedCallback<'js> for PipeStepReadyHandler<'js> {
                         chunk,
                     )?;
 
-                let _: Promise<'js> = write_promise.catch()?.call((
-                    This(write_promise.clone()),
-                    Function::new(ctx.clone(), || {}),
-                ))?;
+                crate::utils::promise::mark_handled(&write_promise);
 
                 *self.shared.borrow().current_write.borrow_mut() = write_promise;
                 self.read_promise.resolve(Value::new_bool(ctx, false))?;
@@ -714,7 +711,10 @@ impl<'js> PipeTo<'js> {
             let v = Value::new_undefined(ctx.clone());
             Box::new(handler).call(ctx, v)?;
         } else {
-            upon_promise_fulfilment_traced(&ctx, promise, handler)?;
+            // Rejections are handled by the error propagation branch. The
+            // fulfilment-only reaction otherwise leaves a second rejection.
+            let child = upon_promise_fulfilment_traced(&ctx, promise, handler)?;
+            crate::utils::promise::mark_handled(&child);
         }
         Ok(())
     }

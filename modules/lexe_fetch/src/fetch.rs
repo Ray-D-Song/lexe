@@ -192,6 +192,9 @@ async fn fetch_http<'js>(
     let mut uri = url
         .parse::<Uri>()
         .map_err(|_| Exception::throw_type(ctx, &["Invalid URL :", &url].concat()))?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.authority().is_none() {
+        return Err(Exception::throw_type(ctx, "Invalid URL"));
+    }
     let method_string = method.to_string();
 
     ensure_url_access(ctx, &uri)?;
@@ -382,7 +385,7 @@ async fn send_stream<'js>(
     if let Some(headers) = headers {
         for (header_name, value) in headers.iter() {
             detected_headers.insert(header_name);
-            req = req.header(header_name, value)
+            req = req.header(header_name, header_bytes(value).as_ref())
         }
     }
     apply_default_headers(&mut req, &detected_headers);
@@ -413,7 +416,7 @@ async fn send_stream<'js>(
                         return Err(Exception::throw_type(ctx, &msg));
                     }
                 }
-                res = &mut request_fut => break res.or_throw(ctx)?,
+                res = &mut request_fut => break res.map_err(|e| Exception::throw_type(ctx, &format!("fetch failed: {e}")))?,
             }
         } else {
             select! {
@@ -426,7 +429,7 @@ async fn send_stream<'js>(
                         return Err(Exception::throw_type(ctx, &msg));
                     }
                 }
-                res = &mut request_fut => break res.or_throw(ctx)?,
+                res = &mut request_fut => break res.map_err(|e| Exception::throw_type(ctx, &format!("fetch failed: {e}")))?,
             }
         }
     };
@@ -483,10 +486,13 @@ async fn send<'js>(
                 select! {
                     biased;
                     reason = abort_receiver.recv() => return Err(ctx.throw(reason)),
-                    res = client.request(req) => res.or_throw(ctx)?,
+                    res = client.request(req) => res.map_err(|e| Exception::throw_type(ctx, &format!("fetch failed: {e}")))?,
                 }
             } else {
-                client.request(req).await.or_throw(ctx)?
+                client
+                    .request(req)
+                    .await
+                    .map_err(|e| Exception::throw_type(ctx, &format!("fetch failed: {e}")))?
             };
             (res, guard)
         };
@@ -550,6 +556,16 @@ async fn send<'js>(
             response_start_ms,
         },
     ))
+}
+
+// Fetch stores field values as Web IDL ByteStrings. A non-ASCII code unit
+// is a single byte on the wire, even though Rust strings use UTF-8.
+fn header_bytes(value: &str) -> std::borrow::Cow<'_, [u8]> {
+    if value.is_ascii() {
+        std::borrow::Cow::Borrowed(value.as_bytes())
+    } else {
+        std::borrow::Cow::Owned(value.chars().map(|ch| ch as u8).collect())
+    }
 }
 
 fn apply_default_headers(
@@ -621,7 +637,7 @@ fn parse_data_url<'js>(
     options.set("url", data_url)?;
     options.set("headers", headers)?;
 
-    let response = Response::new(ctx.clone(), Opt(Some(blob)), Opt(Some(options)))?;
+    let response = Response::from_local_url(ctx.clone(), blob, options)?;
     let end_ms = time::monotonic_elapsed_ms();
     perf::emit_resource_timing(
         ctx,
@@ -931,7 +947,7 @@ fn fetch_blob_url<'js>(
     options.set("url", full_url)?;
     options.set("headers", headers)?;
 
-    let response = Response::new(ctx.clone(), Opt(Some(body_blob)), Opt(Some(options)))?;
+    let response = Response::from_local_url(ctx.clone(), body_blob, options)?;
     let end_ms = time::monotonic_elapsed_ms();
     perf::emit_resource_timing(
         ctx,
@@ -1007,7 +1023,7 @@ fn build_request<'js>(
             if !same_origin && is_cors_non_wildcard_request_header_name(header_name) {
                 continue;
             }
-            req = req.header(header_name, value)
+            req = req.header(header_name, header_bytes(value).as_ref())
         }
     }
 
@@ -1317,8 +1333,15 @@ fn get_fetch_options<'js>(
         None => return Err(Exception::throw_reference(ctx, "Missing required url")),
     };
 
+    let method = method.unwrap_or_default();
+    if body.is_some() && matches!(method, Method::GET | Method::HEAD) {
+        return Err(Exception::throw_type(
+            ctx,
+            "Request with GET/HEAD method cannot have body",
+        ));
+    }
     Ok(FetchOptions {
-        method: method.unwrap_or_default(),
+        method,
         url,
         headers,
         body,
@@ -1370,6 +1393,18 @@ mod tests {
     use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
 
     use super::*;
+
+    #[test]
+    fn test_header_bytes_roundtrip() {
+        let mut fields = hyper::HeaderMap::new();
+        fields.insert(
+            "x-bytes",
+            hyper::header::HeaderValue::from_bytes(b"o\xff\x80").unwrap(),
+        );
+        let headers = Headers::from_http_headers(&fields, HeadersGuard::Immutable).unwrap();
+        let (_, field) = headers.iter().next().unwrap();
+        assert_eq!(header_bytes(field).as_ref(), b"o\xff\x80");
+    }
 
     #[test]
     fn test_should_change_method() {

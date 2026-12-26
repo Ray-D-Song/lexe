@@ -1,17 +1,29 @@
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
+use std::cell::RefCell;
 
 use lexe_utils::primordials::Primordial;
 use rquickjs::{
     atom::PredefinedAtom,
     class::{Trace, Tracer},
     function::Constructor,
-    prelude::{IntoArg, OnceFn, Opt, This},
+    prelude::{IntoArg, Opt, This},
     promise::PromiseState,
-    Class, Ctx, Error, FromJs, Function, IntoJs, JsLifetime, Promise, Result, Value,
+    Class, Ctx, Error, Function, IntoJs, JsLifetime, Promise, Result, Value,
 };
+
+/// Internal promises (e.g. a reader's closed promise) are handled by
+/// the stream algorithms. Do not create an observable .catch() reaction.
+pub fn mark_handled(promise: &Promise<'_>) {
+    unsafe {
+        rquickjs::qjs::JS_MarkPromiseHandled(
+            promise.ctx().as_raw().as_ptr(),
+            promise.as_value().as_raw(),
+        );
+    }
+}
+
+fn intrinsic_then<'js>(promise: &Promise<'js>) -> Result<Function<'js>> {
+    Ok(PromisePrimordials::get(promise.ctx())?.promise_then.clone())
+}
 
 pub fn promise_rejected_with<'js>(
     primordials: &PromisePrimordials<'js>,
@@ -57,6 +69,7 @@ pub fn promise_resolved_with<'js>(
 #[derive(JsLifetime, Clone)]
 pub struct PromisePrimordials<'js> {
     pub promise_constructor: Constructor<'js>,
+    pub promise_then: Function<'js>,
     pub promise_resolve: Function<'js>,
     pub promise_reject: Function<'js>,
     pub promise_all: Function<'js>,
@@ -67,6 +80,7 @@ pub struct PromisePrimordials<'js> {
 impl<'js> Trace<'js> for PromisePrimordials<'js> {
     fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
         self.promise_constructor.trace(tracer);
+        self.promise_then.trace(tracer);
         self.promise_resolve.trace(tracer);
         self.promise_reject.trace(tracer);
         self.promise_all.trace(tracer);
@@ -81,6 +95,9 @@ impl<'js> Primordial<'js> for PromisePrimordials<'js> {
         Self: Sized,
     {
         let promise_constructor: Constructor<'js> = ctx.globals().get(PredefinedAtom::Promise)?;
+        let promise_then = promise_constructor
+            .get::<_, rquickjs::Object>("prototype")?
+            .get("then")?;
         let promise_resolve: Function<'js> = promise_constructor.get("resolve")?;
         let promise_reject: Function<'js> = promise_constructor.get("reject")?;
         let promise_all: Function<'js> = promise_constructor.get("all")?;
@@ -93,6 +110,7 @@ impl<'js> Primordial<'js> for PromisePrimordials<'js> {
 
         Ok(Self {
             promise_constructor,
+            promise_then,
             promise_resolve,
             promise_reject,
             promise_all,
@@ -103,47 +121,35 @@ impl<'js> Primordial<'js> for PromisePrimordials<'js> {
 }
 
 // https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled
-pub fn upon_promise<'js, Input: FromJs<'js> + 'js, Output: IntoJs<'js> + 'js>(
-    ctx: Ctx<'js>,
-    promise: Promise<'js>,
-    then: impl FnOnce(Ctx<'js>, std::result::Result<Input, Value<'js>>) -> Result<Output> + 'js,
-) -> Result<Promise<'js>> {
-    let then = Rc::new(Cell::new(Some(then)));
-    let then2 = then.clone();
-    promise.then()?.call((
-        This(promise.clone()),
-        Function::new(
-            ctx.clone(),
-            OnceFn::new(move |ctx, input| {
-                then.take()
-                    .expect("Promise.then should only call either resolve or reject")(
-                    ctx,
-                    Ok(input),
-                )
-            }),
-        ),
-        Function::new(
-            ctx,
-            OnceFn::new(move |ctx, e: Value<'js>| {
-                then2
-                    .take()
-                    .expect("Promise.then should only call either resolve or reject")(
-                    ctx, Err(e)
-                )
-            }),
-        ),
-    ))
+type ReactionResult<'js> = std::result::Result<Value<'js>, Value<'js>>;
+
+// Every JS reference owned by a reaction must be visible to QuickJS. Use a
+// non-capturing function and explicit state so even a never-settled write or
+// pull promise cannot root a cycle through an opaque Rust closure.
+struct Reaction<'js, S, T> {
+    state: S,
+    handler: fn(S, Ctx<'js>, ReactionResult<'js>) -> Result<T>,
 }
 
-pub fn upon_promise_fulfilment<'js, Input: FromJs<'js> + 'js, Output: IntoJs<'js> + 'js>(
+impl<'js, S: Trace<'js>, T> Trace<'js> for Reaction<'js, S, T> {
+    fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
+        self.state.trace(tracer);
+    }
+}
+
+impl<'js, S: Trace<'js>, T: IntoJs<'js>> TracedReaction<'js> for Reaction<'js, S, T> {
+    fn call(self: Box<Self>, ctx: Ctx<'js>, result: ReactionResult<'js>) -> Result<Value<'js>> {
+        (self.handler)(self.state, ctx.clone(), result)?.into_js(&ctx)
+    }
+}
+
+pub fn upon_promise<'js, S: Trace<'js> + 'js, T: IntoJs<'js> + 'js>(
     ctx: Ctx<'js>,
     promise: Promise<'js>,
-    then: impl FnOnce(Ctx<'js>, Input) -> Result<Output> + 'js,
+    state: S,
+    handler: fn(S, Ctx<'js>, ReactionResult<'js>) -> Result<T>,
 ) -> Result<Promise<'js>> {
-    promise.then()?.call((
-        This(promise.clone()),
-        Function::new(ctx.clone(), OnceFn::new(then)),
-    ))
+    upon_promise_traced(&ctx, promise, Reaction { state, handler })
 }
 
 #[derive(Debug, JsLifetime, Clone)]
@@ -229,10 +235,8 @@ impl<'js> ResolveablePromise<'js> {
     }
 
     pub fn set_is_handled(&self) -> Result<()> {
-        self.promise.catch()?.call((
-            This(self.promise.clone()),
-            Function::new(self.promise.ctx().clone(), || {}),
-        ))
+        mark_handled(&self.promise);
+        Ok(())
     }
 }
 
@@ -364,7 +368,7 @@ pub fn upon_promise_traced<'js, C: TracedReaction<'js> + 'js>(
     ))?;
     let on_reject: Function<'js> =
         bind.call((This(invoke), Value::new_undefined(ctx.clone()), cell, true))?;
-    promise.then()?.call((This(promise), on_fulfill, on_reject))
+    intrinsic_then(&promise)?.call((This(promise), on_fulfill, on_reject))
 }
 
 pub fn upon_promise_fulfilment_traced<'js, C: TracedCallback<'js> + 'js>(
@@ -373,7 +377,7 @@ pub fn upon_promise_fulfilment_traced<'js, C: TracedCallback<'js> + 'js>(
     cb: C,
 ) -> Result<Promise<'js>> {
     let on_fulfill = make_traced_once_fn(ctx, cb)?;
-    promise.then()?.call((This(promise), on_fulfill))
+    intrinsic_then(&promise)?.call((This(promise), on_fulfill))
 }
 
 pub fn on_promise_rejected_traced<'js, C: TracedCallback<'js> + 'js>(
@@ -382,7 +386,7 @@ pub fn on_promise_rejected_traced<'js, C: TracedCallback<'js> + 'js>(
     cb: C,
 ) -> Result<()> {
     let on_reject = make_traced_once_fn(ctx, cb)?;
-    promise.catch()?.call((This(promise), on_reject))
+    intrinsic_then(&promise)?.call((This(promise), Value::new_undefined(ctx.clone()), on_reject))
 }
 
 pub fn with_promise_result<'js>(

@@ -326,14 +326,12 @@ pub(super) fn transform_stream_default_controller_perform_transform<'js>(
     };
 
     let sc = stream_class.clone();
-    crate::utils::promise::upon_promise::<Value<'js>, _>(ctx, transform_promise, move |ctx, res| {
-        match res {
-            Ok(_) => Ok(Value::new_undefined(ctx)),
-            Err(r) => {
-                transform_stream_error(ctx.clone(), &sc, r.clone())?;
-                Err(ctx.throw(r))
-            },
-        }
+    crate::utils::promise::upon_promise(ctx, transform_promise, sc, |sc, ctx, res| match res {
+        Ok(_) => Ok(Value::new_undefined(ctx)),
+        Err(r) => {
+            transform_stream_error(ctx.clone(), &sc, r.clone())?;
+            Err(ctx.throw(r))
+        },
     })
 }
 

@@ -249,11 +249,6 @@ impl<'js> AbortSignal<'js> {
         self.reason.clone()
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
-        stringify!(AbortSignal)
-    }
-
     #[qjs(set, rename = "reason")]
     pub fn set_reason(&mut self, reason: Opt<Value<'js>>) {
         match reason.0 {

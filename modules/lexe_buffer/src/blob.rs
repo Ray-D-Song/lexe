@@ -35,10 +35,10 @@ static BLOB_STREAM_FACTORY_JS: &str = r#"(function (bytes) {
         const dest = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
         dest.set(bytes.subarray(offset, offset + n));
         offset += n;
-        if (offset >= bytes.byteLength) {
-          controller.close();
-        }
+        // Deliver the final bytes before transitioning to closed. A closed
+        // byte stream may only answer a pending BYOB request with zero.
         req.respond(n);
+        if (offset >= bytes.byteLength) controller.close();
         return;
       }
       const chunk = bytes.slice(offset);

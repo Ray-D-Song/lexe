@@ -40,7 +40,7 @@ use rquickjs::{
     TypedArray, Value,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     pin::Pin,
     rc::Rc,
     sync::{
@@ -191,13 +191,13 @@ struct StatusCode(u16);
 
 impl StatusCode {
     fn is_null_body(self) -> bool {
-        self.0 == 204 || self.0 == 304
+        matches!(self.0, 204 | 205 | 304)
     }
 }
 
 impl<'js> FromJs<'js> for StatusCode {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let code = u16::from_js(ctx, value)?;
+        let code = Coerced::<i32>::from_js(ctx, value)?.0 as u16;
         if !(200..=599).contains(&code) {
             return Err(Exception::throw_range(
                 ctx,
@@ -231,6 +231,7 @@ pub struct Response<'js> {
     method: String,
     url: String,
     start: Instant,
+    network: bool,
     status: u16,
     status_text: Option<String>,
     redirected: bool,
@@ -260,133 +261,12 @@ unsafe impl<'js> JsLifetime<'js> for Response<'js> {
 #[rquickjs::methods(rename_all = "camelCase")]
 impl<'js> Response<'js> {
     #[qjs(constructor)]
-    pub fn new(ctx: Ctx<'js>, body: Opt<Value<'js>>, options: Opt<Object<'js>>) -> Result<Self> {
-        let mut url = "".into();
-        let mut status: u16 = 200;
-        let mut headers = None;
-        let mut status_text = None;
-        let mut abort_receiver = None;
-        let mut status_is_null_body = false;
-
-        if let Some(opt) = options.0 {
-            if let Some(url_opt) = opt.get("url")? {
-                url = url_opt;
-            }
-            if let Some(status_opt) = opt.get::<_, Option<StatusCode>>("status")? {
-                status_is_null_body = status_opt.is_null_body();
-                status = status_opt.0;
-            }
-            if let Some(headers_opt) = opt.get("headers")? {
-                headers = Some(Headers::from_value(
-                    &ctx,
-                    headers_opt,
-                    HeadersGuard::Response,
-                )?);
-            }
-            if let Some(status_text_opt) = opt.get("statusText")? {
-                status_text = Some(status_text_opt);
-            }
-
-            if let Some(signal) = opt.get::<_, Option<Class<AbortSignal>>>("signal")? {
-                abort_receiver = Some(signal.borrow().sender.subscribe())
-            }
-        }
-
-        let has_body = body
-            .0
-            .as_ref()
-            .is_some_and(|b| !b.is_null() && !b.is_undefined());
-
-        // Null body status check (204, 304 per WHATWG Fetch spec)
-        if has_body && status_is_null_body {
-            return Err(Exception::throw_type(
-                &ctx,
-                "Response with null body status cannot have body",
-            ));
-        }
-
-        let mut content_type: Option<String> = None;
-
-        let body = body
-            .0
-            .and_then(|body| {
-                if body.is_null() || body.is_undefined() {
-                    None
-                } else if body.is_string() {
-                    content_type = Some(MIME_TYPE_TEXT.into());
-                    Some(
-                        usv_string(&ctx, &body)
-                            .and_then(|s| s.into_js(&ctx))
-                            .map(|s| BodyVariant::Provided(Some(s))),
-                    )
-                } else if let Some(obj) = body.as_object() {
-                    // Check if it's a ReadableStream
-                    if let Some(stream) = Class::<ReadableStream>::from_object(obj) {
-                        if let Err(e) = crate::body_helpers::validate_stream_usable(
-                            &ctx,
-                            &stream,
-                            "construct Response",
-                        ) {
-                            return Some(Err(e));
-                        }
-                        Some(Ok(BodyVariant::Provided(Some(body))))
-                    } else if let Ok(blob) = Class::<Blob>::from_value(&body) {
-                        let blob = blob.borrow();
-                        if !blob.mime_type().is_empty() {
-                            content_type = Some(blob.mime_type());
-                        }
-                        Some(Ok(BodyVariant::Provided(Some(body))))
-                    } else if let Ok(file) = Class::<File>::from_value(&body) {
-                        let file = file.borrow();
-                        if !file.mime_type().is_empty() {
-                            content_type = Some(file.mime_type());
-                        }
-                        Some(Ok(BodyVariant::Provided(Some(body))))
-                    } else if let Ok(fd) = Class::<FormData>::from_value(&body) {
-                        let fd = fd.borrow();
-                        let (multipart_body, boundary) = fd.to_multipart_bytes(&ctx).ok()?;
-                        content_type = Some([MIME_TYPE_FORM_DATA, &boundary].concat());
-                        Some(Ok(BodyVariant::Provided(Some(
-                            multipart_body.into_js(&ctx).ok()?,
-                        ))))
-                    } else if obj.instance_of::<URLSearchParams>() {
-                        content_type = Some(MIME_TYPE_FORM_URLENCODED.into());
-                        Some(Ok(BodyVariant::Provided(Some(body))))
-                    } else {
-                        Some(Ok(BodyVariant::Provided(Some(body))))
-                    }
-                } else {
-                    Some(Ok(BodyVariant::Provided(Some(body))))
-                }
-            })
-            .transpose()?
-            .unwrap_or_else(|| BodyVariant::Empty);
-
-        let mut headers = headers.unwrap_or_default();
-        if !headers.has(ctx.clone(), HEADERS_KEY_CONTENT_TYPE.into())? {
-            if let Some(value) = content_type {
-                headers.set(
-                    ctx.clone(),
-                    HEADERS_KEY_CONTENT_TYPE.into(),
-                    value.into_js(&ctx)?,
-                )?;
-            }
-        }
-        let headers = Class::instance(ctx.clone(), headers)?;
-
-        Ok(Self {
-            body: RwLock::new(body),
-            body_stream: RwLock::new(None),
-            method: "GET".into(),
-            url,
-            start: Instant::now(),
-            status,
-            status_text,
-            redirected: false,
-            headers,
-            abort_receiver,
-            timing: None,
-        })
+    pub fn new(
+        ctx: Ctx<'js>,
+        body: Opt<Value<'js>>,
+        options: Opt<Option<Object<'js>>>,
+    ) -> Result<Self> {
+        Self::from_body(ctx, body, options.0.flatten(), MIME_TYPE_TEXT)
     }
 
     #[qjs(get)]
@@ -465,7 +345,8 @@ impl<'js> Response<'js> {
     fn response_type(&self) -> &'js str {
         match &self.status {
             0 => "error",
-            _ => "basic",
+            _ if self.network => "basic",
+            _ => "default",
         }
     }
 
@@ -491,7 +372,7 @@ impl<'js> Response<'js> {
         if let Ok(body) = self.body.read() {
             return match &*body {
                 BodyVariant::Incoming(incoming, _) => incoming.read().unwrap().is_none(),
-                BodyVariant::Provided(value) => value.is_none(),
+                BodyVariant::Provided(value) => crate::body_helpers::provided_body_used(value),
                 BodyVariant::Empty => false,
             };
         }
@@ -571,6 +452,7 @@ impl<'js> Response<'js> {
                     body: RwLock::new(BodyVariant::Provided(Some(branch2.into_value()))),
                     body_stream: RwLock::new(None),
                     method: self.method.clone(),
+                    network: self.network,
                     url: self.url.clone(),
                     start: self.start,
                     status: self.status,
@@ -616,6 +498,7 @@ impl<'js> Response<'js> {
                     body: RwLock::new(BodyVariant::Provided(Some(branch2.into_value()))),
                     body_stream: RwLock::new(None),
                     method: self.method.clone(),
+                    network: self.network,
                     url: self.url.clone(),
                     start: self.start,
                     status: self.status,
@@ -652,6 +535,7 @@ impl<'js> Response<'js> {
                         body: RwLock::new(BodyVariant::Provided(Some(branch2.into_value()))),
                         body_stream: RwLock::new(None),
                         method: self.method.clone(),
+                        network: self.network,
                         url: self.url.clone(),
                         start: self.start,
                         status: self.status,
@@ -672,6 +556,7 @@ impl<'js> Response<'js> {
             body: RwLock::new(cloned_body),
             body_stream: RwLock::new(None),
             method: self.method.clone(),
+            network: self.network,
             url: self.url.clone(),
             start: self.start,
             status: self.status,
@@ -689,71 +574,36 @@ impl<'js> Response<'js> {
             body: RwLock::new(BodyVariant::Empty),
             body_stream: RwLock::new(None),
             method: "".into(),
+            network: false,
             url: "".into(),
             start: Instant::now(),
             status: 0,
             status_text: None,
             redirected: false,
-            headers: Class::instance(ctx.clone(), Headers::default())?,
+            headers: Class::instance(
+                ctx.clone(),
+                Headers::from_pairs(vec![], HeadersGuard::Immutable),
+            )?,
             abort_receiver: None,
             timing: None,
         })
     }
 
     #[qjs(static, rename = "json")]
-    fn json_static(ctx: Ctx<'js>, body: Value<'js>, options: Opt<Object<'js>>) -> Result<Self> {
-        let mut status = 200;
-        let mut status_text = None;
-
-        if let Some(ref opt) = options.0 {
-            if let Some(status_opt) = opt.get("status")? {
-                status = status_opt;
-            }
-            if let Some(status_text_opt) = opt.get("statusText")? {
-                status_text = Some(status_text_opt);
-            }
-        }
-
-        let mut headers = if let Some(ref opt) = options.0 {
-            let head = if let Some(headers_opt) = opt.get("headers")? {
-                headers_opt
-            } else {
-                Value::new_null(ctx.clone())
-            };
-            Headers::from_value(&ctx, head, HeadersGuard::Response)?
-        } else {
-            Headers::from_value(&ctx, Value::new_null(ctx.clone()), HeadersGuard::Response)?
-        };
-
-        if !headers.has(ctx.clone(), "content-type".into())? {
-            headers.append(
-                ctx.clone(),
-                "content-type".into(),
-                MIME_TYPE_JSON.into_js(&ctx)?,
-            )?;
-        }
-
-        let headers = Class::instance(ctx.clone(), headers)?;
-
-        let body = if let Some(v) = ctx.json_stringify(body)? {
-            BodyVariant::Provided(Some(v.into_js(&ctx)?))
-        } else {
-            return Err(Exception::throw_type(&ctx, "Failed to convert JSON string"));
-        };
-
-        Ok(Self {
-            body: RwLock::new(body),
-            body_stream: RwLock::new(None),
-            method: "".into(),
-            url: "".into(),
-            start: Instant::now(),
-            status,
-            status_text,
-            redirected: false,
-            headers,
-            abort_receiver: None,
-            timing: None,
-        })
+    fn json_static(
+        ctx: Ctx<'js>,
+        body: Value<'js>,
+        options: Opt<Option<Object<'js>>>,
+    ) -> Result<Self> {
+        let json = ctx
+            .json_stringify(body)?
+            .ok_or_else(|| Exception::throw_type(&ctx, "Value is not JSON serializable"))?;
+        Self::from_body(
+            ctx,
+            Opt(Some(json.into_value())),
+            options.0.flatten(),
+            MIME_TYPE_JSON,
+        )
     }
 
     #[qjs(static)]
@@ -774,22 +624,24 @@ impl<'js> Response<'js> {
 
         let url = match url {
             Either::Left(url) => url.to_string(),
-            Either::Right(url) => url.0,
+            Either::Right(url) => url::Url::parse(&url.0)
+                .map_err(|_| Exception::throw_type(&ctx, "Invalid redirect URL"))?
+                .to_string(),
         };
 
-        let mut header = BTreeMap::new();
-        header.insert("location".to_string(), Coerced(url));
-        let headers = Headers::from_map(&ctx, header, HeadersGuard::Response);
+        let headers =
+            Headers::from_pairs(vec![("location".to_owned(), url)], HeadersGuard::Immutable);
         let headers = Class::instance(ctx.clone(), headers)?;
 
         Ok(Self {
             body: RwLock::new(BodyVariant::Empty),
             body_stream: RwLock::new(None),
             method: "".into(),
+            network: false,
             url: "".into(),
             start: Instant::now(),
             status,
-            status_text: None,
+            status_text: Some(String::new()),
             redirected: false,
             headers,
             abort_receiver: None,
@@ -800,6 +652,161 @@ impl<'js> Response<'js> {
 
 #[allow(clippy::too_many_arguments)]
 impl<'js> Response<'js> {
+    pub(crate) fn from_local_url(
+        ctx: Ctx<'js>,
+        value: Value<'js>,
+        options: Object<'js>,
+    ) -> Result<Self> {
+        let mut response = Self::from_body(ctx, Opt(Some(value)), Some(options), MIME_TYPE_TEXT)?;
+        response.network = true;
+        response.status_text = None;
+        response.headers.borrow_mut().make_immutable();
+        Ok(response)
+    }
+
+    fn from_body(
+        ctx: Ctx<'js>,
+        body: Opt<Value<'js>>,
+        options: Option<Object<'js>>,
+        text_type: &str,
+    ) -> Result<Self> {
+        let mut url = "".into();
+        let mut status: u16 = 200;
+        let mut headers = None;
+        let mut status_text = Some(String::new());
+        let mut abort_receiver = None;
+        let mut status_is_null_body = false;
+
+        if let Some(opt) = options {
+            if let Some(url_opt) = opt.get("url")? {
+                url = url_opt;
+            }
+            if let Some(status_opt) = opt.get::<_, Option<StatusCode>>("status")? {
+                status_is_null_body = status_opt.is_null_body();
+                status = status_opt.0;
+            }
+            if let Some(headers_opt) = opt.get("headers")? {
+                headers = Some(Headers::from_value(
+                    &ctx,
+                    headers_opt,
+                    HeadersGuard::Response,
+                )?);
+            }
+            let value: Value = opt.get("statusText")?;
+            if !value.is_undefined() {
+                let text = Coerced::<String>::from_js(&ctx, value)?.0;
+                if !text
+                    .chars()
+                    .all(|c| matches!(c, '\t' | ' '..='~' | '\u{80}'..='\u{ff}'))
+                {
+                    return Err(Exception::throw_type(&ctx, "Invalid statusText"));
+                }
+                status_text = Some(text);
+            }
+
+            if let Some(signal) = opt.get::<_, Option<Class<AbortSignal>>>("signal")? {
+                abort_receiver = Some(signal.borrow().sender.subscribe())
+            }
+        }
+
+        let has_body = body
+            .0
+            .as_ref()
+            .is_some_and(|b| !b.is_null() && !b.is_undefined());
+
+        // Null body status check (204, 304 per WHATWG Fetch spec)
+        if has_body && status_is_null_body {
+            return Err(Exception::throw_type(
+                &ctx,
+                "Response with null body status cannot have body",
+            ));
+        }
+
+        let mut content_type: Option<String> = None;
+
+        let body = body
+            .0
+            .and_then(|body| {
+                if body.is_null() || body.is_undefined() {
+                    None
+                } else if body.is_string() {
+                    content_type = Some(text_type.into());
+                    Some(
+                        usv_string(&ctx, &body)
+                            .and_then(|s| s.into_js(&ctx))
+                            .map(|s| BodyVariant::Provided(Some(s))),
+                    )
+                } else if let Some(obj) = body.as_object() {
+                    // Check if it's a ReadableStream
+                    if let Some(stream) = Class::<ReadableStream>::from_object(obj) {
+                        if let Err(e) = crate::body_helpers::validate_stream_usable(
+                            &ctx,
+                            &stream,
+                            "construct Response",
+                        ) {
+                            return Some(Err(e));
+                        }
+                        Some(Ok(BodyVariant::Provided(Some(body))))
+                    } else if let Ok(blob) = Class::<Blob>::from_value(&body) {
+                        let blob = blob.borrow();
+                        if !blob.mime_type().is_empty() {
+                            content_type = Some(blob.mime_type());
+                        }
+                        Some(Ok(BodyVariant::Provided(Some(body))))
+                    } else if let Ok(file) = Class::<File>::from_value(&body) {
+                        let file = file.borrow();
+                        if !file.mime_type().is_empty() {
+                            content_type = Some(file.mime_type());
+                        }
+                        Some(Ok(BodyVariant::Provided(Some(body))))
+                    } else if let Ok(fd) = Class::<FormData>::from_value(&body) {
+                        let fd = fd.borrow();
+                        let (multipart_body, boundary) = fd.to_multipart_bytes(&ctx).ok()?;
+                        content_type = Some([MIME_TYPE_FORM_DATA, &boundary].concat());
+                        Some(Ok(BodyVariant::Provided(Some(
+                            multipart_body.into_js(&ctx).ok()?,
+                        ))))
+                    } else if obj.instance_of::<URLSearchParams>() {
+                        content_type = Some(MIME_TYPE_FORM_URLENCODED.into());
+                        Some(Ok(BodyVariant::Provided(Some(body))))
+                    } else {
+                        Some(Ok(BodyVariant::Provided(Some(body))))
+                    }
+                } else {
+                    Some(Ok(BodyVariant::Provided(Some(body))))
+                }
+            })
+            .transpose()?
+            .unwrap_or_else(|| BodyVariant::Empty);
+
+        let mut headers = headers.unwrap_or_default();
+        if !headers.has(ctx.clone(), HEADERS_KEY_CONTENT_TYPE.into())? {
+            if let Some(value) = content_type {
+                headers.set(
+                    ctx.clone(),
+                    HEADERS_KEY_CONTENT_TYPE.into(),
+                    value.into_js(&ctx)?,
+                )?;
+            }
+        }
+        let headers = Class::instance(ctx.clone(), headers)?;
+
+        Ok(Self {
+            body: RwLock::new(body),
+            body_stream: RwLock::new(None),
+            method: "GET".into(),
+            network: false,
+            url,
+            start: Instant::now(),
+            status,
+            status_text,
+            redirected: false,
+            headers,
+            abort_receiver,
+            timing: None,
+        })
+    }
+
     pub(crate) fn status_text_opt(&self) -> Option<String> {
         self.status_text.clone()
     }
@@ -850,6 +857,7 @@ impl<'js> Response<'js> {
             body: RwLock::new(body),
             body_stream: RwLock::new(None),
             method,
+            network: true,
             url,
             start: Instant::now(),
             status,
@@ -887,19 +895,26 @@ impl<'js> Response<'js> {
         let headers = Class::instance(ctx.clone(), headers)?;
 
         let status = response.status();
-        if status.as_u16() == 204 || status.as_u16() == 304 || method == "HEAD" {
+        if StatusCode(status.as_u16()).is_null_body() || method == "HEAD" {
             if let Some(t) = &timing {
                 t.emit_once(&ctx);
             }
         }
 
         Ok(Self {
-            body: RwLock::new(BodyVariant::Incoming(
-                Arc::new(RwLock::new(Some(response.into_body()))),
-                content_encoding.clone(),
-            )),
+            body: RwLock::new(
+                if StatusCode(status.as_u16()).is_null_body() || method == "HEAD" {
+                    BodyVariant::Empty
+                } else {
+                    BodyVariant::Incoming(
+                        Arc::new(RwLock::new(Some(response.into_body()))),
+                        content_encoding.clone(),
+                    )
+                },
+            ),
             body_stream: RwLock::new(None),
             method,
+            network: true,
             url,
             start,
             status: status.as_u16(),

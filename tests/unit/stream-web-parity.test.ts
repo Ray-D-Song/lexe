@@ -537,3 +537,61 @@ describe("CompressionStream and DecompressionStream web parity", () => {
     }
   });
 });
+
+describe("stream reader lifetime", () => {
+  it("rejects pending reads on release and lets a second reader consume", async () => {
+    let controller: any;
+    const stream = new ReadableStream({ start(c: any) { controller = c; } });
+    const reader = stream.getReader();
+    const pending = [reader.read(), reader.read()];
+    reader.releaseLock();
+    controller.enqueue(42);
+    controller.close();
+    for (const p of pending) await expect(p).rejects.toThrow(TypeError);
+    const iterator = stream.values();
+    const [first, last] = await Promise.all([iterator.next(), iterator.next()]);
+    expect(first).toEqual({ value: 42, done: false });
+    expect(last).toEqual({ value: undefined, done: true });
+    expect(stream.locked).toBe(false);
+  });
+
+  it("checks stream locks after option conversion", async () => {
+    const source = new ReadableStream();
+    const dest = new WritableStream();
+    let writer: any;
+    await expect(source.pipeTo(dest, {
+      get preventClose() { writer = dest.getWriter(); return false; },
+    })).rejects.toThrow(TypeError);
+    expect(source.locked).toBe(false);
+    writer.releaseLock();
+  });
+
+  it("delivers the final bytes before closing a Blob BYOB reader", async () => {
+    const reader = new Blob([Uint8Array.of(7, 8, 9)]).stream().getReader({ mode: "byob" });
+    const first = await reader.read(new Uint8Array(8));
+    expect(first.done).toBe(false);
+    expect(first.value).toEqual(Uint8Array.of(7, 8, 9));
+    expect((await reader.read(new Uint8Array(8))).done).toBe(true);
+  });
+
+  it("allows cancel to re-enter an iterator", async () => {
+    let iterator: any;
+    let nested: any;
+    iterator = new ReadableStream({
+      cancel() { nested = iterator.next(); },
+    }).values();
+    expect(await iterator.return("done")).toEqual({ value: "done", done: true });
+    expect(await nested).toEqual({ value: undefined, done: true });
+  });
+
+  it("can collect cycles through unresolved pull and write promises", async () => {
+    const saved: any[] = [];
+    const pending = () => new Promise<void>(resolve => saved.push(resolve));
+    const reader = new ReadableStream({ pull: pending }).getReader();
+    const writer = new WritableStream({ write: pending }).getWriter();
+    void reader.read();
+    void writer.write(1);
+    await Promise.resolve();
+    expect(saved.length).toBe(2);
+  });
+});

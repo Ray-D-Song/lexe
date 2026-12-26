@@ -22,7 +22,7 @@ pub mod utils;
 
 const MIME_TYPE_FORM_URLENCODED: &str = "application/x-www-form-urlencoded;charset=UTF-8";
 const MIME_TYPE_TEXT: &str = "text/plain;charset=UTF-8";
-const MIME_TYPE_JSON: &str = "application/json;charset=UTF-8";
+const MIME_TYPE_JSON: &str = "application/json";
 const MIME_TYPE_FORM_DATA: &str = "multipart/form-data; boundary=";
 const MIME_TYPE_OCTET_STREAM: &str = "application/octet-stream";
 
@@ -48,6 +48,7 @@ pub fn init(ctx: &Ctx) -> Result<()> {
     Class::<Request>::define(&globals)?;
     Class::<Response>::define(&globals)?;
     Class::<Headers>::define_with_custom_inspect(&globals)?;
+    Headers::init_iteration(ctx)?;
     globals.prop(
         RESPONSE_BRAND_CHECK_KEY,
         Func::from(has_native_response_brand),

@@ -197,9 +197,11 @@ impl<'js> ReadableStreamDefaultController<'js> {
         // Let startPromise be a promise resolved with startResult.
         let start_promise = promise_resolved_with(&ctx, &promise_primordials, Ok(start_result))?;
 
-        let _ = upon_promise::<Value<'js>, _>(ctx.clone(), start_promise, {
-            let objects_class = objects_class.clone();
-            move |ctx, result| {
+        let _ = upon_promise(
+            ctx.clone(),
+            start_promise,
+            objects_class.clone(),
+            |objects_class, ctx, result| {
                 let mut objects =
                     ReadableStreamObjects::from_class_no_reader(objects_class).refresh_reader();
 
@@ -218,8 +220,8 @@ impl<'js> ReadableStreamDefaultController<'js> {
                     },
                 }
                 Ok(())
-            }
-        })?;
+            },
+        )?;
 
         Ok(objects_class.controller)
     }
@@ -257,9 +259,11 @@ impl<'js> ReadableStreamDefaultController<'js> {
         // Let pullPromise be the result of performing controller.[[pullAlgorithm]].
         let (pull_promise, objects_class) = Self::pull_algorithm(ctx.clone(), objects)?;
 
-        upon_promise::<Value<'js>, _>(ctx.clone(), pull_promise, {
-            let objects_class = objects_class.clone();
-            move |ctx, result| {
+        upon_promise(
+            ctx.clone(),
+            pull_promise,
+            objects_class.clone(),
+            |objects_class, ctx, result| {
                 let mut objects =
                     ReadableStreamObjects::from_class_no_reader(objects_class).refresh_reader();
                 match result {
@@ -285,8 +289,8 @@ impl<'js> ReadableStreamDefaultController<'js> {
                         Ok(())
                     },
                 }
-            }
-        })?;
+            },
+        )?;
 
         Ok(ReadableStreamObjects::from_class(objects_class))
     }

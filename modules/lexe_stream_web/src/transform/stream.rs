@@ -215,10 +215,11 @@ pub(crate) fn sink_write_algorithm<'js>(
         if let Some(bp_promise) = bp_promise {
             let sc = stream_class.clone();
             let cc = controller_class.clone();
-            return crate::utils::promise::upon_promise::<Value<'js>, _>(
+            return crate::utils::promise::upon_promise(
                 ctx.clone(),
                 bp_promise,
-                move |ctx, _| {
+                (sc, cc, chunk),
+                |(sc, cc, chunk), ctx, _| {
                     let stored_error = {
                         let stream = sc.borrow();
                         stream
@@ -280,10 +281,11 @@ pub(crate) fn sink_close_algorithm<'js>(
 
     let sc = stream_class.clone();
     let fp = finish_promise.clone();
-    let reaction = crate::utils::promise::upon_promise::<Value<'js>, _>(
+    let reaction = crate::utils::promise::upon_promise(
         ctx.clone(),
         flush_promise,
-        move |ctx, result| {
+        (sc, fp),
+        |(sc, fp), ctx, result| {
             clear_backpressure_promise(&sc)?;
             match result {
                 Ok(_) => {
@@ -325,10 +327,7 @@ pub(crate) fn sink_close_algorithm<'js>(
             }
         },
     )?;
-    let _: () = reaction.catch()?.call((
-        This(reaction.clone()),
-        rquickjs::Function::new(ctx.clone(), || {}),
-    ))?;
+    crate::utils::promise::mark_handled(&reaction);
 
     Ok(finish_promise.promise)
 }
@@ -351,10 +350,11 @@ pub(crate) fn sink_abort_algorithm<'js>(
 
     let sc = stream_class.clone();
     let fp = finish_promise.clone();
-    let reaction = crate::utils::promise::upon_promise::<Value<'js>, _>(
+    let reaction = crate::utils::promise::upon_promise(
         ctx.clone(),
         cancel_promise,
-        move |ctx, result| {
+        (sc, fp, reason),
+        |(sc, fp, reason), ctx, result| {
             clear_backpressure_promise(&sc)?;
             let (readable_errored, readable_controller) = {
                 let stream = sc.borrow();
@@ -399,10 +399,7 @@ pub(crate) fn sink_abort_algorithm<'js>(
             Ok(Value::new_undefined(ctx))
         },
     )?;
-    let _: () = reaction.catch()?.call((
-        This(reaction.clone()),
-        rquickjs::Function::new(ctx.clone(), || {}),
-    ))?;
+    crate::utils::promise::mark_handled(&reaction);
 
     Ok(finish_promise.promise)
 }
@@ -441,10 +438,11 @@ pub(crate) fn source_cancel_algorithm<'js>(
 
     let sc = stream_class.clone();
     let fp = finish_promise.clone();
-    let reaction = crate::utils::promise::upon_promise::<Value<'js>, _>(
+    let reaction = crate::utils::promise::upon_promise(
         ctx.clone(),
         cancel_promise,
-        move |ctx, result| {
+        (sc, fp, reason),
+        |(sc, fp, reason), ctx, result| {
             match result {
                 Ok(_) => {
                     let writable_errored = {
@@ -483,10 +481,7 @@ pub(crate) fn source_cancel_algorithm<'js>(
             Ok(Value::new_undefined(ctx))
         },
     )?;
-    let _: () = reaction.catch()?.call((
-        This(reaction.clone()),
-        rquickjs::Function::new(ctx.clone(), || {}),
-    ))?;
+    crate::utils::promise::mark_handled(&reaction);
 
     Ok(finish_promise.promise)
 }

@@ -1,12 +1,9 @@
-use std::{
-    rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lexe_utils::primordials::{BasePrimordials, Primordial};
 use rquickjs::{
     atom::PredefinedAtom,
-    class::{JsClass, OwnedBorrow, OwnedBorrowMut, Trace, Tracer},
+    class::{JsClass, Trace, Tracer},
     function::Constructor,
     methods,
     prelude::{Opt, This},
@@ -27,9 +24,11 @@ use crate::{
         reader::ReadableStreamGenericReader,
     },
     utils::{
-        class_from_owned_borrow_mut,
         promise::{promise_resolved_with, PromisePrimordials},
-        promise::{upon_promise, upon_promise_fulfilment, ResolveablePromise},
+        promise::{
+            upon_promise_fulfilment_traced, upon_promise_traced, ResolveablePromise,
+            TracedCallback, TracedReaction,
+        },
         UnwrapOrUndefined,
     },
 };
@@ -214,14 +213,16 @@ impl<'js> IteratorRecord<'js> {
     }
 }
 
+type IteratorObjects<'js> = ReadableStreamClassObjects<
+    'js,
+    ReadableStreamControllerOwned<'js>,
+    ReadableStreamDefaultReaderOwned<'js>,
+>;
+
 pub(super) struct ReadableStreamAsyncIterator<'js> {
-    objects: ReadableStreamClassObjects<
-        'js,
-        ReadableStreamControllerOwned<'js>,
-        ReadableStreamDefaultReaderOwned<'js>,
-    >,
+    objects: IteratorObjects<'js>,
     prevent_cancel: bool,
-    is_finished: Rc<AtomicBool>,
+    is_finished: bool,
     ongoing_promise: Option<Promise<'js>>,
 
     promise_primordials: PromisePrimordials<'js>,
@@ -234,7 +235,8 @@ impl<'js> Trace<'js> for ReadableStreamAsyncIterator<'js> {
         if let Some(ongoing_promise) = &self.ongoing_promise {
             ongoing_promise.trace(tracer);
         }
-        Trace::<'js>::trace(&self.end_of_iteration, tracer);
+        self.promise_primordials.trace(tracer);
+        self.end_of_iteration.trace(tracer);
     }
 }
 
@@ -245,11 +247,7 @@ unsafe impl<'js> JsLifetime<'js> for ReadableStreamAsyncIterator<'js> {
 impl<'js> ReadableStreamAsyncIterator<'js> {
     pub(super) fn new(
         ctx: Ctx<'js>,
-        objects: ReadableStreamClassObjects<
-            'js,
-            ReadableStreamControllerOwned<'js>,
-            ReadableStreamDefaultReaderOwned<'js>,
-        >,
+        objects: IteratorObjects<'js>,
         promise_primordials: PromisePrimordials<'js>,
         prevent_cancel: bool,
     ) -> Result<Class<'js, Self>> {
@@ -260,7 +258,7 @@ impl<'js> ReadableStreamAsyncIterator<'js> {
             Self {
                 objects,
                 prevent_cancel,
-                is_finished: Rc::new(AtomicBool::new(false)),
+                is_finished: false,
                 ongoing_promise: None,
                 promise_primordials,
                 end_of_iteration,
@@ -281,11 +279,19 @@ impl<'js> JsClass<'js> for ReadableStreamAsyncIterator<'js> {
         let implementor = rquickjs::class::impl_::MethodImpl::<Self>::new();
         implementor.implement(&proto)?;
         let next_fn: Function<'js> = proto.get("next")?;
-        // yup, the wpt tests really do check these.
         next_fn.set_name("next")?;
         let return_fn: Function<'js> = proto.get("return")?;
         return_fn.set_name("return")?;
         return_fn.set_length(1)?;
+        for (name, method) in [("next", next_fn), ("return", return_fn)] {
+            proto.prop(
+                name,
+                rquickjs::object::Property::from(method)
+                    .writable()
+                    .enumerable()
+                    .configurable(),
+            )?;
+        }
         Ok(Some(proto))
     }
     fn constructor(ctx: &Ctx<'js>) -> Result<Option<Constructor<'js>>> {
@@ -314,135 +320,137 @@ where
     }
 }
 
+// The reader may stay pending indefinitely. Keep the iterator and any
+// queued return value on traced JS objects, not in opaque Rust closures.
+type AsyncIterator<'js> = Class<'js, ReadableStreamAsyncIterator<'js>>;
+
+#[derive(Trace)]
+enum IteratorReaction<'js> {
+    Begin(AsyncIterator<'js>, Option<Value<'js>>),
+    Read(AsyncIterator<'js>),
+}
+
+impl<'js> TracedReaction<'js> for IteratorReaction<'js> {
+    fn call(
+        self: Box<Self>,
+        ctx: Ctx<'js>,
+        result: std::result::Result<Value<'js>, Value<'js>>,
+    ) -> Result<Value<'js>> {
+        match *self {
+            Self::Begin(iterator, value) => {
+                ReadableStreamAsyncIterator::begin(&ctx, iterator, value)?.into_js(&ctx)
+            },
+            Self::Read(iterator) => {
+                let mut it = iterator.borrow_mut();
+                match result {
+                    Ok(next) => {
+                        let done = next.as_symbol() == Some(&it.end_of_iteration);
+                        it.is_finished = done;
+                        drop(it);
+                        ReadableStreamReadResult {
+                            value: (!done).then_some(next),
+                            done,
+                        }
+                        .into_js(&ctx)
+                    },
+                    Err(error) => {
+                        it.is_finished = true;
+                        Err(ctx.throw(error))
+                    },
+                }
+            },
+        }
+    }
+}
+
+#[derive(Trace)]
+struct ReturnResult<'js> {
+    value: Value<'js>,
+}
+impl<'js> TracedCallback<'js> for ReturnResult<'js> {
+    fn call(self: Box<Self>, ctx: Ctx<'js>, _: Value<'js>) -> Result<Value<'js>> {
+        ReadableStreamReadResult {
+            value: Some(self.value),
+            done: true,
+        }
+        .into_js(&ctx)
+    }
+}
+
 #[methods]
 impl<'js> ReadableStreamAsyncIterator<'js> {
-    fn next(ctx: Ctx<'js>, iterator: This<OwnedBorrowMut<'js, Self>>) -> Result<Promise<'js>> {
-        let is_finished = iterator.is_finished.clone();
-
-        let next_steps = move |ctx: Ctx<'js>, iterator: &Self, iterator_class: Class<'js, Self>| {
-            if is_finished.load(Ordering::Acquire) {
-                return promise_resolved_with(
-                    &ctx,
-                    &iterator.promise_primordials,
-                    Ok(ReadableStreamReadResult {
-                        value: None,
-                        done: true,
-                    }
-                    .into_js(&ctx)?),
-                );
-            }
-
-            let next_promise = Self::next_steps(&ctx, iterator)?;
-
-            upon_promise(
-                ctx,
-                next_promise,
-                move |ctx, result: std::result::Result<Value<'js>, _>| {
-                    let mut iterator = OwnedBorrowMut::from_class(iterator_class);
-                    match result {
-                        Ok(next) => {
-                            iterator.ongoing_promise = None;
-                            if next.as_symbol() == Some(&iterator.end_of_iteration) {
-                                iterator.is_finished.store(true, Ordering::Release);
-                                Ok(ReadableStreamReadResult {
-                                    value: None,
-                                    done: true,
-                                })
-                            } else {
-                                Ok(ReadableStreamReadResult {
-                                    value: Some(next),
-                                    done: false,
-                                })
-                            }
-                        },
-                        Err(reason) => {
-                            iterator.ongoing_promise = None;
-                            iterator.is_finished.store(true, Ordering::Release);
-                            Err(ctx.throw(reason))
-                        },
-                    }
-                },
-            )
-        };
-
-        let (iterator_class, mut iterator) = class_from_owned_borrow_mut(iterator.0);
-        let ongoing_promise = iterator.ongoing_promise.take();
-
-        let ongoing_promise = match ongoing_promise {
-            Some(ongoing_promise) => upon_promise(
-                ctx,
-                ongoing_promise,
-                move |ctx, _: std::result::Result<Value<'js>, _>| {
-                    let iterator = OwnedBorrow::from_class(iterator_class.clone());
-                    next_steps(ctx, &iterator, iterator_class)
-                },
-            )?,
-            None => next_steps(ctx, &iterator, iterator_class)?,
-        };
-
-        Ok(iterator.ongoing_promise.insert(ongoing_promise).clone())
+    fn next(ctx: Ctx<'js>, iterator: This<AsyncIterator<'js>>) -> Result<Promise<'js>> {
+        Self::enqueue(&ctx, iterator.0, None)
     }
 
     #[qjs(rename = "return")]
     fn r#return(
         ctx: Ctx<'js>,
-        iterator: This<OwnedBorrowMut<'js, Self>>,
+        iterator: This<AsyncIterator<'js>>,
         value: Opt<Value<'js>>,
     ) -> Result<Promise<'js>> {
-        let is_finished = iterator.is_finished.clone();
         let value = value.0.unwrap_or_undefined(&ctx);
-
-        let return_steps = {
-            let value = value.clone();
-            move |ctx: Ctx<'js>, iterator: &Self| {
-                if is_finished.swap(true, Ordering::AcqRel) {
-                    return promise_resolved_with(
-                        &ctx,
-                        &iterator.promise_primordials,
-                        Ok(ReadableStreamReadResult {
-                            value: Some(value),
-                            done: true,
-                        }
-                        .into_js(&ctx)?),
-                    );
-                }
-
-                Self::return_steps(ctx.clone(), iterator, value)
-            }
-        };
-
-        let (iterator_class, mut iterator) = class_from_owned_borrow_mut(iterator.0);
-        let ongoing_promise = iterator.ongoing_promise.take();
-
-        let ongoing_promise = match ongoing_promise {
-            Some(ongoing_promise) => upon_promise(
-                ctx.clone(),
-                ongoing_promise,
-                move |ctx, _: std::result::Result<Value<'js>, _>| {
-                    let iterator = OwnedBorrow::from_class(iterator_class.clone());
-                    return_steps(ctx, &iterator)
-                },
-            )?,
-            None => return_steps(ctx.clone(), &iterator)?,
-        };
-
-        iterator.ongoing_promise = Some(ongoing_promise.clone());
-
-        upon_promise_fulfilment(ctx, ongoing_promise, move |_, ()| {
-            Ok(ReadableStreamReadResult {
-                value: Some(value),
-                done: true,
-            })
-        })
+        let promise = Self::enqueue(&ctx, iterator.0, Some(value.clone()))?;
+        upon_promise_fulfilment_traced(&ctx, promise, ReturnResult { value })
     }
 }
 
 impl<'js> ReadableStreamAsyncIterator<'js> {
-    // The get the next iteration result steps for a ReadableStream, given stream and iterator, are:
-    fn next_steps(ctx: &Ctx<'js>, iterator: &Self) -> Result<Promise<'js>> {
-        // Let reader be iterator’s reader.
-        let objects = iterator.objects.clone();
+    fn enqueue(
+        ctx: &Ctx<'js>,
+        iterator: AsyncIterator<'js>,
+        value: Option<Value<'js>>,
+    ) -> Result<Promise<'js>> {
+        let previous = iterator.borrow_mut().ongoing_promise.take();
+        let promise = match previous {
+            Some(previous) if previous.state() == rquickjs::promise::PromiseState::Pending => {
+                upon_promise_traced(
+                    ctx,
+                    previous,
+                    IteratorReaction::Begin(iterator.clone(), value),
+                )?
+            },
+            _ => Self::begin(ctx, iterator.clone(), value)?,
+        };
+        iterator.borrow_mut().ongoing_promise = Some(promise.clone());
+        Ok(promise)
+    }
 
+    fn begin(
+        ctx: &Ctx<'js>,
+        iterator: AsyncIterator<'js>,
+        value: Option<Value<'js>>,
+    ) -> Result<Promise<'js>> {
+        let mut it = iterator.borrow_mut();
+        if it.is_finished {
+            let primordials = it.promise_primordials.clone();
+            drop(it);
+            return promise_resolved_with(
+                ctx,
+                &primordials,
+                ReadableStreamReadResult { value, done: true }.into_js(ctx),
+            );
+        }
+        // Underlying pull and cancel may call the iterator again synchronously.
+        let objects = it.objects.clone();
+        if let Some(arg) = value {
+            it.is_finished = true;
+            let prevent_cancel = it.prevent_cancel;
+            drop(it);
+            Self::return_steps(ctx.clone(), objects, prevent_cancel, arg)
+        } else {
+            let end_of_iteration = it.end_of_iteration.clone();
+            drop(it);
+            let read = Self::next_steps(ctx, objects, end_of_iteration)?;
+            upon_promise_traced(ctx, read, IteratorReaction::Read(iterator))
+        }
+    }
+
+    fn next_steps(
+        ctx: &Ctx<'js>,
+        objects: IteratorObjects<'js>,
+        end_of_iteration: Symbol<'js>,
+    ) -> Result<Promise<'js>> {
         // Let promise be a new promise.
         let promise = ResolveablePromise::new(ctx)?;
 
@@ -501,7 +509,7 @@ impl<'js> ReadableStreamAsyncIterator<'js> {
             objects,
             ReadRequest {
                 promise: promise.clone(),
-                end_of_iteration: iterator.end_of_iteration.clone(),
+                end_of_iteration,
             },
         )?;
 
@@ -510,12 +518,17 @@ impl<'js> ReadableStreamAsyncIterator<'js> {
     }
 
     // The asynchronous iterator return steps for a ReadableStream, given stream, iterator, and arg, are:
-    fn return_steps(ctx: Ctx<'js>, iterator: &Self, arg: Value<'js>) -> Result<Promise<'js>> {
+    fn return_steps(
+        ctx: Ctx<'js>,
+        objects: IteratorObjects<'js>,
+        prevent_cancel: bool,
+        arg: Value<'js>,
+    ) -> Result<Promise<'js>> {
         // Let reader be iterator’s reader.
-        let objects = ReadableStreamObjects::from_class(iterator.objects.clone());
+        let objects = ReadableStreamObjects::from_class(objects);
 
         // If iterator’s prevent cancel is false:
-        if !iterator.prevent_cancel {
+        if !prevent_cancel {
             // Let result be ! ReadableStreamReaderGenericCancel(reader, arg).
             let (result, objects) =
                 ReadableStreamGenericReader::readable_stream_reader_generic_cancel(
@@ -535,8 +548,7 @@ impl<'js> ReadableStreamAsyncIterator<'js> {
         ReadableStreamDefaultReader::readable_stream_default_reader_release(objects)?;
 
         // Return a promise resolved with undefined.
-        Ok(iterator
-            .promise_primordials
+        Ok(PromisePrimordials::get(&ctx)?
             .promise_resolved_with_undefined
             .clone())
     }

@@ -41,6 +41,12 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
 
     Class::<AbortController>::define(&globals)?;
     Class::<AbortSignal>::define(&globals)?;
+    if let Some(proto) = Class::<AbortSignal>::prototype(ctx)? {
+        proto.prop(
+            rquickjs::atom::PredefinedAtom::SymbolToStringTag,
+            rquickjs::object::Property::from("AbortSignal").configurable(),
+        )?;
+    }
 
     AbortSignal::add_event_emitter_prototype(ctx)?;
     AbortSignal::add_event_target_prototype(ctx)?;

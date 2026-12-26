@@ -2,7 +2,8 @@ describe("Response class", () => {
   it("should construct a new Response object with default values", () => {
     const response = new Response();
     expect(response.status).toEqual(200);
-    expect(response.statusText).toEqual("OK");
+    expect(response.statusText).toEqual("");
+    expect(response.type).toBe("default");
     expect(response.headers instanceof Headers).toBeTruthy();
     expect(response.body).toEqual(null);
     expect(response.redirected).toBeFalsy();
@@ -133,7 +134,7 @@ describe("Response class", () => {
 
     expect(res.status).toEqual(200);
     expect(res.headers.get("content-type")).toEqual(
-      "application/json;charset=UTF-8"
+      "application/json"
     );
     expect(await res.json()).toEqual(json);
   });
@@ -144,7 +145,7 @@ describe("Response class", () => {
 
     expect(res.status).toEqual(200);
     expect(res.headers.get("content-type")).toEqual(
-      "application/json;charset=UTF-8"
+      "application/json"
     );
     expect(await res.text()).toEqual(JSON.stringify(json));
   });
@@ -158,7 +159,7 @@ describe("Response class", () => {
     expect(res.status).toEqual(307);
     expect(res.statusText).toEqual("Temporary Redirect");
     expect(res.headers.get("content-type")).toEqual(
-      "application/json;charset=UTF-8"
+      "application/json"
     );
     expect(await res.text()).toEqual(JSON.stringify(json));
   });
@@ -480,4 +481,28 @@ describe("Response class", () => {
   it("should have null body on redirect()", () => {
     expect(Response.redirect("http://localhost", 302).body).toBeNull();
   });
+});
+
+it("keeps response metadata and header guards consistent across factories", () => {
+  for (const response of [Response.redirect("https://example.test"), Response.error()]) {
+    expect(response.statusText).toBe("");
+    expect(() => response.headers.set("a", "b")).toThrow(TypeError);
+    expect(() => response.clone().headers.delete("a")).toThrow(TypeError);
+  }
+  expect(() => new Response("x", { status: 205 })).toThrow(TypeError);
+  expect(() => Response.json({}, { status: 304 })).toThrow(TypeError);
+  expect(() => Response.json({}, { statusText: "bad\ntext" })).toThrow(TypeError);
+});
+
+it("reports stream disturbance synchronously and propagates body read failures", async () => {
+  const stream = new ReadableStream({ start(c) { c.enqueue("not bytes"); c.close(); } });
+  await expect(new Response(stream).arrayBuffer()).rejects.toThrow(TypeError);
+  const reason = new Error("stream failed");
+  const failed = new ReadableStream({ start(c) { c.error(reason); } });
+  const response = new Response(failed);
+  expect(response.bodyUsed).toBe(false);
+  const result = failed.getReader().read();
+  expect(response.bodyUsed).toBe(true);
+  await expect(result).rejects.toBe(reason);
+  await expect(new Response(new ReadableStream({ start(c) { c.error(reason); } })).text()).rejects.toBe(reason);
 });

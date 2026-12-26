@@ -88,3 +88,27 @@ describe("Headers class", () => {
     expect(h.get("accept-encoding")).toStrictEqual("zstd, br");
   });
 });
+
+it("converts records before sorting and iterates a live header list", () => {
+  const seen: PropertyKey[] = [];
+  const headers = new Headers(new Proxy({ Z: "last", a: "  first  value\t" }, {
+    get(target, key, receiver) {
+      seen.push(key);
+      return Reflect.get(target, key, receiver);
+    },
+  }));
+  expect(seen).toEqual([Symbol.iterator, "Z", "a"]);
+  const values: string[] = [];
+  headers.forEach((value, key, owner) => {
+    expect(owner).toBe(headers);
+    values.push(value);
+    if (key === "a") {
+      owner.delete("z");
+      owner.append("B", "second");
+    }
+  });
+  expect(values).toEqual(["first  value", "second"]);
+  expect(() => new Headers({ a: "x\r\ny" })).toThrow(TypeError);
+  expect(() => new Headers({ a: "\u0100" })).toThrow(TypeError);
+  expect(() => new Headers([["one", "two", "three", "four"]] as any)).toThrow(TypeError);
+});
