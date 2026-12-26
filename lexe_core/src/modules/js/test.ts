@@ -71,6 +71,7 @@ type Suite = TestOptions & {
 };
 
 type Scope = {
+  result?: RunResult;
   nesting: number;
   fullName: string;
   timeout: number;
@@ -242,6 +243,11 @@ export class TestContext {
         scope,
         number
       );
+      if (scope.result) {
+        scope.result[outcome.status]++;
+        if (outcome.status === "fail")
+          scope.result.failed.push({ name, error: outcome.error });
+      }
       if (outcome.status === "fail") this.#failedChildren++;
     });
     pending.catch(() => {});
@@ -634,6 +640,7 @@ async function runSuite(
   const timeout = suite.timeout ?? scope.timeout;
   const ctx = suite.context ?? new TestContext(suite.name, scope);
   const nested = {
+    result,
     timeout,
     nesting: scope.nesting + (number ? 1 : 0),
     fullName: number ? ctx.fullName : "",

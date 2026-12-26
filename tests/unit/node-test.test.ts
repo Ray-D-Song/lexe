@@ -116,6 +116,7 @@ it("counts assertions and subtests, scopes mock methods and runs cleanup", async
   });
   const result = await run();
   expect(result.fail).toBe(0);
+  expect(result.pass).toBe(2);
   expect(order).toEqual([
     "before",
     "before child",
