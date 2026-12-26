@@ -81,6 +81,12 @@ pub fn canonical_parent_filename(ctx: &Ctx<'_>, parent: Option<Object<'_>>) -> R
 
     let name = ctx.get_script_or_module_name()?;
     let name = name.trim_start_matches(super::super::CJS_IMPORT_PREFIX);
+    // The current script already has an absolute filename when a file entry
+    // completes. On Darwin resolving the cwd here can fail under fd pressure.
+    #[cfg(unix)]
+    if path::is_absolute(name) {
+        return Ok(path::normalize(name));
+    }
     resolve_path([name].iter())
 }
 
@@ -241,7 +247,14 @@ fn module_constructor<'js>(
     let filename = if path::is_absolute(&id) {
         path::replace_backslash(id)
     } else {
-        resolve_path([id.as_str()].iter())?
+        match resolve_path([id.as_str()].iter()) {
+            Ok(filename) => filename,
+            // A cold require creates a cache record even for a builtin.
+            // Its synthetic filename must not require another descriptor
+            // when getcwd fails on Darwin under worker startup pressure.
+            Err(Error::Io(_)) if is_builtin_request(&ctx, &id) => id,
+            Err(error) => return Err(error),
+        }
     };
     let module = Object::new(ctx.clone())?;
     populate_module_instance(&ctx, &module, &filename, &filename, parent_object)?;
@@ -296,6 +309,16 @@ fn require_resolve_fn<'js>(
     call_resolve_filename(&ctx, &request, parent_object, options.0)
 }
 
+// A builtin lookup from eval or embedded code does not require a cwd.
+// Retain the normal resolver and hooks when a synthetic parent cannot be built.
+fn global_require_parent<'js>(ctx: &Ctx<'js>, request: &str) -> Result<Object<'js>> {
+    match canonical_parent_filename(ctx, None) {
+        Ok(filename) => get_or_create_module_record(ctx, &filename, None),
+        Err(Error::Io(_)) if is_builtin_request(ctx, request) => Object::new(ctx.clone()),
+        Err(err) => Err(err),
+    }
+}
+
 fn global_require_impl<'js>(ctx: Ctx<'js>, request: String) -> Result<Value<'js>> {
     let current_module = ctx
         .userdata::<RefCell<RequireState>>()
@@ -306,8 +329,7 @@ fn global_require_impl<'js>(ctx: Ctx<'js>, request: String) -> Result<Value<'js>
     let result = if let Some(current) = current_module {
         super::require::require_from_module(ctx.clone(), current, request, true)
     } else {
-        let parent_filename = canonical_parent_filename(&ctx, None)?;
-        let parent = get_or_create_module_record(&ctx, &parent_filename, None)?;
+        let parent = global_require_parent(&ctx, &request)?;
         super::require::require_from_module(ctx.clone(), parent, request, false)
     };
     if result.is_ok() {
@@ -522,8 +544,7 @@ fn module_static_load<'js>(
     let parent_record = if let Some(p) = parent_obj {
         p
     } else {
-        let filename = canonical_parent_filename(&ctx, None)?;
-        get_or_create_module_record(&ctx, &filename, None)?
+        global_require_parent(&ctx, &request)?
     };
     let result = super::require::require_from_module(
         ctx.clone(),

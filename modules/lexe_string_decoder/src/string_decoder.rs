@@ -1,9 +1,101 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use lexe_buffer::{decode_to_js, ArrayBufferView};
+use std::collections::VecDeque;
+
+use lexe_buffer::{decode_to_js, string_units, units_to_js, ArrayBufferView, Buffer};
 use lexe_encoding::NodeEncoding;
 use lexe_utils::{error::with_code, result::ResultExt};
-use rquickjs::{function::Opt, CString, Ctx, Exception, FromJs, Result, Value};
+use rquickjs::{
+    function::Opt, CString, Coerced, Ctx, Exception, FromJs, IntoJs, Null, Result, Value,
+};
+
+/// Native readable streams own one decoder, shared by pull and flowing reads.
+/// Allocate it only after setEncoding(). A partial unit is held until the next
+/// chunk or EOF, so listeners never observe an empty or duplicate data event.
+#[derive(Default)]
+pub struct StreamDecoder(Option<Box<DecodedStream>>);
+
+struct DecodedStream {
+    decoder: StringDecoder,
+    // read(n) counts JS string units, not input bytes. Only sized reads need
+    // this queue. In particular, a single Base64 group can span four reads.
+    units: VecDeque<u16>,
+}
+
+impl StreamDecoder {
+    pub fn set<'js>(&mut self, ctx: Ctx<'js>, label: Opt<Option<CString<'js>>>) -> Result<()> {
+        let decoder = StringDecoder::new(ctx, Opt(label.0.flatten()))?;
+        if let Some(stream) = &mut self.0 {
+            stream.decoder = decoder;
+        } else {
+            self.0 = Some(Box::new(DecodedStream {
+                decoder,
+                units: VecDeque::new(),
+            }));
+        }
+        Ok(())
+    }
+
+    pub fn encoding(&self) -> Option<&'static str> {
+        self.0.as_ref().map(|s| s.decoder.encoding())
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|s| !s.units.is_empty() || !s.decoder.pending.is_empty())
+    }
+
+    pub fn buffered_units(&self) -> usize {
+        self.0.as_ref().map_or(0, |s| s.units.len())
+    }
+
+    /// Node bounds readable high water marks at 1 GiB, including encoded reads.
+    pub fn check_size(ctx: &Ctx<'_>, size: Option<usize>) -> Result<()> {
+        if size.is_some_and(|n| n > 0x4000_0000) {
+            return Err(with_code(
+                ctx,
+                Exception::throw_range(ctx, "The value of size must be <= 1 GiB"),
+                "ERR_OUT_OF_RANGE",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn read<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        bytes: Vec<u8>,
+        eof: bool,
+        size: Option<usize>,
+    ) -> Result<Value<'js>> {
+        let Some(stream) = &mut self.0 else {
+            if bytes.is_empty() {
+                return Ok(Null.into_value(ctx.clone()));
+            }
+            return Buffer(bytes).into_js(ctx);
+        };
+
+        let units = &mut stream.units;
+        if !bytes.is_empty() || (eof && !stream.decoder.pending.is_empty()) {
+            let text = stream.decoder.decode(ctx.clone(), &bytes, eof)?;
+            if Coerced::<bool>::from_js(ctx, text.clone())?.0 {
+                if size.is_none() && units.is_empty() {
+                    return Ok(text);
+                }
+                units.extend(string_units(&rquickjs::String::from_value(text)?)?);
+            }
+        }
+        let requested = size.unwrap_or(units.len());
+        let available = requested.min(units.len());
+        if available == 0 || (available < requested && !eof) {
+            return Ok(Null.into_value(ctx.clone()));
+        }
+        let result = units_to_js(ctx, &units.make_contiguous()[..available])?;
+        units.drain(..available);
+        Ok(result)
+    }
+}
 
 #[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
 #[rquickjs::class]

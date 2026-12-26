@@ -1667,7 +1667,14 @@ fn import_okp_key<'js>(
 }
 
 pub fn extract_sha_hash<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<HashAlgorithm> {
-    let hash: Value = obj.get_required("hash", "algorithm")?;
+    let hash: Value = obj.get("hash")?;
+    if hash.is_undefined() {
+        return Err(lexe_utils::error::with_code(
+            ctx,
+            Exception::throw_type(ctx, "The 'algorithm.hash' option is required"),
+            "ERR_MISSING_OPTION",
+        ));
+    }
     let hash = if let Some(string) = hash.as_string() {
         string.to_string()
     } else if let Some(obj) = hash.into_object() {

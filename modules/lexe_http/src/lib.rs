@@ -33,6 +33,9 @@ pub use self::server::HttpModule;
 // OutgoingMessage destroys the actual request/response with the same Error.
 fn init_outgoing<'js, T: Emitter<'js>>(ctx: &Ctx<'js>) -> Result<()> {
     let proto = T::add_event_emitter_prototype(ctx)?;
+    // Legacy Stream.pipe checks writable before each write. OutgoingMessage
+    // keeps this flag true even after end(), independently of writableEnded.
+    proto.set("writable", true)?;
     let reject: rquickjs::Function = ctx.eval("(function (error) { this.destroy(error) })")?;
     proto.set(
         rquickjs::Symbol::new_global(ctx.clone(), "nodejs.rejection")?,

@@ -48,6 +48,17 @@ use key_algorithm::KeyAlgorithm;
 use lexe_utils::{object::ObjectExt, str_enum};
 use rquickjs::{atom::PredefinedAtom, Ctx, Exception, Object, Result, Value};
 
+// Async native functions are polled later. Copy the caller's exact view
+// while converting arguments, before JS can reuse or detach its backing store.
+pub struct InputBytes(Vec<u8>);
+
+impl<'js> rquickjs::FromJs<'js> for InputBytes {
+    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        let bytes = lexe_utils::bytes::ObjectBytes::from(ctx, &value)?;
+        Ok(Self(bytes.into_bytes(ctx)?))
+    }
+}
+
 use crate::provider::{CryptoProvider, SimpleDigest};
 
 use crate::hash::HashAlgorithm;

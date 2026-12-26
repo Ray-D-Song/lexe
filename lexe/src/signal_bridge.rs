@@ -37,8 +37,15 @@ pub fn take_pending_signals() -> Vec<String> {
     PENDING_SIGNALS.lock().unwrap().drain(..).collect()
 }
 
+// File writes already report EFBIG. Without a handler the kernel can
+// terminate the runtime before JavaScript sees that recoverable error.
+pub fn ignored_by_default(name: &str) -> bool {
+    matches!(name, "SIGWINCH" | "SIGXFSZ")
+}
+
 pub async fn install(
     vm: &lexe_core::vm::Vm,
+    interactive: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if SIGNAL_BRIDGE_STARTED.swap(true, Ordering::SeqCst) {
         return Ok(());
@@ -60,7 +67,7 @@ pub async fn install(
                 let names = listeners.read().unwrap();
                 names.contains(&name) || names.contains("signal")
             };
-            if !handled && name != "SIGWINCH" && name != "SIGUSR2" {
+            if !handled && !ignored_by_default(&name) && name != "SIGUSR2" {
                 lexe_process::lifecycle::terminate_by_default(&name);
             }
             PENDING_SIGNALS.lock().unwrap().push_back(name);
@@ -70,9 +77,11 @@ pub async fn install(
     });
 
     #[cfg(unix)]
-    spawn_unix_listeners(tx.clone())?;
+    spawn_unix_listeners(tx.clone(), interactive)?;
     #[cfg(windows)]
-    spawn_ctrl_c_listener(tx.clone())?;
+    if !interactive {
+        spawn_ctrl_c_listener(tx.clone())?;
+    }
 
     Ok(())
 }
@@ -80,6 +89,7 @@ pub async fn install(
 #[cfg(unix)]
 fn spawn_unix_listeners(
     tx: mpsc::UnboundedSender<String>,
+    interactive: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use tokio::signal::unix::{signal, SignalKind};
 
@@ -97,6 +107,13 @@ fn spawn_unix_listeners(
             }
         });
         Ok(())
+    }
+
+    // Register a caught signal (reset by exec) rather than making child
+    // programs inherit SIG_IGN. The REPL handles interactive keys itself.
+    forward(SignalKind::from_raw(libc::SIGXFSZ), "SIGXFSZ", tx.clone())?;
+    if interactive {
+        return Ok(());
     }
 
     #[cfg(feature = "base")]

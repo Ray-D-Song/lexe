@@ -28,7 +28,7 @@ const { values: args, positionals } = parseArgs({
   allowPositionals: true,
 });
 const usage =
-  "node compat/audit/run.mjs <lexe> --lane upstream|behavior|surface|interop|wpt|test262 [--tree refs/node] [--out FILE] [--jobs 6] [--timeout-ms 15000] [--seed 12345] [--list] [--require-pass] [--filter REGEXP | --select FILE] [--direct] [--checkout-cwd] [--file-stdio]";
+  "node compat/audit/run.mjs <lexe> --lane upstream|behavior|surface|interop|wpt|test262|safety [--tree refs/node] [--out FILE] [--jobs 6] [--timeout-ms 15000] [--seed 12345] [--list] [--require-pass] [--filter REGEXP | --select FILE] [--direct] [--checkout-cwd] [--file-stdio]";
 if (args.help) {
   console.log(usage);
   process.exit(0);
@@ -55,7 +55,7 @@ const baseline = JSON.parse(
 ).nodeVersion;
 if (process.version !== baseline) throw Error("Use Node " + baseline + " (observed " + process.version + ")");
 if (
-  !["upstream", "surface", "behavior", "interop", "wpt", "test262"].includes(lane) ||
+  !["upstream", "surface", "behavior", "interop", "wpt", "test262", "safety"].includes(lane) ||
   (opts.fileStdio && lane !== "upstream") ||
   (opts.direct && lane !== "upstream" && (lane !== "test262" || opts.checkoutCwd)) ||
   (opts.checkoutCwd && !["upstream", "test262"].includes(lane))

@@ -40,7 +40,7 @@ use rquickjs::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{broadcast, mpsc, oneshot},
+    sync::{broadcast, mpsc, oneshot, watch},
 };
 
 use crate::{
@@ -389,6 +389,9 @@ impl<'js> Http2Server<'js> {
             }
             Self::emit_str(server.clone(), &ctx2, "listening", vec![], false)?;
             let mut accept_backoff = AcceptBackoff::new();
+            // A receiver lives for each accepted transport, including its
+            // handshake and final writes. Dropping it also covers errors.
+            let (sessions, _) = watch::channel(());
             loop {
                 if !event_loop::keeps_event_loop_alive(&listen_loop_ref) {
                     break;
@@ -421,7 +424,9 @@ impl<'js> Http2Server<'js> {
                         let sni = sni_registry.clone();
                         let opts = server_options(&ctx2, &srv, None)?;
                         let ctx4 = ctx3.clone();
+                        let active = sessions.subscribe();
                         ctx3.spawn_exit_simple(async move {
+                            let _active = active;
                             serve_connection(
                                 ctx4,
                                 srv,
@@ -437,11 +442,13 @@ impl<'js> Http2Server<'js> {
                     }
                 }
             }
+            drop(listener);
             server
                 .borrow()
                 .listening
                 .store(false, Ordering::Relaxed);
             listen_loop_ref.unreference();
+            sessions.closed().await;
             Self::emit_str(server, &ctx2, "close", vec![], false)?;
             Ok(())
         });
@@ -554,12 +561,12 @@ fn build_h2_response_head(status: u16, headers: Vec<(String, String)>) -> HttpRe
 fn spawn_pushed_respond(
     pushed: h2::server::SendPushedResponse<Bytes>,
     push_rx: mpsc::UnboundedReceiver<ServerStreamMsg>,
-    done_tx: oneshot::Sender<()>,
+    done_tx: oneshot::Sender<Option<u32>>,
 ) {
     let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
         Box::pin(async move {
-            let _ = drive_server_respond(H2Responder::Pushed(pushed), push_rx).await;
-            let _ = done_tx.send(());
+            let (_, _, reset) = drive_server_respond(H2Responder::Pushed(pushed), push_rx).await;
+            let _ = done_tx.send(reset);
         });
     tokio::spawn(fut);
 }
@@ -615,15 +622,21 @@ async fn drive_server_respond(
                             }
                             send_stream = Some(s);
                         },
-                        Err(_) => break,
+                        Err(e) => {
+                            return (
+                                resp_status,
+                                bytes_sent,
+                                Some(e.reason().unwrap_or(h2::Reason::CANCEL).into()),
+                            )
+                        },
                     }
                 }
             },
             ServerStreamMsg::Data(bytes) => {
                 let len = bytes.len() as u64;
                 if let Some(ref mut s) = send_stream {
-                    if !send_h2_bytes(s, bytes, false).await {
-                        break;
+                    if let Err(reason) = bytes.send(s, false).await {
+                        return (resp_status, bytes_sent, Some(reason.into()));
                     }
                     bytes_sent += len;
                 }
@@ -631,21 +644,31 @@ async fn drive_server_respond(
             ServerStreamMsg::End { body, trailers } => {
                 if let Some(ref mut s) = send_stream {
                     let has_trailers = !trailers.is_empty();
-                    if let Some(data) = body {
-                        let len = data.len() as u64;
-                        if !data.is_empty() {
-                            if !send_h2_bytes(s, data, !has_trailers).await {
-                                break;
+                    let result = match body {
+                        Some(data) => {
+                            let len = data.len() as u64;
+                            if let Err(reason) = data.send(s, !has_trailers).await {
+                                return (resp_status, bytes_sent, Some(reason.into()));
                             }
                             bytes_sent += len;
-                        } else if !has_trailers {
-                            let _ = s.send_data(Bytes::new(), true);
+                            Ok(())
+                        },
+                        _ if !has_trailers => s.send_data(Bytes::new(), true),
+                        _ => Ok(()),
+                    };
+                    let result = result.and_then(|()| {
+                        if has_trailers {
+                            s.send_trailers(trailers)
+                        } else {
+                            Ok(())
                         }
-                    } else if !has_trailers {
-                        let _ = s.send_data(Bytes::new(), true);
-                    }
-                    if has_trailers {
-                        let _ = s.send_trailers(trailers);
+                    });
+                    if let Err(e) = result {
+                        return (
+                            resp_status,
+                            bytes_sent,
+                            Some(e.reason().unwrap_or(h2::Reason::CANCEL).into()),
+                        );
                     }
                 }
                 break;
@@ -681,7 +704,8 @@ async fn drive_server_respond(
                     }
                     let (tx, rx) = oneshot::channel();
                     let data = Bytes::from_owner(LastWrite { body, _done: tx });
-                    if send_h2_bytes(s, data, false).await {
+                    if send_h2_bytes(s, &data, false).await.is_ok() {
+                        drop(data);
                         let _ = rx.await;
                         s.send_reset(h2::Reason::INTERNAL_ERROR);
                     }
@@ -792,6 +816,8 @@ where
 {
     let builder = control.server_builder();
     let mut transport = control.wrap(io);
+    // Subscribe before a session listener can synchronously close the server.
+    let mut srv_close_rx = server.as_ref().map(|s| s.borrow().close_tx.subscribe());
     let mut connection = match builder.handshake::<_, Bytes>(&mut transport).await {
         Ok(conn) => conn,
         Err(e) => {
@@ -869,8 +895,8 @@ where
 
     let loop_ref = session.borrow().loop_ref.clone();
     let activity = session.borrow().activity.clone();
-    let mut srv_close_rx = server.as_ref().map(|s| s.borrow().close_tx.subscribe());
     let mut graceful_closing = false;
+    let (readers, _) = watch::channel(());
 
     loop {
         control.deliver()?;
@@ -922,6 +948,7 @@ where
                             &session,
                             request,
                             respond,
+                            readers.subscribe(),
                         )?;
                     }
                     Some(Err(e)) => {
@@ -940,13 +967,15 @@ where
                         break;
                     }
                     None => {
+                        drop(connection);
                         if graceful_closing {
-                            // A WINDOW_UPDATE for the final response may still be
-                            // in flight. Dropping a socket with unread bytes can
-                            // reset the peer after a successful GOAWAY.
-                            drop(connection);
-                            transport.drain_goaway().await;
+                            transport.drain_uploads().await;
                         }
+                        // The peer can close after the response while DATA is
+                        // still queued behind a backpressured request sink.
+                        // Session 'close' cancels readers, so deliver it last.
+                        readers.send_replace(());
+                        readers.closed().await;
                         break;
                     },
                 }
@@ -978,6 +1007,7 @@ fn dispatch_stream<'js>(
     session: &Class<'js, ServerHttp2Session<'js>>,
     request: http::Request<h2::RecvStream>,
     respond: h2::server::SendResponse<Bytes>,
+    mut reader: watch::Receiver<()>,
 ) -> Result<()> {
     let (parts, mut recv) = request.into_parts();
     let perf_start_ms = perf::has_observers(perf::rt_key_for_ctx(ctx), PerfEntryKind::Http2)
@@ -1078,14 +1108,29 @@ fn dispatch_stream<'js>(
 
     let ctx_s = ctx.clone();
     ctx.spawn_exit_simple(async move {
-        let (bytes_read, _) = pump_h2_recv_stream(&ctx_s, &stream, &mut recv, None).await?;
-
-        let (resp_status, bytes_sent, reset) = send_handle.await.unwrap_or((200, 0, Some(2)));
-        if let Some(code) = reset {
-            Http2Stream::reset_by_peer(&stream, &ctx_s, code)?;
-        } else {
-            Http2Stream::complete(&stream, &ctx_s)?;
-        }
+        let deliver = async {
+            let (bytes_read, _) = pump_h2_recv_stream(&ctx_s, &stream, &mut recv, None).await?;
+            let (resp_status, bytes_sent, reset) = send_handle.await.unwrap_or((200, 0, Some(2)));
+            if let Some(code) = reset {
+                Http2Stream::reset_by_peer(&stream, &ctx_s, code)?;
+            } else {
+                Http2Stream::complete(&stream, &ctx_s)?;
+                Http2Stream::wait_for_delivery(&stream).await;
+            }
+            Ok::<_, rquickjs::Error>((bytes_read, resp_status, bytes_sent))
+        };
+        tokio::pin!(deliver);
+        let (bytes_read, resp_status, bytes_sent) = tokio::select! {
+            result = &mut deliver => result?,
+            _ = reader.changed() => {
+                // An abandoned request or unfinished response needs the
+                // session's close notification to release its pending I/O.
+                if !Http2Stream::has_request_consumer(&stream)? {
+                    drop(reader);
+                }
+                deliver.await?
+            }
+        };
 
         if let Some(start_ms) = perf_start_ms {
             let dur = (time::monotonic_elapsed_ms() - start_ms).max(0.0);

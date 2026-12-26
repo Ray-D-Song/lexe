@@ -54,18 +54,15 @@ use self::mkdir::{mkdir, mkdir_sync, mkdtemp, mkdtemp_sync};
 use self::open::open;
 use self::read_dir::{read_dir, read_dir_sync, readdir_callback, Dirent};
 use self::read_file::{read_file, read_file_sync};
-use self::read_stream::create_create_read_stream;
 use self::realpath::{path_from_value, realpath, realpath_promises, realpath_sync};
 use self::rename::{rename, rename_sync};
 use self::rm::{unlink, unlink_sync};
 use self::stats::{
     lstat_callback, lstat_fn, lstat_fn_sync, stat_callback, stat_fn, stat_fn_sync, zeroed_stats,
-    BigIntStats, Stats,
 };
 use self::symlink::{symlink, symlink_sync};
 use self::watch::{watch, FSWatcher};
 use self::write_file::{append_file, append_file_sync, write_file, write_file_sync};
-use self::write_stream::create_create_write_stream;
 
 pub const CONSTANT_F_OK: u32 = 0;
 pub const CONSTANT_R_OK: u32 = 4;
@@ -90,64 +87,90 @@ const FS_BASE_CLASSES_JS: &str = r#"(function () {
       this._entries = entries || [];
       this._index = 0;
       this._closed = false;
+      this._pending = 0;
+    }
+
+    _checkSync() {
+      if (this._closed) throw makeDirClosedError();
+      if (this._pending) throw Object.assign(new Error("Cannot do synchronous work on directory handle with concurrent asynchronous operations"), {code: "ERR_DIR_CONCURRENT_OPERATION"});
+    }
+
+    _next() {
+      return this._index < this._entries.length ? this._entries[this._index++] : null;
+    }
+
+    _enqueue(close, cb) {
+      if (cb !== undefined && typeof cb !== "function") {
+        const err = new TypeError('The "callback" argument must be of type function');
+        err.code = "ERR_INVALID_ARG_TYPE";
+        err.toString = () => err.name + " [" + err.code + "]: " + err.message;
+        throw err;
+      }
+      // Node marks an idle handle closed when close is requested. Its
+      // completion is asynchronous, and a queued read still finishes first.
+      if (close && !this._closed && !this._pending) {
+        this.closeSync();
+        if (cb) return void queueMicrotask(() => cb(null));
+        return Promise.resolve();
+      }
+      this._pending++;
+      const op = Promise.resolve().then(() => {
+        this._pending--;
+        if (this._closed) throw makeDirClosedError();
+        if (!close) return this._next();
+        this._closed = true;
+        this._entries = [];
+      });
+      if (!cb) return op;
+      op.then(value => close ? cb(null) : cb(null, value), cb);
     }
 
     readSync() {
-      if (this._closed) throw makeDirClosedError();
-      if (this._index >= this._entries.length) return null;
-      return this._entries[this._index++];
+      this._checkSync();
+      return this._next();
     }
 
-    read(cb) {
-      if (typeof cb === "function") {
-        queueMicrotask(() => {
-          if (this._closed) {
-            cb(makeDirClosedError());
-            return;
-          }
-          if (this._index >= this._entries.length) {
-            cb(null, null);
-            return;
-          }
-          cb(null, this._entries[this._index++]);
-        });
-        return;
-      }
-      if (this._closed) return Promise.reject(makeDirClosedError());
-      if (this._index >= this._entries.length) return Promise.resolve(null);
-      return Promise.resolve(this._entries[this._index++]);
-    }
-
-    close(cb) {
-      this._closed = true;
-      if (typeof cb === "function") {
-        queueMicrotask(() => cb(null));
-        return;
-      }
-      return Promise.resolve();
-    }
+    read(cb) { return this._enqueue(false, cb); }
+    close(cb) { return this._enqueue(true, cb); }
 
     closeSync() {
+      this._checkSync();
       this._closed = true;
+      this._entries = [];
     }
 
-    async *[Symbol.asyncIterator]() {
-      for (;;) {
-        const entry = await this.read();
-        if (entry === null) return;
-        yield entry;
-      }
+    [Symbol.asyncIterator]() {
+      const dir = this;
+      let done = false;
+      return {
+        [Symbol.asyncIterator]() { return this; },
+        async next() {
+          if (!done) {
+            const value = await dir.read();
+            if (value !== null) return { value, done };
+            return this.return();
+          }
+          return { value: undefined, done };
+        },
+        async return(value) {
+          if (!done) {
+            done = true;
+            if (!dir._closed) await dir.close();
+          }
+          return { value, done };
+        }
+      };
     }
   }
 
   if (typeof Symbol.dispose === "symbol") {
     Dir.prototype[Symbol.dispose] = function () {
-      this.closeSync();
+      if (!this._closed) this.closeSync();
     };
   }
   if (typeof Symbol.asyncDispose === "symbol") {
-    Dir.prototype[Symbol.asyncDispose] = function () {
-      return this.close();
+    Dir.prototype[Symbol.asyncDispose] = async function () {
+      if (!this._closed) await this.close();
     };
   }
 
@@ -164,61 +187,11 @@ const FS_BASE_CLASSES_JS: &str = r#"(function () {
 })()"#;
 
 /// Stream subclasses (`ReadStream`, `WriteStream`) registered when `node:fs` loads.
-const FS_STREAM_CLASSES_JS: &str = r#"(function () {
-  "use strict";
-  const { Readable, Writable } = require("node:stream");
-
-  class ReadStream extends Readable {
-    constructor(path, options) {
-      const factory = globalThis.__lexeFsCreateReadStream;
-      if (typeof factory === "function") {
-        return factory(path, options);
-      }
-      options = options || {};
-      super(options);
-      this.path = path;
-      this.fd = options.fd == null ? null : options.fd;
-      this.flags = options.flags == null ? "r" : options.flags;
-      this.mode = options.mode == null ? 0o666 : options.mode;
-      this.start = options.start;
-      this.end = options.end;
-      this.pos = this.start;
-      this.bytesRead = 0;
-    }
-  }
-
-  class WriteStream extends Writable {
-    constructor(path, options) {
-      const factory = globalThis.__lexeFsCreateWriteStream;
-      if (typeof factory === "function") {
-        return factory(path, options);
-      }
-      options = options || {};
-      super(options);
-      this.path = path;
-      this.fd = options.fd == null ? null : options.fd;
-      this.flags = options.flags == null ? "w" : options.flags;
-      this.mode = options.mode == null ? 0o666 : options.mode;
-      this.start = options.start;
-      this.pos = this.start;
-      this.bytesWritten = 0;
-    }
-  }
-
-  for (const Stream of [ReadStream, WriteStream]) {
-    // The deprecated open method is a no-op. Construction opens the stream.
-    Stream.prototype.open = function open() {};
-    Object.defineProperty(Stream.prototype, "pending", {
-      configurable: true,
-      get() { return this.fd === null; },
-    });
-  }
-  return { ReadStream, WriteStream };
-})()"#;
+const FS_STREAM_CLASSES_JS: &str = include_str!("stream_classes.js");
 
 /// Full `cp` / `cpSync` JS helpers supporting `recursive`, `force`,
 /// `errorOnExist`, `preserveTimestamps`, `dereference`, `verbatimSymlinks`, and `filter`.
-const FS_CP_HELPER_JS: &str = r#"(function (api, conflict, replaceFile) {
+const FS_CP_HELPER_JS: &str = r#"(function (api, conflict, replaceFile, pathString) {
   "use strict";
 
   function joinPath(a, b) {
@@ -321,6 +294,8 @@ const FS_CP_HELPER_JS: &str = r#"(function (api, conflict, replaceFile) {
 
   function copySync(src, dest, options) {
     const opts = normalizeCpOptions(options);
+    src = pathString(src);
+    dest = pathString(dest);
     const statFn = opts.dereference ? api.statSync : api.lstatSync;
     const srcStat = statFn(src);
 
@@ -392,6 +367,11 @@ const FS_CP_HELPER_JS: &str = r#"(function (api, conflict, replaceFile) {
 
   async function copyAsync(src, dest, options) {
     const opts = normalizeCpOptions(options);
+    if (src instanceof URL) src = pathString(src);
+    if (dest instanceof URL) dest = pathString(dest);
+    if (typeof src !== "string" || typeof dest !== "string") {
+      throw Object.assign(new TypeError("The path must be a string or URL"), { code: "ERR_INVALID_ARG_TYPE" });
+    }
     const statFn = opts.dereference ? api.stat : api.lstat;
     const srcStat = await statFn(src);
 
@@ -575,7 +555,7 @@ const FS_PROMISES_WATCH_JS: &str = r#"(function (watchFn) {
 })"#;
 
 /// JS implementation of `fs.watchFile` / `fs.unwatchFile` (`StatWatcher`).
-const FS_WATCH_FILE_JS: &str = r#"(function (statSync, zeroedStats) {
+const FS_WATCH_FILE_JS: &str = r#"(function (statSync, zeroedStats, checkedPath) {
   "use strict";
   const EventEmitter = require("node:events");
   const pathMod = require("node:path");
@@ -642,7 +622,7 @@ const FS_WATCH_FILE_JS: &str = r#"(function (statSync, zeroedStats) {
     const persistent = options.persistent === undefined ? true : Boolean(options.persistent);
     const interval = typeof options.interval === "number" ? options.interval : 5007;
     const bigint = Boolean(options.bigint);
-    const resolved = typeof filename === "string" ? pathMod.resolve(filename) : String(filename);
+    const resolved = pathMod.resolve(checkedPath(filename, "filename"));
 
     let watcher = statWatchers.get(resolved);
     if (!watcher) {
@@ -668,7 +648,7 @@ const FS_WATCH_FILE_JS: &str = r#"(function (statSync, zeroedStats) {
   }
 
   function unwatchFile(filename, listener) {
-    const resolved = typeof filename === "string" ? pathMod.resolve(filename) : String(filename);
+    const resolved = pathMod.resolve(checkedPath(filename, "filename"));
     const watcher = statWatchers.get(resolved);
     if (!watcher) return;
 
@@ -698,8 +678,6 @@ fn ensure_fs_base_classes_registered<'js>(ctx: &Ctx<'js>) -> Result<()> {
     Class::<Dirent>::define(&globals)?;
     file_transfer::register();
     Class::<FileHandle>::define(&globals)?;
-    Class::<Stats>::define(&globals)?;
-    Class::<BigIntStats>::define(&globals)?;
 
     if !globals.contains_key("FSWatcher")? {
         let fs_watcher_ctor = Class::<FSWatcher>::create_constructor(ctx)?
@@ -913,12 +891,7 @@ impl ModuleDef for FsModule {
         let globals = ctx.globals();
 
         let fs_watcher_ctor: Function = globals.get("FSWatcher")?;
-        let stats_ctor = Class::<Stats>::prototype(ctx)?
-            .and_then(|p| p.get::<_, Value>("constructor").ok())
-            .and_then(|c| c.as_function().cloned());
-        let bigint_stats_ctor = Class::<BigIntStats>::prototype(ctx)?
-            .and_then(|p| p.get::<_, Value>("constructor").ok())
-            .and_then(|c| c.as_function().cloned());
+        let stats = stats::classes(ctx)?;
         let dirent_ctor = Class::<Dirent>::prototype(ctx)?
             .and_then(|p| p.get::<_, Value>("constructor").ok())
             .and_then(|c| c.as_function().cloned());
@@ -990,7 +963,12 @@ impl ModuleDef for FsModule {
             default.set("watch", Function::new(ctx.clone(), watch)?)?;
             default.set("FSWatcher", fs_watcher_ctor)?;
             default.set("chmodSync", Func::from(chmod_sync))?;
-            default.set("lchmodSync", Func::from(lchmod_sync))?;
+            // Node keeps these names on the namespace for feature detection.
+            if chmod::HAS_LCHMOD {
+                default.set("lchmodSync", Func::from(lchmod_sync))?;
+            } else {
+                default.set("lchmodSync", Value::new_undefined(ctx.clone()))?;
+            }
             default.set("renameSync", Func::from(rename_sync))?;
             default.set("symlinkSync", Func::from(symlink_sync))?;
             default.set("existsSync", Func::from(exists_sync))?;
@@ -1014,12 +992,8 @@ impl ModuleDef for FsModule {
             realpath_fn.set("native", realpath_native)?;
             default.set("realpath", realpath_fn)?;
 
-            if let Some(ctor) = stats_ctor {
-                default.set("Stats", ctor)?;
-            }
-            if let Some(ctor) = bigint_stats_ctor {
-                default.set("BigIntStats", ctor)?;
-            }
+            default.set("Stats", stats.stats)?;
+            default.set("BigIntStats", stats.bigints)?;
             if let Some(ctor) = dirent_ctor {
                 default.set("Dirent", ctor)?;
             }
@@ -1030,29 +1004,28 @@ impl ModuleDef for FsModule {
             let dir_ctor: Function = globals.get("__lexeFsDirClass")?;
             default.set("Dir", dir_ctor)?;
 
-            default.set("createReadStream", create_create_read_stream(ctx)?)?;
-            default.set("createWriteStream", create_create_write_stream(ctx)?)?;
-            globals.set("__lexeFsCreateReadStream", create_create_read_stream(ctx)?)?;
-            globals.set(
-                "__lexeFsCreateWriteStream",
-                create_create_write_stream(ctx)?,
-            )?;
-
-            let fs_stream_classes: Object = ctx.eval(FS_STREAM_CLASSES_JS)?;
+            let stream_factory: Function = ctx.eval(FS_STREAM_CLASSES_JS)?;
+            let fs_stream_classes: Object = stream_factory.call((
+                ctx.eval::<Function, _>(read_stream::CREATE_READ_STREAM_IMPL_JS)?,
+                ctx.eval::<Function, _>(write_stream::CREATE_WRITE_STREAM_IMPL_JS)?,
+                Func::from(path_argument),
+                Func::from(|value: Value| Class::<FileHandle>::from_value(&value).is_ok()),
+            ))?;
+            for name in ["createReadStream", "createWriteStream"] {
+                default.set(name, fs_stream_classes.get::<_, Function>(name)?)?;
+            }
             let read_stream_ctor: Function = fs_stream_classes.get("ReadStream")?;
             let write_stream_ctor: Function = fs_stream_classes.get("WriteStream")?;
             default.set("ReadStream", read_stream_ctor.clone())?;
             default.set("WriteStream", write_stream_ctor.clone())?;
-            default.set("FileReadStream", read_stream_ctor.clone())?;
-            default.set("FileWriteStream", write_stream_ctor.clone())?;
-            globals.set("__lexeFsReadStreamClass", read_stream_ctor)?;
-            globals.set("__lexeFsWriteStreamClass", write_stream_ctor)?;
-
+            default.set("FileReadStream", read_stream_ctor)?;
+            default.set("FileWriteStream", write_stream_ctor)?;
             let cp_factory: Function = ctx.eval(FS_CP_HELPER_JS)?;
             let cp_fns: Object = cp_factory.call((
                 default.clone(),
                 Func::from(fs_extra::cp_conflict),
                 Func::from(fs_extra::copy_file_sync::<true>),
+                Func::from(path_argument),
             ))?;
             let cp_sync_fn: Value = cp_fns.get("copySync")?;
             default.set("cpSync", cp_sync_fn)?;
@@ -1060,7 +1033,8 @@ impl ModuleDef for FsModule {
             let zeroed_fn = Function::new(ctx.clone(), zeroed_stats_js)?;
             let stat_sync_val: Value = default.get("statSync")?;
             let watch_file_factory: Function = ctx.eval(FS_WATCH_FILE_JS)?;
-            let watch_file_fns: Object = watch_file_factory.call((stat_sync_val, zeroed_fn))?;
+            let watch_file_fns: Object =
+                watch_file_factory.call((stat_sync_val, zeroed_fn, Func::from(path_argument)))?;
             default.set("watchFile", watch_file_fns.get::<_, Value>("watchFile")?)?;
             default.set(
                 "unwatchFile",
@@ -1071,11 +1045,12 @@ impl ModuleDef for FsModule {
             // glob, and wrappers around all `promises.*` operations).
             let cb_factory: Function = ctx.eval(
                 r#"(function(fsp, closeSyncFn, existsSyncFn, globSyncFn, checked, io){
-  const handles = new Map();
 
   function validateCallback(callback) {
     if (typeof callback !== "function") {
-      throw new TypeError('The "cb" argument must be of type function');
+      const error = new TypeError('The "cb" argument must be of type function');
+      error.code = "ERR_INVALID_ARG_TYPE";
+      throw error;
     }
   }
 
@@ -1109,43 +1084,20 @@ impl ModuleDef for FsModule {
     }
     validateCallback(callback);
     const cb = onceCallback(callback);
-    checked.open(path, flags, mode).then(
-      (handle) => {
-        const fd = handle.fd;
-        if (typeof fd !== "number" || !Number.isFinite(fd)) {
-          const err = new Error("internal error: FileHandle.fd is not a number");
-          handle.close().then(() => cb(err), () => cb(err));
-          return;
-        }
-        if (handles.has(fd)) {
-          const err = new Error("internal error: fd collision in fs.open registry");
-          handle.close().then(() => cb(err), () => cb(err));
-          return;
-        }
-        handles.set(fd, handle);
-        cb(null, fd);
-      },
-      (error) => cb(error)
-    );
+    checked.open(path, flags, mode).then((fd) => cb(null, fd), (error) => cb(error));
   }
 
   function close(fd, callback) {
     validateCallback(callback);
-    const cb = onceCallback(callback);
-    const handle = handles.get(fd);
-    if (!handle) {
-      queueMicrotask(() => {
-        try {
-          closeSyncFn(fd);
-          cb(null);
-        } catch (err) {
-          cb(err && err.code ? err : createEBADF(fd));
-        }
-      });
-      return;
-    }
-    handles.delete(fd);
-    handle.close().then(() => cb(null), (e) => cb(e));
+    queueMicrotask(() => {
+      try {
+        closeSyncFn(fd);
+      } catch (err) {
+        callback(err && err.code ? err : createEBADF(fd));
+        return;
+      }
+      callback(null);
+    });
   }
 
   function wrap(promiseFn) {
@@ -1175,10 +1127,24 @@ impl ModuleDef for FsModule {
     });
   }
 
+  let warnedInvalidPath = false;
+  io.existsSync = function existsSync(path) {
+    if (!warnedInvalidPath && typeof path !== "string" &&
+        !(path instanceof Uint8Array) && !(path instanceof URL)) {
+      warnedInvalidPath = true;
+      process.emitWarning("Passing invalid argument types to fs.existsSync is deprecated",
+        "DeprecationWarning", "DEP0187");
+    }
+    return existsSyncFn(path);
+  };
+
   function exists(path, callback) {
     validateCallback(callback);
     queueMicrotask(() => callback(existsSyncFn(path)));
   }
+
+  exists[Symbol.for("nodejs.util.promisify.custom")] = (path) =>
+    new Promise((resolve) => exists(path, resolve));
 
   function glob(pattern, options, callback) {
     if (typeof options === "function") {
@@ -1197,47 +1163,49 @@ impl ModuleDef for FsModule {
     });
   }
 
-  function _toUnixTimestamp(time) {
-    if (typeof time === "number") return time;
-    if (time instanceof Date) return time.getTime() / 1000;
-    if (typeof time === "string" && isFinite(Number(time))) return Number(time);
-    throw new TypeError("Cannot parse time: " + time);
-  }
-
   return {
     open,
     close,
     exists,
     glob,
-    _toUnixTimestamp,
-    readFile: wrap((path, opts) => fsp.readFile(path, opts)),
+    _toUnixTimestamp: checked.time,
+    readFile: wrap((path, opts) => checked.read(path, opts)),
     writeFile: wrap((path, data, opts) => checked.write(false, path, data, opts)),
     appendFile: wrap((path, data, opts) => checked.write(true, path, data, opts)),
-    unlink: wrap((path) => fsp.unlink(path)),
-    chmod: wrap((path, mode) => fsp.chmod(path, mode)),
-    lchmod: wrap((path, mode) => fsp.lchmod(path, mode)),
-    chown: wrap((path, uid, gid) => fsp.chown(path, uid, gid)),
-    lchown: wrap((path, uid, gid) => fsp.lchown(path, uid, gid)),
-    copyFile: wrap((src, dest, mode) => fsp.copyFile(src, dest, mode)),
+    unlink: wrap((path) => fsp.unlink(checked.path(path, "path"))),
+    chmod: wrap((path, mode) => fsp.chmod(checked.path(path), checked.mode(mode))),
+    lchmod: wrap((path, mode) => fsp.lchmod(checked.path(path), checked.mode(mode))),
+    chown: wrap((path, uid, gid) => fsp.chown(checked.path(path), ...checked.owner(uid, gid))),
+    lchown: wrap((path, uid, gid) => fsp.lchown(checked.path(path), ...checked.owner(uid, gid))),
+    copyFile: wrap((src, dest, mode) => fsp.copyFile(checked.path(src, "src"), checked.path(dest, "dest"), mode)),
     cp: wrap((src, dest, opts) => fsp.cp(src, dest, checked.cp(opts))),
-    link: wrap((existing, target) => fsp.link(existing, target)),
-    lutimes: wrap((path, a, m) => fsp.lutimes(path, a, m)),
-    mkdir: wrap((path, opts) => fsp.mkdir(path, opts)),
-    mkdtemp: wrap((prefix, opts) => fsp.mkdtemp(prefix, opts)),
-    opendir: wrap((path, opts) => fsp.opendir(path, opts)),
-    readlink: wrap((path, opts) => fsp.readlink(path, opts)),
-    rename: wrap((oldPath, newPath) => fsp.rename(oldPath, newPath)),
+    link: wrap((existing, target) => fsp.link(checked.path(existing, "existingPath"), checked.path(target, "newPath"))),
+    lutimes: wrap((path, a, m) => checked.times(false, path, a, m)),
+    mkdir: wrap(checked.mkdir),
+    mkdtemp: wrap(checked.mkdtemp),
+    opendir(path, opts, cb) {
+      if (typeof opts === "function") { cb = opts; opts = undefined; }
+      if (typeof cb !== "function") {
+        const err = new TypeError('The "callback" argument must be of type function');
+        err.code = "ERR_INVALID_ARG_TYPE";
+        err.toString = () => err.name + " [" + err.code + "]: " + err.message;
+        throw err;
+      }
+      checked.opendir(path, opts).then(dir => cb(null, dir), cb);
+    },
+    readlink: wrap((path, opts) => fsp.readlink(checked.path(path), opts)),
+    rename: wrap((oldPath, newPath) => checked.rename(oldPath, newPath)),
     rm: wrap((path, opts) => checked.remove(false, path, opts)),
     rmdir: wrap((path, opts) => checked.remove(true, path, opts)),
-    statfs: wrap((path, opts) => fsp.statfs(path, opts)),
-    symlink: wrap((target, path, type) => fsp.symlink(target, path, type)),
+    statfs: wrap((path, opts) => fsp.statfs(checked.path(path), opts)),
+    symlink: wrap((target, path, type) => fsp.symlink(checked.path(target, "target"), checked.path(path, "path"), checked.symlinkType(type))),
     truncate(path, len, callback) {
       if (typeof len === "function") { callback = len; len = 0; }
       checked.length(len);
       validateCallback(callback);
-      fsp.truncate(path, len).then(() => callback(null), callback);
+      fsp.truncate(checked.path(path), len).then(() => callback(null), callback);
     },
-    utimes: wrap((path, a, m) => fsp.utimes(path, a, m)),
+    utimes: wrap((path, a, m) => checked.times(true, path, a, m)),
   };
 })"#,
             )?;
@@ -1245,6 +1213,25 @@ impl ModuleDef for FsModule {
             let exists_sync_val: Value = default.get("existsSync")?;
             let glob_sync_val: Value = default.get("globSync")?;
             let checked = Object::new(ctx.clone())?;
+            checked.set(
+                "mode",
+                Func::from(|ctx: Ctx, mode: Value| validate::mode(&ctx, &mode)),
+            )?;
+            checked.set("opendir", Func::from(opendir_callback))?;
+            checked.set("mkdir", Func::from(mkdir::mkdir_callback))?;
+            checked.set("mkdtemp", Func::from(mkdir::mkdtemp_callback))?;
+            checked.set("read", Func::from(read_file::read_callback))?;
+            checked.set("symlinkType", Func::from(symlink::symlink_type))?;
+            checked.set("rename", Func::from(rename::rename_callback))?;
+            checked.set("path", Func::from(path_argument))?;
+            checked.set("time", Func::from(utimes_pair))?;
+            checked.set("times", Func::from(utimes_callback))?;
+            checked.set(
+                "owner",
+                Func::from(|ctx: Ctx, uid: Value, gid: Value| {
+                    validate::owner(&ctx, &uid, &gid).map(|(u, g)| vec![u, g])
+                }),
+            )?;
             checked.set("open", Func::from(open::open_callback))?;
             checked.set("remove", Func::from(rm::remove_callback))?;
             checked.set("write", Func::from(write_file::write_callback))?;
@@ -1262,6 +1249,12 @@ impl ModuleDef for FsModule {
                 default.clone(),
             ))?;
 
+            let lchmod = if chmod::HAS_LCHMOD {
+                cb_helpers.get::<_, Value>("lchmod")?
+            } else {
+                Value::new_undefined(ctx.clone())
+            };
+            default.set("lchmod", lchmod)?;
             for key in [
                 "open",
                 "close",
@@ -1273,7 +1266,6 @@ impl ModuleDef for FsModule {
                 "appendFile",
                 "unlink",
                 "chmod",
-                "lchmod",
                 "chown",
                 "lchown",
                 "copyFile",
@@ -1304,11 +1296,20 @@ fn zeroed_stats_js<'js>(ctx: Ctx<'js>, bigint: Opt<Option<bool>>) -> Result<Valu
     zeroed_stats(&ctx, bigint.0.flatten().unwrap_or(false))
 }
 
+fn path_argument<'js>(ctx: Ctx<'js>, path: Value<'js>, name: Opt<String>) -> Result<String> {
+    realpath::named_path(&ctx, path, name.0.as_deref().unwrap_or("path"))
+}
+
 fn exists_sync<'js>(ctx: Ctx<'js>, path: Value<'js>) -> bool {
-    let Ok(resolved) = path_from_value(&ctx, path) else {
-        return false;
-    };
-    std::fs::metadata(resolved).is_ok()
+    match path_from_value(&ctx, path) {
+        Ok(resolved) => std::fs::metadata(resolved).is_ok(),
+        Err(err) => {
+            if err.is_exception() {
+                ctx.catch();
+            }
+            false
+        },
+    }
 }
 
 fn export_promises<'js>(ctx: &Ctx<'js>, exports: &Object<'js>) -> Result<()> {
@@ -1378,6 +1379,7 @@ fn export_promises<'js>(ctx: &Ctx<'js>, exports: &Object<'js>) -> Result<()> {
         cp_api,
         Func::from(fs_extra::cp_conflict),
         Func::from(Async(fs_extra::copy_file::<true>)),
+        Func::from(path_argument),
     ))?;
     exports.set("cp", cp_fns.get::<_, Value>("copyAsync")?)?;
 
@@ -1559,7 +1561,7 @@ fn build_glob_dirent<'js>(
         format!("{display_root}/{parent_rel}")
     };
 
-    let dirent = Class::instance(ctx.clone(), Dirent::new(metadata))?;
+    let dirent = Class::instance(ctx.clone(), Dirent::new(metadata.file_type()))?;
     dirent.set(PredefinedAtom::Name, name)?;
     dirent.set("parentPath", parent_path)?;
     dirent.into_js(ctx)
@@ -1731,21 +1733,32 @@ fn parse_statfs_bigint(options: Option<Value<'_>>) -> bool {
 }
 
 /// `fs.promises.statfs(path[, options])` — filesystem statistics.
-async fn statfs<'js>(ctx: Ctx<'js>, path: String, options: Opt<Value<'js>>) -> Result<Object<'js>> {
+async fn statfs<'js>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    options: Opt<Value<'js>>,
+) -> Result<Object<'js>> {
+    let path = realpath::validated_path(&ctx, path)?;
     statfs_impl(&ctx, &path, parse_statfs_bigint(options.0))
 }
 
 /// `fs.statfsSync(path[, options])`.
-fn statfs_sync<'js>(ctx: Ctx<'js>, path: String, options: Opt<Value<'js>>) -> Result<Object<'js>> {
+fn statfs_sync<'js>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    options: Opt<Value<'js>>,
+) -> Result<Object<'js>> {
+    let path = realpath::validated_path(&ctx, path)?;
     statfs_impl(&ctx, &path, parse_statfs_bigint(options.0))
 }
 
 /// `readlink` takes `options.encoding === "buffer"` to return a Buffer.
-fn readlink_async<'js>(
+async fn readlink_async<'js>(
     ctx: Ctx<'js>,
-    path: String,
+    path: Value<'js>,
     options: Opt<Value<'js>>,
-) -> impl std::future::Future<Output = Result<Value<'js>>> + 'js {
+) -> Result<Value<'js>> {
+    let path = realpath::validated_path(&ctx, path)?;
     let as_buffer = options
         .0
         .as_ref()
@@ -1753,14 +1766,15 @@ fn readlink_async<'js>(
         .and_then(|o| o.get::<_, Option<String>>("encoding").ok().flatten())
         .map(|enc| enc == "buffer")
         .unwrap_or(false);
-    fs_extra::readlink(ctx, path, as_buffer)
+    fs_extra::readlink(ctx, path, as_buffer).await
 }
 
 fn readlink_sync_call<'js>(
     ctx: Ctx<'js>,
-    path: String,
+    path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let path = realpath::validated_path(&ctx, path)?;
     let as_buffer = options
         .0
         .as_ref()
@@ -1773,90 +1787,154 @@ fn readlink_sync_call<'js>(
 
 fn utimes_sync<'js>(
     ctx: Ctx<'js>,
-    path: String,
+    path: Value<'js>,
     atime: Value<'js>,
     mtime: Value<'js>,
 ) -> Result<()> {
-    let a = utimes_pair(&ctx, atime)?;
-    let m = utimes_pair(&ctx, mtime)?;
+    let path = realpath::validated_path(&ctx, path)?;
+    let a = fd_sync::utimes_value_to_secs(&ctx, atime)?;
+    let m = fd_sync::utimes_value_to_secs(&ctx, mtime)?;
     fs_extra::utimes_sync(ctx, path, a, m)
 }
 
 fn lutimes_sync<'js>(
     ctx: Ctx<'js>,
-    path: String,
+    path: Value<'js>,
     atime: Value<'js>,
     mtime: Value<'js>,
 ) -> Result<()> {
-    let a = utimes_pair(&ctx, atime)?;
-    let m = utimes_pair(&ctx, mtime)?;
+    let path = realpath::validated_path(&ctx, path)?;
+    let a = fd_sync::utimes_value_to_secs(&ctx, atime)?;
+    let m = fd_sync::utimes_value_to_secs(&ctx, mtime)?;
     fs_extra::lutimes_sync(ctx, path, a, m)
 }
 
 /// `utimes`/`lutimes` accept numbers (seconds), strings, or `Date` for each time.
-fn utimes_pair<'js>(ctx: &Ctx<'js>, t: Value<'js>) -> Result<f64> {
-    fd_sync::utimes_value_to_secs(ctx, t)
+fn utimes_pair<'js>(ctx: Ctx<'js>, t: Value<'js>) -> Result<f64> {
+    fd_sync::utimes_value_to_secs(&ctx, t)
 }
 
-fn utimes_async<'js>(
+fn utimes_callback<'js>(
     ctx: Ctx<'js>,
-    path: String,
+    follow: bool,
+    path: Value<'js>,
     atime: Value<'js>,
     mtime: Value<'js>,
-) -> impl std::future::Future<Output = Result<()>> + 'js {
-    let result = utimes_pair(&ctx, atime).and_then(|a| utimes_pair(&ctx, mtime).map(|m| (a, m)));
-    async move {
-        let (a, m) = result?;
-        fs_extra::utimes(ctx, path, a, m).await
+) -> Result<rquickjs::Promise<'js>> {
+    let path = realpath::validated_path(&ctx, path)?;
+    let a = fd_sync::utimes_value_to_secs(&ctx, atime)?;
+    let m = fd_sync::utimes_value_to_secs(&ctx, mtime)?;
+    if follow {
+        rquickjs::Promise::wrap_future(&ctx, fs_extra::utimes(ctx.clone(), path, a, m))
+    } else {
+        rquickjs::Promise::wrap_future(&ctx, fs_extra::lutimes(ctx.clone(), path, a, m))
     }
 }
 
-fn lutimes_async<'js>(
+async fn utimes_async<'js>(
     ctx: Ctx<'js>,
-    path: String,
+    path: Value<'js>,
     atime: Value<'js>,
     mtime: Value<'js>,
-) -> impl std::future::Future<Output = Result<()>> + 'js {
-    let result = utimes_pair(&ctx, atime).and_then(|a| utimes_pair(&ctx, mtime).map(|m| (a, m)));
-    async move {
-        let (a, m) = result?;
-        fs_extra::lutimes(ctx, path, a, m).await
-    }
+) -> Result<()> {
+    utimes_sync(ctx, path, atime, mtime)
 }
 
-/// `fs.promises.opendir(path)` — a `Dir` over the directory's entries.
-async fn opendir<'js>(ctx: Ctx<'js>, path: String) -> Result<Value<'js>> {
+async fn lutimes_async<'js>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    atime: Value<'js>,
+    mtime: Value<'js>,
+) -> Result<()> {
+    lutimes_sync(ctx, path, atime, mtime)
+}
+
+fn dir_options<'js>(ctx: &Ctx<'js>, options: Opt<Value<'js>>) -> Result<Opt<Value<'js>>> {
     let opts = Object::new(ctx.clone())?;
     opts.set("withFileTypes", true)?;
-    let entries: Value = read_dir(
-        ctx.clone(),
-        path.clone().into_js(&ctx)?,
-        Opt(Some(opts.into_value())),
-    )
-    .await?
-    .into_js(&ctx)?;
+    if let Some(value) = options.0 {
+        if let Some(obj) = value.as_object() {
+            let size: Value = obj.get("bufferSize")?;
+            if !size.is_undefined() {
+                validate::integer(
+                    ctx,
+                    &size,
+                    "options.bufferSize",
+                    1.,
+                    validate::MAX_SAFE_INTEGER,
+                )?;
+            }
+            let recursive: Value = obj.get("recursive")?;
+            if !recursive.is_undefined() && !recursive.is_bool() {
+                return Err(lexe_utils::error::invalid_arg(
+                    ctx,
+                    "options.recursive",
+                    "boolean",
+                    Some(&recursive),
+                ));
+            }
+            opts.set("recursive", recursive)?;
+            opts.set("encoding", obj.get::<_, Value>("encoding")?)?;
+        }
+    }
+    Ok(Opt(Some(opts.into_value())))
+}
+
+fn dir_instance<'js>(
+    ctx: &Ctx<'js>,
+    path: String,
+    entries: read_dir::ReadDir,
+) -> Result<Value<'js>> {
     let ctor: Value = ctx.globals().get("__lexeFsDirClass")?;
-    let Some(ctor) = ctor.as_constructor().cloned() else {
-        return Err(Exception::throw_message(&ctx, "fs.Dir is not registered"));
+    let Some(ctor) = ctor.as_constructor() else {
+        return Err(Exception::throw_message(ctx, "fs.Dir is not registered"));
     };
     ctor.construct((path, entries))
 }
 
-/// `fs.opendirSync(path)`.
-fn opendir_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<Value<'js>> {
-    let opts = Object::new(ctx.clone())?;
-    opts.set("withFileTypes", true)?;
-    let entries: Value = read_dir_sync(
+async fn open_dir_async<'js>(
+    ctx: Ctx<'js>,
+    path: String,
+    opts: Opt<Value<'js>>,
+) -> Result<Value<'js>> {
+    lexe_utils::permissions::ensure_fs_read(&ctx, &path)?;
+    let entries = read_dir(ctx.clone(), path.as_str().into_js(&ctx)?, opts).await?;
+    dir_instance(&ctx, path, entries)
+}
+
+async fn opendir<'js>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    options: Opt<Value<'js>>,
+) -> Result<Value<'js>> {
+    let path = realpath::validated_path(&ctx, path)?;
+    let opts = dir_options(&ctx, options)?;
+    open_dir_async(ctx, path, opts).await
+}
+
+fn opendir_callback<'js>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    options: Opt<Value<'js>>,
+) -> Result<rquickjs::Promise<'js>> {
+    let path = realpath::validated_path(&ctx, path)?;
+    let opts = dir_options(&ctx, options)?;
+    rquickjs::Promise::wrap_future(&ctx, open_dir_async(ctx.clone(), path, opts))
+}
+
+fn opendir_sync<'js>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    options: Opt<Value<'js>>,
+) -> Result<Value<'js>> {
+    let path = realpath::validated_path(&ctx, path)?;
+    lexe_utils::permissions::ensure_fs_read(&ctx, &path)?;
+    let entries = read_dir_sync(
         ctx.clone(),
-        path.clone().into_js(&ctx)?,
-        Opt(Some(opts.into_value())),
-    )?
-    .into_js(&ctx)?;
-    let ctor: Value = ctx.globals().get("__lexeFsDirClass")?;
-    let Some(ctor) = ctor.as_constructor().cloned() else {
-        return Err(Exception::throw_message(&ctx, "fs.Dir is not registered"));
-    };
-    ctor.construct((path, entries))
+        path.as_str().into_js(&ctx)?,
+        dir_options(&ctx, options)?,
+    )?;
+    dir_instance(&ctx, path, entries)
 }
 
 pub use self::constants::{create_constants, visit_fs_constants};

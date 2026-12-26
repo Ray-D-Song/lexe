@@ -15,7 +15,7 @@ export function tally(items, by = (x) => x) {
   return { ...counts };
 }
 
-const lanes = ["surface", "upstream", "behavior", "interop", "wpt", "test262"];
+const lanes = ["surface", "upstream", "behavior", "interop", "wpt", "test262", "safety"];
 const statuses = new Set([
   "pass",
   "failed",

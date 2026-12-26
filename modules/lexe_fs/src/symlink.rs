@@ -4,7 +4,7 @@
 use std::io;
 
 use lexe_utils::result::ResultExt;
-use rquickjs::{function::Opt, Ctx, Result};
+use rquickjs::{function::Opt, Ctx, Result, Value};
 
 fn symlink_blocking(target: &str, path: &str, type_value: Option<String>) -> io::Result<()> {
     #[cfg(unix)]
@@ -35,14 +35,33 @@ fn symlink_blocking(target: &str, path: &str, type_value: Option<String>) -> io:
     }
 }
 
+pub fn symlink_type(ctx: Ctx<'_>, value: Opt<Value<'_>>) -> Result<Option<String>> {
+    let Some(value) = value.0.filter(|v| !v.is_null() && !v.is_undefined()) else {
+        return Ok(None);
+    };
+    if let Some(text) = value.as_string() {
+        let kind = text.to_string()?;
+        if matches!(kind.as_str(), "dir" | "file" | "junction") {
+            return Ok(Some(kind));
+        }
+    }
+    Err(crate::fd_sync::throw_invalid_arg_value(
+        &ctx,
+        "The argument 'type' is invalid",
+    ))
+}
+
 pub async fn symlink<'js>(
     ctx: Ctx<'js>,
-    target: String,
-    path: String,
-    type_value: Opt<Option<String>>,
+    target: Value<'js>,
+    path: Value<'js>,
+    type_value: Opt<Value<'js>>,
 ) -> Result<()> {
+    let target = crate::realpath::named_path(&ctx, target, "target")?;
+    let path = crate::realpath::validated_path(&ctx, path)?;
+    lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
     let path_clone = path.clone();
-    let type_value = type_value.0.flatten();
+    let type_value = symlink_type(ctx.clone(), type_value)?;
 
     tokio::task::spawn_blocking(move || symlink_blocking(&target, &path_clone, type_value))
         .await
@@ -52,10 +71,13 @@ pub async fn symlink<'js>(
 
 pub fn symlink_sync<'js>(
     ctx: Ctx<'js>,
-    target: String,
-    path: String,
-    type_value: Opt<Option<String>>,
+    target: Value<'js>,
+    path: Value<'js>,
+    type_value: Opt<Value<'js>>,
 ) -> Result<()> {
-    symlink_blocking(&target, &path, type_value.0.flatten())
+    let target = crate::realpath::named_path(&ctx, target, "target")?;
+    let path = crate::realpath::validated_path(&ctx, path)?;
+    lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
+    symlink_blocking(&target, &path, symlink_type(ctx.clone(), type_value)?)
         .or_throw_msg(&ctx, &["Can't create symlink \"", &path, "\""].concat())
 }

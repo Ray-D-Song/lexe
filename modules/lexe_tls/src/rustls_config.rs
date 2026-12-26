@@ -6,7 +6,7 @@ use once_cell::sync::Lazy;
 use rustls::{ClientConfig, SupportedProtocolVersion};
 
 use crate::no_verification::NoCertificateVerification;
-use crate::root_ca::load_rustls_root_store;
+use crate::root_ca::load_rustls_trust;
 
 pub use crate::root_ca::set_extra_ca_certs_bytes as set_extra_ca_certs;
 
@@ -51,12 +51,14 @@ pub static TLS_CONFIG: Lazy<Result<ClientConfig, Box<dyn std::error::Error + Sen
         build_client_config(BuildClientConfigOptions {
             reject_unauthorized: true,
             ca: None,
+            allow_partial_trust_chain: false,
         })
     });
 
 pub struct BuildClientConfigOptions {
     pub reject_unauthorized: bool,
     pub ca: Option<Vec<Vec<u8>>>,
+    pub allow_partial_trust_chain: bool,
 }
 
 pub fn build_client_config(
@@ -74,12 +76,17 @@ pub fn build_client_config(
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification::new(provider)))
-    } else if let Some(ca) = options.ca.as_deref() {
-        let root_certificates = load_rustls_root_store(Some(ca))?;
-        builder.with_root_certificates(root_certificates)
     } else {
-        let root_certificates = load_rustls_root_store(None)?;
-        builder.with_root_certificates(root_certificates)
+        let trust = load_rustls_trust(options.ca.as_deref(), options.allow_partial_trust_chain)?;
+        if trust.intermediates.is_empty() {
+            builder.with_root_certificates(trust.roots)
+        } else {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(crate::backend::ChainVerifier::new(
+                    provider, trust, true,
+                )))
+        }
     };
 
     Ok(builder.with_no_client_auth())

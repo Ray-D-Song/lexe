@@ -42,7 +42,7 @@ use rquickjs::{
     class::{Trace, Tracer},
     module::{Declarations, Exports, ModuleDef},
     prelude::{Func, Opt, Rest, This},
-    Array, Class, Ctx, Error, Function, IntoJs, JsLifetime, Null, Result, Value,
+    Array, CatchResultExt, Class, Ctx, Error, Function, IntoJs, JsLifetime, Null, Result, Value,
 };
 #[cfg(unix)]
 use tokio::net::UnixStream;
@@ -361,6 +361,21 @@ struct SpawnRuntimeConfig<'js> {
 }
 
 impl<'js> ChildProcess<'js> {
+    // Listener exceptions belong to the application. Reporting them as a
+    // child error would re-enter exec's error handler and skip pipe cleanup.
+    fn emit_completion(
+        child: &Class<'js, Self>,
+        ctx: &Ctx<'js>,
+        event: &'static str,
+        code: Value<'js>,
+        signal: Value<'js>,
+    ) {
+        let emitted = Self::emit_str(child.clone(), ctx, event, vec![code, signal], false);
+        if let Err(err) = emitted.catch(ctx) {
+            lexe_context::report_callback_error(ctx, err);
+        }
+    }
+
     fn new_aborted(
         ctx: Ctx<'js>,
         command: String,
@@ -464,7 +479,9 @@ impl<'js> ChildProcess<'js> {
         let pipe_stderr = matches!(cfg.stdio_specs.get(2), Some(StdioSpec::Pipe));
 
         let stdin_instance = if pipe_stdin {
-            Some(DefaultWritableStream::new(ctx.clone())?)
+            let pipe = DefaultWritableStream::new(ctx.clone())?;
+            pipe.set("readable", false)?;
+            Some(pipe)
         } else {
             None
         };
@@ -478,6 +495,9 @@ impl<'js> ChildProcess<'js> {
         } else {
             None
         };
+        for pipe in [&stdout_instance, &stderr_instance].into_iter().flatten() {
+            pipe.set("writable", false)?;
+        }
 
         instance.set(
             "stdin",
@@ -645,50 +665,49 @@ impl<'js> ChildProcess<'js> {
                             }
                         }
 
-                        ChildProcess::emit_str(
-                            instance2.clone(),
+                        ChildProcess::emit_completion(
+                            &instance2,
                             &ctx3,
                             "exit",
-                            vec![code.clone(), signal.clone()],
-                            false,
-                        )?;
-
-                        if let Some(stderr_join_receiver) = stderr_join_receiver {
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(50),
-                                stderr_join_receiver,
-                            )
-                            .await;
-                        }
-                        if let Some(stdout_join_receiver) = stdout_join_receiver {
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(50),
-                                stdout_join_receiver,
-                            )
-                            .await;
-                        }
-                        #[cfg(unix)]
-                        for (_pipe, rx) in &mut extra_pipe_handles {
-                            let _ = tokio::time::timeout(Duration::from_millis(20), rx).await;
-                        }
+                            code.clone(),
+                            signal.clone(),
+                        );
 
                         if let Some(stdin_inst) = stdin_inst_clone {
                             WritableStream::end(This(stdin_inst));
                         }
-                        if let Some(ref stdout_inst) = stdout_inst_clone {
-                            ReadableStream::drain(stdout_inst.clone(), &ctx3)?;
+                        // exit reports the process. close must wait for every
+                        // pipe, even if the consumer pauses for more than a tick.
+                        for pipe in [&stdout_inst_clone, &stderr_inst_clone]
+                            .into_iter()
+                            .flatten()
+                        {
+                            if outcome == WaitOutcome::TimedOut {
+                                ReadableStream::destroy(This(pipe.clone()), Opt(None));
+                            } else {
+                                ReadableStream::finish_unconsumed(pipe.clone(), &ctx3)?;
+                            }
                         }
-                        if let Some(ref stderr_inst) = stderr_inst_clone {
-                            ReadableStream::drain(stderr_inst.clone(), &ctx3)?;
+                        #[cfg(unix)]
+                        for (pipe, _) in &extra_pipe_handles {
+                            if outcome == WaitOutcome::TimedOut {
+                                ChildPipe::destroy(This(pipe.clone()), Opt(None));
+                            } else {
+                                ReadableStream::finish_unconsumed(pipe.clone(), &ctx3)?;
+                            }
+                        }
+                        for rx in [stdout_join_receiver, stderr_join_receiver]
+                            .into_iter()
+                            .flatten()
+                        {
+                            let _ = rx.await;
+                        }
+                        #[cfg(unix)]
+                        for (_, rx) in &mut extra_pipe_handles {
+                            let _ = rx.await;
                         }
 
-                        ChildProcess::emit_str(
-                            instance2.clone(),
-                            &ctx3,
-                            "close",
-                            vec![code, signal],
-                            false,
-                        )?;
+                        ChildProcess::emit_completion(&instance2, &ctx3, "close", code, signal);
 
                         if let Some(stdout_inst) = stdout_inst_clone {
                             ReadableStream::destroy(This(stdout_inst), Opt(None));
@@ -1166,8 +1185,9 @@ const EXEC_HELPERS_JS: &str = r#"(function(){
   const DEFAULT_MAX_BUFFER = 1024 * 1024;
   const runExec = (isExec, target, args, options, callback) => {
     const { spawn } = require("child_process");
-    options = options || {};
-    const encoding = options.encoding === undefined ? "utf8" : options.encoding;
+    // An explicitly supplied undefined encoding requests binary output.
+    options = { encoding: "utf8", ...options };
+    const encoding = Buffer.isEncoding(options.encoding) ? options.encoding : null;
     const maxBuffer = options.maxBuffer === undefined ? DEFAULT_MAX_BUFFER : options.maxBuffer;
     const killSignal = options.killSignal === undefined ? "SIGTERM" : options.killSignal;
     const spawnOpts = {
@@ -1178,6 +1198,7 @@ const EXEC_HELPERS_JS: &str = r#"(function(){
       gid: options.gid,
       argv0: options.argv0,
       timeout: options.timeout,
+      maxBuffer,
       killSignal,
       signal: options.signal,
       windowsHide: options.windowsHide,
@@ -1186,43 +1207,54 @@ const EXEC_HELPERS_JS: &str = r#"(function(){
     const child = isExec ? spawn(String(target), spawnOpts) : spawn(target, args, spawnOpts);
     const stdoutChunks = [];
     const stderrChunks = [];
-    let stdoutLen = 0;
-    let stderrLen = 0;
     let exitedError = null;
     let maxBufferErr = null;
     let settled = false;
 
-    const formatBufs = (chunks) => {
-      const merged = Buffer.concat(chunks);
-      if (encoding === null || encoding === "buffer") return merged;
-      return merged.toString(encoding);
-    };
+    const collect = (stream, chunks) =>
+      encoding || stream?.readableEncoding ? chunks.join("") : Buffer.concat(chunks);
 
     const finish = (err) => {
       if (settled) return;
       settled = true;
       if (typeof callback === "function") {
-        callback(err || null, formatBufs(stdoutChunks), formatBufs(stderrChunks));
+        const stdout = collect(child.stdout, stdoutChunks);
+        const stderr = collect(child.stderr, stderrChunks);
+        if (err && !maxBufferErr && !exitedError) {
+          err.stdout = stdout;
+          err.stderr = stderr;
+        }
+        callback(err || null, stdout, stderr);
       }
     };
 
-    const bindPipe = (stream, chunks, isStdout) => {
+    const bindPipe = (stream, chunks, name) => {
       if (!stream) return;
-      stream.on("data", (c) => {
-        const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
-        const nextLen = isStdout ? (stdoutLen += buf.length) : (stderrLen += buf.length);
-        if (nextLen > maxBuffer && !maxBufferErr) {
-          maxBufferErr = new RangeError((isStdout ? "stdout" : "stderr") + " maxBuffer length exceeded");
-          maxBufferErr.code = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
-          child.kill(killSignal);
-          return;
+      if (encoding) stream.setEncoding(encoding);
+      let remaining = maxBuffer;
+      stream.on("data", (chunk) => {
+        if (maxBufferErr || settled) return;
+        if (remaining !== Infinity) {
+          const enc = stream.readableEncoding;
+          const size = enc ? Buffer.byteLength(chunk, enc) : chunk.length;
+          if (size > remaining) {
+            // Node counts bytes but slices the stream's actual chunk (text or Buffer).
+            chunks.push(chunk.slice(0, remaining));
+            maxBufferErr = new RangeError(name + " maxBuffer length exceeded");
+            maxBufferErr.code = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            child.kill(killSignal);
+            return;
+          }
+          remaining -= size;
         }
-        chunks.push(buf);
+        chunks.push(chunk);
       });
     };
 
-    bindPipe(child.stdout, stdoutChunks, true);
-    bindPipe(child.stderr, stderrChunks, false);
+    bindPipe(child.stdout, stdoutChunks, "stdout");
+    bindPipe(child.stderr, stderrChunks, "stderr");
 
     child.on("error", (err) => {
       exitedError = err;
@@ -1232,15 +1264,13 @@ const EXEC_HELPERS_JS: &str = r#"(function(){
       if (maxBufferErr) return finish(maxBufferErr);
       if (exitedError) return finish(exitedError);
       if (code === 0 && !signal) return finish(null);
-      const label = isExec ? String(target) : String(target);
-      const stderrText = isExec ? "\n" + Buffer.concat(stderrChunks).toString() : "";
+      const label = String(target);
+      const stderrText = isExec ? "\n" + collect(child.stderr, stderrChunks).toString() : "";
       const err = new Error("Command failed: " + label + stderrText);
       err.code = code;
       err.killed = child.killed;
       err.signal = signal;
       err.cmd = isExec ? String(target) : [target, ...args].join(" ");
-      err.stdout = formatBufs(stdoutChunks);
-      err.stderr = formatBufs(stderrChunks);
       finish(err);
     });
     return child;

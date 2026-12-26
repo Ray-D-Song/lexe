@@ -32,4 +32,16 @@ while IFS= read -r id; do
 done < "$pressure"
 if [[ -n ${WPT_PROJECT:-} ]]; then run_lane wpt "$WPT_PROJECT" wpt; fi
 if [[ -n ${TEST262_TREE:-} ]]; then run_lane test262 "$TEST262_TREE" test262; fi
+"$here/isolated.sh" "$lexe" "$tree" --lane safety --jobs 3 > "$out/safety.jsonl"
 node "$here/report.mjs" --full --out "$out/report" "${files[@]}"
+node "$here/safety/review.mjs" --full "${files[@]}" > "$out/review.jsonl"
+rc=0
+for lane in file-effects path-effects process-lifecycle; do
+  "$here/isolated.sh" "$lexe" "$tree" --lane "$lane" > "$out/$lane.log" 2>&1 || rc=1
+  cat "$out/$lane.log"
+done
+node "$here/safety/check.mjs" "$out/safety.jsonl" "${files[@]}" || rc=1
+if [[ -n ${WPT_PROJECT:-} && -n ${TEST262_TREE:-} ]]; then
+  node "$here/stability/check.mjs" "${files[@]}" || rc=1
+fi
+exit "$rc"

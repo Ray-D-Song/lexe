@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import http2 from "node:http2";
 import net from "node:net";
@@ -158,6 +159,251 @@ it("applies backpressure in both directions during a streaming HTTP/2 echo", asy
   }
 });
 
+it("closes a rejected POST even when the writer is idle or blocked on the receive window", async () => {
+  for (const compat of [false, true]) {
+    const server = http2.createServer();
+    if (compat) {
+      server.on("request", (_req, res) => {
+        res.writeHead(400);
+        res.end();
+      });
+    } else {
+      server.on("stream", (stream) => {
+        stream.respond({ ":status": 400 });
+        stream.end();
+      });
+    }
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const client = http2.connect(`http://127.0.0.1:${(server.address() as { port: number }).port}`);
+    try {
+      for (const size of [5, 139837]) {
+        const req = client.request({ ":method": "POST" });
+        let status: unknown;
+        const events: string[] = [];
+        const closed = new Promise<void>((resolve, reject) => {
+          req.once("response", (headers) => {
+            status = headers[":status"];
+            events.push("response");
+          });
+          req.once("end", () => events.push("end"));
+          req.once("aborted", () => events.push("aborted"));
+          req.once("error", reject);
+          req.once("close", () => {
+            events.push("close");
+            resolve();
+          });
+        });
+        req.resume();
+        // No end(). The response and subsequent NO_ERROR must release the writer.
+        req.write(Buffer.alloc(size));
+        await closed;
+        expect(status).toBe(400);
+        expect(events).toEqual(["response", "end", "aborted", "close"]);
+        expect(req.rstCode).toBe(0);
+        expect(req.aborted).toBe(true);
+      }
+    } finally {
+      client.destroy();
+      server.close();
+    }
+  }
+});
+
+it("delivers a peer reset before a session error received in the same read", async () => {
+  for (const code of [http2.constants.NGHTTP2_NO_ERROR, http2.constants.NGHTTP2_CANCEL]) {
+    const server = net.createServer();
+    const accepted = once(server, "connection");
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const client = http2.connect(`http://127.0.0.1:${(server.address() as { port: number }).port}`);
+    try {
+      const req = client.request({ ":method": "POST" });
+      const events: string[] = [];
+      const closed = new Promise<void>((resolve, reject) => {
+        client.once("error", (err: NodeJS.ErrnoException) => events.push(String(err.code)));
+        client.once("close", () => { events.push("session"); resolve(); });
+        req.once("error", reject);
+        req.once("response", (h) => events.push(String(h[":status"])));
+        req.once("end", () => events.push("end"));
+        req.once("close", () => events.push(`reset:${req.rstCode}`));
+      });
+      req.resume();
+      req.write(Buffer.alloc(139837));
+      const [[peer]] = await Promise.all([accepted, once(req, "ready")]);
+      peer.resume();
+      // Return SETTINGS, ACK, a complete 400 response, RST_STREAM and a
+      // non-graceful GOAWAY together while stream 1 is still uploading.
+      peer.end(Buffer.from([
+        0, 0, 0, 4, 0, 0, 0, 0, 0,
+        0, 0, 0, 4, 1, 0, 0, 0, 0,
+        0, 0, 1, 1, 5, 0, 0, 0, 1, 0x8c,
+        0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, code,
+        0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2,
+      ]));
+      await closed;
+      expect(events).toEqual(["400", "end", `reset:${code}`, "ERR_HTTP2_SESSION_ERROR", "session"]);
+    } finally {
+      client.destroy();
+      server.close();
+    }
+  }
+});
+
+it("keeps a buffered rejection readable after either an open or ending upload stops", async () => {
+  const server = http2.createServer();
+  server.on("stream", (stream) => {
+    stream.respond({ ":status": 400, "content-length": 6 });
+    stream.end("denied");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const client = http2.connect(`http://127.0.0.1:${(server.address() as { port: number }).port}`);
+  try {
+    for (const ending of [false, true]) {
+      const req = client.request({ ":method": "POST" });
+      const events: string[] = [];
+      req.once("end", () => events.push("end"));
+      req.once("close", () => events.push("close"));
+      const closed = once(req, "close");
+      if (ending) {
+        const response = once(req, "response");
+        req.end(Buffer.alloc(139837));
+        await response;
+        // Attach the iterator after flow control has stopped the writer.
+        const deadline = Date.now() + 2000;
+        while (!req.destroyed && (req.writableLength || !req.readableLength) && Date.now() < deadline) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 1));
+        }
+        expect(req.writableLength).toBe(0);
+        expect(req.readableLength).toBe(6);
+        expect(req.destroyed).toBe(false);
+        expect(req.writableFinished).toBe(false);
+      } else {
+        const aborted = once(req, "aborted");
+        req.write("part");
+        await aborted;
+      }
+      expect(req.writable).toBe(false);
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      await closed;
+      expect(Buffer.concat(chunks).toString()).toBe("denied");
+      expect(events).toEqual(["end", "close"]);
+      expect(req.aborted).toBe(!ending);
+      expect(req.rstCode).toBe(0);
+    }
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
+it("does not report a complete response when NO_ERROR interrupts the declared body", async () => {
+  const server = http2.createServer();
+  let stop!: () => void;
+  server.on("stream", (stream) => {
+    stop = () => stream.close(http2.constants.NGHTTP2_NO_ERROR);
+    stream.respond({ ":status": 200, "content-length": 9 });
+    stream.write("short");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const client = http2.connect(`http://127.0.0.1:${(server.address() as { port: number }).port}`);
+  try {
+    const req = client.request({ ":method": "POST" });
+    const seen: string[] = [];
+    const closed = new Promise<void>((resolve) => req.once("close", resolve));
+    // Close from the peer's next turn, outside the client's data callback.
+    req.once("data", () => setImmediate(stop));
+    req.once("end", () => seen.push("end"));
+    req.once("error", (err: NodeJS.ErrnoException) => seen.push(err.code!));
+    req.write("part");
+    await closed;
+    expect(seen).toEqual(["ERR_HTTP2_STREAM_ERROR"]);
+    expect(req.rstCode).toBe(http2.constants.NGHTTP2_PROTOCOL_ERROR);
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
+it("keeps an explicitly paused request readable after the response finishes", async () => {
+  const payload = Buffer.alloc(139837, 0x61);
+  let resume!: () => void;
+  let received!: Promise<Buffer>;
+  const server = http2.createServer((req, res) => {
+    req.pause();
+    const chunks: Buffer[] = [];
+    received = new Promise<Buffer>((resolve, reject) => {
+      req.on("data", (chunk) => chunks.push(chunk));
+      req.once("error", reject);
+      req.once("end", () => resolve(Buffer.concat(chunks)));
+    });
+    resume = () => req.resume();
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const client = http2.connect(`http://127.0.0.1:${(server.address() as { port: number }).port}`);
+  try {
+    const req = client.request({ ":method": "POST" });
+    await new Promise<void>((resolve, reject) => {
+      req.once("end", resolve);
+      req.once("error", reject);
+      req.resume();
+      req.end(payload);
+    });
+    resume();
+    expect((await received).equals(payload)).toBe(true);
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
+it("closes the upload stream before the session when the response ends first", async () => {
+  const upload = Buffer.alloc(139837, 0x61);
+  const reply = Buffer.alloc(8191, 0xa5);
+  const server = http2.createServer();
+  const received = new Promise<Buffer>((resolve, reject) => {
+    server.once("stream", (stream) => {
+      const chunks: Buffer[] = [];
+      stream.on("data", (chunk) => chunks.push(chunk));
+      stream.once("end", () => resolve(Buffer.concat(chunks)));
+      stream.once("error", reject);
+      stream.respond({ ":status": 400, "content-length": reply.length });
+      stream.end(reply);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const client = http2.connect(`http://127.0.0.1:${(server.address() as { port: number }).port}`);
+  try {
+    const req = client.request({ ":method": "POST" });
+    const events: string[] = [];
+    const chunks: Buffer[] = [];
+    const closed = new Promise<void>((resolve, reject) => {
+      client.once("error", reject);
+      client.once("close", () => {
+        events.push("session");
+        resolve();
+      });
+      req.once("error", reject);
+      req.on("data", (chunk) => chunks.push(chunk));
+      req.once("close", () => events.push(`stream:${req.rstCode}`));
+      req.once("end", () => {
+        events.push("end");
+        req.end(upload);
+        // Drain the connection from both peers while the POST is in flight.
+        client.close();
+        server.close();
+      });
+    });
+    const [body] = await Promise.all([received, closed]);
+    expect(events).toEqual(["end", "stream:0", "session"]);
+    expect(Buffer.concat(chunks).equals(reply)).toBe(true);
+    expect(body.equals(upload)).toBe(true);
+  } finally {
+    client.destroy();
+    if (server.listening) server.close();
+  }
+});
+
 it("closes an active HTTP/2 upload once when the TLS peer starts writing", async () => {
   const fixture = (file: string) => readFileSync(`libs/lexe_test_tls/data/${file}`);
   const server = http2.createSecureServer({
@@ -197,6 +443,35 @@ it("closes an active HTTP/2 upload once when the TLS peer starts writing", async
   } finally {
     client.destroy();
     server.close();
+  }
+});
+
+it("sends the first HTTP/2 write before buffering the write that triggers backpressure", async () => {
+  const { duplexPair } = await import("node:stream");
+  const [a, b] = duplexPair();
+  const server = http2.createServer();
+  const writes: boolean[] = [];
+  server.on("stream", (stream) => {
+    stream.respond();
+    Reflect.get(stream, "_writableState").highWaterMark = 20;
+    stream.once("drain", () => stream.end());
+    writes.push(stream.write("first"), stream.write("b".repeat(40)));
+  });
+  server.emit("connection", b);
+  const client = http2.connect("http://localhost", { createConnection: () => a });
+  try {
+    const req = client.request();
+    Reflect.get(req, "_readableState").highWaterMark = 20;
+    const chunks: string[] = [];
+    req.on("data", chunk => chunks.push(chunk.toString()));
+    req.end();
+    await once(req, "end");
+    expect(writes).toEqual([true, false]);
+    expect(chunks).toEqual(["first", "b".repeat(40)]);
+  } finally {
+    client.destroy();
+    a.destroy();
+    b.destroy();
   }
 });
 

@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -42,6 +44,25 @@ it("createWriteStream produces a WriteStream", () => {
   stream.destroy();
 });
 
+it("drains all streams sharing a FileHandle before resolving concurrent closes", async () => {
+  const file = path.join(dir, "owned-streams");
+  const handle = await fsp.open(file, "w+");
+  const first = handle.createWriteStream({ start: 0 });
+  const second = handle.createWriteStream({ start: 3, autoClose: false });
+  let closes = 0;
+  handle.on("close", () => closes++);
+  const done = [once(first, "close"), once(second, "close")];
+  first.cork();
+  first.write("a");
+  second.write("def");
+  first.write("bc");
+  await Promise.all([...done, handle.close(), handle.close()]);
+  expect(closes).toBe(1);
+  expect(handle.fd).toBe(-1);
+  expect([first.bytesWritten, second.bytesWritten]).toEqual([3, 3]);
+  expect(fs.readFileSync(file, "utf8")).toBe("abcdef");
+});
+
 it("flushes a write stream before close, also closing on fsync errors", async () => {
   for (const fail of [false, true]) {
     const calls: string[] = [];
@@ -81,8 +102,19 @@ it("opendir yields entries and is a Dir", async () => {
   for await (const entry of dirHandle) names.push(entry.name);
   expect(names.sort()).toEqual(["one.txt", "two.txt"]);
 
-  await dirHandle.close();
+  await expect(dirHandle.close()).rejects.toMatchObject({ code: "ERR_DIR_CLOSED" });
   fs.rmSync(target, { recursive: true, force: true });
+});
+
+it("allows repeated directory disposal while keeping explicit close strict", async () => {
+  const handle = await fsp.opendir(dir);
+  await Promise.all([handle[Symbol.asyncDispose](), handle[Symbol.asyncDispose]()]);
+  await handle[Symbol.asyncDispose]();
+  await expect(handle.read()).rejects.toMatchObject({ code: "ERR_DIR_CLOSED" });
+  const sync = fs.opendirSync(dir);
+  sync[Symbol.dispose]();
+  sync[Symbol.dispose]();
+  expect(() => sync.closeSync()).toThrow(expect.objectContaining({ code: "ERR_DIR_CLOSED" }));
 });
 
 it("cp copies a file and a directory tree", async () => {
@@ -127,6 +159,16 @@ it("chown and lchown accept the caller's own uid/gid", async () => {
   const gid = process.getgid();
   await expect(fsp.chown(file, uid, gid)).resolves.toBeUndefined();
   await expect(fsp.lchown(file, uid, gid)).resolves.toBeUndefined();
+  expect(() => fs.chownSync(file, uid + 0.5, gid)).toThrow();
+  expect(() => fs.lchown(file, uid, -2, () => {})).toThrow();
+  await expect(fsp.chown(file, 2 ** 32, gid)).rejects.toMatchObject({ code: "ERR_OUT_OF_RANGE" });
+  const handle = await fsp.open(file, "r+");
+  try {
+    expect(() => fs.fchownSync(handle.fd, uid, NaN)).toThrow();
+    await expect(handle.chown(uid, "1" as any)).rejects.toMatchObject({ code: "ERR_INVALID_ARG_TYPE" });
+  } finally {
+    await handle.close();
+  }
 });
 
 it("utimes and lutimes", async () => {
@@ -135,6 +177,30 @@ it("utimes and lutimes", async () => {
   const seconds = Math.floor(Date.now() / 1000) - 60;
   await expect(fsp.utimes(file, seconds, seconds)).resolves.toBeUndefined();
   await expect(fsp.lutimes(file, seconds, seconds)).resolves.toBeUndefined();
+});
+
+it("validates both timestamps before changing an open file", async () => {
+  const file = path.join(dir, "timestamps");
+  fs.writeFileSync(file, "data");
+  const handle = await fsp.open(file, "r+");
+  try {
+    await handle.utimes(120, 240);
+    const original = fs.statSync(file);
+    const fake = { getTime: () => 500 } as any;
+    expect(() => fs.futimes(handle.fd, 5, fake, () => {})).toThrow();
+    expect(() => fs.futimesSync(handle.fd, 5, Infinity)).toThrow();
+    await expect(handle.utimes(5, "2000-01-01")).rejects.toMatchObject({ code: "ERR_INVALID_ARG_TYPE" });
+    await expect(handle.utimes(NaN, 5)).rejects.toMatchObject({ code: "ERR_INVALID_ARG_TYPE" });
+    const after = fs.statSync(file);
+    expect([after.atimeMs, after.mtimeMs]).toEqual([original.atimeMs, original.mtimeMs]);
+    fs.futimesSync(handle.fd, "1.5", new Date(3456));
+    expect(Math.round(fs.statSync(file).mtimeMs)).toBe(3456);
+    const before = Date.now();
+    await handle.utimes(0, -1);
+    expect(fs.statSync(file).mtimeMs).toBeGreaterThanOrEqual(before - 1);
+  } finally {
+    await handle.close();
+  }
 });
 
 it("statfs reports block sizes", async () => {
@@ -158,4 +224,63 @@ it("glob yields matching paths relative to cwd", async () => {
   expect(found.sort()).toEqual(["nested/deep.txt", "top.txt"]);
 
   fs.rmSync(target, { recursive: true, force: true });
+});
+
+it("resumes positional writev at the actual offset after EAGAIN and short writes", async () => {
+  const file = path.join(dir, "positioned");
+  const positions: number[] = [];
+  await new Promise<void>((resolve, reject) => {
+    const stream = fs.createWriteStream(file, {
+      start: 1,
+      fs: {
+        open: fs.open,
+        close: fs.close,
+        writev(fd, buffers, position, cb) {
+          positions.push(position);
+          if (positions.length === 1) {
+            return cb(Object.assign(new Error("retry"), { code: "EAGAIN" }), 0, buffers);
+          }
+          const data = Buffer.concat(buffers);
+          fs.write(fd, data, 0, Math.min(2, data.length), position, (err, count) => cb(err, count, buffers));
+        },
+      },
+    } as any);
+    stream.on("error", reject);
+    stream.on("close", () => {
+      expect(stream.bytesWritten).toBe(6);
+      resolve();
+    });
+    stream.cork();
+    stream.write("abc");
+    stream.write("def");
+    stream.uncork();
+    stream.end();
+  });
+  expect(positions).toEqual([1, 1, 3, 5]);
+  expect(fs.readFileSync(file, "hex")).toBe("00616263646566");
+});
+
+it("keeps timers and writers running while a FIFO read is pending", () => {
+  if (process.platform === "win32") return;
+  const fifo = path.join(dir, "async-read");
+  expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
+  // A synchronous read on the JS thread would also block the test timeout.
+  const child = spawnSync(process.execPath, ["-e", `
+    const fs = require("node:fs");
+    const fd = fs.openSync(${JSON.stringify(fifo)}, "r+");
+    const buf = Buffer.alloc(4, 46);
+    const more = Buffer.alloc(1, 46);
+    fs.read(fd, buf, 1, 1, null, (err, n) => {
+      if (err || n !== 1) throw err || Error("short read");
+      fs.readv(fd, [buf.subarray(2, 3), more], (err, n) => {
+        if (err || n !== 1) throw err || Error("readv expected a partial result");
+        fs.closeSync(fd);
+        console.log(buf.toString() + more.toString());
+      });
+      setTimeout(() => fs.writeSync(fd, "b"), 10);
+    });
+    setTimeout(() => fs.writeSync(fd, "a"), 10);
+  `], { encoding: "utf8", timeout: 3000 });
+  expect(child.status).toBe(0);
+  expect(child.stdout.trim()).toBe(".ab..");
 });

@@ -56,6 +56,67 @@ const rawHttpExchange = (
   });
 
 describe("node:http top-level & OutgoingMessage parity", () => {
+  it("rejects writes to destroyed messages asynchronously without sending headers", async () => {
+    const request = http.request({ host: "127.0.0.1", port: 1 });
+    const errors: string[] = [];
+    for (const message of [
+      new http.OutgoingMessage(),
+      new http.ServerResponse({ method: "GET" } as http.IncomingMessage),
+      request,
+    ]) {
+      message.on("error", (err: NodeJS.ErrnoException) => {
+        if (message !== request || err.code !== "ECONNRESET") errors.push(String(err.code));
+      });
+      message.destroy();
+      const events: string[] = [];
+      const done = new Promise<void>((resolve) => {
+        const accepted = message.write("discarded", (err?: NodeJS.ErrnoException | null) => {
+          events.push(String(err?.code));
+          resolve();
+        });
+        events.push(String(accepted));
+      });
+      await done;
+      expect(events).toEqual(["false", "ERR_STREAM_DESTROYED"]);
+      expect(message.writableEnded).toBe(false);
+      expect(message.headersSent).toBe(false);
+    }
+    expect(errors).toEqual([]);
+  });
+
+  it("reports a write after end to the callback before the error listener", async () => {
+    const check = (msg: http.OutgoingMessage, body: string) => {
+      const events: string[] = [];
+      msg.on("error", (err: NodeJS.ErrnoException) => events.push(`error:${err.code}`));
+      msg.end(body);
+      const accepted = msg.write("lost", (err?: NodeJS.ErrnoException | null) => {
+        events.push(`callback:${err?.code}`);
+      });
+      events.push(String(accepted));
+      return events;
+    };
+    let sent: string[] = [];
+    const server = http.createServer((_req, res) => {
+      sent = check(res, "only");
+    });
+    const { port, close } = await listenServer(server);
+    try {
+      let posted: string[] = [];
+      const reply = await new Promise<string>((resolve, reject) => {
+        const req = http.request({ host: "127.0.0.1", port, method: "POST" }, (res) => {
+          readBody(res).then(resolve, reject);
+        });
+        posted = check(req, "");
+      });
+      const expected = ["false", "callback:ERR_STREAM_WRITE_AFTER_END", "error:ERR_STREAM_WRITE_AFTER_END"];
+      expect(reply).toBe("only");
+      expect(posted).toEqual(expected);
+      expect(sent).toEqual(expected);
+    } finally {
+      await close();
+    }
+  });
+
   it("exports full 35 METHODS, maxHeaderSize, OutgoingMessage, setMaxIdleHTTPParsers, and globalAgent", () => {
     expect(http.METHODS).toHaveLength(35);
     expect(http.METHODS).toContain("MKCALENDAR");
@@ -123,6 +184,141 @@ describe("node:http top-level & OutgoingMessage parity", () => {
 });
 
 describe("ClientRequest parity", () => {
+  it("decodes split input once for all listeners and drains sized reads through EOF", async () => {
+    const body = Buffer.from("🧭界a");
+    const first: string[] = [];
+    const second: string[] = [];
+    const server = http.createServer((req, res) => {
+      req.setEncoding("utf8");
+      req.on("data", (s) => first.push(s));
+      req.on("data", (s) => second.push(s));
+      req.on("end", () => {
+        res.write(body.subarray(0, 2));
+        setImmediate(() => res.end(body.subarray(2)));
+      });
+    });
+    const { port, close } = await listenServer(server);
+    try {
+      const chars: string[] = [];
+      await new Promise<void>((resolve, reject) => {
+        const req = http.request({ host: "127.0.0.1", port, method: "POST", agent: false }, (res) => {
+          res.setEncoding("base64");
+          res.on("error", reject);
+          res.on("readable", () => {
+            let char;
+            while ((char = res.read(1)) !== null) chars.push(char);
+          });
+          res.on("end", resolve);
+        });
+        req.on("error", reject);
+        req.write(body.subarray(0, 1));
+        setImmediate(() => req.end(body.subarray(1)));
+      });
+      expect(first).toEqual(second);
+      expect(first.includes("")).toBe(false);
+      expect(first.join("")).toBe(body.toString());
+      expect(chars).toEqual(body.toString("base64").split(""));
+    } finally {
+      await close();
+    }
+  });
+
+  it("flushes Expect headers and dispatches informational responses before the final reply", async () => {
+    const server = http.createServer();
+    const events: string[] = [];
+    server.on("checkContinue", async (req, res) => {
+      res.writeContinue();
+      res.end(await readBody(req));
+    });
+    const { port, close } = await listenServer(server);
+    try {
+      const response = await new Promise<string>((resolve, reject) => {
+        const req = http.request({
+          host: "127.0.0.1", port, method: "PUT", headers: { Expect: "100-continue" },
+        }, res => {
+          events.push("response");
+          readBody(res).then(resolve, reject);
+        });
+        req.on("error", reject);
+        req.on("continue", () => {
+          events.push("continue");
+          req.end("payload");
+        });
+        req.on("information", info => events.push(String(info.statusCode)));
+      });
+      expect(response).toBe("payload");
+      expect(events).toEqual(["continue", "100", "response"]);
+    } finally {
+      await close();
+    }
+  });
+
+  it("preserves raw request headers and the first binary byte after a 101 response", async () => {
+    const received: string[] = [];
+    const server = net.createServer(socket => {
+      let text = "";
+      socket.on("data", data => {
+        text += data.toString("latin1");
+        if (!text.includes("\r\n\r\n")) return;
+        received.push(text.toLowerCase());
+        socket.end("HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\n" +
+          "Transfer-Encoding: chunked\r\nUpgrade: websocket\r\n\r\n\u0080", "latin1");
+      });
+    });
+    const { port, close } = await listenServer(server);
+    const pairs = [["Connection", "upgrade"], ["Upgrade", "websocket"], ["X-Extra", "ok"]];
+    try {
+      for (const headers of [pairs, pairs.flat()]) {
+        const body = await new Promise<Buffer>((resolve, reject) => {
+          const req = http.get({ host: "127.0.0.1", port, headers: headers as any });
+          req.on("error", reject);
+          req.on("upgrade", (_res, socket, head) => {
+            const chunks = [head];
+            socket.on("error", reject);
+            socket.on("data", chunk => chunks.push(chunk));
+            socket.on("end", () => resolve(Buffer.concat(chunks)));
+          });
+        });
+        expect(body.toString("hex")).toBe("80");
+      }
+      expect(received.length).toBe(2);
+      for (const text of received) expect(text).toContain("\r\nx-extra: ok\r\n");
+    } finally {
+      await close();
+    }
+  });
+
+  it("keeps CONNECT authority, buffered head and data sent before and after switching protocols", async () => {
+    let target = "";
+    const server = http.createServer();
+    server.on("connect", (req, socket, head) => {
+      target = req.url || "";
+      socket.write("HTTP/1.1 200 Connection established\r\n\r\nhead-");
+      const chunks = [head];
+      socket.on("data", chunk => chunks.push(chunk));
+      socket.on("end", () => socket.end(Buffer.concat(chunks)));
+    });
+    const { port, close } = await listenServer(server);
+    try {
+      const data = await new Promise<string>((resolve, reject) => {
+        const request = http.request({ host: "127.0.0.1", port, method: "CONNECT", path: "example.test:443" });
+        request.on("error", reject);
+        request.on("connect", (_res, socket, head) => {
+          socket.pause();
+          expect(socket.isPaused()).toBe(true);
+          readBody(socket).then(rest => resolve(head.toString() + rest), reject);
+          socket.end("end");
+          socket.resume();
+        });
+        request.end("start-");
+      });
+      expect(target).toBe("example.test:443");
+      expect(data).toBe("head-start-end");
+    } finally {
+      await close();
+    }
+  });
+
   it("supports header setters/getters, properties, instanceof OutgoingMessage, and URL + options", async () => {
     let seenHeaders: any;
     let seenMethod = "";
@@ -794,8 +990,13 @@ describe("ServerResponse & http.Server parity", () => {
     }
   });
 
-  it("supports writeEarlyHints and writeProcessing", async () => {
+  it("validates all links before sending early hints and processing", async () => {
     const server = http.createServer((_req, res) => {
+      for (const link of ["invalid", "</>; ", ["</one>", "rel=preload; </two>"]]) {
+        expect(() => res.writeEarlyHints({ link })).toThrow(
+          expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" })
+        );
+      }
       res.writeEarlyHints(
         { link: "</style.css>; rel=preload; as=style", "x-hint": "1" },
         () => {
@@ -813,6 +1014,7 @@ describe("ServerResponse & http.Server parity", () => {
         "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
       );
       expect(raw.startsWith("HTTP/1.1 103 Early Hints\r\n")).toBe(true);
+      expect(raw.match(/103 Early Hints/g)?.length).toBe(1);
       expect(raw).toContain("Link: </style.css>; rel=preload; as=style");
       expect(raw).toContain("HTTP/1.1 102 Processing\r\n\r\n");
       expect(raw).toContain("HTTP/1.1 200 OK");
@@ -931,6 +1133,35 @@ describe("ServerResponse & http.Server parity", () => {
 });
 
 describe("node:https Server, Agent, and globalAgent parity", () => {
+  it("uses the requested TLS identity before sending HTTPS request bytes", async () => {
+    const cert = fs.readFileSync(path.join(TLS_DATA_DIR, "alt_server.pem"));
+    const key = fs.readFileSync(path.join(TLS_DATA_DIR, "alt_server.key"));
+    const ca = fs.readFileSync(path.join(TLS_DATA_DIR, "root.pem"));
+    const seen: string[] = [];
+    const server = https.createServer({ cert, key }, (req, res) => {
+      seen.push(req.url || "");
+      res.end("ok");
+    });
+    const { port, close } = await listenServer(server);
+    const agent = new https.Agent({ ca, keepAlive: true });
+    const get = (path: string, servername: string, checkServerIdentity?: () => Error) =>
+      new Promise<string>((resolve, reject) => {
+        https.get({ host: "127.0.0.1", agent, port, path, servername, checkServerIdentity }, res => {
+          readBody(res).then(resolve, reject);
+        }).on("error", reject);
+      });
+    try {
+      expect(await get("/ok", "alt.localhost")).toBe("ok");
+      await expect(get("/wrong", "localhost")).rejects.toThrow();
+      await expect(get("/empty", "")).rejects.toThrow();
+      await expect(get("/custom", "alt.localhost", () => new Error("denied"))).rejects.toThrow("denied");
+      expect(seen).toEqual(["/ok"]);
+    } finally {
+      agent.destroy();
+      await close();
+    }
+  });
+
   it("exports Server and globalAgent on node:https and runs HTTPS server lifecycle", async () => {
     expect(typeof https.Server).toBe("function");
     expect(https.globalAgent).toBeInstanceOf(https.Agent);
@@ -948,6 +1179,8 @@ describe("node:https Server, Agent, and globalAgent parity", () => {
     const server = new https.Server({ cert, key });
     expect(server).toBeInstanceOf(https.Server);
     server.on("request", (req: any, res: any) => {
+      expect(req.socket._secureEstablished).toBe(true);
+      expect(req.socket.servername).toBe(false);
       res.writeHead(200, { "x-https": "yes" });
       res.end("https-server:" + req.url);
     });
@@ -962,6 +1195,7 @@ describe("node:https Server, Agent, and globalAgent parity", () => {
               host: "127.0.0.1",
               port,
               path: "/tls-path",
+              servername: "",
               agent: customAgent,
             },
             async (res: any) => {

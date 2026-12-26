@@ -11,7 +11,7 @@ use std::{
 };
 
 use lexe_events::EventEmitter;
-use lexe_utils::error::WorkerError;
+use lexe_utils::{error::WorkerError, event_loop::WorkerTasks};
 
 use rquickjs::{
     function::{Args, This},
@@ -23,8 +23,9 @@ use crate::{emit_exit, EXIT_CODE};
 /// Per-runtime process state. The process-wide exit status belongs to the main
 /// runtime only. A worker can request termination even while its entry promise
 /// or a referenced timer is keeping its event loop alive.
-#[derive(Default, rquickjs::JsLifetime)]
+#[derive(rquickjs::JsLifetime)]
 pub struct WorkerExit {
+    tasks: WorkerTasks,
     code: AtomicI32,
     requested: AtomicBool,
     wake: Mutex<Option<Waker>>,
@@ -32,6 +33,16 @@ pub struct WorkerExit {
 }
 
 impl WorkerExit {
+    pub fn new(tasks: WorkerTasks) -> Self {
+        Self {
+            tasks,
+            code: AtomicI32::new(0),
+            requested: AtomicBool::new(false),
+            wake: Mutex::new(None),
+            error: Mutex::new(None),
+        }
+    }
+
     pub fn current(ctx: &Ctx<'_>) -> Option<Arc<Self>> {
         ctx.userdata::<Arc<Self>>().map(|state| state.clone())
     }
@@ -69,9 +80,16 @@ impl WorkerExit {
         true
     }
 
-    pub fn fail(&self, message: WorkerError) {
+    pub fn fail(&self, ctx: &Ctx<'_>, message: WorkerError) {
         if self.request(1) {
             *self.error.lock().unwrap() = Some(message);
+            // A failed bootstrap can precede the installation of the
+            // worker's process state. Never write the host's exit status.
+            if !self.tasks.stopped() && Self::current(ctx).is_some() {
+                set_exit_code(ctx, Some(1));
+                let _ = emit_process_exit(ctx);
+            }
+            self.tasks.stop();
         }
     }
 
@@ -79,6 +97,9 @@ impl WorkerExit {
         if self.request(code) && emit {
             let _ = emit_process_exit(ctx);
         }
+        // Synchronous exit listeners may run. Stop before the scheduler can
+        // poll another native callback or execute a queued promise reaction.
+        self.tasks.stop();
         // Unwind the current JS invocation without allowing user catch blocks
         // to resume user code in an isolate that is already exiting.
         let exception = Exception::from_message(ctx.clone(), "Worker exited")?;

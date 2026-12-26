@@ -503,6 +503,7 @@ struct JSContext {
     JSGCObjectHeader header; /* must come first */
     JSRuntime *rt;
     struct list_head link;
+    JSJobErrorHandler *job_error_handler;
 
     uint16_t binary_object_count;
     uint32_t binary_object_size : 31;
@@ -814,7 +815,9 @@ typedef struct JSFunctionBytecode {
     uint8_t super_allowed : 1;
     uint8_t arguments_allowed : 1;
     uint8_t backtrace_barrier : 1; /* stop backtrace on this function */
-    /* XXX: 5 bits available */
+    uint8_t is_vm_code : 1;
+    uint8_t vm_use_default_loader : 1;
+    int pc2line_len;
     uint8_t *byte_code_buf; /* (self pointer) */
     int byte_code_len;
     JSAtom func_name;
@@ -833,7 +836,7 @@ typedef struct JSFunctionBytecode {
     int line_num;
     int col_num;
     int source_len;
-    int pc2line_len;
+    JSObject *vm_import_binding; /* embedder state, never serialized */
     uint8_t *pc2line_buf;
     char *source;
 } JSFunctionBytecode;
@@ -2319,6 +2322,11 @@ static bool js_worker_stopping(JSRuntime *rt)
 
 static void js_discard_jobs(JSRuntime *rt, JSContext *target_ctx);
 
+void JS_SetJobErrorHandler(JSContext *ctx, JSJobErrorHandler *cb)
+{
+    ctx->job_error_handler = cb;
+}
+
 static int js_execute_pending_job(JSRuntime *rt, JSContext *target_ctx, JSContext **pctx)
 {
     JSJobEntry *e = js_pending_job(rt, target_ctx, &rt->draining_microtasks);
@@ -2339,6 +2347,11 @@ static int js_execute_pending_job(JSRuntime *rt, JSContext *target_ctx, JSContex
     if (unlikely(ret < 0 && js_worker_stopping(rt))) {
         /* The worker's terminal interrupt is not an uncaught job error. */
         JS_FreeValue(e->ctx, JS_GetException(e->ctx));
+        ret = 1;
+    } else if (unlikely(ret < 0 && !target_ctx && e->ctx->job_error_handler)) {
+        /* The host consumes the exception on the originating context.
+           An explicit vm checkpoint reports errors to its caller instead. */
+        e->ctx->job_error_handler(e->ctx);
         ret = 1;
     }
     JS_FreeValue(e->ctx, res);
@@ -7199,6 +7212,8 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
             for(i = 0; i < b->cpool_count; i++) {
                 JS_MarkValue(rt, b->cpool[i], mark_func);
             }
+            if (b->vm_import_binding)
+                mark_func(rt, &b->vm_import_binding->header);
             if (b->realm)
                 mark_func(rt, &b->realm->header);
         }
@@ -31396,6 +31411,50 @@ static int js_link_module(JSContext *ctx, JSModuleDef *m)
 
 /* return JS_ATOM_NULL if the name cannot be found. Only works with
    not striped bytecode functions. */
+/* A filename is not an identity. The VM binds each compilation, including its
+   nested functions, before running any user code. No host references go into
+   cached bytecode. Unbound, missing, default and custom are distinct states. */
+void JS_BindDynamicImport(JSValueConst func, JSValueConst binding)
+{
+    JSFunctionBytecode *b;
+    int i;
+
+    if (JS_VALUE_GET_TAG(func) == JS_TAG_MODULE)
+        func = ((JSModuleDef *)JS_VALUE_GET_PTR(func))->func_obj;
+    if (JS_VALUE_GET_TAG(func) == JS_TAG_FUNCTION_BYTECODE)
+        b = JS_VALUE_GET_PTR(func);
+    else
+        b = JS_GetFunctionBytecode(func);
+    if (!b || b->is_vm_code)
+        return;
+    b->is_vm_code = true;
+    b->vm_use_default_loader = JS_IsBool(binding);
+    if (JS_IsObject(binding)) {
+        b->vm_import_binding = JS_VALUE_GET_OBJ(binding);
+        JS_DupValue(b->realm, binding);
+    }
+    for (i = 0; i < b->cpool_count; i++) {
+        if (JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_FUNCTION_BYTECODE)
+            JS_BindDynamicImport(b->cpool[i], binding);
+    }
+}
+
+static JSValueConst js_import_binding(JSContext *ctx)
+{
+    JSStackFrame *sf;
+    for (sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame) {
+        JSFunctionBytecode *b = JS_GetFunctionBytecode(sf->cur_func);
+        if (!b)
+            continue;
+        if (!b->is_vm_code)
+            break;
+        if (b->vm_import_binding)
+            return JS_MKPTR(JS_TAG_OBJECT, b->vm_import_binding);
+        return b->vm_use_default_loader ? JS_TRUE : JS_NULL;
+    }
+    return JS_UNDEFINED;
+}
+
 JSAtom JS_GetScriptOrModuleName(JSContext *ctx, int n_stack_levels)
 {
     JSStackFrame *sf;
@@ -31702,7 +31761,7 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
     JSContext *loader_ctx = ctx;
     if (ctx->rt->dynamic_import_hook) {
         JSValue hook_ret = ctx->rt->dynamic_import_hook(
-            ctx, basename_val, specifier_str, attributes, &loader_ctx,
+            ctx, js_import_binding(ctx), specifier_str, attributes, &loader_ctx,
             ctx->rt->dynamic_import_hook_opaque);
         if (!JS_IsUninitialized(hook_ret)) {
             if (JS_IsException(hook_ret)) {
@@ -36986,6 +37045,8 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
         JSClosureVar *cv = &b->closure_var[i];
         JS_FreeAtomRT(rt, cv->var_name);
     }
+    if (b->vm_import_binding)
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, b->vm_import_binding));
     if (b->realm)
         JS_FreeContext(b->realm);
 
@@ -38050,6 +38111,13 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fun_obj = js_create_function(ctx, fd);
     if (JS_IsException(fun_obj))
         goto fail1;
+    /* Direct eval inherits the enclosing VM script. Indirect eval and
+       Function() in VM code have no user-supplied loader. */
+    if (eval_type == JS_EVAL_TYPE_DIRECT || eval_type == JS_EVAL_TYPE_INDIRECT) {
+        JSValueConst binding = js_import_binding(ctx);
+        if (!JS_IsUndefined(binding))
+            JS_BindDynamicImport(fun_obj, eval_type == JS_EVAL_TYPE_DIRECT ? binding : JS_NULL);
+    }
     /* Could add a flag to avoid resolution if necessary */
     if (m) {
         m->func_obj = fun_obj;

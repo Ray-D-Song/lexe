@@ -22,6 +22,23 @@ pub fn string_units(js: &rquickjs::String<'_>) -> Result<Vec<u16>> {
     Ok(units)
 }
 
+/// Convert text passed to Node byte-oriented methods. Typed-array input
+/// bypasses this conversion, even if an encoding argument was supplied.
+pub fn encode_string(text: &rquickjs::String<'_>, label: Option<&str>) -> Result<Vec<u8>> {
+    let enc = match label {
+        Some(label) if !label.is_empty() => {
+            NodeEncoding::parse(label).ok_or_else(|| unknown_encoding(text.ctx(), label))?
+        },
+        _ => NodeEncoding::Utf8,
+    };
+    if enc == NodeEncoding::Utf8 {
+        if let Ok(s) = text.to_string() {
+            return Ok(s.into_bytes());
+        }
+    }
+    Ok(enc.encode_units(&string_units(text)?))
+}
+
 fn cesu8_to_units(bytes: &[u8]) -> Vec<u16> {
     if bytes.is_ascii() {
         return bytes.iter().map(|&b| b as u16).collect();
@@ -56,7 +73,7 @@ fn cesu8_to_units(bytes: &[u8]) -> Vec<u16> {
     units
 }
 
-pub(crate) fn units_to_js<'js>(ctx: &Ctx<'js>, units: &[u16]) -> Result<Value<'js>> {
+pub fn units_to_js<'js>(ctx: &Ctx<'js>, units: &[u16]) -> Result<Value<'js>> {
     let raw =
         unsafe { qjs::JS_NewStringUTF16(ctx.as_raw().as_ptr(), units.as_ptr(), units.len() as _) };
     let value = unsafe { Value::from_raw(ctx.clone(), raw) };

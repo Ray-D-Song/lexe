@@ -34,6 +34,15 @@ fn hub() -> &'static Mutex<HashMap<u64, ChannelEntry>> {
     BROADCAST_HUB.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// Terminating an isolate can drop the receiver without polling it again.
+struct Registration(u64);
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        hub().lock().unwrap().remove(&self.0);
+    }
+}
+
 #[rquickjs::class]
 #[derive(Clone)]
 pub struct BroadcastChannel<'js> {
@@ -144,6 +153,7 @@ impl<'js> BroadcastChannel<'js> {
             );
         }
 
+        let registration = Registration(id);
         let rt_ptr = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
         let loop_ref = EventLoopRef::new_referenced(event_loop::rt_key_from_ptr(rt_ptr as *mut _));
 
@@ -165,7 +175,8 @@ impl<'js> BroadcastChannel<'js> {
         let weak_inst = instance.clone();
         let spawn_ctx = ctx.clone();
         ctx.spawn(async move {
-            loop {
+            let _registration = registration;
+            while !loop_ref.is_stopping() {
                 tokio::select! {
                     maybe = rx.recv() => {
                         let Some(wire) = maybe else {
@@ -174,14 +185,14 @@ impl<'js> BroadcastChannel<'js> {
                         Self::dispatch_wire(&spawn_ctx, &weak_inst, wire);
                     }
                     _ = wait_until_io_unref(Arc::clone(&loop_ref)) => {
-                        while let Ok(wire) = rx.try_recv() {
+                        while !loop_ref.is_stopping() {
+                            let Ok(wire) = rx.try_recv() else { break };
                             Self::dispatch_wire(&spawn_ctx, &weak_inst, wire);
                         }
                         break;
                     }
                 }
             }
-            hub().lock().unwrap().remove(&id);
             loop_ref.unreference();
         });
 

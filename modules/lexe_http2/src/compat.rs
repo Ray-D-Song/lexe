@@ -43,7 +43,7 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
 
   function Http2ServerRequest(stream, headers, options, rawHeaders) {
     if (ReadableBase) {
-      ReadableBase.call(this, options);
+      ReadableBase.call(this, { autoDestroy: false, ...options });
     }
     this._stream = stream || null;
     this._headers = headers || (stream && stream.headers) || {};
@@ -57,11 +57,14 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
     this._urlOverride = undefined;
 
     if (stream && typeof stream.on === "function") {
-      stream.on("data", (chunk) => {
-        if (typeof this.push === "function") {
-          if (!this.push(chunk)) stream.pause();
-        } else if (typeof this.emit === "function") this.emit("data", chunk);
-      });
+      // Attaching a data listener starts flow on the native stream. Defer
+      // it until _read so an unused request cannot fill a second queue.
+      if (ReadableBase) {
+        this.on("pause", () => stream.pause());
+        this.on("resume", () => stream.resume());
+      } else {
+        stream.on("data", chunk => this.emit("data", chunk));
+      }
       stream.on("end", () => {
         this._complete = true;
         if (typeof this.push === "function") this.push(null);
@@ -194,8 +197,15 @@ const COMPAT_CLASSES_SCRIPT: &str = r#"(function (target, Http2StreamCtor) {
   });
 
   Http2ServerRequest.prototype._read = function _read() {
-    if (this._stream && typeof this._stream.resume === "function") {
-      this._stream.resume();
+    const stream = this._stream;
+    if (!stream || stream.closed) return;
+    if (!this._didRead) {
+      this._didRead = true;
+      stream.on("data", chunk => {
+        if (!this.push(chunk)) stream.pause();
+      });
+    } else {
+      process.nextTick(() => stream.resume());
     }
   };
 
@@ -609,6 +619,7 @@ pub fn init_compat_classes<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result
         files,
         rquickjs::prelude::Func::from(retain_file_transfer),
         rquickjs::prelude::Func::from(Http2Stream::close_reader),
+        rquickjs::prelude::Func::from(Http2Stream::discard_request),
     ))?;
     if !has_duplex {
         // Embedded ESM contexts can install the native module without a

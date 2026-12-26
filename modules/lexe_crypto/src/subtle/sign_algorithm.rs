@@ -19,6 +19,27 @@ pub enum SigningAlgorithm {
     Hmac,
 }
 
+impl SigningAlgorithm {
+    pub fn check_key(&self, ctx: &Ctx<'_>, key: &super::CryptoKey<'_>, usage: &str) -> Result<()> {
+        let name = match self {
+            Self::Ecdsa { .. } => "ECDSA",
+            Self::Ed25519 => "Ed25519",
+            Self::Ed448 => "Ed448",
+            Self::RsaPss { .. } => "RSA-PSS",
+            Self::RsassaPkcs1v15 => "RSASSA-PKCS1-v1_5",
+            Self::Hmac => "HMAC",
+        };
+        if !key.name.eq_ignore_ascii_case(name) {
+            return Err(super::dom_error(
+                ctx,
+                "InvalidAccessError",
+                &format!("Unable to use this key to {usage}"),
+            ));
+        }
+        key.check_validity(ctx, usage)
+    }
+}
+
 impl<'js> FromJs<'js> for SigningAlgorithm {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         let (name, obj) = to_name_and_maybe_object(ctx, value)?;

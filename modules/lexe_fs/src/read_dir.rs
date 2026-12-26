@@ -4,7 +4,7 @@
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
-use std::{fs::Metadata, path::PathBuf};
+use std::{fs::FileType, path::PathBuf};
 
 use lexe_buffer::Buffer;
 use lexe_context::CtxExtension;
@@ -22,34 +22,34 @@ use crate::errors::{create_fs_error, defer_fs_callback, throw_fs_error};
 #[rquickjs::class]
 pub struct Dirent {
     #[qjs(skip_trace)]
-    metadata: Metadata,
+    file_type: FileType,
 }
 
 impl Dirent {
     #[allow(dead_code)]
-    pub(crate) fn new(metadata: Metadata) -> Self {
-        Self { metadata }
+    pub(crate) fn new(file_type: FileType) -> Self {
+        Self { file_type }
     }
 }
 
 #[rquickjs::methods(rename_all = "camelCase")]
 impl Dirent {
     pub fn is_file(&self) -> bool {
-        self.metadata.is_file()
+        self.file_type.is_file()
     }
     pub fn is_directory(&self) -> bool {
-        self.metadata.is_dir()
+        self.file_type.is_dir()
     }
 
     pub fn is_symbolic_link(&self) -> bool {
-        self.metadata.is_symlink()
+        self.file_type.is_symlink()
     }
 
     #[qjs(rename = "isFIFO")]
     pub fn is_fifo(&self) -> bool {
         #[cfg(unix)]
         {
-            self.metadata.file_type().is_fifo()
+            self.file_type.is_fifo()
         }
         #[cfg(not(unix))]
         {
@@ -60,7 +60,7 @@ impl Dirent {
     pub fn is_block_device(&self) -> bool {
         #[cfg(unix)]
         {
-            self.metadata.file_type().is_block_device()
+            self.file_type.is_block_device()
         }
         #[cfg(not(unix))]
         {
@@ -71,7 +71,7 @@ impl Dirent {
     pub fn is_character_device(&self) -> bool {
         #[cfg(unix)]
         {
-            self.metadata.file_type().is_char_device()
+            self.file_type.is_char_device()
         }
         #[cfg(not(unix))]
         {
@@ -82,7 +82,7 @@ impl Dirent {
     pub fn is_socket(&self) -> bool {
         #[cfg(unix)]
         {
-            self.metadata.file_type().is_socket()
+            self.file_type.is_socket()
         }
         #[cfg(not(unix))]
         {
@@ -125,7 +125,7 @@ impl ReadDirEncoding {
 
 struct ReadDirItem {
     path: PathBuf,
-    metadata: Option<Metadata>,
+    file_type: Option<FileType>,
 }
 
 pub struct ReadDir {
@@ -146,7 +146,7 @@ impl<'js> IntoJs<'js> for ReadDir {
                 .path
                 .strip_prefix(&self.root)
                 .map_err(|_| Exception::throw_message(ctx, "Invalid directory entry path"))?;
-            let name = if item.metadata.is_some() {
+            let name = if item.file_type.is_some() {
                 relative
                     .file_name()
                     .ok_or_else(|| Exception::throw_message(ctx, "Invalid directory entry name"))?
@@ -158,8 +158,8 @@ impl<'js> IntoJs<'js> for ReadDir {
             #[cfg(not(unix))]
             let bytes = name.to_string_lossy().as_bytes().to_vec();
             let name_val = self.encoding.encode_name(ctx, bytes)?;
-            if let Some(metadata) = item.metadata {
-                let dirent = Dirent { metadata };
+            if let Some(file_type) = item.file_type {
+                let dirent = Dirent { file_type };
 
                 let dirent = Class::instance(ctx.clone(), dirent)?;
                 dirent.set(PredefinedAtom::Name, name_val)?;
@@ -199,10 +199,10 @@ async fn read_entries(
     (with_file_types, encoding, mut walker): OptionsAndDirectoryWalker,
 ) -> std::io::Result<ReadDir> {
     let mut items = Vec::with_capacity(64);
-    while let Some((path, metadata)) = walker.walk().await? {
+    while let Some((path, file_type)) = walker.walk().await? {
         items.push(ReadDirItem {
             path,
-            metadata: with_file_types.then_some(metadata),
+            file_type: with_file_types.then_some(file_type),
         });
     }
     Ok(ReadDir {
@@ -283,13 +283,13 @@ pub fn read_dir_sync<'js>(
     let (with_file_types, encoding, mut walker) =
         process_options_and_create_directory_walker(&path, options);
     let mut items = Vec::with_capacity(64);
-    while let Some((path, metadata)) = walker
+    while let Some((path, file_type)) = walker
         .walk_sync()
         .map_err(|err| throw_fs_error(&ctx, err, "scandir", &path))?
     {
         items.push(ReadDirItem {
             path,
-            metadata: with_file_types.then_some(metadata),
+            file_type: with_file_types.then_some(file_type),
         });
     }
     Ok(ReadDir {

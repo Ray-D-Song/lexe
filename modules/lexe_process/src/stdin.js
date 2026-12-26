@@ -52,6 +52,15 @@
         done(err);
       },
     });
+    // A pending native read holds the process open, even with an empty pipe.
+    // Let a same-turn resume win and allow a later read to restart the source.
+    stdin.on("pause", () => {
+      proc.nextTick(() => {
+        if (!started || stdin.destroyed || stdin.readableFlowing) return;
+        stdin._readableState.reading = false;
+        source.pause();
+      });
+    });
     stdin.ref = () => {
       unref = false;
       if (started) source.ref();

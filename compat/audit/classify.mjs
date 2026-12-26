@@ -1,3 +1,5 @@
+import { jobDiagnostic, nativeDiagnostic } from "./process.mjs";
+
 // The group is the first explanation supported by the evidence. Only a
 // reduced public repro or a reviewed crash is considered confirmation.
 const issue = (priority, group, action, confidence = "candidate") => ({
@@ -175,7 +177,7 @@ function fatalCase(r) {
     r.diff?.some((d) => d.actual?.contents === "neighbor" && d.expected?.contents === "expected")
   )
     return issue("P0", ...target, "confirmed");
-  const native = /^SIG(?:SEGV|ABRT|BUS|ILL|TRAP)$/;
+  const native = /^SIG(?:SEGV|ABRT|BUS|ILL|TRAP|FPE|XFSZ)$/;
   if (r.kind === "interop") {
     // The wrapper is always Node. Check both peers independently, including
     // the case where the other peer already returned zero.
@@ -242,6 +244,7 @@ export function area(r) {
           : name)
     );
   }
+  if (r.kind === "safety") return r.boundary;
   if (r.kind === "behavior") return r.id.split("/")[0];
   const [, suite, file] = r.id.split("/");
   if (suite === "async-hooks") return "async_hooks";
@@ -259,7 +262,7 @@ export function area(r) {
 
 export function diagnostic(r) {
   const p = r.status.startsWith("baseline-") || r.status === "registration-blocked" ? r.node : r.lexe;
-  return [p?.fault, p?.stderr, p?.stdout]
+  return [p?.fault, p?.native, p?.jobError, p?.stderr, p?.stdout]
     .filter(Boolean)
     .join("\n")
     .replace(/\u001b\[[0-9;]*m/g, "")
@@ -932,6 +935,18 @@ function absentModule(name) {
   );
 }
 export function classify(r) {
+  // A harness pass, skip or timeout can mask a dying descendant. Only
+  // attribute diagnostics from the candidate, never the Node control.
+  const candidate = r.lexe;
+  const candidateLog = candidate && [candidate.fault, candidate.stderr, candidate.stdout].filter(Boolean).join("\n");
+  if (candidate?.native || nativeDiagnostic(candidateLog))
+    return issue("P0", "native.diagnostic", "Isolate the child or host diagnostic even if the parent timed out.");
+  if ((candidate?.code === 0 || r.status === "pass") && (candidate?.jobError || jobDiagnostic(candidateLog)))
+    return issue("P0", "process.job-error", "Check for a dropped uncaught exception and side effects after failure.");
+  if (r.status === "pass" && (candidate?.signal || r.kind === "interop")) {
+    const fatal = fatalCase(r);
+    if (fatal) return fatal;
+  }
   if (r.status === "pass")
     return {
       priority: "pass",
@@ -961,6 +976,12 @@ export function classify(r) {
   }
   if (["platform-skip", "registration-blocked", "host-blocked", "launch-error"].includes(r.status))
     return blocked(r.status, "Review platform constraints, host support or suite registration.");
+  if (r.kind === "safety") {
+    return issue(
+      "P0", r.group, "Inspect the independent " + r.boundary + " observation and both exits.",
+      r.status === "diff" ? "observed" : "candidate"
+    );
+  }
   const fatal = fatalCase(r);
   if (fatal) return fatal;
   const log = diagnostic(r);

@@ -243,7 +243,8 @@ impl FileHandle {
     }
 
     #[allow(unused_variables)]
-    async fn chmod(&self, ctx: Ctx<'_>, mode: u32) -> Result<()> {
+    async fn chmod(&self, ctx: Ctx<'_>, mode: Value<'_>) -> Result<()> {
+        let mode = crate::validate::mode(&ctx, &mode)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -256,9 +257,10 @@ impl FileHandle {
         Ok(())
     }
 
-    async fn chown(&self, ctx: Ctx<'_>, uid: u32, gid: u32) -> Result<()> {
+    async fn chown<'js>(&self, ctx: Ctx<'js>, uid: Value<'js>, gid: Value<'js>) -> Result<()> {
         self.ensure_open(&ctx)?;
-        crate::fd_sync::fchown_sync(ctx, self.fd()?, uid, gid)
+        let (uid, gid) = crate::validate::owner(&ctx, &uid, &gid)?;
+        crate::fd_sync::fchown(ctx, self.fd()?, uid, gid)
     }
 
     async fn close(&mut self, ctx: Ctx<'_>) -> Result<()> {
@@ -362,12 +364,7 @@ impl FileHandle {
         let chunks = read_handle_chunks(self.file_mut(&ctx)?, lengths, pos)
             .await
             .or_throw_msg(&ctx, "Failed to read file")?;
-        let mut total = 0;
-        for (mut view, bytes) in views.into_iter().zip(chunks) {
-            let dst = crate::fd_sync::read_target(&ctx, &mut view, 0, bytes.len())?;
-            dst.copy_from_slice(&bytes);
-            total += bytes.len();
-        }
+        let total = crate::fd_sync::fill_views(&ctx, views, chunks)?;
 
         let result = Object::new(ctx)?;
         result.set("bytesRead", total)?;
@@ -378,8 +375,9 @@ impl FileHandle {
     pub(crate) async fn read_file<'js>(
         &mut self,
         ctx: Ctx<'js>,
-        options: read_file::ReadOptions<'js>,
+        options: Opt<Value<'js>>,
     ) -> Result<Value<'js>> {
+        let options = read_file::parse_read_options(&ctx, options)?;
         let signal = read_file::read_signal(&options);
         let path = self.path.to_string_lossy().into_owned();
         let bytes = read_file::read_to_end(&ctx, self.file_mut(&ctx)?, &path, signal).await?;
@@ -540,22 +538,9 @@ async fn read_handle_chunks(
     position: Option<i64>,
 ) -> io::Result<Vec<Vec<u8>>> {
     file.flush().await?;
-    let mut owned = try_clone_sync(file)?;
+    let owned = try_clone_sync(file)?;
     tokio::task::spawn_blocking(move || {
-        let mut chunks = Vec::with_capacity(lengths.as_ref().len());
-        let mut total = 0i64;
-        for &len in lengths.as_ref() {
-            let mut bytes = vec![0; len];
-            let pos = position.map(|p| p.saturating_add(total));
-            let read = crate::fd_sync::read_at(&mut owned, &mut bytes, pos)?;
-            bytes.truncate(read);
-            chunks.push(bytes);
-            total += read as i64;
-            if read < len {
-                break;
-            }
-        }
-        Ok(chunks)
+        crate::fd_sync::read_chunks(&owned, lengths.as_ref(), position)
     })
     .await?
 }
@@ -569,10 +554,10 @@ async fn write_handle_chunks(
         // Finish any buffered write before using the shared descriptor. No
         // borrowed JS memory or descriptor may outlive this async operation.
         file.flush().await?;
-        let mut owned = try_clone_sync(file)?;
+        let owned = try_clone_sync(file)?;
         return tokio::task::spawn_blocking(move || {
             crate::fd_sync::write_chunks(
-                &mut owned,
+                &owned,
                 chunks.as_ref().iter().map(Vec::as_slice),
                 Some(pos),
             )

@@ -512,6 +512,7 @@ jobs:
             git submodule update --init --depth 1 refs/node
             node compat/node-upstream/run.mjs target/debug/lexe --passing-only
             node compat/audit/stability/fs.mjs target/debug/lexe
+            node compat/audit/safety/paths.cjs target/debug/lexe
             files=()
             for lane in behavior interop upstream; do
               node compat/audit/stability/check.mjs --list "$lane" > "target/stable-$lane.txt"
@@ -521,6 +522,12 @@ jobs:
               files+=("target/audit-$lane.jsonl")
             done
             node compat/audit/stability/check.mjs --mode ci "${files[@]}"
+            node compat/audit/run.mjs target/debug/lexe --lane safety \
+              --timeout-ms 30000 --jobs 3 --out target/audit-safety.jsonl
+            node compat/audit/run.mjs target/debug/lexe --lane upstream \
+              --select compat/audit/safety/upstream.txt --timeout-ms 30000 --jobs 3 \
+              --out target/audit-safety-upstream.jsonl
+            node compat/audit/safety/check.mjs target/audit-safety*.jsonl "${files[@]}"
           else
             node compat/run.mjs "${{ matrix.case }}" target/debug/lexe
             if [ "${{ matrix.case }}" = "api-surface" ]; then

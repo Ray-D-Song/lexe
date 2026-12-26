@@ -3,10 +3,33 @@
 use std::net::IpAddr;
 
 use idna::domain_to_ascii;
-use rquickjs::{Ctx, Result, Value};
+use rquickjs::{convert::Coerced, Ctx, Exception, FromJs, Function, Result, Value};
 
 use crate::certificate::CertObject;
 use crate::error::{cert_altname_invalid, ERR_TLS_CERT_ALTNAME_FORMAT};
+
+/// Apply the same post-handshake identity policy to tls.connect and the
+/// direct HTTP/2 transport. An unparseable peer never counts as a match.
+pub fn check_peer_identity<'js>(
+    ctx: &Ctx<'js>,
+    hostname: &str,
+    leaf: Option<&CertObject>,
+    callback: Option<Function<'js>>,
+) -> Result<Option<Value<'js>>> {
+    let Some(leaf) = leaf else {
+        return Ok(Some(
+            Exception::from_message(ctx.clone(), "Missing or invalid peer certificate")?
+                .into_value(),
+        ));
+    };
+    if let Some(cb) = callback {
+        let result = cb.call::<_, Value>((hostname, leaf.to_js_object(ctx)?))?;
+        return Ok(Coerced::<bool>::from_js(ctx, result.clone())?
+            .0
+            .then_some(result));
+    }
+    check_server_identity(ctx, hostname, leaf)
+}
 
 /// Node-compatible server identity check. Returns `Some(Error)` on failure.
 pub fn check_server_identity<'js>(

@@ -53,8 +53,19 @@ case $lane in
     done
     mount_source package.json
     ;;
-  surface|behavior|interop) ;;
+  process-lifecycle)
+    sources+=(--mount "type=bind,src=$root/compat/process-lifecycle,dst=/compat/process-lifecycle,ro")
+    sources+=(--mount "type=bind,src=$root/libs/lexe_test_tls/data,dst=/libs/lexe_test_tls/data,ro")
+    ;;
+  surface|behavior|interop|safety|file-effects|path-effects) ;;
   *) echo "Unknown audit lane $lane" >&2; exit 2;;
+esac
+
+case "$lane" in
+  process-lifecycle) set -- /compat/process-lifecycle/check.mjs /opt/lexe ;;
+  file-effects) set -- /compat/audit/stability/fs.mjs /opt/lexe ;;
+  path-effects) set -- /compat/audit/safety/paths.cjs /opt/lexe ;;
+  *) set -- /compat/audit/run.mjs /opt/lexe --tree /upstream "$@" ;;
 esac
 
 # No writable host directory, host secrets or external network. An init process
@@ -67,4 +78,4 @@ exec docker run --rm --init ${stdin[@]+"${stdin[@]}"} --network none --cap-drop 
   --mount "type=bind,src=$root/compat/audit,dst=/compat/audit,ro" \
   --mount "type=bind,src=$root/compat/node-upstream,dst=/compat/node-upstream,ro" \
   --workdir /tmp --entrypoint node node:24.3.0-bookworm \
-  /compat/audit/run.mjs /opt/lexe --tree /upstream "$@"
+  "$@"

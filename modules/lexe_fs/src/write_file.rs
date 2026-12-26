@@ -356,7 +356,8 @@ async fn write_file_flagged<'js>(
             .await;
     }
     let write = prepare_write(&ctx, &data, options, default_flag)?;
-    execute_write(ctx.clone(), parse_file_target(&ctx, path)?, write).await
+    let target = FileTarget::Path(crate::realpath::validated_path(&ctx, path)?);
+    execute_write(ctx, target, write).await
 }
 
 // Parse options once, before returning to the caller. Invalid callback arguments
@@ -369,7 +370,7 @@ pub fn write_callback<'js>(
     options: Opt<Value<'js>>,
 ) -> Result<rquickjs::Promise<'js>> {
     let write = prepare_write(&ctx, &data, options, if append { "a" } else { "w" })?;
-    let target = parse_file_target(&ctx, path)?;
+    let target = parse_file_target(&ctx, path, "write")?;
     rquickjs::Promise::wrap_future(&ctx, execute_write(ctx.clone(), target, write))
 }
 
@@ -388,14 +389,16 @@ async fn execute_write<'js>(
     check_abort(&ctx, signal.as_ref())?;
     let path = match target {
         FileTarget::Fd(fd) => {
-            return fd_sync::with_fd(&ctx, fd, "write", |entry| {
-                entry.file.write_all(&bytes)?;
-                entry.file.flush()?;
-                if flush {
-                    entry.file.sync_all()?;
-                }
-                Ok(())
-            });
+            return fd
+                .blocking(&ctx, "write", move |mut file| {
+                    file.write_all(&bytes)?;
+                    file.flush()?;
+                    if flush {
+                        file.sync_all()?;
+                    }
+                    Ok(())
+                })
+                .await;
         },
         FileTarget::Path(path) => path,
     };
@@ -445,11 +448,11 @@ fn write_file_sync_flagged<'js>(
     } = resolve_options(&ctx, options, default_flag)?;
     let bytes = data_bytes(&ctx, &data, encoding.as_deref())?;
 
-    let path = match parse_file_target(&ctx, path)? {
+    let path = match parse_file_target(&ctx, path, "write")? {
         FileTarget::Fd(fd) => {
-            return fd_sync::with_fd(&ctx, fd, "write", |entry| {
-                entry.file.write_all(&bytes)?;
-                entry.file.flush()?;
+            return fd.with(&ctx, "write", |entry| {
+                (&entry.file).write_all(&bytes)?;
+                (&entry.file).flush()?;
                 if flush {
                     entry.file.sync_all()?;
                 }

@@ -251,6 +251,28 @@ it("cancels only the interrupted afterEvaluate microtask queue", async () => {
   });
 });
 
+it("reports a module timeout once and leaves the caller's promise queue usable", async () => {
+  const events: string[] = [];
+  const context = createContext({ events }, { microtaskMode: "afterEvaluate" });
+  const module = new SourceTextModule(
+    'Promise.resolve().then(() => events.push("stale")); while (true) {}',
+    { context }
+  );
+  await module.link(() => { throw new Error("unexpected import"); });
+  const unhandled = (reason: unknown) => events.push(String(reason));
+  process.on("unhandledRejection", unhandled);
+  try {
+    await expect(module.evaluate({ timeout: 20 })).rejects.toMatchObject({
+      code: "ERR_SCRIPT_EXECUTION_TIMEOUT",
+    });
+    runInContext('Promise.resolve().then(() => events.push("fresh"))', context);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(events).toEqual(["fresh"]);
+  } finally {
+    process.off("unhandledRejection", unhandled);
+  }
+});
+
 it("implements Script, createScript, directives, cachedData, and timeouts", () => {
   const code = "base + 2\n//# sourceURL=unit-vm.js\n//# sourceMappingURL=unit-vm.js.map";
   const s1 = new Script(code, {
@@ -394,6 +416,48 @@ it("links valid typeless import cycles and rejects circular re-exports during li
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+it("keeps the loader with the compiled code across same-name scripts, caches and delayed imports", async () => {
+  const filename = "same.js";
+  const allow = { filename, importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER };
+  const missing = { code: "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING" };
+  const expr = 'import("node:path")';
+  const denied = compileFunction("return " + expr, [], { filename });
+  const allowed = compileFunction("return " + expr, [], allow);
+  const source = "() => " + expr;
+  const script = new Script(source, allow);
+  const later = script.runInThisContext();
+  const cached = new Script(source, { filename, cachedData: script.createCachedData() });
+  const cachedLater = cached.runInThisContext();
+  await expect(denied()).rejects.toMatchObject(missing);
+  expect((await allowed()).sep).toBe(path.sep);
+  expect((await later()).sep).toBe(path.sep);
+  await expect(cachedLater()).rejects.toMatchObject(missing);
+  const context = createContext({ denied });
+  await expect(runInContext("denied()", context, allow)).rejects.toMatchObject(missing);
+  expect((await runInContext(`eval('${expr}')`, context, allow)).sep).toBe(path.sep);
+  await expect(runInThisContext(`(0, eval)('${expr}')`, allow)).rejects.toMatchObject(missing);
+  await expect(runInThisContext(`Function('return ${expr}')()`, allow)).rejects.toMatchObject(missing);
+});
+
+it("uses each linked module's own dynamic import callback and referrer", async () => {
+  const refs: unknown[] = [];
+  const child = new SourceTextModule('export const load = () => import("value");', {
+    async importModuleDynamically(_specifier, ref) {
+      refs.push(ref);
+      const value = new SourceTextModule("export default 42");
+      await value.link(() => { throw new Error("unexpected dependency"); });
+      await value.evaluate();
+      return value;
+    },
+  });
+  const root = new SourceTextModule('import { load } from "child"; export default (await load()).default;');
+  await root.link(() => child);
+  await root.evaluate();
+  expect((root.namespace as any).default).toBe(42);
+  expect(refs.length).toBe(1);
+  expect(refs[0]).toBe(child);
 });
 
 it("implements importModuleDynamically on Script and SourceTextModule", async () => {

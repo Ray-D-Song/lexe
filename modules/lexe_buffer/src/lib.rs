@@ -14,7 +14,7 @@ use rquickjs::{
 pub use self::array_buffer_view::*;
 pub use self::blob::*;
 pub use self::buffer::*;
-pub use self::codec::{decode_to_js, string_units};
+pub use self::codec::{decode_to_js, encode_string, string_units, units_to_js};
 pub use self::file::*;
 pub use self::file_list::*;
 pub use self::file_reader::*;

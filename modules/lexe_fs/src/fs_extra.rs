@@ -5,7 +5,7 @@
 //! `fs/promises` stay consistent.
 
 use lexe_utils::result::ResultExt;
-use rquickjs::{function::Opt, Ctx, IntoJs, Result};
+use rquickjs::{function::Opt, Ctx, IntoJs, Result, Value};
 
 use crate::errors::throw_fs_error;
 
@@ -136,10 +136,12 @@ fn copy_to_path(src: &str, dest: &str, flags: i32) -> std::io::Result<()> {
 
 pub fn copy_file_sync<'js, const REPLACE: bool>(
     ctx: Ctx<'js>,
-    src: String,
-    dest: String,
-    mode: Opt<rquickjs::Value<'js>>,
+    src: Value<'js>,
+    dest: Value<'js>,
+    mode: Opt<Value<'js>>,
 ) -> Result<()> {
+    let src = crate::realpath::named_path(&ctx, src, "src")?;
+    let dest = crate::realpath::named_path(&ctx, dest, "dest")?;
     lexe_utils::permissions::ensure_fs_read(&ctx, &src)?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &dest)?;
     copy_file_impl::<REPLACE>(&src, &dest, validate_copyfile_mode(&ctx, mode)?)
@@ -148,10 +150,12 @@ pub fn copy_file_sync<'js, const REPLACE: bool>(
 
 pub async fn copy_file<'js, const REPLACE: bool>(
     ctx: Ctx<'js>,
-    src: String,
-    dest: String,
-    mode: Opt<rquickjs::Value<'js>>,
+    src: Value<'js>,
+    dest: Value<'js>,
+    mode: Opt<Value<'js>>,
 ) -> Result<()> {
+    let src = crate::realpath::named_path(&ctx, src, "src")?;
+    let dest = crate::realpath::named_path(&ctx, dest, "dest")?;
     lexe_utils::permissions::ensure_fs_read(&ctx, &src)?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &dest)?;
     let flags = validate_copyfile_mode(&ctx, mode)?;
@@ -235,14 +239,22 @@ pub(crate) fn cp_conflict(
 }
 
 /// `fs.promises.link(existingPath, newPath)`.
-pub async fn link(ctx: Ctx<'_>, existing: String, new_path: String) -> Result<()> {
+pub async fn link<'js>(ctx: Ctx<'js>, existing: Value<'js>, new_path: Value<'js>) -> Result<()> {
+    let existing = crate::realpath::named_path(&ctx, existing, "existingPath")?;
+    let new_path = crate::realpath::named_path(&ctx, new_path, "newPath")?;
+    lexe_utils::permissions::ensure_fs_read(&ctx, &existing)?;
+    lexe_utils::permissions::ensure_fs_write(&ctx, &new_path)?;
     tokio::fs::hard_link(&existing, &new_path)
         .await
         .or_throw_msg(&ctx, &format!("link {existing} -> {new_path}"))?;
     Ok(())
 }
 
-pub fn link_sync(ctx: Ctx<'_>, existing: String, new_path: String) -> Result<()> {
+pub fn link_sync<'js>(ctx: Ctx<'js>, existing: Value<'js>, new_path: Value<'js>) -> Result<()> {
+    let existing = crate::realpath::named_path(&ctx, existing, "existingPath")?;
+    let new_path = crate::realpath::named_path(&ctx, new_path, "newPath")?;
+    lexe_utils::permissions::ensure_fs_read(&ctx, &existing)?;
+    lexe_utils::permissions::ensure_fs_write(&ctx, &new_path)?;
     std::fs::hard_link(&existing, &new_path)
         .or_throw_msg(&ctx, &format!("link {existing} -> {new_path}"))?;
     Ok(())
@@ -311,89 +323,71 @@ pub fn truncate_sync<'js>(
         .map_err(|e| throw_fs_error(&ctx, e, "ftruncate", &path))
 }
 
-/// `fs.promises.chown(path, uid, gid)`.
-pub async fn chown(ctx: Ctx<'_>, path: String, uid: u32, gid: u32) -> Result<()> {
+fn set_owner<'js>(
+    ctx: &Ctx<'js>,
+    path: Value<'js>,
+    uid: Value<'js>,
+    gid: Value<'js>,
+    follow: bool,
+) -> Result<()> {
+    let path = crate::realpath::validated_path(ctx, path)?;
+    let (uid, gid) = crate::validate::owner(ctx, &uid, &gid)?;
+    lexe_utils::permissions::ensure_fs_write(ctx, &path)?;
+    let syscall = if follow { "chown" } else { "lchown" };
     #[cfg(unix)]
     {
-        let c_path = std::ffi::CString::new(path.as_str())
-            .or_throw_msg(&ctx, "chown: path contains a NUL byte")?;
-        // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
-        let rc = unsafe { libc::chown(c_path.as_ptr(), uid, gid) };
-        if rc != 0 {
-            let err: Result<()> = Err::<(), _>(std::io::Error::last_os_error())
-                .or_throw_msg(&ctx, &format!("chown {path}"));
-            return err;
-        }
-        Ok(())
+        use std::os::unix::fs::{chown, lchown};
+        let op = if follow {
+            chown::<&str>
+        } else {
+            lchown::<&str>
+        };
+        op(&path, Some(uid), Some(gid)).map_err(|err| throw_fs_error(ctx, err, syscall, &path))
     }
     #[cfg(not(unix))]
     {
-        // Windows has no chown; Node reports ENOSYS here.
         let _ = (uid, gid);
         Err(rquickjs::Exception::throw_message(
-            &ctx,
-            &format!("chown {path}: ENOSYS"),
+            ctx,
+            &format!("{syscall} {path}: ENOSYS"),
         ))
     }
 }
 
-pub fn chown_sync(ctx: Ctx<'_>, path: String, uid: u32, gid: u32) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::chown;
-        chown(&path, Some(uid), Some(gid)).or_throw_msg(&ctx, &format!("chown {path}"))?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (uid, gid);
-        Err(rquickjs::Exception::throw_message(
-            &ctx,
-            &format!("chown {path}: ENOSYS"),
-        ))
-    }
+pub async fn chown<'js>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    uid: Value<'js>,
+    gid: Value<'js>,
+) -> Result<()> {
+    set_owner(&ctx, path, uid, gid, true)
 }
 
-/// `fs.promises.lchown(path, uid, gid)` — `chown` without following symlinks.
-pub async fn lchown(ctx: Ctx<'_>, path: String, uid: u32, gid: u32) -> Result<()> {
-    #[cfg(unix)]
-    {
-        let c_path = std::ffi::CString::new(path.as_str())
-            .or_throw_msg(&ctx, "lchown: path contains a NUL byte")?;
-        // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
-        let rc = unsafe { libc::lchown(c_path.as_ptr(), uid, gid) };
-        if rc != 0 {
-            let err: Result<()> = Err::<(), _>(std::io::Error::last_os_error())
-                .or_throw_msg(&ctx, &format!("lchown {path}"));
-            return err;
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (uid, gid);
-        Err(rquickjs::Exception::throw_message(
-            &ctx,
-            &format!("lchown {path}: ENOSYS"),
-        ))
-    }
+pub fn chown_sync<'js>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    uid: Value<'js>,
+    gid: Value<'js>,
+) -> Result<()> {
+    set_owner(&ctx, path, uid, gid, true)
 }
 
-pub fn lchown_sync(ctx: Ctx<'_>, path: String, uid: u32, gid: u32) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::lchown;
-        lchown(&path, Some(uid), Some(gid)).or_throw_msg(&ctx, &format!("lchown {path}"))?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (uid, gid);
-        Err(rquickjs::Exception::throw_message(
-            &ctx,
-            &format!("lchown {path}: ENOSYS"),
-        ))
-    }
+pub async fn lchown<'js>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    uid: Value<'js>,
+    gid: Value<'js>,
+) -> Result<()> {
+    set_owner(&ctx, path, uid, gid, false)
+}
+
+pub fn lchown_sync<'js>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    uid: Value<'js>,
+    gid: Value<'js>,
+) -> Result<()> {
+    set_owner(&ctx, path, uid, gid, false)
 }
 
 /// `fs.promises.utimes(path, atime, mtime)`; times are seconds (number) or Date.
@@ -416,41 +410,38 @@ pub fn lutimes_sync(ctx: Ctx<'_>, path: String, atime: f64, mtime: f64) -> Resul
 }
 
 fn utimes_impl(ctx: &Ctx<'_>, path: &str, atime: f64, mtime: f64, follow: bool) -> Result<()> {
+    lexe_utils::permissions::ensure_fs_write(ctx, path)?;
     #[cfg(unix)]
     {
         let syscall = if follow { "utimes" } else { "lutimes" };
         let c_path = std::ffi::CString::new(path)
             .or_throw_msg(ctx, &format!("{syscall}: path contains a NUL byte"))?;
-        let to_ts = |secs: f64| {
-            let s = secs.max(0.0);
-            libc::timespec {
-                tv_sec: s as libc::time_t,
-                tv_nsec: (s.fract() * 1_000_000_000.0) as _,
-            }
+        let to_ts = |secs| {
+            crate::fd_sync::file_timespec(secs)
+                .map_err(|err| throw_fs_error(ctx, err, syscall, path))
         };
-        let times = [to_ts(atime), to_ts(mtime)];
+        let times = [to_ts(atime)?, to_ts(mtime)?];
         let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
         let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), flags) };
         if rc != 0 {
-            return Err::<(), _>(std::io::Error::last_os_error())
-                .or_throw_msg(ctx, &format!("{syscall} {path}"));
+            return Err(throw_fs_error(
+                ctx,
+                std::io::Error::last_os_error(),
+                syscall,
+                path,
+            ));
         }
         Ok(())
     }
     #[cfg(not(unix))]
     {
         let _ = follow;
-        use std::time::{Duration, UNIX_EPOCH};
-        let at = UNIX_EPOCH + Duration::from_secs_f64(atime.max(0.0));
-        let mt = UNIX_EPOCH + Duration::from_secs_f64(mtime.max(0.0));
-        let times = std::fs::FileTimes::new().set_accessed(at).set_modified(mt);
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(path)
-            .or_throw_msg(ctx, &format!("utimes {path}"))?;
-        file.set_times(times)
-            .or_throw_msg(ctx, &format!("utimes {path}"))?;
-        Ok(())
+            .map_err(|err| throw_fs_error(ctx, err, "utimes", path))?;
+        crate::fd_sync::set_file_times_fd(&file, atime, mtime)
+            .map_err(|err| throw_fs_error(ctx, err, "utimes", path))
     }
 }
 

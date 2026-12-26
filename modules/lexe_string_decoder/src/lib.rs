@@ -4,6 +4,7 @@ use rquickjs::{
     Class, Ctx, Function, Result,
 };
 
+pub use self::string_decoder::StreamDecoder;
 use self::string_decoder::StringDecoder;
 
 mod string_decoder;

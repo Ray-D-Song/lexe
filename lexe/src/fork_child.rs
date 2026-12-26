@@ -65,7 +65,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // Run the script through the same drain loop the CLI uses, so pending
     // promises, IPC reads, and timers all get driven to completion.
-    crate::signal_bridge::install(&vm).await?;
+    crate::signal_bridge::install(&vm, false).await?;
     vm.run_file(import_url.as_str(), true, false).await;
     crate::drain::run_until_process_exit(&vm).await?;
     ipc.finish().await?;

@@ -2,11 +2,11 @@
 
 This scanner compares Lexe with the pinned Node executable. The curated [CI manifest](../node-upstream/manifest.json) stays read-only during discovery and audit. CI updates still require the separate explicit `--update-manifest` command.
 
-The [acceptance criteria](stability/README.md) define the fixed Node 24 scope. The [stability results](stability/RESULTS.md) separate required checks from discovery findings. The [0.1.18 baseline](BASELINE.md) retains the original reproductions.
+The [stability gate](stability/README.md) and the [five safety boundaries](safety/README.md) define the fixed Node 24 scope. Compare the [current results](safety/RESULTS.md) with the [earlier stability run](stability/RESULTS.md). The [0.1.18 baseline](BASELINE.md) retains the original reproductions.
 
 ## Run the regression suite
 
-Use Node v24.3.0 on the same host as Lexe. The Linux CI job runs the required Node manifest, 225 independent file safety controls and 404 distinct audit IDs. The latter include all [108 earlier checks](regressions/), with 285 behavior probes, 72 interop roles and 47 upstream files in total.
+Use Node v24.3.0 on the same host as Lexe. The original CI gate requires 404 IDs including the [108 earlier checks](regressions/). It covers 285 behavior probes, 72 interop roles and 47 upstream files. CI also checks the Node manifest, two file matrices (225 and 265 cases), 180 safety probes and [18 additional upstream files](safety/upstream.txt). The two lists of upstream files are disjoint.
 
 ```bash
 set -e
@@ -14,6 +14,7 @@ git submodule update --init --depth 1 refs/node
 bin=target/debug/lexe
 node compat/node-upstream/run.mjs "$bin" --passing-only
 node compat/audit/stability/fs.mjs "$bin"
+node compat/audit/safety/paths.cjs "$bin"
 out=$(mktemp -d)
 files=()
 for lane in behavior interop upstream; do
@@ -23,6 +24,10 @@ for lane in behavior interop upstream; do
   files+=("$out/$lane.jsonl")
 done
 node compat/audit/stability/check.mjs --mode ci "${files[@]}"
+node compat/audit/run.mjs "$bin" --lane safety --timeout-ms 30000 --jobs 3 --out "$out/safety.jsonl"
+node compat/audit/run.mjs "$bin" --lane upstream --select compat/audit/safety/upstream.txt \
+  --timeout-ms 30000 --jobs 3 --out "$out/required.jsonl"
+node compat/audit/safety/check.mjs "$out/safety.jsonl" "$out/required.jsonl" "${files[@]}"
 node compat/process-lifecycle/check.mjs "$bin"
 ```
 
@@ -30,7 +35,25 @@ The checker rejects missing IDs, skips, failed Node controls and inconsistent at
 
 The file controls run Node and Lexe in separate fresh directories. A parent process checks the resulting bytes and paths alongside the reported errors, completion phase and cursor. Platform-specific behavior, such as append offsets, follows the host's Node executable. The process checks exercise exit handlers, signal delivery, HTTP/2 teardown and worker termination in disposable child processes.
 
-### Run pressure tests separately
+### Check for missed failures
+
+The [path matrix](safety/paths.cjs) adds 243 combinations of path types, operations and timestamps, plus 22 independent stream processes. Node creates the intended files and decoys, then compares target bytes, directory entries, permissions, link counts and timestamps after exit. Alternating descriptor getters and immediate closes expose writes to the wrong file and incomplete writes reported as successful. Each stream runs separately so a late exception cannot hide the other results.
+
+Keep the [safety inventory](safety/scope.mjs) separate from the six discovery inventories. A Node parent inspects files after the caller exits. A separate peer checks body bytes, request metadata and termination. The VM cases check effects again after the caller regains control. Low descriptor limits apply only inside disposable child processes. The TLS probes require the `openssl` command for temporary loopback fixtures.
+
+`full.sh` writes `safety.jsonl`, `file-effects.log`, `path-effects.log`, `process-lifecycle.log` and `review.jsonl` beside the discovery report. It reuses the 18 upstream observations from discovery. Supply both optional trees for full acceptance. The gate rejects incomplete controls, a mismatch on any required path and P0 evidence anywhere in the input. File comparisons also fail the command on an unexpected side effect.
+
+To review **all** raw results from an earlier inventory, including unsupported flags and timeouts, run the following command.
+
+```sh
+node compat/audit/safety/review.mjs --full target/audit-all/raw/*.jsonl > target/missed.jsonl
+```
+
+The review stream flags cases for investigation. Check the raw output, the Node control and the receiver or filesystem separately. Preserve the first result and explain any nondeterminism. A native crash diagnostic in a child blocks the gate even if a parent masks it. A runtime job error with a successful exit also blocks the gate. The scanner records these diagnostics before output clipping. Timeouts and assertions still require individual review.
+
+The [process tests](../process-lifecycle/check.mjs) use a separate Node parent. They hold a TCP connection open until the server has entered its listener, then reset it. For worker exit they compare both parent messages and a file after the process has exited. These checks can block acceptance even when every required ID and probe passes.
+
+## Run pressure tests separately
 
 First run the bounded behavior cases above. The [four large upstream cases](regressions/pressure.txt) include producers that write until they encounter backpressure and a Brotli stream with 16 GiB of decoded output. Use the Linux release binary and a fresh memory-limited container per case. This keeps an unbounded producer out of the regular CI process.
 
@@ -53,7 +76,7 @@ node --test compat/audit/audit.test.mjs
 compat/audit/full.sh /path/to/lexe-linux-arm64-gnu refs/node target/audit-018
 ```
 
-`full.sh` creates the directory once. It writes each lane to `raw/`, running the four pressure files and the self-invoking test runner in separate containers. This prevents an older runtime that spawns test children recursively from exhausting the process limit for unrelated Node controls. The report verifies the union against the original upstream selection before grouping observations in `report/`. A partial stream retains its `.partial` suffix. A successful run means that the scan completed, even when the report contains failures. Set `JOBS`, `TIMEOUT_MS` and `SEED` to override the defaults of 6, 15000 and 12345. Record the build revision and features alongside the binary digest.
+`full.sh` creates the directory once. It writes each lane to `raw/`, running the four pressure files and the self-invoking test runner in separate containers. This prevents an older runtime that spawns test children recursively from exhausting the process limit for unrelated Node controls. The report verifies the union against the original upstream selection before grouping observations in `report/`. A partial stream retains its `.partial` suffix. A successful run requires the automated safety checks to pass. Discovery can still contain differences outside the required lists. Set `JOBS`, `TIMEOUT_MS` and `SEED` to override the defaults of 6, 15000 and 12345. Record the build revision and features alongside the binary digest.
 
 | Lane | Unit in [scope.json](scope.json) | Coverage |
 | --- | ---: | --- |
@@ -70,10 +93,9 @@ For the optional lanes, use separate clean source trees at the revisions in `sco
 export WPT_PROJECT=/path/to/lexe-with-wpt TEST262_TREE=/path/to/test262
 (cd "$WPT_PROJECT" && TEST_SUB_DIR=wpt JS_MINIFY=0 node build.mjs)
 compat/audit/full.sh /path/to/lexe-linux-arm64-gnu refs/node target/audit-all
-node compat/audit/stability/check.mjs target/audit-all/raw/*.jsonl
 ```
 
-Both optional lanes are required for full stability acceptance. The last command verifies all six inventories on Linux arm64, including 415 required results (411 native checks and four pressure files). It reads the existing reports without running any tests again. Keep the file safety and process checks separate.
+Both optional lanes are required for full stability acceptance. With both trees, `full.sh` verifies all six inventories on Linux arm64 and the 415 original required results (411 native checks and four pressure files). It also checks the 18 additional upstream IDs and the supplemental probes. The [process lifecycle suite](../process-lifecycle/check.mjs) runs in a separate container. It checks the observed exit, the final bytes of large or paused pipes and nine file write paths in a child with a low file size limit. Run the unit suite separately.
 
 ## Isolate or replay
 
@@ -108,7 +130,7 @@ The [stability gate](stability/README.md) is the release criterion for this scop
 
 - `summary.json` records runtime, binary SHA-256, platform, seed, attempt settings, selection hashes and per-lane totals. `--full` validates all four required lanes plus any supplied optional lanes. A filtered report omits `--full`. A new scope requires a deliberate review of the changed IDs.
 - `cases.jsonl` has one record per ID. `issues.csv` contains all pending cases. `differences.csv` preserves each mismatched observation. `groups.json` and `REPORT.md` show repair queues. Raw file and line numbers retain the control, error and retry evidence. Units vary by lane. Never convert their sum into an API compatibility percentage.
-- The parser rejects incomplete streams, duplicates, mixed platforms or binary identities and unexpected retries. Use repeated `--retry`, `--previous` or `--previous-retry` options for more input files. Rechecks preserve earlier statuses. A failure followed by a pass ordinarily remains under review. A P0 remains visible even if another attempt passes. A prior zero exit is only a regression candidate. Check assertion execution and the previous public behavior before calling it a regression.
+- The parser rejects incomplete streams, duplicates, mixed platforms or binary identities and unexpected retries. Use repeated `--retry`, `--previous` or `--previous-retry` options for more input files. Raw references use the basename. Give each input a distinct filename, for example by symlinking the archived files with a `previous-` prefix. Rechecks preserve earlier statuses. A failure followed by a pass ordinarily remains under review. A P0 remains visible even if another attempt passes. A prior zero exit is only a regression candidate. Check assertion execution and the previous public behavior before calling it a regression.
 - Rules in [classify.mjs](classify.mjs) give each case a primary explanation. P0 covers unexpected host crashes, proven wrong targets or writes, and confirmed delivery of a blocked connection. P1 covers functional errors and hangs. P2 covers smaller compatibility gaps, diagnostics and descriptors. `review` keeps skips, controls, execution constraints and unstable results separate. `candidate` is an initial hypothesis, `observed` describes a measured difference, and `confirmed` identifies a reduced or reviewed failure. Several groups can share a fix.
 - A human review file passed via `--review FILE.json` is a JSON array of `{kind,id,signature,evidence}` records with optional `origin`, `group`, `priority`, `confidence` and `action`. The signature must still match the case. This adds an interpretation without overwriting raw results or CI expectations.
 - The WPT adapter supplies `self` and a registration shim and checks individual wrappers in fresh processes. It cannot supply an entire browser. Test262 requires explicit completion, including `$DONE` for async tests. Its marker uses a captured write function independent of console wrappers and mutable array iterators. Special host hooks are enumerated separately. Script negatives check error type and phase. Module import failures check type only. Fixture lookup and `node:vm` can affect results. These supplemental lanes do not constitute conformance certification.

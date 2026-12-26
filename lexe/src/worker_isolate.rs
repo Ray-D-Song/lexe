@@ -28,17 +28,28 @@ pub fn register() {
 
 fn run_worker_isolate(start: WorkerIsolateStart) {
     set_worker_thread_id(start.thread_id);
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let to_main = start.to_main.clone();
+    // Creating the I/O driver can fail under descriptor pressure. This
+    // belongs to this worker, including in panic=abort release builds.
+    let (code, error) = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("worker tokio runtime");
-    let to_main = start.to_main.clone();
-    let (code, error) = rt
-        .block_on(run_worker_isolate_async(start))
-        .unwrap_or_else(|message| (1, Some(message)));
-    // The parent's exit listener may immediately reuse a worker-owned port.
-    // Drop the executor and its remaining transport tasks before notifying it.
-    drop(rt);
+    {
+        Ok(rt) => {
+            #[cfg(feature = "base")]
+            let _fds = start
+                .track_unmanaged_fds
+                .then(lexe_core::modules::fs::fd_sync::track_worker_fds);
+            let result = rt
+                .block_on(run_worker_isolate_async(start))
+                .unwrap_or_else(|message| (1, Some(message)));
+            // Release transports and tracked descriptors before parent exit
+            // handlers can open a new file or reuse a worker-owned port.
+            drop(rt);
+            result
+        },
+        Err(error) => (1, Some(WorkerError::init_failed(error.to_string()))),
+    };
     if let Some(message) = error {
         let _ = to_main.send(WorkerToMain::Error(message));
     }
@@ -91,15 +102,14 @@ async fn run_worker_isolate_async(
             .with_module(lexe_core::modules::lexe::xml::LexeXmlModule),
         ..VmOptions::default()
     };
-    let vm = Vm::from_options(vm_opts).await.map_err(|e| e.to_string())?;
+    let vm = Vm::from_options(vm_opts)
+        .await
+        .map_err(|e| WorkerError::init_failed(e.to_string()))?;
 
     // The mailbox cannot interrupt synchronous JS or a pending entry module.
     // Monitor the same cancellation request in all three execution phases.
     let mut terminate = start.terminate;
     let mut bootstrap_cancel = terminate.clone();
-    let exit = Arc::new(WorkerExit::default());
-    let init_exit = Arc::clone(&exit);
-    let (stop, stopping) = tokio::sync::watch::channel(false);
     let alive_ref = vm
         .ctx
         .with(|ctx| {
@@ -111,20 +121,20 @@ async fn run_worker_isolate_async(
         .await;
 
     let rt_key = alive_ref.rt();
+    let tasks = lexe_utils::event_loop::WorkerTasks::new(rt_key);
+    let exit = Arc::new(WorkerExit::new(tasks.clone()));
+    let init_exit = exit.clone();
     let interrupt = terminate.clone();
-    let cancel_tasks = stop.clone();
+    let cancel_tasks = tasks.clone();
+    let init_tasks = tasks.clone();
     vm.runtime
         .set_interrupt_handler(Some(Box::new(move || {
-            if !*interrupt.borrow() {
-                return false;
+            // Parent termination and process.exit() must both stop the job
+            // queue, even while AsyncRuntime::idle still owns the scheduler.
+            if *interrupt.borrow() {
+                cancel_tasks.stop();
             }
-            // A job can be interrupted inside AsyncRuntime::idle, before
-            // the outer select regains control. Stop native dispatch too.
-            if !*cancel_tasks.borrow() {
-                lexe_utils::event_loop::stop_runtime(rt_key);
-                cancel_tasks.send_replace(true);
-            }
-            true
+            cancel_tasks.stopped()
         })))
         .await;
     let to_main_init = start.to_main.clone();
@@ -141,7 +151,7 @@ async fn run_worker_isolate_async(
             let to_main = to_main_init;
             ctx.store_userdata(Arc::clone(&init_exit))
                 .map_err(|_| "could not install worker process state".to_string())?;
-            ctx.store_userdata(lexe_utils::event_loop::WorkerTasks(stopping))
+            ctx.store_userdata(init_tasks)
                 .map_err(|_| "could not install worker cancellation state".to_string())?;
             lexe_worker_threads::init(&ctx).map_err(|e| e.to_string())?;
             unsafe {
@@ -301,7 +311,7 @@ delete globalThis.__lexeWorkerBootstrapData;
 "#
             );
 
-            ctx.eval::<(), _>(bootstrap).catch(&ctx).map_err(|e| e.to_string())?;
+            ctx.eval::<(), _>(bootstrap).catch(&ctx).map_err(|e| WorkerError::init_failed(e.to_string()))?;
 
             // Report readiness before user code can post a message or exit.
             let _ = to_main.send(WorkerToMain::Online);
@@ -328,20 +338,24 @@ delete globalThis.__lexeWorkerBootstrapData;
 
     // Deliver messages sent during startup after the entry module has had
     // a chance to install its process listeners.
-    vm.ctx
-        .with(|ctx| lexe_worker_threads::start_thread_inbox_pump(&ctx))
-        .await;
+    if init_result.is_ok() && !exit.requested() && !*terminate.borrow() {
+        vm.ctx
+            .with(|ctx| lexe_worker_threads::start_thread_inbox_pump(&ctx))
+            .await;
+    }
     // Bootstrap owns a ref only until evaluation finishes. Live timers,
     // message listeners and piped stdin now own their own references.
     alive_ref.unreference();
     if let Err(err) = init_result {
-        exit.fail(err);
+        vm.ctx.with(|ctx| exit.fail(&ctx, err)).await;
     }
     let mut poll_vm = true;
     while !exit.requested() && !*terminate.borrow() {
         tokio::select! {
             biased;
-            _ = terminate.wait_for(|quit| *quit) => break,
+            // The parent only publishes a transition to true. A dropped
+            // sender also means this isolate no longer has a parent.
+            _ = terminate.changed() => break,
             _ = exit.wait() => break,
             ev = from_main.recv() => {
                 if handle_main_event(&vm, ev).await {
@@ -350,10 +364,13 @@ delete globalThis.__lexeWorkerBootstrapData;
                 poll_vm = true;
             }
             _ = vm.idle(), if poll_vm => {
+                if exit.requested() || *terminate.borrow() {
+                    break;
+                }
                 if !lexe_utils::event_loop::has_refed_handles(rt_key) {
                     vm.ctx.with(|ctx| {
                         if let Err(err) = lexe_process::lifecycle::emit_before_exit(&ctx).catch(&ctx) {
-                            exit.fail(err.into());
+                            exit.fail(&ctx, err.into());
                         }
                     }).await;
                     if !lexe_utils::event_loop::has_refed_handles(rt_key) {
@@ -377,27 +394,14 @@ delete globalThis.__lexeWorkerBootstrapData;
             .await;
     }
     let code = if terminated { 1 } else { exit.code() };
+    tasks.stop();
     lexe_worker_threads::shutdown_workers();
-    lexe_utils::event_loop::stop_runtime(rt_key);
-    stop.send_replace(true);
     drop(alive_ref);
 
     unregister_thread_inbox(thread_id);
-    vm.ctx
-        .with(|ctx| {
-            let rt = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
-            let _ = lexe_timers::discard_all_timers_on_process_exit(&ctx, rt);
-            if exit.requested() || terminated {
-                unsafe {
-                    rquickjs::qjs::JS_DiscardPendingJobsForContext(ctx.as_raw().as_ptr());
-                }
-            }
-        })
-        .await;
-    // Let outstanding I/O release its JS values before freeing the context.
-    // Finalizers and destroy hooks may themselves have queued work.
-    let _ = vm.idle().await;
-    vm.runtime.set_interrupt_handler(None).await;
+    // Never drive the scheduler after exit. A pending native promise can
+    // otherwise block shutdown or call user code after the exit event.
+    // rquickjs drops the outstanding futures before freeing the JS runtime.
     vm.ctx
         .with(|ctx| unsafe {
             let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
@@ -539,11 +543,15 @@ fn encode_base64(input: &[u8]) -> String {
 }
 
 fn run_module_hooks_worker(start: ModuleHooksWorkerStart) {
-    let rt = tokio::runtime::Builder::new_current_thread()
+    match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("module hooks worker tokio runtime");
-    rt.block_on(run_module_hooks_worker_async(start));
+    {
+        Ok(rt) => rt.block_on(run_module_hooks_worker_async(start)),
+        Err(error) => {
+            let _ = start.ready_tx.send(Err(error.to_string()));
+        },
+    }
 }
 
 async fn run_module_hooks_worker_async(mut start: ModuleHooksWorkerStart) {

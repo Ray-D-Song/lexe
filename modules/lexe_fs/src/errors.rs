@@ -74,6 +74,7 @@ pub fn create_fs_error<'js>(
         "ENOENT" => "no such file or directory".to_owned(),
         "EISDIR" => "illegal operation on a directory".to_owned(),
         "EEXIST" => "file already exists".to_owned(),
+        "EFBIG" => "file too large".to_owned(),
         "ENOTDIR" => "not a directory".to_owned(),
         _ => err.to_string(),
     };

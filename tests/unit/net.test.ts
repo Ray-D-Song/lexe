@@ -9,6 +9,45 @@ it("node:net should be the same as net", () => {
   expect(defaultImport).toStrictEqual(legacyImport);
 });
 
+it("counts corked bytes and respects paused onread views through EOF", async () => {
+  let sent = 0;
+  const server = defaultImport.createServer(socket => {
+    socket.cork();
+    socket.write("41ff00", "hex");
+    socket.write("BC");
+    sent = socket.bytesWritten;
+    socket.end();
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const bytes: number[] = [];
+  const view = new Uint8Array(2);
+  let paused = false;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const socket = defaultImport.connect({
+        host: "127.0.0.1", port: (server.address() as any).port,
+        onread: {
+          buffer: view,
+          callback(nread, buffer) {
+            if (paused || buffer !== view) reject(new Error("unexpected onread delivery"));
+            bytes.push(...buffer.subarray(0, nread));
+            paused = true;
+            setImmediate(() => { paused = false; socket.resume(); });
+            return false;
+          },
+        },
+      });
+      socket.on("data", () => reject(new Error("duplicate delivery")));
+      socket.on("error", reject);
+      socket.on("end", resolve);
+    });
+    expect(sent).toBe(5);
+    expect(bytes).toEqual([65, 255, 0, 66, 67]);
+  } finally {
+    server.close();
+  }
+});
+
 it("aborts a connected socket once and frees the abort listener on close", async () => {
   const server = defaultImport.createServer((socket) => socket.on("error", () => {}));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));

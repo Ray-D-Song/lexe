@@ -13,13 +13,13 @@
       get() { return active.has(this) || closing.has(this) || !!streams.get(this)?.size; },
     });
     Object.defineProperty(proto, Symbol.for("lexe.internal.fileHandleStream"), {
-      value(stream, end) {
+      value(stream) {
         let owned = streams.get(this);
         if (!owned) streams.set(this, owned = new Set());
         owned.add(stream);
-        const release = () => { owned.delete(stream); };
-        stream.once("close", release);
-        stream.once(end, release);
+        return () => {
+          if (owned.delete(stream) && !owned.size) closing.get(this)?.start();
+        };
       },
     });
 
@@ -37,11 +37,22 @@
 
     const close = proto.close;
     proto.close = function closeHandle() {
-      let done = closing.get(this);
-      if (!done) {
-        done = run(this, close, []).then(() => { this.emit("close"); });
-        closing.set(this, done);
+      const pending = closing.get(this);
+      if (pending) return pending.done;
+      // A stream owns a reference until its final write and optional sync
+      // have settled. Ask every owner to finish before queuing native close.
+      let start;
+      const done = new Promise((resolve, reject) => {
+        start = () => run(this, close, []).then(resolve, reject);
+      });
+      closing.set(this, { done, start });
+      const owned = streams.get(this);
+      if (owned?.size) {
+        for (const stream of [...owned]) stream.close();
+      } else {
+        start();
       }
+      this.emit("close");
       return done;
     };
     Object.defineProperty(proto, Symbol.asyncDispose, { value: proto.close, configurable: true });
@@ -57,7 +68,7 @@
           }
         : native;
       proto[name] = function (...args) {
-        if (closing.has(this)) {
+        if (closing.has(this) && !streams.get(this)?.size) {
           const syscall = name.endsWith("File") ? (name === "readFile" ? "read" : "write") : name;
           return Promise.reject(Object.assign(new Error("file closed"), { code: "EBADF", syscall }));
         }

@@ -731,6 +731,15 @@ const UTIL_EXTRAS_JS: &str = r#"(function () {
     [-66, "ENOTEMPTY"],
   ]);
 
+  // Native child_process errors use the host errno. Share the platform
+  // names and messages with getSystemErrorName and getSystemErrorMap.
+  if (globalThis.process?.platform === "darwin") {
+    const messages = new Map(Array.from(SYSTEM_ERRORS.values(), entry => [entry[0], entry]));
+    for (const [errno, code] of EXTRA_ERRNO_CODES) {
+      if (messages.has(code)) SYSTEM_ERRORS.set(errno, messages.get(code));
+    }
+  }
+
   function resolveErrnoCode(err) {
     if (typeof err === "number") {
       const hit = SYSTEM_ERRORS.get(err);

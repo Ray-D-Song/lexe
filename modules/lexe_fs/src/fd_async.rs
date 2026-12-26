@@ -7,12 +7,14 @@
 //! These operate on the descriptor table in [`crate::fd_sync`], so a descriptor
 //! opened through either path is visible to both and they share one file offset.
 
+use crate::fd_sync::{fill_views, read_chunks, read_target, throw_einval, write_chunks, FdRef};
 use crate::read::{prepare_read, ReadApi};
+use lexe_context::CtxExtension;
 use rquickjs::{prelude::Rest, Ctx, Exception, Function, Result, Value};
 
 use crate::errors::{defer_fs_callback, defer_fs_callback_2};
 use crate::fd_sync::{
-    collect_views, parse_position_lenient, prepare_fd_write, read_at, set_file_times_fd,
+    collect_views, parse_position_lenient, prepare_fd_write, set_file_times_fd,
     throw_invalid_arg_type, utimes_value_to_secs, write_at,
 };
 use crate::stats::{metadata_to_stats, parse_stat_options};
@@ -74,22 +76,54 @@ fn take_callback<'js>(ctx: &Ctx<'js>, args: &mut Vec<Value<'js>>) -> Result<Func
 pub fn read_callback<'js>(ctx: Ctx<'js>, fd: Value<'js>, mut args: Rest<Value<'js>>) -> Result<()> {
     let fd = crate::validate::fd(&ctx, &fd)?;
     let callback = take_callback(&ctx, &mut args.0)?;
-    let ctx = &ctx;
     let first = args.0.first();
     let rest = args.0.get(1..).unwrap_or_default();
-    let mut request = prepare_read(ctx, ReadApi::Callback, first, rest)?;
+    let mut request = prepare_read(&ctx, ReadApi::Callback, first, rest)?;
     let original = request.buffer.as_value().clone();
-    let result = if request.length == 0 {
-        Ok(0)
-    } else {
-        let dst =
-            crate::fd_sync::read_target(ctx, &mut request.buffer, request.offset, request.length)?;
-        crate::fd_sync::with_fd(ctx, fd, "read", |entry| {
-            read_at(&mut entry.file, dst, request.position)
-        })
+    let length = request.length;
+    let position = request.position;
+    if length == 0 {
+        return report_2(
+            &ctx,
+            callback,
+            Ok((Value::new_int(ctx.clone(), 0), original)),
+        );
     }
-    .map(|read| (Value::new_int(ctx.clone(), read as i32), original));
-    report_2(ctx, callback, result)
+    read_target(&ctx, &mut request.buffer, request.offset, length)?;
+    let fd = FdRef::new(fd, "read");
+    ctx.clone().spawn_exit_simple(async move {
+        let result = fd
+            .blocking(&ctx, "read", move |file| {
+                read_chunks(file, &[length], position)
+            })
+            .await
+            .and_then(|chunks| {
+                let bytes = &chunks[0];
+                read_target(&ctx, &mut request.buffer, request.offset, bytes.len())?
+                    .copy_from_slice(bytes);
+                Ok((Value::new_int(ctx.clone(), bytes.len() as i32), original))
+            });
+        report_2(&ctx, callback, result)
+    });
+    Ok(())
+}
+
+fn submit_write<'js>(
+    ctx: Ctx<'js>,
+    fd: i32,
+    callback: Function<'js>,
+    data: Value<'js>,
+    write: impl FnOnce(&std::fs::File) -> std::io::Result<usize> + Send + 'static,
+) -> Result<()> {
+    let fd = FdRef::new(fd, "write");
+    ctx.clone().spawn_exit_simple(async move {
+        let result = fd
+            .blocking(&ctx, "write", write)
+            .await
+            .map(|n| (Value::new_int(ctx.clone(), n as i32), data));
+        report_2(&ctx, callback, result)
+    });
+    Ok(())
 }
 
 /// `fs.write(fd, buffer[, offset[, length[, position]]], cb)` /
@@ -109,11 +143,9 @@ pub fn write_callback<'js>(
     // Argument errors throw before returning. Only descriptor and I/O failures
     // go through the callback, just as a successful write does.
     let (bytes, pos) = prepare_fd_write(&ctx, &data, args.next(), args.next(), args.next())?;
-    let result = crate::fd_sync::with_fd(&ctx, fd, "write", |entry| {
-        write_at(&mut entry.file, &bytes, pos)
+    submit_write(ctx, fd, callback, data, move |file| {
+        write_at(file, &bytes, pos)
     })
-    .map(|n| (Value::new_int(ctx.clone(), n as i32), data));
-    report_2(&ctx, callback, result)
 }
 
 /// `fs.readv(fd, buffers[, position], cb)`.
@@ -130,9 +162,20 @@ pub fn readv_callback<'js>(
         .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
     let views = collect_views(&ctx, &buffers)?;
     let pos = parse_position_lenient(args.next().as_ref());
-    let res = crate::fd_sync::readv_views(&ctx, fd, views, pos)
-        .map(|total| (Value::new_int(ctx.clone(), total as i32), buffers));
-    report_2(&ctx, callback, res)
+    if views.is_empty() {
+        return report_2(&ctx, callback, Err(throw_einval(&ctx, "read")));
+    }
+    let lengths: Vec<_> = views.iter().map(|v| v.len()).collect();
+    let fd = FdRef::new(fd, "read");
+    ctx.clone().spawn_exit_simple(async move {
+        let result = fd
+            .blocking(&ctx, "read", move |file| read_chunks(file, &lengths, pos))
+            .await
+            .and_then(|chunks| fill_views(&ctx, views, chunks))
+            .map(|n| (Value::new_int(ctx.clone(), n as i32), buffers));
+        report_2(&ctx, callback, result)
+    });
+    Ok(())
 }
 
 /// `fs.writev(fd, buffers[, position], cb)`. Reports the total bytes written and `buffers`.
@@ -149,13 +192,29 @@ pub fn writev_callback<'js>(
         .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
     let views = collect_views(&ctx, &buffers)?;
     let pos = parse_position_lenient(args.next().as_ref());
-    let result = crate::fd_sync::writev_views(&ctx, fd, &views, pos)
-        .map(|bytes| (Value::new_int(ctx.clone(), bytes as i32), buffers));
-    report_2(&ctx, callback, result)
+    if views.is_empty() {
+        return report_2(
+            &ctx,
+            callback,
+            Ok((Value::new_int(ctx.clone(), 0), buffers)),
+        );
+    }
+    let chunks = views
+        .iter()
+        .map(|view| {
+            view.as_bytes()
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| throw_invalid_arg_type(&ctx, "Buffer is detached"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    submit_write(ctx, fd, callback, buffers, move |file| {
+        write_chunks(file, chunks.iter().map(Vec::as_slice), pos)
+    })
 }
 
 /// `fs.fstat(fd[, options], cb)`.
-pub fn fstat_callback<'js>(ctx: Ctx<'js>, fd: i32, args: Rest<Value<'js>>) -> Result<()> {
+pub fn fstat_callback<'js>(ctx: Ctx<'js>, fd: Value<'js>, args: Rest<Value<'js>>) -> Result<()> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
     let mut rest = args.0;
     let callback = take_callback(&ctx, &mut rest)?;
     let opts = parse_stat_options(rest.into_iter().next());
@@ -180,27 +239,33 @@ pub fn ftruncate_callback<'js>(
 /// `fs.fchmod(fd, mode, cb)`.
 pub fn fchmod_callback<'js>(
     ctx: Ctx<'js>,
-    fd: i32,
-    mode: u32,
+    fd: Value<'js>,
+    mode: Value<'js>,
     args: Rest<Value<'js>>,
 ) -> Result<()> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
+    let mode = crate::validate::mode(&ctx, &mode)?;
     let mut rest = args.0;
     let callback = take_callback(&ctx, &mut rest)?;
-    let result = crate::fd_sync::fchmod_sync(ctx.clone(), fd, mode);
+    let result = crate::fd_sync::fchmod(&ctx, fd, mode);
     report(&ctx, callback, result.and_then(|v| into_cb_value(&ctx, v)))
 }
 
 /// `fs.fchown(fd, uid, gid, cb)`.
 pub fn fchown_callback<'js>(
     ctx: Ctx<'js>,
-    fd: i32,
-    uid: u32,
-    gid: u32,
+    fd: Value<'js>,
+    uid: rquickjs::function::Opt<Value<'js>>,
+    gid: rquickjs::function::Opt<Value<'js>>,
     args: Rest<Value<'js>>,
 ) -> Result<()> {
+    let uid = uid.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    let gid = gid.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    let (uid, gid) = crate::validate::owner(&ctx, &uid, &gid)?;
+    let fd = crate::validate::fd(&ctx, &fd)?;
     let mut rest = args.0;
     let callback = take_callback(&ctx, &mut rest)?;
-    let result = crate::fd_sync::fchown_sync(ctx.clone(), fd, uid, gid);
+    let result = crate::fd_sync::fchown(ctx.clone(), fd, uid, gid);
     report(&ctx, callback, result.and_then(|v| into_cb_value(&ctx, v)))
 }
 
@@ -223,19 +288,18 @@ pub fn fdatasync_callback<'js>(ctx: Ctx<'js>, fd: i32, args: Rest<Value<'js>>) -
 /// `fs.futimes(fd, atime, mtime, cb)`.
 pub fn futimes_callback<'js>(
     ctx: Ctx<'js>,
-    fd: i32,
+    fd: Value<'js>,
     atime: Value<'js>,
     mtime: Value<'js>,
     args: Rest<Value<'js>>,
 ) -> Result<()> {
     let mut rest = args.0;
     let callback = take_callback(&ctx, &mut rest)?;
-    let result = (|| -> Result<()> {
-        let atime_secs = utimes_value_to_secs(&ctx, atime)?;
-        let mtime_secs = utimes_value_to_secs(&ctx, mtime)?;
-        crate::fd_sync::with_fd(&ctx, fd, "futimes", |entry| {
-            set_file_times_fd(&entry.file, atime_secs, mtime_secs)
-        })
-    })();
+    let fd = crate::validate::fd(&ctx, &fd)?;
+    let atime_secs = utimes_value_to_secs(&ctx, atime)?;
+    let mtime_secs = utimes_value_to_secs(&ctx, mtime)?;
+    let result = crate::fd_sync::with_fd(&ctx, fd, "futimes", |entry| {
+        set_file_times_fd(&entry.file, atime_secs, mtime_secs)
+    });
     report(&ctx, callback, result.and_then(|v| into_cb_value(&ctx, v)))
 }

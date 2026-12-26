@@ -122,19 +122,14 @@ impl<'js> CryptoKey<'js> {
 }
 
 impl CryptoKey<'_> {
-    pub fn check_validity(&self, usage: &str) -> std::result::Result<(), String> {
-        for key in self.usages.iter() {
-            if key == usage {
-                return Ok(());
-            }
+    pub fn check_validity(&self, ctx: &Ctx<'_>, usage: &str) -> Result<()> {
+        if self.usages.iter().any(|key| key == usage) {
+            return Ok(());
         }
-        Err([
-            "CryptoKey with '",
-            self.name.as_ref(),
-            "', doesn't support '",
-            usage,
-            "'",
-        ]
-        .concat())
+        Err(super::dom_error(
+            ctx,
+            "InvalidAccessError",
+            &format!("Unable to use this key to {usage}"),
+        ))
     }
 }

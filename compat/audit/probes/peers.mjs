@@ -2,8 +2,9 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-const [scenario, serverExe, clientExe] = process.argv.slice(2);
-const file = fileURLToPath(new URL("peer.cjs", import.meta.url));
+const [scenario, serverExe, clientExe, suite] = process.argv.slice(2);
+const safety = suite === "safety";
+const file = fileURLToPath(new URL(safety ? "../safety/peer.cjs" : "peer.cjs", import.meta.url));
 const observations = {};
 function launch(role, exe, address = "") {
   const p = spawn(exe, [file, scenario, role, address], { stdio: ["ignore", "pipe", "pipe"] });
@@ -39,7 +40,7 @@ const port = await server.ready;
 if (port) {
   const client = launch("client", clientExe, port);
   await client.result;
-  if (server.p.exitCode === null) server.p.kill("SIGTERM");
+  if (server.p.exitCode === null && (!safety || observations["client.exit"] !== 0)) server.p.kill("SIGTERM");
 }
 await server.result;
 if (

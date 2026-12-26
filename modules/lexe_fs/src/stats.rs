@@ -1,19 +1,17 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 #[cfg(unix)]
-use std::os::unix::fs::FileTypeExt;
-#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
-#[cfg(unix)]
-use std::time::Duration;
 use std::{fs::Metadata, time::SystemTime};
 
 use lexe_context::CtxExtension;
+#[cfg(not(unix))]
 use lexe_utils::result::ResultExt;
 use rquickjs::{
-    function::Rest, prelude::Opt, BigInt, Ctx, Exception, FromJs, Function, IntoJs, Result, Value,
+    function::Rest, object::Property, prelude::Opt, BigInt, Ctx, Exception, FromJs, Function,
+    IntoJs, Object, Result, Value,
 };
 use tokio::fs;
 
@@ -62,19 +60,101 @@ pub(crate) fn metadata_to_stats<'js>(
     metadata: Metadata,
     bigint: bool,
 ) -> Result<Value<'js>> {
-    if bigint {
-        BigIntStats::new(metadata).into_js(ctx)
-    } else {
-        Stats::new(metadata).into_js(ctx)
-    }
+    stats_object(ctx, Some(&metadata), bigint)
 }
 
 pub(crate) fn zeroed_stats<'js>(ctx: &Ctx<'js>, bigint: bool) -> Result<Value<'js>> {
-    if bigint {
-        BigIntStats::zeroed().into_js(ctx)
-    } else {
-        Stats::zeroed().into_js(ctx)
+    stats_object(ctx, None, bigint)
+}
+
+#[derive(rquickjs::JsLifetime, Clone)]
+pub(super) struct StatsClasses<'js> {
+    pub stats: Function<'js>,
+    pub bigints: Function<'js>,
+    number_proto: Object<'js>,
+    bigint_proto: Object<'js>,
+}
+
+pub(super) fn classes<'js>(ctx: &Ctx<'js>) -> Result<StatsClasses<'js>> {
+    if let Some(classes) = ctx.userdata::<StatsClasses>() {
+        return Ok(classes.clone());
     }
+    let exports: Object = ctx.eval(include_str!("stats.js"))?;
+    let stats: Function = exports.get("Stats")?;
+    let bigints: Function = exports.get("BigIntStats")?;
+    let classes = StatsClasses {
+        number_proto: stats.get("prototype")?,
+        bigint_proto: bigints.get("prototype")?,
+        stats,
+        bigints,
+    };
+    let _ = ctx.store_userdata(classes.clone());
+    Ok(classes)
+}
+
+// The numeric fields are own data properties, including when the metadata
+// is missing in a watchFile notification. Only the four Dates are lazy.
+fn stats_object<'js>(ctx: &Ctx<'js>, meta: Option<&Metadata>, bigint: bool) -> Result<Value<'js>> {
+    let classes = classes(ctx)?;
+    let proto = if bigint {
+        &classes.bigint_proto
+    } else {
+        &classes.number_proto
+    };
+    let stats = Object::new_proto(ctx.clone(), Some(proto))?;
+    let field = |key: &str, value: Value<'js>| {
+        stats.prop(
+            key,
+            Property::from(value).enumerable().writable().configurable(),
+        )
+    };
+    for (name, value) in [
+        ("dev", meta_dev(meta)),
+        ("mode", u64::from(meta_mode(meta))),
+        ("nlink", meta_nlink(meta)),
+        ("uid", u64::from(meta_uid(meta))),
+        ("gid", u64::from(meta_gid(meta))),
+        ("rdev", meta_rdev(meta)),
+        ("blksize", meta_blksize(meta)),
+        ("ino", meta_ino(meta)),
+        ("size", meta_size(meta)),
+        ("blocks", meta_blocks(meta)),
+    ] {
+        field(
+            name,
+            if bigint {
+                BigInt::from_u64(ctx.clone(), value)?.into_value()
+            } else {
+                value.into_js(ctx)?
+            },
+        )?;
+    }
+    if bigint {
+        let times = [
+            ("atimeMs", "atimeNs", meta_atime_ns(meta, ctx)?),
+            ("mtimeMs", "mtimeNs", meta_mtime_ns(meta, ctx)?),
+            ("ctimeMs", "ctimeNs", meta_ctime_ns(meta, ctx)?),
+            ("birthtimeMs", "birthtimeNs", meta_birthtime_ns(meta)),
+        ];
+        for (key, _, ns) in times {
+            field(
+                key,
+                BigInt::from_i64(ctx.clone(), ns / 1_000_000)?.into_value(),
+            )?;
+        }
+        for (_, key, ns) in times {
+            field(key, BigInt::from_i64(ctx.clone(), ns)?.into_value())?;
+        }
+    } else {
+        let times = times_ms(meta, ctx)?;
+        for (name, value) in ["atimeMs", "mtimeMs", "ctimeMs", "birthtimeMs"]
+            .into_iter()
+            .zip(times)
+        {
+            field(name, value.into_js(ctx)?)?;
+        }
+    }
+    Ok(stats.into_value())
 }
 
 fn meta_dev(meta: Option<&Metadata>) -> u64 {
@@ -111,8 +191,18 @@ fn meta_mode(meta: Option<&Metadata>) -> u32 {
     }
     #[cfg(not(unix))]
     {
-        let _ = m;
-        0o666
+        let kind = if m.is_symlink() {
+            0o120000
+        } else if m.is_dir() {
+            0o040000
+        } else {
+            0o100000
+        };
+        kind | if m.permissions().readonly() {
+            0o444
+        } else {
+            0o666
+        }
     }
 }
 
@@ -222,9 +312,10 @@ fn system_time_to_nanos(time: SystemTime) -> i64 {
             .saturating_add(d.subsec_nanos() as i64),
         Err(e) => {
             let d = e.duration();
-            -(d.as_secs() as i64)
+            (d.as_secs() as i64)
                 .saturating_mul(1_000_000_000)
-                .saturating_sub(d.subsec_nanos() as i64)
+                .saturating_add(d.subsec_nanos() as i64)
+                .saturating_neg()
         },
     }
 }
@@ -282,491 +373,25 @@ fn meta_birthtime_ns(meta: Option<&Metadata>) -> i64 {
     }
 }
 
-fn meta_atime(meta: Option<&Metadata>, ctx: &Ctx<'_>) -> Result<SystemTime> {
-    let Some(m) = meta else {
-        return Ok(SystemTime::UNIX_EPOCH);
-    };
-    m.accessed().or_throw(ctx)
-}
-
-fn meta_mtime(meta: Option<&Metadata>, ctx: &Ctx<'_>) -> Result<SystemTime> {
-    let Some(m) = meta else {
-        return Ok(SystemTime::UNIX_EPOCH);
-    };
-    m.modified().or_throw(ctx)
-}
-
-fn meta_ctime(meta: Option<&Metadata>, ctx: &Ctx<'_>) -> Result<SystemTime> {
-    let Some(m) = meta else {
-        return Ok(SystemTime::UNIX_EPOCH);
-    };
+fn times_ms(meta: Option<&Metadata>, ctx: &Ctx<'_>) -> Result<[f64; 4]> {
+    let Some(m) = meta else { return Ok([0.0; 4]) };
+    // Use the epoch when the filesystem does not report creation time.
+    let birthtime = m.created().map(to_msec_f64).unwrap_or(0.0);
     #[cfg(unix)]
     {
         let _ = ctx;
-        // `ctime_nsec` is the sub-second part only; the seconds come from
-        // `ctime()`. Using the nanoseconds alone gave a time in 1970.
-        Ok(SystemTime::UNIX_EPOCH
-            + Duration::from_secs(m.ctime().max(0) as u64)
-            + Duration::from_nanos(m.ctime_nsec().max(0) as u64))
+        Ok([
+            ms_from_parts(m.atime(), m.atime_nsec()),
+            ms_from_parts(m.mtime(), m.mtime_nsec()),
+            ms_from_parts(m.ctime(), m.ctime_nsec()),
+            birthtime,
+        ])
     }
     #[cfg(not(unix))]
     {
-        m.modified().or_throw(ctx)
-    }
-}
-
-fn meta_birthtime(meta: Option<&Metadata>) -> SystemTime {
-    let Some(m) = meta else {
-        return SystemTime::UNIX_EPOCH;
-    };
-    m.created().unwrap_or(SystemTime::UNIX_EPOCH)
-}
-
-#[rquickjs::class]
-#[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
-pub struct Stats {
-    #[qjs(skip_trace)]
-    metadata: Option<Metadata>,
-}
-
-#[rquickjs::methods(rename_all = "camelCase")]
-impl Stats {
-    #[qjs(skip)]
-    pub fn new(metadata: Metadata) -> Self {
-        Self {
-            metadata: Some(metadata),
-        }
-    }
-
-    #[qjs(skip)]
-    pub fn zeroed() -> Self {
-        Self { metadata: None }
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn dev(&self) -> u64 {
-        meta_dev(self.metadata.as_ref())
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn ino(&self) -> u64 {
-        meta_ino(self.metadata.as_ref())
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn mode(&self) -> u32 {
-        meta_mode(self.metadata.as_ref())
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn nlink(&self) -> u64 {
-        meta_nlink(self.metadata.as_ref())
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn uid(&self) -> u32 {
-        meta_uid(self.metadata.as_ref())
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn gid(&self) -> u32 {
-        meta_gid(self.metadata.as_ref())
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn rdev(&self) -> u64 {
-        meta_rdev(self.metadata.as_ref())
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn size(&self) -> u64 {
-        meta_size(self.metadata.as_ref())
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn blksize(&self) -> u64 {
-        meta_blksize(self.metadata.as_ref())
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn blocks(&self) -> u64 {
-        meta_blocks(self.metadata.as_ref())
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn atime_ms(&self, ctx: Ctx<'_>) -> Result<f64> {
-        let Some(m) = self.metadata.as_ref() else {
-            return Ok(0.0);
-        };
-        #[cfg(unix)]
-        {
-            let _ = ctx;
-            Ok(ms_from_parts(m.atime(), m.atime_nsec()))
-        }
-        #[cfg(not(unix))]
-        {
-            m.accessed().map(to_msec_f64).or_throw(&ctx)
-        }
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn mtime_ms(&self, ctx: Ctx<'_>) -> Result<f64> {
-        let Some(m) = self.metadata.as_ref() else {
-            return Ok(0.0);
-        };
-        #[cfg(unix)]
-        {
-            let _ = ctx;
-            Ok(ms_from_parts(m.mtime(), m.mtime_nsec()))
-        }
-        #[cfg(not(unix))]
-        {
-            m.modified().map(to_msec_f64).or_throw(&ctx)
-        }
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn ctime_ms(&self, ctx: Ctx<'_>) -> Result<f64> {
-        let Some(m) = self.metadata.as_ref() else {
-            return Ok(0.0);
-        };
-        #[cfg(unix)]
-        {
-            let _ = ctx;
-            Ok(ms_from_parts(m.ctime(), m.ctime_nsec()))
-        }
-        #[cfg(not(unix))]
-        {
-            m.modified().map(to_msec_f64).or_throw(&ctx)
-        }
-    }
-
-    /// Milliseconds since the epoch, with sub-millisecond precision, matching
-    /// Node. When the filesystem cannot report a creation time, Node returns
-    /// epoch zero rather than falling back to `ctime` — measured on `/proc` and
-    /// `/sys` files, where `birthtimeMs` is `0` and `birthtime.getTime()` is `0`.
-    #[qjs(get, enumerable)]
-    pub fn birthtime_ms(&self, ctx: Ctx<'_>) -> Result<f64> {
-        let _ = &ctx;
-        let Some(m) = self.metadata.as_ref() else {
-            return Ok(0.0);
-        };
-        Ok(match m.created() {
-            Ok(created) => to_msec_f64(created),
-            Err(_) => 0.0,
-        })
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn atime(&self, ctx: Ctx<'_>) -> Result<SystemTime> {
-        meta_atime(self.metadata.as_ref(), &ctx)
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn mtime(&self, ctx: Ctx<'_>) -> Result<SystemTime> {
-        meta_mtime(self.metadata.as_ref(), &ctx)
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn ctime(&self, ctx: Ctx<'_>) -> Result<SystemTime> {
-        meta_ctime(self.metadata.as_ref(), &ctx)
-    }
-
-    /// The creation time, or the epoch when the filesystem does not report one
-    /// — same fallback as [`Self::birthtime_ms`], and the same value Node gives.
-    #[qjs(get, enumerable)]
-    pub fn birthtime(&self, ctx: Ctx<'_>) -> Result<SystemTime> {
-        let _ = &ctx;
-        Ok(meta_birthtime(self.metadata.as_ref()))
-    }
-
-    pub fn is_file(&self) -> bool {
-        self.metadata.as_ref().is_some_and(Metadata::is_file)
-    }
-
-    /// @deprecated Use `is_directory` instead
-    pub fn is_dir(&self) -> bool {
-        self.metadata.as_ref().is_some_and(Metadata::is_dir)
-    }
-
-    pub fn is_directory(&self) -> bool {
-        self.metadata.as_ref().is_some_and(Metadata::is_dir)
-    }
-
-    /// @deprecated Use `is_symbolic_link` instead
-    pub fn is_symlink(&self) -> bool {
-        self.metadata.as_ref().is_some_and(Metadata::is_symlink)
-    }
-
-    pub fn is_symbolic_link(&self) -> bool {
-        self.metadata.as_ref().is_some_and(Metadata::is_symlink)
-    }
-
-    #[qjs(rename = "isFIFO")]
-    pub fn is_fifo(&self) -> bool {
-        #[cfg(unix)]
-        {
-            self.metadata
-                .as_ref()
-                .is_some_and(|m| m.file_type().is_fifo())
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
-    }
-
-    pub fn is_block_device(&self) -> bool {
-        #[cfg(unix)]
-        {
-            self.metadata
-                .as_ref()
-                .is_some_and(|m| m.file_type().is_block_device())
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
-    }
-
-    pub fn is_character_device(&self) -> bool {
-        #[cfg(unix)]
-        {
-            self.metadata
-                .as_ref()
-                .is_some_and(|m| m.file_type().is_char_device())
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
-    }
-
-    pub fn is_socket(&self) -> bool {
-        #[cfg(unix)]
-        {
-            self.metadata
-                .as_ref()
-                .is_some_and(|m| m.file_type().is_socket())
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
-    }
-}
-
-#[rquickjs::class]
-#[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
-pub struct BigIntStats {
-    #[qjs(skip_trace)]
-    metadata: Option<Metadata>,
-}
-
-#[rquickjs::methods(rename_all = "camelCase")]
-impl BigIntStats {
-    #[qjs(skip)]
-    pub fn new(metadata: Metadata) -> Self {
-        Self {
-            metadata: Some(metadata),
-        }
-    }
-
-    #[qjs(skip)]
-    pub fn zeroed() -> Self {
-        Self { metadata: None }
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn dev<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        BigInt::from_u64(ctx, meta_dev(self.metadata.as_ref()))
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn ino<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        BigInt::from_u64(ctx, meta_ino(self.metadata.as_ref()))
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn mode<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        BigInt::from_u64(ctx, u64::from(meta_mode(self.metadata.as_ref())))
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn nlink<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        BigInt::from_u64(ctx, meta_nlink(self.metadata.as_ref()))
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn uid<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        BigInt::from_u64(ctx, u64::from(meta_uid(self.metadata.as_ref())))
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn gid<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        BigInt::from_u64(ctx, u64::from(meta_gid(self.metadata.as_ref())))
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn rdev<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        BigInt::from_u64(ctx, meta_rdev(self.metadata.as_ref()))
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn size<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        BigInt::from_u64(ctx, meta_size(self.metadata.as_ref()))
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn blksize<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        BigInt::from_u64(ctx, meta_blksize(self.metadata.as_ref()))
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn blocks<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        BigInt::from_u64(ctx, meta_blocks(self.metadata.as_ref()))
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn atime_ms<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        let ns = meta_atime_ns(self.metadata.as_ref(), &ctx)?;
-        BigInt::from_i64(ctx, ns / 1_000_000)
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn mtime_ms<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        let ns = meta_mtime_ns(self.metadata.as_ref(), &ctx)?;
-        BigInt::from_i64(ctx, ns / 1_000_000)
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn ctime_ms<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        let ns = meta_ctime_ns(self.metadata.as_ref(), &ctx)?;
-        BigInt::from_i64(ctx, ns / 1_000_000)
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn birthtime_ms<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        let ns = meta_birthtime_ns(self.metadata.as_ref());
-        BigInt::from_i64(ctx, ns / 1_000_000)
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn atime_ns<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        let ns = meta_atime_ns(self.metadata.as_ref(), &ctx)?;
-        BigInt::from_i64(ctx, ns)
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn mtime_ns<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        let ns = meta_mtime_ns(self.metadata.as_ref(), &ctx)?;
-        BigInt::from_i64(ctx, ns)
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn ctime_ns<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        let ns = meta_ctime_ns(self.metadata.as_ref(), &ctx)?;
-        BigInt::from_i64(ctx, ns)
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn birthtime_ns<'js>(&self, ctx: Ctx<'js>) -> Result<BigInt<'js>> {
-        let ns = meta_birthtime_ns(self.metadata.as_ref());
-        BigInt::from_i64(ctx, ns)
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn atime(&self, ctx: Ctx<'_>) -> Result<SystemTime> {
-        meta_atime(self.metadata.as_ref(), &ctx)
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn mtime(&self, ctx: Ctx<'_>) -> Result<SystemTime> {
-        meta_mtime(self.metadata.as_ref(), &ctx)
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn ctime(&self, ctx: Ctx<'_>) -> Result<SystemTime> {
-        meta_ctime(self.metadata.as_ref(), &ctx)
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn birthtime(&self, ctx: Ctx<'_>) -> Result<SystemTime> {
-        let _ = &ctx;
-        Ok(meta_birthtime(self.metadata.as_ref()))
-    }
-
-    pub fn is_file(&self) -> bool {
-        self.metadata.as_ref().is_some_and(Metadata::is_file)
-    }
-
-    pub fn is_dir(&self) -> bool {
-        self.metadata.as_ref().is_some_and(Metadata::is_dir)
-    }
-
-    pub fn is_directory(&self) -> bool {
-        self.metadata.as_ref().is_some_and(Metadata::is_dir)
-    }
-
-    pub fn is_symlink(&self) -> bool {
-        self.metadata.as_ref().is_some_and(Metadata::is_symlink)
-    }
-
-    pub fn is_symbolic_link(&self) -> bool {
-        self.metadata.as_ref().is_some_and(Metadata::is_symlink)
-    }
-
-    #[qjs(rename = "isFIFO")]
-    pub fn is_fifo(&self) -> bool {
-        #[cfg(unix)]
-        {
-            self.metadata
-                .as_ref()
-                .is_some_and(|m| m.file_type().is_fifo())
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
-    }
-
-    pub fn is_block_device(&self) -> bool {
-        #[cfg(unix)]
-        {
-            self.metadata
-                .as_ref()
-                .is_some_and(|m| m.file_type().is_block_device())
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
-    }
-
-    pub fn is_character_device(&self) -> bool {
-        #[cfg(unix)]
-        {
-            self.metadata
-                .as_ref()
-                .is_some_and(|m| m.file_type().is_char_device())
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
-    }
-
-    pub fn is_socket(&self) -> bool {
-        #[cfg(unix)]
-        {
-            self.metadata
-                .as_ref()
-                .is_some_and(|m| m.file_type().is_socket())
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
+        let atime = m.accessed().map(to_msec_f64).or_throw(ctx)?;
+        let mtime = m.modified().map(to_msec_f64).or_throw(ctx)?;
+        Ok([atime, mtime, mtime, birthtime])
     }
 }
 
@@ -788,9 +413,10 @@ fn metadata_impl_sync(path: &str, follow_symlinks: bool) -> std::io::Result<Meta
 
 pub async fn stat_fn<'js>(
     ctx: Ctx<'js>,
-    path: String,
+    path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
     let opts = parse_stat_options(options.0);
     match metadata_impl(&path, true).await {
         Ok(metadata) => metadata_to_stats(&ctx, metadata, opts.bigint),
@@ -800,9 +426,10 @@ pub async fn stat_fn<'js>(
 
 pub fn stat_fn_sync<'js>(
     ctx: Ctx<'js>,
-    path: String,
+    path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
     let opts = parse_stat_options(options.0);
     match metadata_impl_sync(&path, true) {
         Ok(metadata) => metadata_to_stats(&ctx, metadata, opts.bigint),
@@ -822,9 +449,10 @@ pub fn stat_fn_sync<'js>(
 
 pub async fn lstat_fn<'js>(
     ctx: Ctx<'js>,
-    path: String,
+    path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
     let opts = parse_stat_options(options.0);
     match metadata_impl(&path, false).await {
         Ok(metadata) => metadata_to_stats(&ctx, metadata, opts.bigint),
@@ -834,9 +462,10 @@ pub async fn lstat_fn<'js>(
 
 pub fn lstat_fn_sync<'js>(
     ctx: Ctx<'js>,
-    path: String,
+    path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
     let opts = parse_stat_options(options.0);
     match metadata_impl_sync(&path, false) {
         Ok(metadata) => metadata_to_stats(&ctx, metadata, opts.bigint),
@@ -890,7 +519,8 @@ fn parse_stat_callback_args<'js>(
 }
 
 /// Callback-style `fs.stat(path[, options], callback)`.
-pub fn stat_callback<'js>(ctx: Ctx<'js>, path: String, args: Rest<Value<'js>>) -> Result<()> {
+pub fn stat_callback<'js>(ctx: Ctx<'js>, path: Value<'js>, args: Rest<Value<'js>>) -> Result<()> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
     let (options, callback) = parse_stat_callback_args(&ctx, args)?;
     let opts = parse_stat_options(options);
 
@@ -912,7 +542,8 @@ pub fn stat_callback<'js>(ctx: Ctx<'js>, path: String, args: Rest<Value<'js>>) -
 }
 
 /// Callback-style `fs.lstat(path[, options], callback)`.
-pub fn lstat_callback<'js>(ctx: Ctx<'js>, path: String, args: Rest<Value<'js>>) -> Result<()> {
+pub fn lstat_callback<'js>(ctx: Ctx<'js>, path: Value<'js>, args: Rest<Value<'js>>) -> Result<()> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
     let (options, callback) = parse_stat_callback_args(&ctx, args)?;
     let opts = parse_stat_options(options);
 
@@ -937,8 +568,7 @@ pub fn lstat_callback<'js>(ctx: Ctx<'js>, path: String, args: Rest<Value<'js>>) 
 ///
 /// Node's `*Ms` fields are floats, not integers: setting a timestamp of
 /// `1234567890.123456` gives `1234567890123.456`, while the matching `Date`'s
-/// `getTime()` truncates to `1234567890123`. The two are deliberately not equal.
-#[allow(dead_code)]
+/// `getTime()` rounds to `1234567890123`. The two are deliberately not equal.
 fn to_msec_f64(time: SystemTime) -> f64 {
     match time.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(d) => d.as_secs_f64() * 1000.0,

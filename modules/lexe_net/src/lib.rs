@@ -110,14 +110,17 @@ impl NetStream {
         Ok(obj)
     }
 
-    async fn process<'js>(
+    fn start<'js>(
         self,
         socket: &Class<'js, Socket<'js>>,
         ctx: &Ctx<'js>,
         allow_half_open: bool,
-    ) -> Result<bool> {
-        let (readable_done, writable_done) = match self {
-            NetStream::Tcp((stream, _)) => {
+    ) -> Result<(Receiver<bool>, Receiver<bool>)> {
+        match self {
+            NetStream::Tcp((stream, peer)) => {
+                // accept already supplied the peer. A reset between accept
+                // and dispatch can make a later getpeername fail.
+                Socket::set_address_pair(socket, ctx, Ok(peer), stream.local_addr())?;
                 Socket::process_tcp_stream(socket, ctx, stream, allow_half_open)
             },
             #[cfg(unix)]
@@ -129,19 +132,7 @@ impl NetStream {
                 Socket::mark_connected(socket);
                 Socket::process_io(socket, ctx, pipe, allow_half_open)
             },
-        }?;
-        let join_result = join_socket_io(
-            ctx,
-            socket,
-            readable_done,
-            writable_done,
-            Socket::is_detached,
-        )
-        .await;
-        // Always release the control clone, including when join fails.
-        socket.borrow_mut().tcp_control = None;
-        let had_error = join_result?;
-        Ok(had_error)
+        }
     }
 }
 
@@ -416,7 +407,8 @@ const NET_SOCKET_GLUE_JS: &str = r#"(function () {
           // The socket emits its own `close`; Duplex must not add one.
           emitClose: false,
           autoDestroy: true,
-          decodeStrings: false,
+          // Decode once, before queuing a pending connect or counting bytes.
+          decodeStrings: true,
         };
         if (typeof opts.highWaterMark === "number") {
           superOpts.highWaterMark = opts.highWaterMark;
@@ -464,7 +456,23 @@ const NET_SOCKET_GLUE_JS: &str = r#"(function () {
         this.pending = true;
         this.allowHalfOpen = opts.allowHalfOpen === true;
         this.bytesRead = 0;
-        this.bytesWritten = 0;
+        this._bytesFlushed = 0;
+        const onread = opts.onread;
+        if (onread && typeof onread.callback === "function" &&
+            (onread.buffer instanceof Uint8Array || typeof onread.buffer === "function")) {
+          const { buffer, callback } = onread;
+          // The native reader takes at most this many bytes per read. Keep
+          // the caller-owned view in JS, never across an asynchronous borrow.
+          this._nextReadSize = () => {
+            const view = typeof buffer === "function" ? buffer() : buffer;
+            if (!(view instanceof Uint8Array) || view.byteLength === 0) {
+              throw new TypeError("onread.buffer must supply a non-empty Uint8Array");
+            }
+            this._readView = view;
+            return view.byteLength;
+          };
+          this._readCallback = callback;
+        }
 
         // `pause()` stops the native loop; `resume()` must restart it. Node only
         // calls `_read` when it wants data, which never happens if the loop is
@@ -508,6 +516,13 @@ const NET_SOCKET_GLUE_JS: &str = r#"(function () {
             this.bytesRead += chunk.length;
           }
           this._resetTimeout();
+          if (this._readCallback && this._readView) {
+            const view = this._readView;
+            this._readView = null;
+            view.set(chunk);
+            if (this._readCallback(chunk.length, view) === false) this.pause();
+            return !this.isPaused();
+          }
         }
         return super.push(chunk, encoding);
       }
@@ -542,9 +557,10 @@ const NET_SOCKET_GLUE_JS: &str = r#"(function () {
           this._pendingWrite = { chunk, encoding, callback };
           return;
         }
-        this.bytesWritten += chunk.length;
+        const bytes = chunk.length;
         this._resetTimeout();
         const onWriteDone = (err) => {
+          if (!err) this._bytesFlushed += bytes;
           this._resetTimeout();
           callback(err);
         };
@@ -596,16 +612,18 @@ const NET_SOCKET_GLUE_JS: &str = r#"(function () {
         }
       }
 
-      // The native loop calls this once the transport reaches EOF. `push(null)`
-      // alone only ends the readable side for a consumer that reads; a socket
-      // with just an `end` listener would otherwise never see it, so resume to
-      // flush the buffer. Nothing is left to read at EOF, so this cannot cause
-      // unbounded buffering.
       _onEof() {
-        if (this._readableState && this._readableState.ended) return;
+        if (this._readableState?.ended) return;
         this.push(null);
-        if (this._readableState && this._readableState.flowing !== true) {
-          this.resume();
+        // Flush an empty stream without forcing a paused consumer into
+        // flowing mode. Buffered bytes belong to the next read or resume.
+        if (!this.readableLength) {
+          this.read(0);
+        } else if (this.readableFlowing === null && !this.allowHalfOpen &&
+                   !this.writableLength && !this.writableEnded) {
+          // A peer EOF leaves no active read on the transport. Keep unread
+          // bytes for a late consumer without pinning an idle process.
+          this._handle?.unref();
         }
       }
 
@@ -668,7 +686,7 @@ const NET_SOCKET_GLUE_JS: &str = r#"(function () {
       }
 
       connect(...args) {
-        this._bindAbortSignal(args[0]?.signal);
+        if (!this._removeAbortListener) this._bindAbortSignal(args[0]?.signal);
         if (args[0]?.signal?.aborted) return this;
         // A trailing callback is the `connect` listener. Register it on this
         // Duplex: the handle dispatches events through the JS owner, so a
@@ -774,6 +792,10 @@ const NET_SOCKET_GLUE_JS: &str = r#"(function () {
         return super.destroy(error);
       }
 
+      get bytesWritten() {
+        // Writable includes the in-flight chunk, queued writes and corked data.
+        return this._bytesFlushed + this.writableLength;
+      }
       get bufferSize() {
         return this.writableLength;
       }
@@ -817,7 +839,8 @@ const NET_SOCKET_GLUE_JS: &str = r#"(function () {
 
   function makeConnect(SocketClass) {
     return function connect(...args) {
-      const instance = new SocketClass();
+      const options = args[0];
+      const instance = new SocketClass(options && typeof options === "object" ? options : undefined);
       if (instance && typeof instance.connect === "function") {
         instance.connect(...args);
       }

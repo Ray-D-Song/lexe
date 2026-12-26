@@ -163,6 +163,23 @@ describe("AbortSignal & AbortController", () => {
     expect(new_signal.aborted).toBe(true);
   });
 
+  it("keeps the first reason across duplicate and reentrant cancellation", () => {
+    const first = new AbortController();
+    const second = new AbortController();
+    const pair = AbortSignal.any([first.signal, first.signal, second.signal]);
+    const outer = AbortSignal.any([pair, second.signal]);
+    const reasons: unknown[] = [];
+    first.signal.addEventListener("abort", () => {
+      expect(outer.aborted).toBe(true);
+      second.abort("late");
+    });
+    outer.addEventListener("abort", () => reasons.push(outer.reason));
+    first.abort("first");
+    expect(pair.reason).toBe("first");
+    expect(outer.reason).toBe("first");
+    expect(reasons).toEqual(["first"]);
+  });
+
   it("should only emit aborted once", () => {
     let ctrl = new AbortController();
     let count = 0;

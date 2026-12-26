@@ -13,7 +13,8 @@ type SecureResult<T> = std::result::Result<T, String>;
 /// Normalized TLS configuration held by a SecureContext.
 #[derive(Debug, Clone)]
 pub struct SecureContext {
-    pub ca: Vec<Vec<u8>>,
+    pub ca: Option<Vec<Vec<u8>>>,
+    pub allow_partial_trust_chain: bool,
     pub cert_chain: Vec<Vec<u8>>,
     pub key: Option<Vec<u8>>,
     pub passphrase: Option<String>,
@@ -48,6 +49,7 @@ impl SecureContext {
 
         Ok(Self {
             ca: options.ca.clone(),
+            allow_partial_trust_chain: options.allow_partial_trust_chain,
             cert_chain,
             key,
             passphrase: options.passphrase.clone(),

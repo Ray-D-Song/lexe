@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 use crate::provider::{CryptoProvider, HmacProvider};
-use lexe_utils::{bytes::ObjectBytes, result::ResultExt};
+use lexe_utils::result::ResultExt;
 use rquickjs::{Class, Ctx, Result};
 
 use crate::{
@@ -18,19 +18,13 @@ pub async fn subtle_verify<'js>(
     ctx: Ctx<'js>,
     algorithm: SigningAlgorithm,
     key: Class<'js, CryptoKey<'js>>,
-    signature: ObjectBytes<'js>,
-    data: ObjectBytes<'js>,
+    signature: super::InputBytes,
+    data: super::InputBytes,
 ) -> Result<bool> {
     let key = key.borrow();
-    key.check_validity("verify").or_throw(&ctx)?;
+    algorithm.check_key(&ctx, &key, "verify")?;
 
-    verify(
-        &ctx,
-        &algorithm,
-        &key,
-        signature.as_bytes(&ctx)?,
-        data.as_bytes(&ctx)?,
-    )
+    verify(&ctx, &algorithm, &key, &signature.0, &data.0)
 }
 
 fn verify(

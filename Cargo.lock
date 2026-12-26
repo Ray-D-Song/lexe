@@ -941,6 +941,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsa"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c8573b60d07b5b5cecadc1f978c9b71d5504151e703cbb0439ee4ad301338f3"
+dependencies = [
+ "crypto-bigint",
+ "crypto-common 0.2.1",
+ "crypto-primes",
+ "der",
+ "digest 0.11.2",
+ "pkcs8",
+ "rfc6979",
+ "sha2 0.11.0",
+ "signature",
+ "zeroize",
+]
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1404,9 +1422,9 @@ dependencies = [
 
 [[package]]
 name = "h2"
-version = "0.4.13"
+version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f44da3a8150a6703ed5d34e164b875fd14c2cdab9af1252a9a1020bde2bdc54"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2164,6 +2182,7 @@ dependencies = [
  "crc32fast",
  "ctr",
  "der",
+ "dsa",
  "ecdsa",
  "ed25519-dalek",
  "ed448-goldilocks",
@@ -2200,6 +2219,7 @@ dependencies = [
  "x25519-dalek",
  "x448",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]
@@ -2382,11 +2402,13 @@ dependencies = [
  "lexe_encoding",
  "lexe_events",
  "lexe_net",
+ "lexe_string_decoder",
  "lexe_test",
  "lexe_test_net",
  "lexe_test_tls",
  "lexe_timers",
  "lexe_tls",
+ "lexe_url",
  "lexe_utils",
  "once_cell",
  "openssl",
@@ -2702,6 +2724,7 @@ dependencies = [
  "lexe_buffer",
  "lexe_context",
  "lexe_events",
+ "lexe_string_decoder",
  "lexe_utils",
  "rquickjs",
  "tokio",

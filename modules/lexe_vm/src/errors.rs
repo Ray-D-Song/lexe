@@ -74,10 +74,6 @@ impl JsCString {
         }
         unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
     }
-
-    pub fn as_str(&self) -> Result<&str> {
-        std::str::from_utf8(self.as_bytes()).map_err(|_| Error::Unknown)
-    }
 }
 
 impl Drop for JsCString {

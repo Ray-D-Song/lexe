@@ -1,7 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use lexe_encoding::NodeEncoding;
 use lexe_utils::bytes::ObjectBytes;
 use rquickjs::{Array, Ctx, Error, Exception, Function, Object, Result, String as JsString, Value};
 
@@ -19,6 +18,43 @@ pub(crate) struct HeaderStore {
 }
 
 impl HeaderStore {
+    /// ClientRequest also accepts raw headers, either alternating names
+    /// and values or an array of [name, value] entries. Keep duplicates.
+    pub(crate) fn append_raw<'js>(&mut self, ctx: &Ctx<'js>, raw: &Array<'js>) -> Result<()> {
+        let pairs = !raw.is_empty() && raw.get::<Value>(0)?.is_array();
+        if !pairs && !raw.len().is_multiple_of(2) {
+            return Err(throw_coded(
+                ctx,
+                ErrorKind::Type,
+                "ERR_INVALID_ARG_VALUE",
+                "headers array must have an even number of elements",
+            ));
+        }
+        for i in (0..raw.len()).step_by(if pairs { 1 } else { 2 }) {
+            let (name, value): (Value, Value) = if pairs {
+                let entry: Array = raw.get(i)?;
+                (entry.get(0)?, entry.get(1)?)
+            } else {
+                (raw.get(i)?, raw.get(i + 1)?)
+            };
+            let name = name
+                .as_string()
+                .ok_or_else(|| {
+                    throw_coded(
+                        ctx,
+                        ErrorKind::Type,
+                        "ERR_INVALID_HTTP_TOKEN",
+                        "Header name must be a valid HTTP token",
+                    )
+                })?
+                .to_string()?;
+            validate_header_name_str(ctx, &name)?;
+            let (values, is_array) = header_value_to_list_with_kind(ctx, &name, value)?;
+            self.append(&name, values, is_array);
+        }
+        Ok(())
+    }
+
     pub(crate) fn set(&mut self, name: &str, values: Vec<String>, is_array: bool) {
         let lower = name.to_ascii_lowercase();
         let original = name.to_string();
@@ -256,6 +292,42 @@ pub(crate) fn validate_header_name_str(ctx: &Ctx<'_>, name: &str) -> Result<()> 
     Ok(())
 }
 
+/// Check the target and each link parameter before writing a 103 response.
+pub(crate) fn early_hint_link(ctx: &Ctx<'_>, value: &Value<'_>) -> Result<String> {
+    const FORMAT: &str = r#"The argument 'hints' must be an array or string of format "</styles.css>; rel=preload; as=style"."#;
+    let invalid = || throw_coded(ctx, ErrorKind::Type, "ERR_INVALID_ARG_VALUE", FORMAT);
+    let link = value.as_string().ok_or_else(invalid)?.to_string()?;
+    validate_header_value_str(ctx, "link", &link)?;
+    let (_, mut tail) = link
+        .strip_prefix('<')
+        .and_then(|t| t.split_once('>'))
+        .ok_or_else(invalid)?;
+    while !tail.is_empty() {
+        tail = tail
+            .trim_start()
+            .strip_prefix(';')
+            .ok_or_else(invalid)?
+            .trim_start();
+        let end = tail
+            .find(|c: char| c == ';' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        let param = &tail[..end];
+        if param.is_empty() {
+            return Err(invalid());
+        }
+        if let Some((name, quoted)) = param.split_once('"') {
+            if name.len() < 2
+                || !name.ends_with('=')
+                || !quoted.strip_suffix('"').is_some_and(|s| !s.contains('"'))
+            {
+                return Err(invalid());
+            }
+        }
+        tail = &tail[end..];
+    }
+    Ok(link)
+}
+
 pub(crate) fn validate_header_value_str(ctx: &Ctx<'_>, name: &str, value: &str) -> Result<()> {
     let invalid = value.bytes().any(|b| b == 0x7f || (b < 0x20 && b != b'\t'));
     if invalid {
@@ -351,6 +423,44 @@ pub(crate) fn header_value_to_list_with_kind<'js>(
     Ok((vec![s], false))
 }
 
+/// Reject a write to an ended or destroyed HTTP/1 message on the next tick.
+/// Destruction suppresses the error event, including destruction by the callback.
+pub(crate) fn reject_write<'js>(
+    ctx: &Ctx<'js>,
+    msg: &Object<'js>,
+    cb: Option<Function<'js>>,
+    ended: bool,
+) -> Result<bool> {
+    use lexe_utils::{ctx::next_tick, error::system_error};
+    if ended {
+        let error = system_error(ctx, "write after end")?;
+        error.set("code", "ERR_STREAM_WRITE_AFTER_END")?;
+        let report = Function::new(ctx.clone(), report_write_error)?;
+        next_tick(ctx, report.into_value(), (msg.clone(), cb, error))?;
+    } else if let Some(cb) = cb {
+        let error = system_error(ctx, "Cannot call write after a stream was destroyed")?;
+        error.set("code", "ERR_STREAM_DESTROYED")?;
+        next_tick(ctx, cb.into_value(), (error,))?;
+    }
+    Ok(false)
+}
+
+fn report_write_error<'js>(
+    msg: Object<'js>,
+    cb: Option<Function<'js>>,
+    error: Value<'js>,
+) -> Result<()> {
+    if let Some(cb) = cb {
+        cb.call::<_, ()>((error.clone(),))?;
+    }
+    if !msg.get::<_, bool>("destroyed")? {
+        if let Some(emit) = msg.get::<_, Value>("emit")?.into_function() {
+            emit.call::<_, ()>((rquickjs::function::This(msg), "error", error))?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_write_or_end_args<'js>(
     ctx: &Ctx<'js>,
     args: &[Value<'js>],
@@ -390,21 +500,7 @@ pub(crate) fn parse_write_or_end_args<'js>(
     }
 
     let bytes = if let Some(s) = first.as_string() {
-        let text = s.to_string()?;
-        if let Some(enc_label) = encoding.as_deref() {
-            let Some(enc) = NodeEncoding::parse(enc_label) else {
-                return Err(throw_coded(
-                    ctx,
-                    ErrorKind::Type,
-                    "ERR_UNKNOWN_ENCODING",
-                    &format!("Unknown encoding: {enc_label}"),
-                ));
-            };
-            let units: Vec<u16> = text.encode_utf16().collect();
-            enc.encode_units(&units)
-        } else {
-            text.into_bytes()
-        }
+        lexe_buffer::encode_string(s, encoding.as_deref())?
     } else {
         ObjectBytes::from(ctx, first)?.into_bytes(ctx)?
     };

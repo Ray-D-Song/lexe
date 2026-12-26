@@ -11,7 +11,8 @@ use crate::version::{TlsVersion, DEFAULT_MAX_VERSION, DEFAULT_MIN_VERSION};
 /// Parsed TLS options shared by connect/createServer/createSecureContext.
 #[derive(Debug, Clone)]
 pub struct TlsOptions {
-    pub ca: Vec<Vec<u8>>,
+    pub ca: Option<Vec<Vec<u8>>>,
+    pub allow_partial_trust_chain: bool,
     pub cert: Vec<Vec<u8>>,
     pub key: Option<Vec<u8>>,
     pub passphrase: Option<String>,
@@ -31,7 +32,8 @@ pub struct TlsOptions {
 impl Default for TlsOptions {
     fn default() -> Self {
         Self {
-            ca: Vec::new(),
+            ca: None,
+            allow_partial_trust_chain: false,
             cert: Vec::new(),
             key: None,
             passphrase: None,
@@ -65,9 +67,10 @@ pub fn parse_tls_options<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<TlsOp
 
     let mut options = TlsOptions::default();
 
-    if let Some(ca) = get_optional_pem_list(ctx, obj, "ca")? {
-        options.ca = ca;
-    }
+    options.ca = get_optional_pem_list(ctx, obj, "ca")?;
+    options.allow_partial_trust_chain = obj
+        .get::<_, Option<bool>>("allowPartialTrustChain")?
+        .unwrap_or(false);
     if let Some(cert) = get_optional_pem_list(ctx, obj, "cert")? {
         options.cert = cert;
     }
@@ -86,7 +89,7 @@ pub fn parse_tls_options<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<TlsOp
             options.cert = pfx_certs;
         }
         if !pfx_ca.is_empty() {
-            options.ca.extend(pfx_ca);
+            options.ca.get_or_insert_with(Vec::new).extend(pfx_ca);
         }
     }
     if let Some(sess_val) = obj.get::<_, Option<Value>>("session")? {

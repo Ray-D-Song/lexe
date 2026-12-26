@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::{
     any::Any,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock, RwLock,
@@ -18,13 +18,15 @@ use lexe_utils::{
     },
     event_loop::{self, wait_until_io_unref, EventLoopRef},
     mc_oneshot,
+    primordials::{BasePrimordials, Primordial},
 };
 use rquickjs::{
     atom::PredefinedAtom,
     class::{Trace, Tracer},
-    function::{OnceFn, Opt},
+    function::{Constructor, OnceFn, Opt},
     prelude::This,
-    qjs, Array, Class, Ctx, Error, Exception, Function, JsLifetime, Result, Undefined, Value,
+    qjs, Array, Class, Ctx, Error, Exception, Function, JsLifetime, Object, Result, Undefined,
+    Value,
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
@@ -47,6 +49,23 @@ struct TransferredAbortSignalHandle {
     shared_id: u64,
 }
 
+#[derive(JsLifetime)]
+pub(crate) struct SignalPrimordials<'js> {
+    weak: Constructor<'js>,
+    deref: Function<'js>,
+}
+
+impl<'js> Primordial<'js> for SignalPrimordials<'js> {
+    fn new(ctx: &Ctx<'js>) -> Result<Self> {
+        let weak: Constructor = ctx.globals().get("WeakRef")?;
+        let proto: Object = weak.get(PredefinedAtom::Prototype)?;
+        Ok(Self {
+            weak,
+            deref: proto.get("deref")?,
+        })
+    }
+}
+
 #[derive(Clone)]
 #[rquickjs::class]
 pub struct AbortSignal<'js> {
@@ -55,8 +74,11 @@ pub struct AbortSignal<'js> {
     reason: Option<Value<'js>>,
     pub sender: mc_oneshot::Sender<Value<'js>>,
     pub transferable: bool,
-    pub detached: bool,
     pub shared_id: Option<u64>,
+    // Flatten nested composites onto the original sources. Weak links back
+    // to dependents keep a long-lived controller from retaining abandoned work.
+    sources: Vec<Class<'js, Self>>,
+    dependents: Vec<Object<'js>>,
 }
 
 unsafe impl<'js> JsLifetime<'js> for AbortSignal<'js> {
@@ -68,6 +90,8 @@ impl<'js> Trace<'js> for AbortSignal<'js> {
         if let Some(reason) = &self.reason {
             tracer.mark(reason);
         }
+        self.sources.trace(tracer);
+        self.dependents.trace(tracer);
         self.emitter.trace(tracer);
         self.sender.trace(tracer);
     }
@@ -90,8 +114,9 @@ impl<'js> AbortSignal<'js> {
             reason: None,
             sender,
             transferable: false,
-            detached: false,
             shared_id: None,
+            sources: Vec::new(),
+            dependents: Vec::new(),
         }
     }
 
@@ -131,68 +156,77 @@ impl<'js> AbortSignal<'js> {
     }
 
     #[qjs(static)]
-    pub fn any(ctx: Ctx<'js>, signals: Array<'js>) -> Result<Class<'js, Self>> {
-        let mut new_signal = AbortSignal::new();
-
-        let mut signal_instances = Vec::with_capacity(signals.len());
-
-        for signal in signals.iter() {
-            let signal: Value = signal?;
-            let signal: Class<AbortSignal> = Class::from_value(&signal)
-                .map_err(|_| Exception::throw_type(&ctx, "Value is not an AbortSignal instance"))?;
-            let signal_borrow = signal.borrow();
-            if signal_borrow.aborted {
-                new_signal.aborted = true;
-                new_signal.reason.clone_from(&signal_borrow.reason);
-                let new_signal = Class::instance(ctx, new_signal)?;
-                return Ok(new_signal);
+    pub fn any(ctx: Ctx<'js>, signals: Opt<Value<'js>>) -> Result<Class<'js, Self>> {
+        let invalid =
+            || lexe_utils::error::invalid_arg(&ctx, "signals", "an iterable", signals.0.as_ref());
+        let input = signals
+            .0
+            .as_ref()
+            .and_then(Value::as_object)
+            .ok_or_else(invalid)?;
+        if !input.contains_key(PredefinedAtom::SymbolIterator)? {
+            return Err(invalid());
+        }
+        let from = BasePrimordials::get(&ctx)?.function_array_from.clone();
+        let values: Array = from.call((input.clone(),))?;
+        let mut sources = Vec::new();
+        let mut seen = HashSet::new();
+        let mut reason = None;
+        for (index, value) in values.iter::<Value>().enumerate() {
+            let value = value?;
+            let signal = Class::<Self>::from_value(&value).map_err(|_| {
+                let received = lexe_utils::error::describe_argument(Some(&value));
+                let msg = format!("The \"signals[{index}]\" argument must be an instance of AbortSignal. Received {received}");
+                lexe_utils::error::with_code(&ctx, Exception::throw_type(&ctx, &msg), "ERR_INVALID_ARG_TYPE")
+            })?;
+            let origin = signal.try_borrow()?;
+            if origin.aborted {
+                if reason.is_none() {
+                    reason = origin.reason();
+                }
+            } else if origin.sources.is_empty() {
+                if seen.insert(value) {
+                    sources.push(signal.clone());
+                }
             } else {
-                drop(signal_borrow);
-                signal_instances.push(signal);
+                for source in &origin.sources {
+                    if seen.insert(source.clone().into_value()) {
+                        sources.push(source.clone());
+                    }
+                }
             }
         }
-
-        let new_signal_instance = Class::instance(ctx.clone(), new_signal)?;
-        for signal in signal_instances {
-            let signal_instance_2 = new_signal_instance.clone();
-            Self::add_event_listener_str(
-                signal,
-                &ctx,
-                "abort",
-                Function::new(
-                    ctx.clone(),
-                    OnceFn::from(|ctx, signal| {
-                        struct Args<'js>(Ctx<'js>, This<Class<'js, AbortSignal<'js>>>);
-                        let Args(ctx, signal) = Args(ctx, signal);
-                        let mut borrow = signal_instance_2.borrow_mut();
-                        borrow.aborted = true;
-                        borrow.reason.clone_from(&signal.borrow().reason);
-                        drop(borrow);
-                        Self::send_aborted(This(signal_instance_2), ctx)
-                    }),
-                )?,
-                false,
-                true,
-            )?;
+        // Validate the whole input before returning an already aborted signal.
+        if reason.is_some() {
+            return Self::abort(ctx, Opt(reason));
         }
-
-        Ok(new_signal_instance)
+        let result = Class::instance(ctx.clone(), Self::new())?;
+        let refs = SignalPrimordials::get(&ctx)?;
+        let weak: Object = refs.weak.construct((result.clone(),))?;
+        for source in &sources {
+            let mut origin = source.try_borrow_mut()?;
+            let list = &mut origin.dependents;
+            if list.len() >= 64 && list.len().is_power_of_two() {
+                let mut kept = Vec::with_capacity(list.len());
+                for entry in list.iter() {
+                    let signal: Value = refs.deref.call((This(entry.clone()),))?;
+                    if !signal.is_undefined() {
+                        kept.push(entry.clone());
+                    }
+                }
+                *list = kept;
+            }
+            list.push(weak.clone());
+        }
+        result.borrow_mut().sources = sources;
+        Ok(result)
     }
 
     // Reflect.get on a forwarding proxy calls the native accessor with the
     // proxy as receiver. Only unwrap it here, after any user get trap ran.
     #[qjs(skip)]
-    fn receiver(mut value: Value<'js>) -> Result<Class<'js, Self>> {
-        while unsafe { qjs::JS_IsProxy(value.as_raw()) } {
-            let ctx = value.ctx().clone();
-            value = unsafe {
-                Value::from_raw(
-                    ctx.clone(),
-                    qjs::JS_GetProxyTarget(ctx.as_raw().as_ptr(), value.as_raw()),
-                )
-            };
-        }
-        Class::from_value(&value)
+    fn receiver(value: Value<'js>) -> Result<Class<'js, Self>> {
+        Class::from_value(&lexe_utils::object::proxy_target(&value)?)
     }
 
     #[qjs(get, rename = "aborted")]
@@ -230,20 +264,45 @@ impl<'js> AbortSignal<'js> {
 
     #[qjs(skip)]
     pub fn send_aborted(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> Result<()> {
-        let mut borrow = this.borrow_mut();
-        borrow.aborted = true;
-        let reason = get_reason_or_dom_exception(
-            &ctx,
-            borrow.reason.as_ref(),
-            DOMExceptionName::AbortError,
-        )?;
-        borrow.reason = Some(reason.clone());
-        borrow.sender.send(reason.clone());
-        let shared_id = borrow.shared_id;
-        drop(borrow);
+        let initial = this.try_borrow()?.reason();
+        let reason =
+            get_reason_or_dom_exception(&ctx, initial.as_ref(), DOMExceptionName::AbortError)?;
+        let mut targets = vec![this.0];
+        let dependents = std::mem::take(&mut targets[0].try_borrow_mut()?.dependents);
+        if !dependents.is_empty() {
+            let deref = SignalPrimordials::get(&ctx)?.deref.clone();
+            for weak in dependents {
+                let target: Option<Class<Self>> = deref.call((This(weak),))?;
+                if let Some(signal) = target {
+                    if !signal.try_borrow()?.aborted {
+                        targets.push(signal);
+                    }
+                }
+            }
+        }
+        // A listener on the source can reenter through another controller.
+        // Assign all reasons before invoking the first listener.
+        for target in &targets {
+            let mut signal = target.try_borrow_mut()?;
+            signal.aborted = true;
+            signal.reason = Some(reason.clone());
+            signal.sources.clear();
+        }
+        for target in targets {
+            Self::dispatch_abort(&ctx, target, reason.clone())?;
+        }
+        Ok(())
+    }
 
+    #[qjs(skip)]
+    fn dispatch_abort(ctx: &Ctx<'js>, target: Class<'js, Self>, reason: Value<'js>) -> Result<()> {
+        let shared_id = {
+            let signal = target.try_borrow()?;
+            signal.sender.send(reason.clone());
+            signal.shared_id
+        };
         if let Some(id) = shared_id {
-            let wire_reason = serialize(&ctx, reason, Opt(None)).ok();
+            let wire_reason = serialize(ctx, reason, Opt(None)).ok();
             let watchers = {
                 let mut map = abort_hub().lock().unwrap();
                 if let Some(entry) = map.get_mut(&id) {
@@ -265,7 +324,7 @@ impl<'js> AbortSignal<'js> {
 
         let event = lexe_events::event::Event::new(rquickjs::Coerced("abort".into()), Opt(None))?;
         let event = Class::instance(ctx.clone(), event)?;
-        Self::evt_dispatch_event(This(this.0.into_inner()), ctx, event.into_value())?;
+        Self::evt_dispatch_event(This(target.into_inner()), ctx.clone(), event.into_value())?;
         Ok(())
     }
 
@@ -472,23 +531,14 @@ fn extract_abort_signal_handle<'js>(
     let Ok(cls) = Class::<AbortSignal<'js>>::from_value(value) else {
         return Ok(None);
     };
-    if !for_wire {
-        return Ok(Some(Arc::new(TransferredAbortSignalHandle {
-            shared_id: 0,
-        })));
+    if !cls.try_borrow()?.transferable {
+        return Ok(None);
     }
-    let (transferable, detached) = {
-        let borrow = cls.borrow();
-        (borrow.transferable, borrow.detached)
+    let shared_id = if for_wire {
+        ensure_shared_id(ctx, &cls)
+    } else {
+        0
     };
-    if !transferable || detached {
-        return Err(throw_data_clone_err(
-            ctx,
-            "AbortSignal could not be cloned.",
-        ));
-    }
-    let shared_id = ensure_shared_id(ctx, &cls);
-    cls.borrow_mut().detached = true;
     Ok(Some(Arc::new(TransferredAbortSignalHandle { shared_id })))
 }
 
@@ -506,24 +556,14 @@ fn transfer_abort_signal<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Opti
     let Ok(cls) = Class::<AbortSignal<'js>>::from_value(value) else {
         return Ok(None);
     };
-    let (transferable, detached) = {
-        let borrow = cls.borrow();
-        (borrow.transferable, borrow.detached)
-    };
-    if !transferable {
+    if !cls.try_borrow()?.transferable {
         return Err(throw_data_clone_err(
             ctx,
-            "AbortSignal could not be cloned.",
+            "AbortSignal could not be transferred.",
         ));
     }
-    if detached {
-        return Err(throw_data_clone_err(
-            ctx,
-            "AbortSignal has already been detached.",
-        ));
-    }
+    // The source remains usable and may be shared with multiple recipients.
     let shared_id = ensure_shared_id(ctx, &cls);
-    cls.borrow_mut().detached = true;
     Ok(Some(build_transferred_signal(ctx, shared_id)?))
 }
 

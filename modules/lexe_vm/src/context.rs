@@ -15,15 +15,16 @@ use std::{
 use lexe_utils::event_loop::{register_runtime_cleanup, rt_key_from_ptr};
 use rquickjs::{
     atom::PredefinedAtom,
+    class::Trace,
     function::{Opt, This},
     object::Property,
-    qjs, Ctx, Error, Exception, Function, IntoJs, Object, Result, Value,
+    qjs, Class, Ctx, Error, Exception, Function, IntoJs, JsLifetime, Object, Result, Value,
 };
 
 use crate::{
     errors::{
         into_raw_value, make_dynamic_import_missing_error, throw_invalid_arg_type,
-        throw_invalid_arg_value, transfer_exception, JsCString, VmPrimordials,
+        throw_invalid_arg_value, transfer_exception, VmPrimordials,
     },
     interrupt,
 };
@@ -51,21 +52,12 @@ pub struct ContextMeta {
 
 unsafe impl Send for ContextMeta {}
 
-struct StoredDynamicImportHook {
-    kind: StoredImportHookKind,
+#[derive(JsLifetime, Trace)]
+#[rquickjs::class]
+struct CustomImportBinding<'js> {
+    callback: Function<'js>,
+    referencing: Value<'js>,
 }
-
-enum StoredImportHookKind {
-    None,
-    UseMainContextDefaultLoader,
-    Custom {
-        callback: qjs::JSValue,
-        referencing: qjs::JSValue,
-        cb_ctx: *mut qjs::JSContext,
-    },
-}
-
-unsafe impl Send for StoredDynamicImportHook {}
 
 pub enum DynamicImportSpec<'js> {
     Missing,
@@ -74,11 +66,6 @@ pub enum DynamicImportSpec<'js> {
         callback: Function<'js>,
         referencing: Value<'js>,
     },
-}
-
-struct ActiveImportScopeEntry {
-    target_ctx: *mut qjs::JSContext,
-    hook: StoredDynamicImportHook,
 }
 
 struct SyntheticEntry {
@@ -103,8 +90,6 @@ pub struct RuntimeVmState {
     next_module_id: u64,
     child_contexts: HashMap<u64, ContextMeta>,
     child_ctx_ptrs: HashMap<usize, bool>,
-    active_import_hooks: Vec<ActiveImportScopeEntry>,
-    named_import_hooks: HashMap<(usize, String), StoredDynamicImportHook>,
     synthetic_callbacks: HashMap<usize, SyntheticEntry>,
 }
 
@@ -113,18 +98,6 @@ unsafe impl Send for RuntimeVmState {}
 fn runtime_states() -> &'static Mutex<HashMap<usize, RuntimeVmState>> {
     static STATES: OnceLock<Mutex<HashMap<usize, RuntimeVmState>>> = OnceLock::new();
     STATES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-unsafe fn free_stored_import_hook(rt: *mut qjs::JSRuntime, hook: StoredDynamicImportHook) {
-    if let StoredImportHookKind::Custom {
-        callback,
-        referencing,
-        ..
-    } = hook.kind
-    {
-        qjs::JS_FreeValueRT(rt, callback);
-        qjs::JS_FreeValueRT(rt, referencing);
-    }
 }
 
 fn cleanup_runtime_vm_state(rt_ptr: *mut c_void) {
@@ -140,12 +113,6 @@ fn cleanup_runtime_vm_state(rt_ptr: *mut c_void) {
     };
 
     unsafe {
-        for entry in state.active_import_hooks.drain(..) {
-            free_stored_import_hook(rt, entry.hook);
-        }
-        for (_, hook) in state.named_import_hooks.drain() {
-            free_stored_import_hook(rt, hook);
-        }
         for (_, syn) in state.synthetic_callbacks.drain() {
             qjs::JS_FreeValueRT(rt, syn.callback);
             qjs::JS_FreeValueRT(rt, syn.module_js);
@@ -240,8 +207,6 @@ pub fn ensure_runtime_state(ctx: &Ctx<'_>) -> Result<*mut qjs::JSRuntime> {
             next_module_id: 0,
             child_contexts: HashMap::new(),
             child_ctx_ptrs: HashMap::new(),
-            active_import_hooks: Vec::new(),
-            named_import_hooks: HashMap::new(),
             synthetic_callbacks: HashMap::new(),
         },
     );
@@ -1049,10 +1014,8 @@ pub fn drain_child_microtasks_if_needed(
     let rt = unsafe { qjs::JS_GetRuntime(target_ctx) };
     loop {
         let rc = unsafe { qjs::JS_ExecutePendingJobForContext(rt, target_ctx) };
-        if let Some(err) = unsafe { guard.map_triggered_error(target_ctx, parent_ctx) } {
-            // A promise callback may have queued its successor before the
-            // interrupt. It must not resume after the timeout guard is gone.
-            unsafe { qjs::JS_DiscardPendingJobsForContext(target_ctx) };
+        if let Some(err) = unsafe { guard.map_triggered_error(target_ctx, parent_ctx, after_eval) }
+        {
             return Err(err);
         }
         if rc == 0 {
@@ -1180,84 +1143,24 @@ pub fn parse_dynamic_import_option<'js>(
     ))
 }
 
-fn to_stored_import_hook(ctx: &Ctx<'_>, spec: &DynamicImportSpec<'_>) -> StoredDynamicImportHook {
-    let ctx_ptr = ctx.as_raw().as_ptr();
+// The bytecode owns the callback and its referrer. Both participate in GC,
+// including the cycle when compileFunction is itself the referrer.
+pub fn import_binding<'js>(ctx: &Ctx<'js>, spec: DynamicImportSpec<'js>) -> Result<Value<'js>> {
+    ensure_runtime_state(ctx)?;
     match spec {
-        DynamicImportSpec::Missing => StoredDynamicImportHook {
-            kind: StoredImportHookKind::None,
-        },
-        DynamicImportSpec::MainContextDefaultLoader => StoredDynamicImportHook {
-            kind: StoredImportHookKind::UseMainContextDefaultLoader,
-        },
+        DynamicImportSpec::Missing => Ok(Value::new_null(ctx.clone())),
+        DynamicImportSpec::MainContextDefaultLoader => Ok(Value::new_bool(ctx.clone(), true)),
         DynamicImportSpec::Custom {
             callback,
             referencing,
-        } => StoredDynamicImportHook {
-            kind: StoredImportHookKind::Custom {
-                callback: unsafe { qjs::JS_DupValue(ctx_ptr, callback.as_raw()) },
-                referencing: unsafe { qjs::JS_DupValue(ctx_ptr, referencing.as_raw()) },
-                cb_ctx: ctx_ptr,
+        } => Ok(Class::instance(
+            ctx.clone(),
+            CustomImportBinding {
+                callback,
+                referencing,
             },
-        },
-    }
-}
-
-pub fn register_named_import_hook(
-    ctx: &Ctx<'_>,
-    target_ctx: *mut qjs::JSContext,
-    name: &str,
-    spec: &DynamicImportSpec<'_>,
-) -> Result<()> {
-    let rt = ensure_runtime_state(ctx)?;
-    let key = (target_ctx as usize, name.to_string());
-    let mut states = runtime_states().lock().unwrap();
-    let state = states.get_mut(&(rt as usize)).ok_or(Error::Unknown)?;
-    if matches!(spec, DynamicImportSpec::Missing) {
-        if let Some(old) = state.named_import_hooks.remove(&key) {
-            unsafe { free_stored_import_hook(rt, old) };
-        }
-        return Ok(());
-    }
-    let hook = to_stored_import_hook(ctx, spec);
-    if let Some(old) = state.named_import_hooks.insert(key, hook) {
-        unsafe { free_stored_import_hook(rt, old) };
-    }
-    Ok(())
-}
-
-pub struct DynamicImportGuard {
-    rt: *mut qjs::JSRuntime,
-    active: bool,
-}
-
-impl DynamicImportGuard {
-    pub fn enter(
-        ctx: &Ctx<'_>,
-        target_ctx: *mut qjs::JSContext,
-        spec: &DynamicImportSpec<'_>,
-    ) -> Result<Self> {
-        let rt = ensure_runtime_state(ctx)?;
-        let hook = to_stored_import_hook(ctx, spec);
-        let mut states = runtime_states().lock().unwrap();
-        let state = states.get_mut(&(rt as usize)).ok_or(Error::Unknown)?;
-        state
-            .active_import_hooks
-            .push(ActiveImportScopeEntry { target_ctx, hook });
-        Ok(Self { rt, active: true })
-    }
-}
-
-impl Drop for DynamicImportGuard {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        let mut states = runtime_states().lock().unwrap();
-        if let Some(state) = states.get_mut(&(self.rt as usize)) {
-            if let Some(entry) = state.active_import_hooks.pop() {
-                unsafe { free_stored_import_hook(self.rt, entry.hook) };
-            }
-        }
+        )?
+        .into_value()),
     }
 }
 
@@ -1340,32 +1243,9 @@ enum ResolvedHookAction {
     },
 }
 
-unsafe fn clone_action_from_hook(
-    state: &RuntimeVmState,
-    hook: &StoredDynamicImportHook,
-) -> ResolvedHookAction {
-    match &hook.kind {
-        StoredImportHookKind::None => ResolvedHookAction::Missing,
-        StoredImportHookKind::UseMainContextDefaultLoader => ResolvedHookAction::DefaultLoader {
-            main_ctx: state.main_ctx.0,
-        },
-        StoredImportHookKind::Custom {
-            callback,
-            referencing,
-            cb_ctx,
-        } => ResolvedHookAction::Custom {
-            callback: qjs::JS_DupValue(*cb_ctx, *callback),
-            referencing: qjs::JS_DupValue(*cb_ctx, *referencing),
-            cb_ctx: *cb_ctx,
-            promise_unwrap_helper: qjs::JS_DupValue(*cb_ctx, state.promise_unwrap_helper),
-            module_unwrap_fn: state.module_unwrap_fn.map(|f| qjs::JS_DupValue(*cb_ctx, f)),
-        },
-    }
-}
-
 unsafe extern "C" fn vm_dynamic_import_hook(
     ctx: *mut qjs::JSContext,
-    basename: qjs::JSValue,
+    binding: qjs::JSValue,
     specifier: qjs::JSValue,
     attributes: qjs::JSValue,
     loader_ctx: *mut *mut qjs::JSContext,
@@ -1373,33 +1253,30 @@ unsafe extern "C" fn vm_dynamic_import_hook(
 ) -> qjs::JSValue {
     let rt = opaque as *mut qjs::JSRuntime;
     let caller_ctx = Ctx::from_raw(NonNull::new_unchecked(ctx));
-    let base_val = Value::from_raw(caller_ctx.clone(), qjs::JS_DupValue(ctx, basename));
-    let base_name = JsCString::from_value(&caller_ctx, &base_val)
-        .ok()
-        .and_then(|s| s.as_str().ok().map(|str_ref| str_ref.to_string()));
-    drop(base_val);
-
+    let binding = Value::from_raw(caller_ctx.clone(), qjs::JS_DupValue(ctx, binding));
+    let custom = binding
+        .as_object()
+        .and_then(Class::<CustomImportBinding>::from_object);
     let action = {
         let states = runtime_states().lock().unwrap();
         let Some(state) = states.get(&(rt as usize)) else {
             return qjs::JS_UNINITIALIZED;
         };
-        if let Some(top) = state
-            .active_import_hooks
-            .iter()
-            .rev()
-            .find(|e| e.target_ctx == ctx)
-        {
-            clone_action_from_hook(state, &top.hook)
-        } else if let Some(name) = base_name.as_ref() {
-            if let Some(named) = state.named_import_hooks.get(&(ctx as usize, name.clone())) {
-                clone_action_from_hook(state, named)
-            } else if state.child_ctx_ptrs.contains_key(&(ctx as usize)) {
-                ResolvedHookAction::Missing
-            } else {
-                ResolvedHookAction::NotHandled
+        if let Some(custom) = custom.as_ref() {
+            let hook = custom.borrow();
+            let cb_ctx = hook.callback.ctx().as_raw().as_ptr();
+            ResolvedHookAction::Custom {
+                callback: qjs::JS_DupValue(cb_ctx, hook.callback.as_raw()),
+                referencing: qjs::JS_DupValue(cb_ctx, hook.referencing.as_raw()),
+                cb_ctx,
+                promise_unwrap_helper: qjs::JS_DupValue(cb_ctx, state.promise_unwrap_helper),
+                module_unwrap_fn: state.module_unwrap_fn.map(|f| qjs::JS_DupValue(cb_ctx, f)),
             }
-        } else if state.child_ctx_ptrs.contains_key(&(ctx as usize)) {
+        } else if binding.as_bool() == Some(true) {
+            ResolvedHookAction::DefaultLoader {
+                main_ctx: state.main_ctx.0,
+            }
+        } else if !binding.is_undefined() || state.child_ctx_ptrs.contains_key(&(ctx as usize)) {
             ResolvedHookAction::Missing
         } else {
             ResolvedHookAction::NotHandled

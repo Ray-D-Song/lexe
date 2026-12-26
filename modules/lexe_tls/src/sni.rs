@@ -49,7 +49,8 @@ mod tests {
 
     fn empty_context() -> Arc<SecureContext> {
         Arc::new(SecureContext {
-            ca: Vec::new(),
+            ca: None,
+            allow_partial_trust_chain: false,
             cert_chain: Vec::new(),
             key: None,
             passphrase: None,

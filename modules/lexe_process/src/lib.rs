@@ -216,6 +216,7 @@ fn queue_tick<'js>(ctx: Ctx<'js>, cb: Function<'js>) -> Result<()> {
 fn fatal_exit<'js>(ctx: Ctx<'js>, message: String, error: Value<'js>) -> Result<()> {
     if let Some(worker) = lifecycle::WorkerExit::current(&ctx) {
         worker.fail(
+            &ctx,
             error
                 .as_exception()
                 .map(lexe_utils::error::WorkerError::capture)
@@ -480,7 +481,15 @@ fn build_env_proxy<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
             },
             defineProperty(t, p, desc) {
               if (typeof p !== "string") return Reflect.defineProperty(t, p, desc);
-              if ("value" in desc) setFn(p, String(desc.value));
+              if (!Object.hasOwn(desc, "value") || !desc.configurable || !desc.enumerable || !desc.writable) {
+                const reason = Object.hasOwn(desc, "get") || Object.hasOwn(desc, "set")
+                  ? "does not accept an accessor(getter/setter) descriptor"
+                  : "only accepts a configurable, writable, and enumerable data descriptor";
+                throw Object.assign(new TypeError("'process.env' " + reason), {
+                  code: "ERR_INVALID_OBJECT_DEFINE_PROPERTY"
+                });
+              }
+              setFn(p, String(desc.value));
               return true;
             },
           });

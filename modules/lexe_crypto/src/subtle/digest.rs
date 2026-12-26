@@ -1,6 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use lexe_utils::{bytes::ObjectBytes, object::ObjectExt, result::ResultExt};
+use lexe_utils::{object::ObjectExt, result::ResultExt};
 use rquickjs::{ArrayBuffer, Ctx, Result, Value};
 
 use crate::{
@@ -12,7 +12,7 @@ use crate::{
 pub async fn subtle_digest<'js>(
     ctx: Ctx<'js>,
     algorithm: Value<'js>,
-    data: ObjectBytes<'js>,
+    data: super::InputBytes,
 ) -> Result<ArrayBuffer<'js>> {
     let algorithm = if let Some(algorithm) = algorithm.as_string() {
         algorithm.to_string().or_throw(&ctx)?
@@ -21,7 +21,7 @@ pub async fn subtle_digest<'js>(
     };
 
     let hash_algorithm = HashAlgorithm::try_from(algorithm.as_str()).or_throw(&ctx)?;
-    let bytes = digest(&hash_algorithm, data.as_bytes(&ctx)?);
+    let bytes = digest(&hash_algorithm, &data.0);
     ArrayBuffer::new(ctx, bytes)
 }
 

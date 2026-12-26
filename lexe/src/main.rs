@@ -25,6 +25,9 @@ mod repl;
 mod signal_bridge;
 mod worker_isolate;
 
+#[cfg(not(target_family = "wasm"))]
+use std::io::{IsTerminal, Read};
+
 use constcat::concat;
 #[cfg(not(target_family = "wasm"))]
 use lexe::{executable, upgrade};
@@ -235,8 +238,10 @@ async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     // An eval or embedded entry can send a signal during its first turn.
     // The interactive REPL handles Ctrl+C itself.
     #[cfg(not(target_family = "wasm"))]
-    if embedded_bytecode.is_some() || argv().len() > 1 {
-        signal_bridge::install(&vm).await?;
+    {
+        let interactive =
+            embedded_bytecode.is_none() && argv().len() <= 1 && std::io::stdin().is_terminal();
+        signal_bridge::install(&vm, interactive).await?;
     }
 
     for file in imports {
@@ -498,6 +503,7 @@ Usage:
   lexe -v | --version
   lexe -h | --help
   lexe -e | --eval <source>
+  lexe - [arguments]   Read the program from stdin
   lexe --import <file> [--import <file> ...] <main.js>
   lexe compile <input.js> [output] [options]
   lexe test <test_args>
@@ -544,6 +550,34 @@ Options:
     );
 }
 
+#[cfg(not(target_family = "wasm"))]
+async fn run_stdin(vm: &Vm) {
+    let mut source = Vec::new();
+    if let Err(err) = std::io::stdin().read_to_end(&mut source) {
+        eprintln!("Failed to read stdin: {err}");
+        EXIT_CODE.store(1, Ordering::Relaxed);
+        return;
+    }
+    if source.is_empty() {
+        return;
+    }
+    vm.run_with(|ctx| {
+        let globals = ctx.globals();
+        globals.set("__filename", "[stdin]")?;
+        globals.set("__dirname", ".")?;
+        if let Some(module) = globals.get::<_, rquickjs::Value>("module")?.as_object() {
+            module.set("id", "[stdin]")?;
+            module.set("path", ".")?;
+            if let Ok(cwd) = std::env::current_dir() {
+                module.set("filename", cwd.join("[stdin]").to_string_lossy().as_ref())?;
+            }
+        }
+        Ok(())
+    })
+    .await;
+    vm.run(source, false, false).await;
+}
+
 async fn start_cli(vm: &Vm, embedded_bytecode: Option<&[u8]>) {
     if let Some(module) = embedded_bytecode {
         let exe = std::env::current_exe().ok();
@@ -555,7 +589,12 @@ async fn start_cli(vm: &Vm, embedded_bytecode: Option<&[u8]>) {
     if args.len() <= 1 {
         #[cfg(not(target_family = "wasm"))]
         {
-            repl::run_repl(&vm.ctx).await;
+            if !std::io::stdin().is_terminal() {
+                run_stdin(vm).await;
+            } else if let Err(err) = repl::run_repl(&vm.ctx).await {
+                eprintln!("REPL: {err}");
+                EXIT_CODE.store(1, Ordering::Relaxed);
+            }
         }
         #[cfg(target_family = "wasm")]
         {
@@ -574,6 +613,8 @@ async fn start_cli(vm: &Vm, embedded_bytecode: Option<&[u8]>) {
             usage();
             return;
         },
+        #[cfg(not(target_family = "wasm"))]
+        "-" => return run_stdin(vm).await,
         "-e" | "--eval" => {
             if i + 1 >= args.len() {
                 eprintln!("-e requires an argument");

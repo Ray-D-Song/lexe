@@ -35,7 +35,6 @@ use lexe_utils::{
         classify_accept_error, warn_accept_fatal, warn_connection_init, AcceptBackoff,
         AcceptErrorAction,
     },
-    bytes::ObjectBytes,
     ctx::next_tick,
     event_loop::{self, EventLoopRef},
     module::{export_default, ModuleInfo},
@@ -63,10 +62,9 @@ use tokio_stream::{wrappers::UnboundedReceiverStream, StreamExt};
 
 use crate::{
     headers::{
-        header_value_to_list_with_kind, parse_write_or_end_args, throw_coded,
-        throw_content_length_mismatch, throw_headers_sent, validate_header_name,
-        validate_header_name_str, validate_header_value, validate_header_value_str, ErrorKind,
-        HeaderStore,
+        early_hint_link, header_value_to_list_with_kind, parse_write_or_end_args, reject_write,
+        throw_coded, throw_content_length_mismatch, throw_headers_sent, validate_header_name,
+        validate_header_name_str, validate_header_value, ErrorKind, HeaderStore,
     },
     io::{wait_destroy, HttpServerIo, ResponseTrailers, WriteCmd},
     lenient_http1::{serve_lenient_connection, LenientClientError, LenientConnConfig},
@@ -225,7 +223,7 @@ enum Listener {
 }
 
 enum AcceptedStream {
-    Tcp(tokio::net::TcpStream),
+    Tcp(tokio::net::TcpStream, std::net::SocketAddr),
     #[cfg(unix)]
     Unix(UnixStream),
     #[cfg(windows)]
@@ -235,20 +233,18 @@ enum AcceptedStream {
 impl AcceptedStream {
     fn drop_info<'js>(&self, ctx: &Ctx<'js>) -> Result<Object<'js>> {
         let obj = Object::new(ctx.clone())?;
-        if let Self::Tcp(stream) = self {
+        if let Self::Tcp(stream, remote) = self {
             if let Ok(local) = stream.local_addr() {
                 obj.set("localAddress", local.ip().to_string())?;
                 obj.set("localPort", local.port())?;
                 obj.set("localFamily", if local.is_ipv4() { "IPv4" } else { "IPv6" })?;
             }
-            if let Ok(remote) = stream.peer_addr() {
-                obj.set("remoteAddress", remote.ip().to_string())?;
-                obj.set("remotePort", remote.port())?;
-                obj.set(
-                    "remoteFamily",
-                    if remote.is_ipv4() { "IPv4" } else { "IPv6" },
-                )?;
-            }
+            obj.set("remoteAddress", remote.ip().to_string())?;
+            obj.set("remotePort", remote.port())?;
+            obj.set(
+                "remoteFamily",
+                if remote.is_ipv4() { "IPv4" } else { "IPv6" },
+            )?;
         }
         Ok(obj)
     }
@@ -276,9 +272,22 @@ pub(crate) enum ResponseSink {
 // its JS owner reachable until we can notify an interrupted pipeline.
 type PendingResponse<'js> = Rc<RefCell<Option<Class<'js, ServerResponse<'js>>>>>;
 
-struct ActiveResponseGuard {
+pub(crate) struct ActiveResponseGuard {
     active_requests: Arc<AtomicUsize>,
     activity_tx: mpsc::UnboundedSender<()>,
+}
+
+impl ActiveResponseGuard {
+    pub(crate) fn new(
+        active_requests: Arc<AtomicUsize>,
+        activity_tx: mpsc::UnboundedSender<()>,
+    ) -> Self {
+        active_requests.fetch_add(1, Ordering::Relaxed);
+        Self {
+            active_requests,
+            activity_tx,
+        }
+    }
 }
 
 impl Drop for ActiveResponseGuard {
@@ -337,7 +346,7 @@ impl Listener {
             Self::Tcp(listener) => listener
                 .accept()
                 .await
-                .map(|(stream, _)| AcceptedStream::Tcp(stream)),
+                .map(|(stream, peer)| AcceptedStream::Tcp(stream, peer)),
             #[cfg(unix)]
             Self::Unix(listener) => listener
                 .accept()
@@ -367,6 +376,7 @@ pub struct IncomingMessage<'js> {
     trailers_distinct: Option<Object<'js>>,
     body: Vec<u8>,
     total_body_bytes: usize,
+    decoder: lexe_string_decoder::StreamDecoder,
     complete: bool,
     end_emitted: bool,
     paused: bool,
@@ -420,6 +430,7 @@ impl<'js> IncomingMessage<'js> {
             headers_distinct: None,
             trailers_distinct: None,
             body: Vec::new(),
+            decoder: Default::default(),
             total_body_bytes: 0,
             complete: false,
             end_emitted: false,
@@ -506,28 +517,48 @@ impl<'js> IncomingMessage<'js> {
     fn connection(&self) -> Value<'js> {
         self.socket.clone()
     }
+    #[qjs(get, enumerable)]
+    fn readable_encoding(&self) -> Option<&'static str> {
+        self.decoder.encoding()
+    }
+    pub fn set_encoding(
+        this: This<Class<'js, Self>>,
+        ctx: Ctx<'js>,
+        label: Opt<Option<rquickjs::CString<'js>>>,
+    ) -> Result<Class<'js, Self>> {
+        this.borrow_mut().decoder.set(ctx, label)?;
+        Ok(this.0)
+    }
     pub fn read(
         this: This<Class<'js, Self>>,
         ctx: Ctx<'js>,
         size: Opt<Option<usize>>,
     ) -> Result<Value<'js>> {
         let size = size.0.flatten();
+        lexe_string_decoder::StreamDecoder::check_size(&ctx, size)?;
         if size == Some(0) {
             return Ok(Null.into_value(ctx));
         }
+        let mut m = this.borrow_mut();
         let chunk = {
-            let mut m = this.borrow_mut();
-            if m.body.is_empty() {
+            if m.body.is_empty()
+                && m.decoder.buffered_units() == 0
+                && !(m.complete && m.decoder.has_pending())
+            {
                 return Ok(Null.into_value(ctx));
             }
             m.did_read = true;
             m.flow_changed.notify_one();
             match size {
-                Some(n) if n < m.body.len() => m.body.drain(..n).collect(),
+                Some(n) if n <= m.decoder.buffered_units() => Vec::new(),
+                Some(n) if m.decoder.encoding().is_none() && n < m.body.len() => {
+                    m.body.drain(..n).collect()
+                },
                 _ => std::mem::take(&mut m.body),
             }
         };
-        Buffer(chunk).into_js(&ctx)
+        let eof = m.complete && m.body.is_empty();
+        m.decoder.read(&ctx, chunk, eof, size)
     }
     pub fn pause(this: This<Class<'js, Self>>) -> Class<'js, Self> {
         {
@@ -630,6 +661,7 @@ impl<'js> IncomingMessage<'js> {
             headers_distinct: None,
             trailers_distinct: None,
             body: Vec::new(),
+            decoder: Default::default(),
             total_body_bytes: 0,
             complete: false,
             end_emitted: false,
@@ -666,6 +698,7 @@ impl<'js> IncomingMessage<'js> {
             headers_distinct: None,
             trailers_distinct: None,
             body: Vec::new(),
+            decoder: Default::default(),
             total_body_bytes: 0,
             complete: false,
             end_emitted: false,
@@ -716,10 +749,7 @@ impl<'js> IncomingMessage<'js> {
         };
         match action {
             Action::EmitData => {
-                let chunk = Buffer(data.to_vec())
-                    .into_js(ctx)
-                    .unwrap_or_else(|_| Undefined.into_value(ctx.clone()));
-                let _ = Self::emit_str(this.clone(), ctx, "data", vec![chunk], false);
+                Self::emit_data(this, ctx, data.to_vec(), false);
             },
             Action::EmitReadable => {
                 let _ = Self::emit_str(this.clone(), ctx, "readable", vec![], false);
@@ -753,7 +783,24 @@ impl<'js> IncomingMessage<'js> {
         }
     }
 
+    fn emit_data(this: &Class<'js, Self>, ctx: &Ctx<'js>, bytes: Vec<u8>, eof: bool) {
+        let chunk = this.borrow_mut().decoder.read(ctx, bytes, eof, None);
+        if let Ok(value) = chunk {
+            if !value.is_null() {
+                let _ = Self::emit_str(this.clone(), ctx, "data", vec![value], false);
+            }
+        }
+    }
+
     fn emit_end_and_close(this: &Class<'js, Self>, ctx: &Ctx<'js>) {
+        if this.borrow().decoder.has_pending() {
+            if this.borrow().has_listener_str("readable") && !this.borrow().has_listener_str("data")
+            {
+                let _ = Self::emit_str(this.clone(), ctx, "readable", vec![], false);
+            } else {
+                Self::emit_data(this, ctx, Vec::new(), true);
+            }
+        }
         let _ = Self::emit_str(this.clone(), ctx, "end", vec![], false);
         let should_close = {
             let mut m = this.borrow_mut();
@@ -778,7 +825,7 @@ impl<'js> IncomingMessage<'js> {
                     return Ok(());
                 }
                 let can_flow = m.flowing == Some(true) || m.has_listener_str("data");
-                if can_flow && !m.body.is_empty() {
+                if can_flow && (!m.body.is_empty() || m.decoder.buffered_units() > 0) {
                     m.did_read = true;
                     m.flow_changed.notify_one();
                     Some(std::mem::take(&mut m.body))
@@ -787,10 +834,7 @@ impl<'js> IncomingMessage<'js> {
                 }
             };
             if let Some(bytes) = chunk_opt {
-                let chunk = Buffer(bytes)
-                    .into_js(&ctx)
-                    .unwrap_or_else(|_| Undefined.into_value(ctx.clone()));
-                let _ = Self::emit_str(this.0.clone(), &ctx, "data", vec![chunk], false);
+                Self::emit_data(&this, &ctx, bytes, false);
                 continue;
             }
             let should_end = {
@@ -832,7 +876,7 @@ impl<'js> IncomingMessage<'js> {
         arr.set(4, m.destroyed)?;
         arr.set(5, m.closed)?;
         arr.set(6, m.did_read)?;
-        arr.set(7, m.body.len() as f64)?;
+        arr.set(7, (m.body.len() + m.decoder.buffered_units()) as f64)?;
         arr.set(8, m.errored.clone())?;
         arr.into_js(&ctx)
     }
@@ -866,10 +910,6 @@ impl<'js> IncomingMessage<'js> {
   }
 
   const kPipes = Symbol("lexe.http.incoming.pipes");
-  const kDecoder = Symbol("lexe.http.incoming.decoder");
-  const kEncoding = Symbol("lexe.http.incoming.encoding");
-  const kWrappedListeners = Symbol("lexe.http.incoming.wrapped");
-
   function makeState(stream) {
     const s = stateFn.call(stream);
     const len = s[7];
@@ -914,21 +954,10 @@ impl<'js> IncomingMessage<'js> {
     _readableState: { get() { return makeState(this); }, configurable: true },
   });
 
-  function decodeChunk(stream, chunk) {
-    if (chunk === null || chunk === undefined) return chunk;
-    const dec = stream[kDecoder];
-    if (!dec) return chunk;
-    if (typeof chunk === "string") return chunk;
-    if (typeof dec.write === "function") return dec.write(chunk);
-    if (typeof dec.decode === "function") return dec.decode(chunk, { stream: true });
-    return Buffer.isBuffer(chunk) ? chunk.toString(stream[kEncoding]) : chunk;
-  }
-
   const origRead = proto.read;
   if (typeof origRead === "function") {
     proto.read = function (size) {
-      const chunk = origRead.call(this, size);
-      const out = decodeChunk(this, chunk);
+      const out = origRead.call(this, size);
       const s = stateFn.call(this);
       if (s[0] && s[7] === 0 && !s[1] && !s[2] && !s[4]) {
         queueMicrotask(() => {
@@ -938,20 +967,6 @@ impl<'js> IncomingMessage<'js> {
       return out;
     };
   }
-
-  proto.setEncoding = function (encoding) {
-    const enc = String(encoding);
-    this[kEncoding] = enc;
-    if (typeof require === "function") {
-      try {
-        const { StringDecoder } = require("node:string_decoder");
-        this[kDecoder] = new StringDecoder(enc);
-        return this;
-      } catch {}
-    }
-    this[kDecoder] = new TextDecoder(enc);
-    return this;
-  };
 
   proto.pipe = function (dest, options) {
     const src = this;
@@ -966,8 +981,6 @@ impl<'js> IncomingMessage<'js> {
     }
 
     let cleaned = false;
-    let pausedByPipe = false;
-
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
@@ -976,27 +989,39 @@ impl<'js> IncomingMessage<'js> {
       src.off("close", onClose);
       if (typeof dest.off === "function") {
         dest.off("drain", onDrain);
-        dest.off("close", cleanup);
-        dest.off("finish", cleanup);
+        dest.off("close", onDestClose);
+        dest.off("finish", onDestClose);
       }
       const arr = src[kPipes];
       if (arr) {
-        const idx = arr.findIndex((p) => p.dest === dest);
+        const idx = arr.indexOf(pipe);
         if (idx !== -1) arr.splice(idx, 1);
       }
     };
 
+    const pipe = { dest, cleanup, waiting: false };
     const onDrain = () => {
-      if (pausedByPipe) {
-        pausedByPipe = false;
-        src.resume();
-      }
+      if (!pipe.waiting) return;
+      pipe.waiting = false;
+      if (!list.some((p) => p.waiting)) src.resume();
+    };
+
+    const onDestClose = () => {
+      cleanup();
+      // A closed destination cannot emit the drain we were waiting for.
+      onDrain();
     };
 
     const onData = (chunk) => {
       const ok = dest.write(chunk);
       if (ok === false && !cleaned) {
-        pausedByPipe = true;
+        // A proxy can receive headers after its downstream has disconnected.
+        // In that case write() rejects the chunk, it is not backpressure.
+        if (dest.destroyed || dest.writableFinished) {
+          cleanup();
+          return;
+        }
+        pipe.waiting = true;
         src.pause();
       }
     };
@@ -1012,11 +1037,11 @@ impl<'js> IncomingMessage<'js> {
       cleanup();
     };
 
-    list.push({ dest, cleanup });
+    list.push(pipe);
     if (typeof dest.on === "function") {
       dest.on("drain", onDrain);
-      dest.once("close", cleanup);
-      dest.once("finish", cleanup);
+      dest.once("close", onDestClose);
+      dest.once("finish", onDestClose);
     }
     if (typeof dest.emit === "function") {
       dest.emit("pipe", src);
@@ -1071,20 +1096,7 @@ impl<'js> IncomingMessage<'js> {
     proto[m] = function (ev, listener) {
       if (ev === "data" && typeof listener === "function") {
         flowingFn.call(this, true);
-        let map = this[kWrappedListeners];
-        if (!map) {
-          map = new WeakMap();
-          this[kWrappedListeners] = map;
-        }
-        let wrapped = map.get(listener);
-        if (!wrapped) {
-          const stream = this;
-          wrapped = function (chunk) {
-            return listener.call(this, decodeChunk(stream, chunk));
-          };
-          map.set(listener, wrapped);
-        }
-        const ret = orig.call(this, ev, wrapped);
+        const ret = orig.call(this, ev, listener);
         queueMicrotask(() => {
           try {
             if (!this.isPaused()) drainFn.call(this);
@@ -1106,18 +1118,6 @@ impl<'js> IncomingMessage<'js> {
           });
         }
         return ret;
-      }
-      return orig.call(this, ev, listener);
-    };
-  }
-
-  for (const m of ["off", "removeListener"]) {
-    const orig = proto[m];
-    if (typeof orig !== "function") continue;
-    proto[m] = function (ev, listener) {
-      if (ev === "data" && typeof listener === "function" && this[kWrappedListeners]) {
-        const wrapped = this[kWrappedListeners].get(listener);
-        if (wrapped) return orig.call(this, ev, wrapped);
       }
       return orig.call(this, ev, listener);
     };
@@ -1385,6 +1385,10 @@ impl<'js> OutgoingMessage<'js> {
         args: Rest<Value<'js>>,
     ) -> Result<bool> {
         let (bytes, cb) = parse_write_or_end_args(&ctx, &args.0, false)?;
+        let ended = this.borrow().writable_finished;
+        if ended || this.borrow().destroyed {
+            return reject_write(&ctx, &this, cb, ended);
+        }
         let bytes = bytes.unwrap_or_default();
         let mut msg = this.borrow_mut();
         if msg.strict_content_length {
@@ -1462,7 +1466,6 @@ impl<'js> OutgoingMessage<'js> {
                 true
             } else {
                 msg.destroyed = true;
-                msg.writable_finished = true;
                 false
             }
         };
@@ -1622,7 +1625,7 @@ impl<'js> ServerResponse<'js> {
             loop {
                 let target = {
                     let res = this.borrow();
-                    if res.destroyed || res.writable_finished {
+                    if res.is_terminal() {
                         return Ok(());
                     }
                     res.written_body_bytes
@@ -1642,7 +1645,7 @@ impl<'js> ServerResponse<'js> {
                 }
                 let (drain, callbacks) = {
                     let mut res = this.borrow_mut();
-                    if res.destroyed || res.writable_finished {
+                    if res.is_terminal() {
                         return Ok(());
                     }
                     if target != res.written_body_bytes {
@@ -1664,6 +1667,10 @@ impl<'js> ServerResponse<'js> {
             }
         });
         Ok(())
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.writable_finished || self.destroyed
     }
 
     pub(crate) fn is_bodyless(&self) -> bool {
@@ -1689,7 +1696,7 @@ impl<'js> ServerResponse<'js> {
     fn start(&mut self) {
         if let Some(sink) = self.sink.take() {
             let (body_tx, body_rx) = mpsc::unbounded_channel();
-            let progress = (!self.writable_finished && !self.is_bodyless()).then(|| {
+            let progress = (!self.is_terminal() && !self.is_bodyless()).then(|| {
                 let (tx, rx) = watch::channel(0);
                 self.consumed = Some(rx);
                 tx
@@ -2062,42 +2069,42 @@ impl<'js> ServerResponse<'js> {
         args: Rest<Value<'js>>,
     ) -> Result<bool> {
         let (bytes, cb) = parse_write_or_end_args(&ctx, &args.0, false)?;
+        let ended = this.borrow().writable_finished;
+        if ended || this.borrow().destroyed {
+            return reject_write(&ctx, &this, cb, ended);
+        }
         let bytes = bytes.unwrap_or_default();
         let mut cb = cb;
         let mut watch_writes = false;
         let writable = {
             let mut res = this.borrow_mut();
-            if res.writable_finished || res.destroyed {
-                false
-            } else {
-                if res.strict_content_length && !res.is_bodyless() {
-                    if let Some(expected) = res.headers.get_content_length() {
-                        let next = res.written_body_bytes.saturating_add(bytes.len());
-                        if next > expected {
-                            return Err(throw_content_length_mismatch(&ctx, next, expected));
-                        }
+            if res.strict_content_length && !res.is_bodyless() {
+                if let Some(expected) = res.headers.get_content_length() {
+                    let next = res.written_body_bytes.saturating_add(bytes.len());
+                    if next > expected {
+                        return Err(throw_content_length_mismatch(&ctx, next, expected));
                     }
                 }
-                res.written_body_bytes = res.written_body_bytes.saturating_add(bytes.len());
-                res.body_started = true;
-                res.start();
-                if res.is_bodyless() || bytes.is_empty() {
-                    true
-                } else if res
-                    .body_tx
-                    .as_ref()
-                    .is_none_or(|tx| tx.send(ResponseFrame::Data(Bytes::from(bytes))).is_err())
-                {
-                    false
-                } else {
-                    let writable = res.writable_length() < res.high_water_mark;
-                    watch_writes = (cb.is_some() || !writable)
-                        && !res.need_drain
-                        && res.write_callbacks.is_empty();
-                    res.write_callbacks.extend(cb.take());
-                    res.need_drain |= !writable;
-                    writable
-                }
+            }
+            res.written_body_bytes = res.written_body_bytes.saturating_add(bytes.len());
+            res.body_started = true;
+            res.start();
+            if res.is_bodyless() || bytes.is_empty() {
+                true
+            } else if res
+                .body_tx
+                .as_ref()
+                .is_none_or(|tx| tx.send(ResponseFrame::Data(Bytes::from(bytes))).is_err())
+            {
+                false
+            } else {
+                let writable = res.writable_length() < res.high_water_mark;
+                watch_writes = (cb.is_some() || !writable)
+                    && !res.need_drain
+                    && res.write_callbacks.is_empty();
+                res.write_callbacks.extend(cb.take());
+                res.need_drain |= !writable;
+                writable
             }
         };
         if let Some(cb) = cb {
@@ -2121,7 +2128,7 @@ impl<'js> ServerResponse<'js> {
 
     #[qjs(get, enumerable)]
     fn writable_need_drain(&self) -> bool {
-        self.need_drain && !self.writable_finished && !self.destroyed
+        self.need_drain && !self.is_terminal()
     }
 
     #[qjs(get, enumerable)]
@@ -2137,7 +2144,7 @@ impl<'js> ServerResponse<'js> {
         let (raw_bytes, cb) = parse_write_or_end_args(&ctx, &args.0, true)?;
         let progress = {
             let mut res = this.borrow_mut();
-            if res.writable_finished || res.destroyed {
+            if res.is_terminal() {
                 drop(res);
                 if let Some(cb) = cb {
                     let _ = cb.defer::<()>(());
@@ -2185,9 +2192,14 @@ impl<'js> ServerResponse<'js> {
         if let Some((mut rx, target)) = progress {
             let write = HttpContext::new(&ctx, response.clone().into_inner(), "WRITEWRAP")?;
             ctx.clone().spawn_exit_simple(async move {
-                if rx.wait_for(|n| *n >= target).await.is_ok() {
-                    let _scope = write.enter()?;
+                let handed_off = rx.wait_for(|n| *n >= target).await.is_ok();
+                let _scope = write.enter()?;
+                if handed_off {
                     Self::notify_finished(response, ctx, cb)?;
+                } else {
+                    // end() already marked this response finished. The connection
+                    // cleanup no longer owns it if the body was dropped in flight.
+                    Self::destroy(This(response), ctx, Opt(None))?;
                 }
                 Ok(())
             });
@@ -2239,7 +2251,6 @@ impl<'js> ServerResponse<'js> {
                 true
             } else {
                 res.destroyed = true;
-                res.writable_finished = true;
                 res.body_tx.take();
                 res.sink.take();
                 res.write_callbacks.clear();
@@ -2458,34 +2469,14 @@ impl<'js> ServerResponse<'js> {
         if link_val.is_undefined() || link_val.is_null() {
             return Ok(());
         }
-        let link_header = if let Some(s) = link_val.as_string() {
-            let s = s.to_string()?;
-            validate_header_value_str(&ctx, "link", &s)?;
-            s
-        } else if let Some(arr) = link_val.as_array() {
-            let mut parts = Vec::with_capacity(arr.len());
+        let link_header = if let Some(arr) = link_val.as_array() {
+            let mut parts = Vec::with_capacity(arr.len().min(64));
             for item in arr.iter::<Value>() {
-                let item = item?;
-                let Some(s) = item.as_string() else {
-                    return Err(throw_coded(
-                        &ctx,
-                        ErrorKind::Type,
-                        "ERR_INVALID_ARG_VALUE",
-                        "The argument 'hints' must be an array or string of format \"</styles.css>; rel=preload; as=style\".",
-                    ));
-                };
-                let s = s.to_string()?;
-                validate_header_value_str(&ctx, "link", &s)?;
-                parts.push(s);
+                parts.push(early_hint_link(&ctx, &item?)?);
             }
             parts.join(", ")
         } else {
-            return Err(throw_coded(
-                &ctx,
-                ErrorKind::Type,
-                "ERR_INVALID_ARG_VALUE",
-                "The argument 'hints' must be an array or string of format \"</styles.css>; rel=preload; as=style\".",
-            ));
+            early_hint_link(&ctx, &link_val)?
         };
 
         if link_header.is_empty() {
@@ -3005,7 +2996,7 @@ impl<'js> Server<'js> {
                         let ctx3 = ctx2.clone();
                         let srv = server.clone();
                         let spawn_res = match stream {
-                            AcceptedStream::Tcp(stream) => spawn_tcp_connection(ctx3, srv, stream),
+                            AcceptedStream::Tcp(stream, peer) => spawn_tcp_connection(ctx3, srv, stream, peer),
                             #[cfg(unix)]
                             AcceptedStream::Unix(stream) => spawn_unix_connection(ctx3, srv, stream),
                             #[cfg(windows)]
@@ -3048,10 +3039,11 @@ fn spawn_tcp_connection<'js>(
     ctx: Ctx<'js>,
     server: Class<'js, Server<'js>>,
     stream: tokio::net::TcpStream,
+    peer: std::net::SocketAddr,
 ) -> Result<()> {
     let (socket_value, socket) = lexe_net::create_accepted_socket(&ctx, false)?;
     Socket::js_unref(This(socket.clone()));
-    Socket::set_addresses(&socket, &ctx, &stream)?;
+    Socket::set_address_pair(&socket, &ctx, Ok(peer), stream.local_addr())?;
     Socket::mark_connected(&socket);
     spawn_connection(ctx, server, socket_value, stream)
 }
@@ -3115,6 +3107,7 @@ pub(crate) fn attach_upgrade_writer<'js>(
 
 enum ConnectionOutcome {
     ClosedByServer,
+    Reset(Option<i32>),
     HyperResult(std::result::Result<(), hyper::Error>),
     LenientResult(std::result::Result<(), LenientClientError>),
 }
@@ -3254,7 +3247,10 @@ where
                         }
                         server_idle.as_mut().reset(tokio::time::Instant::now() + server_timeout);
                     },
-                    result = &mut lenient_conn => break ConnectionOutcome::LenientResult(result),
+                    result = &mut lenient_conn => break match result {
+                        Err(error) if error.code == "ECONNRESET" => ConnectionOutcome::Reset(None),
+                        result => ConnectionOutcome::LenientResult(result),
+                    },
                 }
             }
         } else {
@@ -3267,6 +3263,7 @@ where
             let service_pending = pending.clone();
             let service_destroy_rx = destroy_rx.clone();
             let service_hyper_upgraded = hyper_upgraded.clone();
+            let errors = server_io.errors.clone();
             let response_trailers = server_io.trailers.clone();
             let service = service_fn(move |request: HyperRequest<Incoming>| {
                 let trailers = (request.version() == hyper::Version::HTTP_11
@@ -3283,12 +3280,8 @@ where
                 let destroy_rx = service_destroy_rx.clone();
                 let hyper_upgraded = service_hyper_upgraded.clone();
                 async move {
-                            active_requests.fetch_add(1, Ordering::Relaxed);
-                            let response_guard = ActiveResponseGuard {
-                                active_requests,
-                                activity_tx,
-                            };
-                            event_loop::adjust_http_inflight(http_rt_key, 1);
+                            let response_guard = ActiveResponseGuard::new(active_requests, activity_tx);
+                            let _inflight = event_loop::track_http_request(http_rt_key);
                             let response = dispatch(
                                 request_ctx,
                                 server,
@@ -3304,7 +3297,6 @@ where
                                 hyper_upgraded,
                             )
                             .await;
-                            event_loop::adjust_http_inflight(http_rt_key, -1);
                             // Keep `active_requests` elevated until Hyper finishes polling
                             // the response body so `keep_alive_timeout` cannot sever live
                             // streaming/SSE responses between chunks.
@@ -3360,7 +3352,7 @@ where
                         idle_timeout.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(keep_alive_timeout));
                     },
                     _ = activity_rx.recv() => {
-                        pending.borrow_mut().take_if(|res| res.borrow().writable_finished);
+                        pending.borrow_mut().take_if(|res| res.borrow().is_terminal());
                         keep_alive_armed = true;
                         if keep_alive_timeout > 0 {
                             idle_timeout.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(keep_alive_timeout));
@@ -3382,13 +3374,16 @@ where
                         }
                         server_idle.as_mut().reset(tokio::time::Instant::now() + server_timeout);
                     },
-                    result = &mut connection => break ConnectionOutcome::HyperResult(result),
+                    result = &mut connection => break match errors.read_reset.get() {
+                        Some(errno) => ConnectionOutcome::Reset(*errno),
+                        None => ConnectionOutcome::HyperResult(result),
+                    },
                 }
             }
         };
 
         if let Some(res) = pending.take() {
-            if !res.borrow().writable_finished {
+            if !res.borrow().is_terminal() {
                 ServerResponse::destroy(This(res), ctx.clone(), Opt(None))?;
             }
         }
@@ -3399,6 +3394,24 @@ where
                 if let Ok(socket) = socket_class(&ctx, &socket) {
                     Socket::destroy(This(socket.clone()), Opt(None));
                     Socket::clear_raw_handles(&socket);
+                }
+            },
+            ConnectionOutcome::Reset(errno) => {
+                // A transport reset has no writable HTTP error response.
+                // Preserve the socket error even when no request was parsed.
+                drop(err_write_tx);
+                let error = lexe_utils::error::read_connection_reset(&ctx, errno)?;
+                if server.borrow().has_listener_str("clientError") {
+                    Server::emit_str(
+                        server.clone(),
+                        &ctx,
+                        "clientError",
+                        vec![error.clone().into_value(), socket.clone()],
+                        false,
+                    )?;
+                }
+                if let Ok(sock_cls) = socket_class(&ctx, &socket) {
+                    Socket::close_raw_reset(sock_cls, &ctx, error)?;
                 }
             },
             ConnectionOutcome::HyperResult(Err(error)) => {
@@ -3643,19 +3656,19 @@ async fn dispatch<'js>(
                     Socket::emit_str(event_socket.clone(), &event_ctx, "data", vec![value], false)?;
                 }
             }
-            let res = if let Some(owner) = &owner {
+            if let Some(owner) = &owner {
+                Socket::finish_raw_read(&event_socket);
                 owner
-                    .get::<_, Function>("push")
-                    .and_then(|push| push.call::<_, bool>((This(owner.clone()), Null)))
-                    .map(|_| ())
+                    .get::<_, Function>("_onEof")?
+                    .call((This(owner.clone()),))
             } else {
-                Socket::emit_str(event_socket.clone(), &event_ctx, "end", vec![], false)
-            };
-            Socket::clear_raw_handles(&event_socket);
-            res
+                let res = Socket::emit_str(event_socket.clone(), &event_ctx, "end", vec![], false);
+                Socket::clear_raw_handles(&event_socket);
+                res
+            }
         });
         let event = if is_connect { "connect" } else { "upgrade" };
-        let head = ObjectBytes::Vec(Vec::new())
+        let head = Buffer(Vec::new())
             .into_js(&ctx)
             .unwrap_or_else(|_| Undefined.into_value(ctx.clone()));
         let _ = Server::emit_str(
@@ -3667,7 +3680,27 @@ async fn dispatch<'js>(
         );
         let upgrade_write_tx = write_tx;
         let mut upgrade_destroy_rx = destroy_rx;
+        // A CONNECT with Content-Length can have bytes in Hyper's body
+        // as well as the raw transport. Forward both in wire order.
         tokio::spawn(async move {
+            let mut body = body;
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    _ = wait_destroy(&mut upgrade_destroy_rx) => return,
+                    frame = body.frame() => frame,
+                };
+                let Some(frame) = frame else { break };
+                let Ok(frame) = frame else { return };
+                if let Ok(data) = frame.into_data() {
+                    if !has_stream_owner {
+                        reader.lock().unwrap().extend_from_slice(&data);
+                    }
+                    if event_tx.send(data.to_vec()).is_err() {
+                        return;
+                    }
+                }
+            }
             let upgraded = tokio::select! {
                 biased;
                 _ = wait_destroy(&mut upgrade_destroy_rx) => return,
@@ -3676,6 +3709,8 @@ async fn dispatch<'js>(
                     Err(_) => return,
                 },
             };
+            // The HTTP driver's synthetic header must have passed through
+            // SuppressNextHeader before writing the application's handshake.
             tokio::spawn(async move {
                 while let Some(bytes) = sock_write_rx.recv().await {
                     if upgrade_write_tx.send(WriteCmd::Bytes(bytes)).is_err() {
@@ -3822,7 +3857,7 @@ async fn dispatch<'js>(
             || request.has_listener_str("readable")
             || request.flowing == Some(true)
     };
-    if consume && (!res.borrow().writable_finished || interested) {
+    if consume && (!res.borrow().is_terminal() || interested) {
         let mut reader = Box::pin(read_request_body(
             incoming,
             req,
@@ -3839,7 +3874,7 @@ async fn dispatch<'js>(
                     // A streaming response may start before the upload finishes.
                     // Return its head to Hyper while continuing to deliver the
                     // request's data, trailers and end to the same async scope.
-                    if !res.borrow().writable_finished || interested {
+                    if !res.borrow().is_terminal() || interested {
                         ctx.spawn_exit_simple(async move {
                             let _ = reader.await;
                             Ok(())
@@ -3938,7 +3973,10 @@ pub(crate) fn handoff_tls_to_http_server<'js>(
             .ok_or_else(|| Exception::throw_type(&ctx, "Invalid http.Server"))?,
     )
     .ok_or_else(|| Exception::throw_type(&ctx, "Invalid http.Server"))?;
-    spawn_connection(ctx.clone(), http, tls_socket.clone().into_js(&ctx)?, stream)
+    // HTTP now owns the stream. The TLS read loop that normally releases
+    // its reference will never run for this socket.
+    lexe_tls::tls_socket::TlsSocket::js_unref(This(tls_socket.clone()));
+    spawn_connection(ctx.clone(), http, tls_socket.into_js(&ctx)?, stream)
 }
 
 fn create_http_agent_constructor<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
@@ -4031,7 +4069,7 @@ impl ModuleDef for HttpModule {
             }
             Server::add_event_emitter_prototype(ctx)?;
             IncomingMessage::init_prototype(ctx)?;
-            OutgoingMessage::add_event_emitter_prototype(ctx)?;
+            crate::init_outgoing::<OutgoingMessage>(ctx)?;
             crate::init_outgoing::<ServerResponse>(ctx)?;
             Socket::add_event_emitter_prototype(ctx)?;
             default.set("createServer", Func::from(create_server))?;

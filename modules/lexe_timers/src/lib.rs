@@ -896,13 +896,15 @@ fn create_spawn_loop(
 
         loop {
             select! {
-                // A recursive setImmediate can notify this task on every
-                // turn. Let ready socket and stream tasks run between batches.
-                _ = timer_abort.notified() => tokio::task::yield_now().await,
+                _ = timer_abort.notified() => {},
                 _ = sleep.as_mut() => {}
                 _ = driver_wake.notified() => {}
             }
 
+            // A recursive setImmediate can leave both the sleep and
+            // notification ready. Yield on either path so queued I/O and
+            // port messages run between batches independently of select order.
+            tokio::task::yield_now().await;
             if !poll_timers(rt, &mut executing_timers, Some(&mut sleep), None)? {
                 break;
             }

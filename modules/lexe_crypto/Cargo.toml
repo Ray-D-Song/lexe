@@ -27,6 +27,7 @@ _rustcrypto = [
   "cbc",
   "chacha20poly1305",
   "ctr",
+  "dsa",
   "ecdsa",
   "ed25519-dalek",
   "ed448-goldilocks",
@@ -35,6 +36,7 @@ _rustcrypto = [
   "hmac",
   "num-bigint",
   "rsa",
+  "zeroize",
   "p256",
   "p384",
   "p521",
@@ -91,6 +93,8 @@ der = { version = "0.8", features = [
   "derive",
   "alloc",
 ], default-features = false, optional = true }
+dsa = { version = "0.7", features = ["hazmat"], optional = true }
+zeroize = { version = "1", optional = true }
 ecdsa = { version = "0.17.0", default-features = false, optional = true }
 ed25519-dalek = { version = "3.0.0-pre.7", features = [
   "alloc",

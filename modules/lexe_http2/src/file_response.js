@@ -74,7 +74,7 @@
         if (stat && !stat.isFile()) {
           if (stat.isDirectory()) throw error("ERR_HTTP2_SEND_FILE", "Directories cannot be sent");
           if (options.offset !== undefined || options.length !== undefined)
-            throw error("ERR_HTTP2_SEND_FILE_NOSEEK", "Cannot seek on this file");
+            throw error("ERR_HTTP2_SEND_FILE_NOSEEK", "Offset or length can only be specified for regular files");
           range.offset = -1;
         }
         if (options.statCheck) {

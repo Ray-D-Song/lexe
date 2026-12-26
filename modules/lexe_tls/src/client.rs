@@ -21,6 +21,17 @@ use crate::tls_socket::{rw_join, TlsSocket};
 
 const LOCALHOST: &str = "localhost";
 
+fn handshake_error(ctx: &Ctx<'_>, error: &str) -> Error {
+    let err = Exception::throw_message(ctx, error);
+    if error.contains("UNABLE_TO_GET_ISSUER_CERT")
+        || error.contains("unable to get issuer certificate")
+    {
+        lexe_utils::error::with_code(ctx, err, "UNABLE_TO_GET_ISSUER_CERT")
+    } else {
+        err
+    }
+}
+
 fn handle_connect_error<'js>(
     ctx: &Ctx<'js>,
     tls_socket: Class<'js, TlsSocket<'js>>,
@@ -94,6 +105,7 @@ pub fn connect<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
     let identity_host = options
         .servername
         .clone()
+        .filter(|name| !name.is_empty())
         .unwrap_or_else(|| connect_host.clone());
 
     if let Some(ref servername) = options.servername {
@@ -107,7 +119,9 @@ pub fn connect<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
     }
 
     let sni_name = if let Some(ref servername) = options.servername {
-        Some(servername.clone())
+        // An empty override suppresses SNI. Identity verification still
+        // uses the connection hostname or IP address.
+        (!servername.is_empty()).then(|| servername.clone())
     } else if connect_host.parse::<std::net::IpAddr>().is_ok() {
         None
     } else {
@@ -246,7 +260,7 @@ pub fn connect<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
                 };
                 let tls_stream = tls_connect(io, connect_opts)
                     .await
-                    .map_err(|e| Exception::throw_message(&ctx2, &e.to_string()))?;
+                    .map_err(|e| handshake_error(&ctx2, &e.to_string()))?;
 
                 let tls_stream = match TlsSocket::finish_client_handshake(
                     tls_socket2.clone(),
@@ -298,7 +312,7 @@ pub fn connect<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
                 };
                 let tls_stream = tls_connect(tcp, connect_opts)
                     .await
-                    .map_err(|e| Exception::throw_message(&ctx2, &e.to_string()))?;
+                    .map_err(|e| handshake_error(&ctx2, &e.to_string()))?;
 
                 let tls_stream = match TlsSocket::finish_client_handshake(
                     tls_socket2.clone(),

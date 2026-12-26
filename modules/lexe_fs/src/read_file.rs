@@ -2,12 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::io::Read;
 
-use either::Either;
 use lexe_buffer::Buffer;
-use lexe_utils::object::ObjectExt;
-use rquickjs::{
-    function::Opt, Class, Ctx, Error, Exception, FromJs, IntoJs, Object, Result, Value,
-};
+use lexe_encoding::NodeEncoding;
+use lexe_utils::primordials::{BasePrimordials, Primordial};
+use rquickjs::{function::Opt, Class, Ctx, Error, FromJs, IntoJs, Object, Result, Value};
 use tokio::{fs, io::AsyncReadExt};
 
 use crate::errors::throw_fs_error;
@@ -15,13 +13,18 @@ use crate::fd_sync;
 use crate::realpath::validated_path as path_from_value;
 
 pub(crate) enum FileTarget {
-    Fd(i32),
+    Fd(fd_sync::FdRef),
     Path(String),
 }
 
-pub(crate) fn parse_file_target<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<FileTarget> {
+pub(crate) fn parse_file_target<'js>(
+    ctx: &Ctx<'js>,
+    value: Value<'js>,
+    op: &str,
+) -> Result<FileTarget> {
     if value.is_number() {
-        return crate::validate::fd(ctx, &value).map(FileTarget::Fd);
+        return crate::validate::fd(ctx, &value)
+            .map(|fd| FileTarget::Fd(fd_sync::FdRef::new(fd, op)));
     }
     path_from_value(ctx, value).map(FileTarget::Path)
 }
@@ -53,23 +56,35 @@ pub(crate) fn signal_from_options<'js>(
 pub(crate) fn check_abort<'js>(ctx: &Ctx<'js>, signal: Option<&Object<'js>>) -> Result<()> {
     if let Some(signal) = signal {
         if signal.get::<_, bool>("aborted")? {
-            let err = Exception::from_message(ctx.clone(), "The operation was aborted")?;
-            err.as_object().set("name", "AbortError")?;
-            err.as_object().set("code", "ABORT_ERR")?;
-            err.as_object()
-                .set("cause", signal.get::<_, Value>("reason")?)?;
-            return Err(err.throw());
+            let err: Object = BasePrimordials::get(ctx)?
+                .constructor_error
+                .construct(("The operation was aborted",))?;
+            err.set("name", "AbortError")?;
+            err.set("code", "ABORT_ERR")?;
+            err.set("cause", signal.get::<_, Value>("reason")?)?;
+            return Err(ctx.throw(err.into_value()));
         }
     }
     Ok(())
 }
 
-pub(crate) type ReadOptions<'js> = Opt<Option<Either<String, ReadFileOptions<'js>>>>;
+pub(crate) type ReadOptions<'js> = Opt<Option<ReadFileOptions<'js>>>;
 pub(crate) fn read_signal<'a, 'js>(options: &'a ReadOptions<'js>) -> Option<&'a Object<'js>> {
-    match options.0.as_ref()?.as_ref()? {
-        Either::Right(opts) => opts.signal.as_ref(),
-        Either::Left(_) => None,
-    }
+    options.0.as_ref()?.as_ref()?.signal.as_ref()
+}
+
+fn open_options(
+    ctx: &Ctx<'_>,
+    path: &str,
+    options: &ReadOptions<'_>,
+) -> Result<std::fs::OpenOptions> {
+    let flag = options
+        .0
+        .as_ref()
+        .and_then(Option::as_ref)
+        .and_then(|opts| opts.flag.clone());
+    let (options, _) = crate::open::build_std_open_options(ctx, path, Opt(flag), Opt(None))?;
+    Ok(options)
 }
 
 fn check_size(ctx: &Ctx<'_>, size: u64) -> Result<()> {
@@ -112,25 +127,60 @@ pub(crate) async fn read_to_end<'js>(
     Ok(bytes)
 }
 
+pub(crate) fn parse_read_options<'js>(
+    ctx: &Ctx<'js>,
+    options: Opt<Value<'js>>,
+) -> Result<ReadOptions<'js>> {
+    Ok(Opt(options
+        .0
+        .map(|value| Option::<ReadFileOptions>::from_js(ctx, value))
+        .transpose()?))
+}
+
+// Only the callback and synchronous forms accept raw numeric descriptors.
+// Promise APIs accept FileHandles, which track their own lifetime.
 pub async fn read_file<'js>(
     ctx: Ctx<'js>,
     path: Value<'js>,
-    options: ReadOptions<'js>,
+    options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
     if let Ok(handle) = Class::<crate::FileHandle>::from_value(&path) {
         return handle.try_borrow_mut()?.read_file(ctx, options).await;
     }
+    let options = parse_read_options(&ctx, options)?;
+    let target = FileTarget::Path(path_from_value(&ctx, path)?);
+    execute_read(ctx, target, options).await
+}
+
+pub fn read_callback<'js>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    options: ReadOptions<'js>,
+) -> Result<rquickjs::Promise<'js>> {
+    let target = parse_file_target(&ctx, path, "read")?;
+    rquickjs::Promise::wrap_future(&ctx, execute_read(ctx.clone(), target, options))
+}
+
+async fn execute_read<'js>(
+    ctx: Ctx<'js>,
+    target: FileTarget,
+    options: ReadOptions<'js>,
+) -> Result<Value<'js>> {
     let signal = read_signal(&options);
     check_abort(&ctx, signal)?;
-    let bytes = match parse_file_target(&ctx, path)? {
-        FileTarget::Fd(fd) => fd_sync::with_fd(&ctx, fd, "read", |entry| {
-            let mut buf = Vec::new();
-            entry.file.read_to_end(&mut buf)?;
-            Ok(buf)
-        })?,
+    let bytes = match target {
+        FileTarget::Fd(fd) => {
+            fd.blocking(&ctx, "read", |mut file| {
+                let mut buf = Vec::new();
+                file.read_to_end(&mut buf)?;
+                Ok(buf)
+            })
+            .await?
+        },
         FileTarget::Path(path) => {
-            lexe_utils::permissions::ensure_fs_read(&ctx, &path)?;
-            let mut file = fs::File::open(&path)
+            let options = open_options(&ctx, &path, &options)?;
+            let mut file = fs::OpenOptions::from(options)
+                .open(&path)
                 .await
                 .map_err(|err| throw_fs_error(&ctx, err, "open", &path))?;
             read_to_end(&ctx, &mut file, &path, signal).await?
@@ -146,15 +196,22 @@ pub fn read_file_sync<'js>(
     path: Value<'js>,
     options: ReadOptions<'js>,
 ) -> Result<Value<'js>> {
-    let bytes = match parse_file_target(&ctx, path)? {
-        FileTarget::Fd(fd) => fd_sync::with_fd(&ctx, fd, "read", |entry| {
+    let bytes = match parse_file_target(&ctx, path, "read")? {
+        FileTarget::Fd(fd) => fd.with(&ctx, "read", |entry| {
             let mut buf = Vec::new();
-            entry.file.read_to_end(&mut buf)?;
+            (&entry.file).read_to_end(&mut buf)?;
             Ok(buf)
         })?,
         FileTarget::Path(path) => {
-            lexe_utils::permissions::ensure_fs_read(&ctx, &path)?;
-            std::fs::read(&path).map_err(|err| throw_fs_error(&ctx, err, "open", &path))?
+            let mut file = open_options(&ctx, &path, &options)?
+                .open(&path)
+                .map_err(|err| throw_fs_error(&ctx, err, "open", &path))?;
+            let size = file.metadata().map_or(0, |meta| meta.len());
+            check_size(&ctx, size)?;
+            let mut buf = Vec::with_capacity(size.min(8 * 1024 * 1024) as usize);
+            file.read_to_end(&mut buf)
+                .map_err(|err| throw_fs_error(&ctx, err, "read", &path))?;
+            buf
         },
     };
 
@@ -168,38 +225,42 @@ pub(crate) fn handle_read_file_bytes<'js>(
 ) -> Result<Value<'js>> {
     let buffer = Buffer(bytes);
 
-    if let Some(options) = options.0.flatten() {
-        let encoding = match options {
-            Either::Left(encoding) => Some(encoding),
-            Either::Right(options) => options.encoding,
-        };
-
-        if let Some(encoding) = encoding {
-            return buffer
-                .to_string(ctx, &encoding)
-                .and_then(|s| s.into_js(ctx));
-        }
+    if let Some(encoding) = options.0.flatten().and_then(|opts| opts.encoding) {
+        return buffer.to_string(ctx, &encoding)?.into_js(ctx);
     }
-
     buffer.into_js(ctx)
 }
 
 pub(crate) struct ReadFileOptions<'js> {
-    pub signal: Option<Object<'js>>,
-    pub encoding: Option<String>,
+    signal: Option<Object<'js>>,
+    encoding: Option<String>,
+    flag: Option<Value<'js>>,
 }
 
 impl<'js> FromJs<'js> for ReadFileOptions<'js> {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let ty_name = value.type_name();
-        let obj = value
-            .as_object()
-            .ok_or(Error::new_from_js(ty_name, "Object"))?;
-
-        let encoding = obj.get_optional::<_, String>("encoding")?;
-
+        let (encoding, flag) = if let Some(text) = value.as_string() {
+            (Some(text.to_string()?), None)
+        } else {
+            let obj = value
+                .as_object()
+                .ok_or_else(|| Error::new_from_js(value.type_name(), "Object"))?;
+            (obj.get::<_, Option<String>>("encoding")?, obj.get("flag")?)
+        };
+        // Validate before opening a path with a potentially destructive flag
+        // or advancing the shared cursor of an existing descriptor.
+        let encoding = encoding.filter(|s| !s.is_empty());
+        if let Some(label) = &encoding {
+            if label != "buffer" && NodeEncoding::parse(label).is_none() {
+                return Err(fd_sync::throw_invalid_arg_value(
+                    ctx,
+                    &format!("The argument 'encoding' is invalid. Received '{label}'"),
+                ));
+            }
+        }
         Ok(Self {
             encoding,
+            flag,
             signal: signal_from_options(ctx, &value)?,
         })
     }

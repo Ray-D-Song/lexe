@@ -5,7 +5,7 @@
 use std::{
     collections::VecDeque,
     env, fs,
-    io::{stdout, IsTerminal},
+    io::{stdout, IsTerminal, Write},
     path::{Path, PathBuf},
 };
 
@@ -56,13 +56,22 @@ async fn process_input(ctx: &Ctx<'_>, input: &str, tty: bool) -> String {
     }
 }
 
-pub(crate) async fn run_repl(ctx: &AsyncContext) {
+struct RawMode;
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+    }
+}
+
+pub(crate) async fn run_repl(ctx: &AsyncContext) -> Result<(), Error> {
     let is_tty = stdout().is_terminal();
     ctx.async_with(async |ctx| {
-        println!(
+        writeln!(
+            stdout(),
             "Welcome to {}\nType \".exit\" or Ctrl+C or Ctrl+D to exit",
             VERSION_STRING
-        );
+        )?;
 
         let history_file = if cfg!(windows) {
             env::var("APPDATA")
@@ -98,7 +107,7 @@ pub(crate) async fn run_repl(ctx: &AsyncContext) {
         let mut history_index = history.len();
         let mut cursor_pos = 0;
 
-        println!();
+        writeln!(stdout())?;
 
         let exit_repl = || {
             execute!(
@@ -109,16 +118,23 @@ pub(crate) async fn run_repl(ctx: &AsyncContext) {
         };
 
         enable_raw_mode()?;
+        let _raw_mode = RawMode;
 
         let mut added_input_chars = false;
 
         loop {
+            // Keep the insertion offset on a UTF-8 boundary. Terminal columns
+            // are distinct from byte offsets, even for ordinary accented text.
+            let column = current_input[..cursor_pos]
+                .chars()
+                .count()
+                .saturating_add(2);
             execute!(
                 stdout(),
                 cursor::MoveToColumn(0),
                 Clear(ClearType::CurrentLine),
                 Print(format!("> {}", current_input)),
-                cursor::MoveToColumn(cursor_pos as u16 + 2)
+                cursor::MoveToColumn(column.min(u16::MAX as usize) as u16)
             )?;
 
             if let Event::Key(KeyEvent {
@@ -135,7 +151,7 @@ pub(crate) async fn run_repl(ctx: &AsyncContext) {
                 }
                 match code {
                     KeyCode::Enter => {
-                        println!();
+                        writeln!(stdout())?;
                         let cmd: String = current_input.trim().into();
                         if !cmd.is_empty() {
                             if cmd == ".exit" {
@@ -145,7 +161,7 @@ pub(crate) async fn run_repl(ctx: &AsyncContext) {
                             execute!(stdout(), cursor::MoveToColumn(0))?;
                             disable_raw_mode()?;
                             let output = process_input(&ctx, &cmd, is_tty).await;
-                            println!("{output}");
+                            writeln!(stdout(), "{output}")?;
                             enable_raw_mode()?;
 
                             //only push to history if we're not reusing the same command
@@ -192,14 +208,16 @@ pub(crate) async fn run_repl(ctx: &AsyncContext) {
                         }
                     },
                     KeyCode::Left => {
-                        cursor_pos = cursor_pos.saturating_sub(1);
+                        cursor_pos = previous_char(&current_input, cursor_pos);
                     },
                     KeyCode::Right if cursor_pos < current_input.len() => {
-                        cursor_pos += 1;
+                        if let Some(c) = current_input[cursor_pos..].chars().next() {
+                            cursor_pos += c.len_utf8();
+                        }
                     },
                     KeyCode::Backspace if cursor_pos > 0 => {
-                        current_input.remove(cursor_pos - 1);
-                        cursor_pos -= 1;
+                        cursor_pos = previous_char(&current_input, cursor_pos);
+                        current_input.remove(cursor_pos);
                     },
                     KeyCode::Char(c) => {
                         if modifiers == KeyModifiers::CONTROL && (c == 'c' || c == 'd') {
@@ -208,19 +226,23 @@ pub(crate) async fn run_repl(ctx: &AsyncContext) {
                         }
                         added_input_chars = true;
                         current_input.insert(cursor_pos, c);
-                        cursor_pos += 1;
+                        cursor_pos += c.len_utf8();
                     },
                     _ => {},
                 }
             }
         }
 
-        disable_raw_mode()?;
-
         Ok::<_, Error>(())
     })
     .await
-    .expect("Failed to run REPL")
+}
+
+fn previous_char(input: &str, cursor: usize) -> usize {
+    input[..cursor]
+        .char_indices()
+        .next_back()
+        .map_or(0, |(offset, _)| offset)
 }
 
 fn write_history(history: &VecDeque<String>, history_file: Option<&Path>) {

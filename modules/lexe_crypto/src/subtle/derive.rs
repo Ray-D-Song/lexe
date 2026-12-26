@@ -62,7 +62,7 @@ pub async fn subtle_derive_bits<'js>(
     length: Value<'js>,
 ) -> Result<ArrayBuffer<'js>> {
     let base_key = base_key.borrow();
-    base_key.check_validity("deriveBits").or_throw(&ctx)?;
+    base_key.check_validity(&ctx, "deriveBits")?;
     let bits_len = parse_derive_bits_length(&ctx, length)?;
 
     let bytes = derive_bits(&ctx, &algorithm, &base_key, bits_len)?;
@@ -282,7 +282,7 @@ pub async fn subtle_derive_key<'js>(
     key_usages: Array<'js>,
 ) -> Result<Class<'js, CryptoKey<'js>>> {
     let base_key = &base_key.borrow();
-    base_key.check_validity("deriveKey").or_throw(&ctx)?;
+    base_key.check_validity(&ctx, "deriveKey")?;
 
     let KeyAlgorithmWithUsages {
         algorithm: derived_key_algorithm,

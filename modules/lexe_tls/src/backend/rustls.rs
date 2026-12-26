@@ -12,7 +12,6 @@ use rustls::client::{
 };
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::TrustAnchor;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{
@@ -21,7 +20,7 @@ use rustls::server::{
 };
 use rustls::{
     ClientConfig, DigitallySignedStruct, DistinguishedName, Error, HandshakeKind, NamedGroup,
-    RootCertStore, ServerConfig, SignatureScheme,
+    ServerConfig, SignatureScheme,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{server::StartHandshake, LazyConfigAcceptor, TlsAcceptor, TlsConnector};
@@ -32,7 +31,7 @@ use crate::backend::{
     VerifyRecord,
 };
 use crate::pem::pem_certs_to_der;
-use crate::root_ca::load_rustls_root_store;
+use crate::root_ca::{load_rustls_trust, TrustStore};
 use crate::secure_context::SecureContext;
 use crate::sni::SniRegistry;
 use crate::version::rustls_protocol_versions;
@@ -43,7 +42,8 @@ struct ClientSessionQueue {
     tls12: Option<Tls12ClientSessionValue>,
     tls13: VecDeque<Tls13ClientSessionValue>,
     reject_unauthorized: bool,
-    ca: Vec<Vec<u8>>,
+    ca: Option<Vec<Vec<u8>>>,
+    allow_partial_trust_chain: bool,
     cert_chain: Vec<Vec<u8>>,
     verifier: Option<Arc<dyn ServerCertVerifier>>,
     client_creds: Option<Arc<dyn ResolvesClientCert>>,
@@ -224,13 +224,9 @@ fn build_client_config_inner(
     let verifier: Arc<dyn ServerCertVerifier> = if let Some(v) = override_verifier {
         v
     } else {
-        let roots = if context.ca.is_empty() {
-            load_rustls_root_store(None)?
-        } else {
-            load_rustls_root_store(Some(&context.ca))?
-        };
+        let trust = load_rustls_trust(context.ca.as_deref(), context.allow_partial_trust_chain)?;
 
-        let chain_verifier = ChainVerifier::new(provider.clone(), roots);
+        let chain_verifier = ChainVerifier::new(provider.clone(), trust, false);
         if reject_unauthorized {
             Arc::new(chain_verifier)
         } else {
@@ -274,14 +270,10 @@ pub fn build_server_config(
     let key = parse_private_key(context.key.as_deref())?;
 
     let mut config = if request_cert {
-        let roots = if context.ca.is_empty() {
-            load_rustls_root_store(None)?
-        } else {
-            load_rustls_root_store(Some(&context.ca))?
-        };
+        let trust = load_rustls_trust(context.ca.as_deref(), context.allow_partial_trust_chain)?;
         let client_verifier: Arc<dyn ClientCertVerifier> = if reject_unauthorized {
             rustls::server::WebPkiClientVerifier::builder_with_provider(
-                roots.into(),
+                trust.roots.into(),
                 provider.clone(),
             )
             .build()
@@ -289,7 +281,7 @@ pub fn build_server_config(
         } else {
             Arc::new(SoftClientCertVerifier {
                 provider: provider.clone(),
-                subjects: roots.subjects(),
+                subjects: trust.roots.subjects(),
             })
         };
         ServerConfig::builder_with_provider(provider)
@@ -382,6 +374,7 @@ where
     let cached_auth = store.queue.lock().ok().and_then(|q| {
         if q.reject_unauthorized == options.reject_unauthorized
             && q.ca == options.context.ca
+            && q.allow_partial_trust_chain == options.context.allow_partial_trust_chain
             && q.cert_chain == options.context.cert_chain
         {
             Some((
@@ -403,11 +396,13 @@ where
     } else if let Ok(mut q) = store.queue.lock() {
         q.reject_unauthorized = options.reject_unauthorized;
         q.ca = options.context.ca.clone();
+        q.allow_partial_trust_chain = options.context.allow_partial_trust_chain;
         q.cert_chain = options.context.cert_chain.clone();
         q.verifier = Some(verifier);
         q.client_creds = Some(Arc::clone(&config.client_auth_cert_resolver));
     }
     config.resumption = Resumption::store(store);
+    config.enable_sni = options.sni_name.is_some();
 
     let connector = TlsConnector::from(Arc::new(config));
     let server_name = resolve_server_name(&options.identity_name, options.sni_name.as_deref())?;
@@ -548,7 +543,7 @@ pub fn inspect_server_connection<IO>(
     stream: &ServerTlsStream<IO>,
     request_cert: bool,
     reject_unauthorized: bool,
-    custom_ca: &[Vec<u8>],
+    context: &SecureContext,
     selected_local_cert: &Arc<Mutex<Option<Vec<u8>>>>,
 ) -> TlsConnectionInfo {
     let (_, session) = stream.get_ref();
@@ -563,15 +558,15 @@ pub fn inspect_server_connection<IO>(
     let alpn = session.alpn_protocol().map(|p| p.to_vec());
     let session_reused = session.handshake_kind() == Some(HandshakeKind::Resumed);
 
-    let (chain_authorized, chain_error) = if reject_unauthorized {
-        (true, None)
-    } else if !peer_certs.is_empty() {
-        let ca_opt = (!custom_ca.is_empty()).then_some(custom_ca);
-        verify_peer_chain(&peer_certs, ca_opt, KeyUsage::client_auth())
-    } else if request_cert {
+    let (chain_authorized, chain_error) = if !request_cert {
+        (false, None)
+    } else if peer_certs.is_empty() {
         (false, Some("UNABLE_TO_GET_ISSUER_CERT".to_string()))
-    } else {
+    } else if reject_unauthorized {
+        // The mandatory verifier already checked this client chain.
         (true, None)
+    } else {
+        verify_peer_chain(&peer_certs, context, KeyUsage::client_auth())
     };
 
     TlsConnectionInfo {
@@ -696,14 +691,14 @@ fn decode_alpn(buf: &[u8]) -> Vec<Vec<u8>> {
 
 fn verify_peer_chain(
     peer_certs: &[Vec<u8>],
-    custom_ca: Option<&[Vec<u8>]>,
+    context: &SecureContext,
     key_usage: KeyUsage,
 ) -> (bool, Option<String>) {
     if peer_certs.is_empty() {
         return (false, Some("no peer certificate".to_string()));
     }
 
-    let roots = match load_rustls_root_store(custom_ca) {
+    let trust = match load_rustls_trust(context.ca.as_deref(), context.allow_partial_trust_chain) {
         Ok(store) => store,
         Err(err) => return (false, Some(err.to_string())),
     };
@@ -718,12 +713,13 @@ fn verify_peer_chain(
     let intermediates: Vec<CertificateDer<'_>> = peer_certs
         .iter()
         .skip(1)
-        .map(|c| CertificateDer::from(c.clone()))
+        .map(|c| CertificateDer::from(c.as_slice()))
+        .chain(trust.intermediates)
         .collect();
 
     match end.verify_for_usage(
         provider.signature_verification_algorithms.all,
-        &roots.roots,
+        &trust.roots.roots,
         &intermediates,
         UnixTime::now(),
         key_usage,
@@ -736,16 +732,22 @@ fn verify_peer_chain(
 }
 
 #[derive(Debug)]
-struct ChainVerifier {
+pub(crate) struct ChainVerifier {
     provider: Arc<CryptoProvider>,
-    anchors: Vec<TrustAnchor<'static>>,
+    trust: TrustStore,
+    verify_hostname: bool,
 }
 
 impl ChainVerifier {
-    fn new(provider: Arc<CryptoProvider>, roots: RootCertStore) -> Self {
+    pub(crate) fn new(
+        provider: Arc<CryptoProvider>,
+        trust: TrustStore,
+        verify_hostname: bool,
+    ) -> Self {
         Self {
             provider,
-            anchors: roots.roots,
+            trust,
+            verify_hostname,
         }
     }
 }
@@ -755,22 +757,43 @@ impl ServerCertVerifier for ChainVerifier {
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
+        server_name: &ServerName<'_>,
         _ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
         let end = EndEntityCert::try_from(end_entity).map_err(|e| Error::General(e.to_string()))?;
-        let algs = self.provider.signature_verification_algorithms.all;
+        let supplied;
+        let chain = if self.trust.intermediates.is_empty() {
+            intermediates
+        } else {
+            supplied = intermediates
+                .iter()
+                .chain(&self.trust.intermediates)
+                .map(|der| CertificateDer::from(der.as_ref()))
+                .collect::<Vec<_>>();
+            &supplied
+        };
         end.verify_for_usage(
-            algs,
-            &self.anchors,
-            intermediates,
+            self.provider.signature_verification_algorithms.all,
+            &self.trust.roots.roots,
+            chain,
             now,
             KeyUsage::server_auth(),
             None,
             None,
         )
-        .map_err(|e| Error::General(e.to_string()))?;
+        .map_err(|e| match e {
+            webpki::Error::UnknownIssuer if !self.trust.intermediates.is_empty() => {
+                Error::General("UNABLE_TO_GET_ISSUER_CERT".into())
+            },
+            _ => Error::General(e.to_string()),
+        })?;
+        // tls.connect runs the Node identity callback after this chain
+        // check. Direct HTTPS connections have no JS handshake callback.
+        if self.verify_hostname {
+            end.verify_is_valid_for_subject_name(server_name)
+                .map_err(|e| Error::General(e.to_string()))?;
+        }
         Ok(ServerCertVerified::assertion())
     }
 
@@ -974,7 +997,8 @@ mod tests {
     #[test]
     fn build_client_config_default() {
         let ctx = SecureContext {
-            ca: Vec::new(),
+            ca: None,
+            allow_partial_trust_chain: false,
             cert_chain: Vec::new(),
             key: None,
             passphrase: None,
@@ -992,7 +1016,8 @@ mod tests {
         let key_pem = include_bytes!("../../../../libs/lexe_test_tls/data/server.key").to_vec();
 
         let server_ctx = SecureContext {
-            ca: Vec::new(),
+            ca: None,
+            allow_partial_trust_chain: false,
             cert_chain: vec![cert_pem],
             key: Some(key_pem),
             passphrase: None,
@@ -1001,7 +1026,8 @@ mod tests {
             alpn_protocols: None,
         };
         let client_ctx = SecureContext {
-            ca: vec![root_pem],
+            ca: Some(vec![root_pem]),
+            allow_partial_trust_chain: false,
             cert_chain: Vec::new(),
             key: None,
             passphrase: None,

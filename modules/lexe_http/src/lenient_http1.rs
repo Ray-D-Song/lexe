@@ -29,8 +29,8 @@ use crate::{
     io::WriteCmd,
     server::{
         attach_upgrade_writer, await_oneshot_pumping, build_incoming_headers_js, socket_class,
-        HttpContext, IncomingMessage, JsEventLoopPump, RawResponseHead, ResponseFrame,
-        ResponseSink, Server, ServerResponse,
+        ActiveResponseGuard, HttpContext, IncomingMessage, JsEventLoopPump, RawResponseHead,
+        ResponseFrame, ResponseSink, Server, ServerResponse,
     },
 };
 
@@ -167,7 +167,11 @@ async fn read_http1_head<R: AsyncRead + Unpin>(
             Err(err) => {
                 return Err(LenientClientError {
                     message: err.to_string(),
-                    code: "HPE_INVALID_EOF_STATE",
+                    code: if err.kind() == std::io::ErrorKind::ConnectionReset {
+                        "ECONNRESET"
+                    } else {
+                        "HPE_INVALID_EOF_STATE"
+                    },
                 });
             },
         }
@@ -716,9 +720,9 @@ where
         };
 
         let outcome = {
-            active_requests.fetch_add(1, Ordering::Relaxed);
-            event_loop::adjust_http_inflight(http_rt_key, 1);
-            let close_after = dispatch_lenient_request(
+            let _response = ActiveResponseGuard::new(active_requests.clone(), activity_tx.clone());
+            let _inflight = event_loop::track_http_request(http_rt_key);
+            dispatch_lenient_request(
                 &ctx,
                 &server,
                 &connection_socket,
@@ -729,11 +733,7 @@ where
                 &requests_on_socket,
                 parsed,
             )
-            .await;
-            event_loop::adjust_http_inflight(http_rt_key, -1);
-            active_requests.fetch_sub(1, Ordering::Relaxed);
-            let _ = activity_tx.send(());
-            close_after
+            .await
         };
 
         match outcome {

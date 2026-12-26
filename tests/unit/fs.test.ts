@@ -352,7 +352,7 @@ describe("mkdtempSync", () => {
 
 describe("mkdir", () => {
   it("should create a directory with the given path", async () => {
-    const dirPath = await mkdtemp(path.join(os.tmpdir(), "test/test-"));
+    const dirPath = await mkdtemp(path.join(os.tmpdir(), "test-"));
 
     //non recursive should reject
     await expect(mkdir(dirPath)).rejects.toThrow(/dir/);
@@ -378,7 +378,7 @@ describe("mkdir", () => {
 
 describe("mkdirSync", () => {
   it("should create a directory with the given path synchronously", () => {
-    const dirPath = mkdtempSync(path.join(os.tmpdir(), "test/test-"));
+    const dirPath = mkdtempSync(path.join(os.tmpdir(), "test-"));
 
     //non recursive should reject
     expect(() => mkdirSync(dirPath)).toThrow(
@@ -1039,6 +1039,30 @@ describe("callback access/stat/lstat and existsSync", () => {
     rmdirSync(tmpDir, { recursive: true });
   });
 
+  it("keeps own metadata and lazy writable dates on both Stats prototypes", () => {
+    const api = defaultImport as any;
+    expect({} instanceof api.Stats).toBe(false);
+    for (const bigint of [false, true]) {
+      const stats = statSync("fixtures/hello.txt", { bigint }) as any;
+      expect(stats).toBeInstanceOf(bigint ? api.BigIntStats : api.Stats);
+      expect(stats instanceof (bigint ? api.Stats : api.BigIntStats)).toBe(false);
+      expect(Object.keys(stats)).toEqual([
+        "dev", "mode", "nlink", "uid", "gid", "rdev", "blksize", "ino", "size", "blocks",
+        "atimeMs", "mtimeMs", "ctimeMs", "birthtimeMs",
+        ...(bigint ? ["atimeNs", "mtimeNs", "ctimeNs", "birthtimeNs"] : []),
+      ]);
+      expect(Object.hasOwn(stats, "mtime")).toBe(false);
+      stats.atime = 2;
+      stats.mtimeMs = bigint ? 1235n : 1234.75;
+      expect(stats.atime).toBe(2);
+      expect(stats.mtime.getTime()).toBe(1235);
+      expect(stats.mtime).toBe(stats.mtime);
+      expect(Object.keys(stats)).not.toContain("mtime");
+      stats.mtime = 3;
+      expect(stats.mtime).toBe(3);
+    }
+  });
+
   it("supports bigint Stats and throwIfNoEntry options", async () => {
     const syncBig = statSync("fixtures/hello.txt", { bigint: true });
     expect(syncBig).toBeInstanceOf((defaultImport as any).BigIntStats);
@@ -1452,9 +1476,17 @@ describe("fs class exports", () => {
   });
 
   it("Dirent is exported and matches readdir results", () => {
-    const entry = fs.readdirSync(tmpdir(), { withFileTypes: true })[0];
-    expect(typeof fs.Dirent).toBe("function");
-    expect(entry).toBeInstanceOf(fs.Dirent);
+    const dir = mkdtempSync(path.join(tmpdir(), "lexe-dirent-"));
+    try {
+      writeFileSync(path.join(dir, "sample"), "data");
+      const [entry] = fs.readdirSync(dir, { withFileTypes: true });
+      expect(typeof fs.Dirent).toBe("function");
+      expect(entry).toBeInstanceOf(fs.Dirent);
+      expect(entry.name).toBe("sample");
+      expect(entry.isFile()).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -1948,7 +1980,7 @@ describe("fd sync family", () => {
     cleanup();
   });
 
-  it("supports integer file descriptors in writeFileSync, readFileSync, and promises.writeFile", async () => {
+  it("uses raw descriptors for sync I/O and requires FileHandle for promises", async () => {
     const dir = mkdtempSync(join(tmpdir(), "lexe-fs-fd-"));
     const p = join(dir, "session.jsonl");
     const fd = openSync(p, "wx");
@@ -1969,7 +2001,14 @@ describe("fd sync family", () => {
 
     const handle: any = await (defaultImport as any).promises.open(p, "a");
     try {
-      await (defaultImport as any).promises.writeFile(handle.fd, '{"c":3}\n');
+      const promises = (defaultImport as any).promises;
+      for (const method of ["readFile", "writeFile", "appendFile"]) {
+        const args = method === "readFile" ? [] : ["unexpected"];
+        await expect(promises[method](handle.fd, ...args)).rejects.toMatchObject({
+          code: "ERR_INVALID_ARG_TYPE",
+        });
+      }
+      await promises.writeFile(handle, '{"c":3}\n');
     } finally {
       await handle.close();
     }

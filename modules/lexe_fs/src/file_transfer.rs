@@ -66,13 +66,15 @@ fn commit<'js>(ctx: &Ctx<'js>, source: &Value<'js>, target: &Value<'js>) -> Resu
 }
 
 fn extract<'js>(
-    _ctx: &Ctx<'js>,
+    ctx: &Ctx<'js>,
     value: &Value<'js>,
     for_wire: bool,
 ) -> Result<Option<Arc<dyn Any + Send + Sync>>> {
     let Ok(handle) = Class::<FileHandle>::from_value(value) else {
         return Ok(None);
     };
+    // Revalidate after any getters have run and before the first commit.
+    ensure_idle(ctx, &handle)?;
     // The first pass only checks the transfer list. The wire pass consumes
     // the temporary clone created in the sender's isolate.
     let file = if for_wire {

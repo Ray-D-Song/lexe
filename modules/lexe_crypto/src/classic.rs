@@ -628,7 +628,7 @@ pub(crate) fn parse_sign_digest_algorithm(
         "SHA256WITHRSAENCRYPTION" => "SHA256",
         "SHA384WITHRSAENCRYPTION" => "SHA384",
         "SHA512WITHRSAENCRYPTION" => "SHA512",
-        "SHA1WITHRSAENCRYPTION" => "SHA1",
+        "SHA1WITHRSAENCRYPTION" | "DSS1" => "SHA1",
         other => other,
     };
     let hash = HashAlgorithm::try_from(norm)
@@ -651,6 +651,26 @@ pub(crate) fn sign_material_bytes(
     dsa_encoding: DsaEncoding,
 ) -> std::result::Result<Vec<u8>, String> {
     match material {
+        KeyMaterial::DsaPrivate(key) => {
+            use dsa::signature::{hazmat::PrehashSigner, SignatureEncoding};
+            let digest = digest_bytes(hash_opt.ok_or("DSA signing requires a digest")?, data);
+            let signature: dsa::Signature = key
+                .sign_prehash(&digest)
+                .map_err(|_| "DSA signing failed")?;
+            if dsa_encoding == DsaEncoding::Der {
+                return Ok(signature.to_vec());
+            }
+            let size = key.verifying_key().components().q().bit_width().div_ceil(8) as usize;
+            let mut encoded = vec![0; 2 * size];
+            for (out, n) in encoded
+                .chunks_exact_mut(size)
+                .zip([signature.r(), signature.s()])
+            {
+                let bytes = n.to_be_bytes_trimmed_vartime();
+                out[size - bytes.len()..].copy_from_slice(&bytes);
+            }
+            Ok(encoded)
+        },
         KeyMaterial::Ed25519Private(seed32) => {
             if hash_opt.is_some() {
                 return Err("Ed25519 sign requires algorithm to be null or undefined".into());
@@ -793,6 +813,25 @@ pub(crate) fn verify_material_bytes(
     dsa_encoding: DsaEncoding,
 ) -> std::result::Result<bool, String> {
     match material {
+        KeyMaterial::DsaPublic(key) => {
+            use dsa::signature::hazmat::PrehashVerifier;
+            let signature = match dsa_encoding {
+                DsaEncoding::Der => dsa::Signature::try_from(sig_bytes).ok(),
+                DsaEncoding::IeeeP1363 => {
+                    let size = key.components().q().bit_width().div_ceil(8) as usize;
+                    if sig_bytes.len() != size * 2 {
+                        return Ok(false);
+                    }
+                    let (r, s) = sig_bytes.split_at(size);
+                    dsa::Signature::from_components(
+                        dsa::BoxedUint::from_be_slice_vartime(r),
+                        dsa::BoxedUint::from_be_slice_vartime(s),
+                    )
+                },
+            };
+            let digest = digest_bytes(hash_opt.ok_or("DSA verification requires a digest")?, data);
+            Ok(signature.is_some_and(|s| key.verify_prehash(&digest, &s).is_ok()))
+        },
         KeyMaterial::Ed25519Public(pub32) => {
             if hash_opt.is_some() {
                 return Err("Ed25519 verify requires algorithm to be null or undefined".into());

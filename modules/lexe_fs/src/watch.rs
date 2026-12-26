@@ -240,7 +240,7 @@ pub fn watch<'js>(
     options_or_listener: Opt<Value<'js>>,
     listener: Opt<Function<'js>>,
 ) -> Result<Class<'js, FSWatcher<'js>>> {
-    let path = crate::realpath::path_from_value(&ctx, path)?;
+    let path = crate::realpath::validated_path(&ctx, path)?;
     let mut options = WatchOptions::default();
     let mut listener = listener.0;
     let mut signal: Option<rquickjs::Object<'js>> = None;

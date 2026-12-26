@@ -37,6 +37,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     let globals = ctx.globals();
 
     BasePrimordials::init(ctx)?;
+    abort_signal::SignalPrimordials::init(ctx)?;
 
     Class::<AbortController>::define(&globals)?;
     Class::<AbortSignal>::define(&globals)?;

@@ -1,8 +1,10 @@
 //! HTTP/1 assigns a transport to a socket for its full lifetime. A second
 //! implicit Hyper pool would defeat Agent limits and allow cross-agent reuse.
 use std::{
+    cell::RefCell,
     io::{self, IoSlice},
     pin::Pin,
+    rc::Rc,
     sync::LazyLock,
     task::{Context, Poll, Waker},
 };
@@ -28,13 +30,24 @@ use rquickjs::{
     object::Property,
     Class, Ctx, IntoJs, Symbol,
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tower_service::Service;
 
 use crate::{HyperBodyError, HyperClient, RequestConnector};
 
 type Body = BoxBody<Bytes, HyperBodyError>;
-type Sender = SendRequest<Body>;
+// The HTTP driver can finish before the response task gets its next turn.
+// Keep socket teardown pending until the request either takes ownership or
+// drops its sender (error, cancellation or a declined upgrade).
+struct Sender {
+    http: SendRequest<Body>,
+    pending: Rc<RefCell<Option<oneshot::Receiver<()>>>>,
+    adopt: for<'js> fn(
+        &Ctx<'js>,
+        &Class<'js, Socket<'js>>,
+        hyper::upgrade::Upgraded,
+    ) -> Result<Bytes, HyperBodyError>,
+}
 
 static HTTP_CONNECTOR: LazyLock<HttpConnector<CachedDnsResolver>> =
     LazyLock::new(|| CachedDnsResolver::new().into_http_connector());
@@ -64,7 +77,12 @@ pub(crate) fn reusable<'js>(
     socket: rquickjs::Object<'js>,
 ) -> rquickjs::Result<bool> {
     let conn: Option<Class<Connection>> = socket.get(key(&ctx)?)?;
-    Ok(conn.is_some_and(|c| c.borrow().sender.as_ref().is_some_and(|s| !s.is_closed())))
+    Ok(conn.is_some_and(|c| {
+        c.borrow()
+            .sender
+            .as_ref()
+            .is_some_and(|s| !s.http.is_closed())
+    }))
 }
 
 pub(super) enum Handoff<'js> {
@@ -164,9 +182,9 @@ impl Transport {
         ctx: &Ctx<'js>,
         socket: Class<'js, Socket<'js>>,
         mut request: Request<Body>,
-    ) -> Result<Response<Incoming>, HyperBodyError> {
+    ) -> Result<(Response<Incoming>, Option<Bytes>), HyperBodyError> {
         if let Self::Multiplexed(client) = self {
-            return Ok(client.request(request).await?);
+            return Ok((client.request(request).await?, None));
         }
         if socket.borrow().destroyed() {
             return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
@@ -179,14 +197,34 @@ impl Transport {
             .sender
             .take()
             .ok_or("Socket is busy")?;
-        sender.ready().await?;
-        // Host was set from the original authority when creating the request.
-        if let Some(path) = request.uri().path_and_query() {
-            *request.uri_mut() = Uri::from(path.clone());
+        sender.http.ready().await?;
+        let connect = request.method() == hyper::Method::CONNECT;
+        let handoff =
+            (connect || request.headers().contains_key(hyper::header::UPGRADE)).then(|| {
+                let (tx, rx) = oneshot::channel();
+                *sender.pending.borrow_mut() = Some(rx);
+                tx
+            });
+        // CONNECT uses the authority form. Other requests use origin form.
+        if !connect {
+            if let Some(path) = request.uri().path_and_query() {
+                *request.uri_mut() = Uri::from(path.clone());
+            }
         }
-        let response = sender.send_request(request).await?;
+        let mut response = sender.http.send_request(request).await?;
+        if let Some(done) = handoff {
+            if (connect && response.status().is_success())
+                || response.status() == hyper::StatusCode::SWITCHING_PROTOCOLS
+            {
+                let upgraded = hyper::upgrade::on(&mut response).await?;
+                let head = (sender.adopt)(ctx, &socket, upgraded)?;
+                let _ = done.send(());
+                return Ok((response, Some(head)));
+            }
+            sender.pending.borrow_mut().take();
+        }
         connection.borrow_mut().sender = Some(sender);
-        Ok(response)
+        Ok((response, None))
     }
 }
 
@@ -256,6 +294,21 @@ impl<T: Write + Unpin> Write for ClientIo<T> {
     }
 }
 
+fn adopt<'js, T>(
+    ctx: &Ctx<'js>,
+    socket: &Class<'js, Socket<'js>>,
+    upgraded: hyper::upgrade::Upgraded,
+) -> Result<Bytes, HyperBodyError>
+where
+    T: Read + Write + Unpin + Send + 'static,
+{
+    let parts = upgraded
+        .downcast::<ClientIo<T>>()
+        .map_err(|_| "Unexpected HTTP transport")?;
+    Socket::adopt_io(socket, ctx, TokioIo::new(parts.io.inner)).map_err(|e| e.to_string())?;
+    Ok(parts.read_buf)
+}
+
 async fn open<'js, T>(
     ctx: &Ctx<'js>,
     socket: &Class<'js, Socket<'js>>,
@@ -273,10 +326,16 @@ where
     let (destroy, mut closed) = watch::channel(false);
     Socket::mark_connected(socket);
     Socket::attach_raw_destroy(socket, destroy);
+    let sender = Sender {
+        http: sender,
+        pending: Rc::default(),
+        adopt: adopt::<T>,
+    };
+    let pending = sender.pending.clone();
     let mut driver = tokio::spawn(async move {
         tokio::select! {
             _ = closed.changed() => (),
-            _ = connection => (),
+            _ = connection.with_upgrades() => (),
         }
     });
     let sock = socket.clone();
@@ -291,6 +350,12 @@ where
         }
         // Process the final response and its nextTick callbacks before close.
         tokio::task::yield_now().await;
+        let handoff = pending.borrow_mut().take();
+        if let Some(handoff) = handoff {
+            if handoff.await.is_ok() {
+                return Ok(());
+            }
+        }
         Socket::clear_raw_handles(&sock);
         if !sock.borrow().destroyed() {
             Socket::destroy(This(sock.clone()), Opt(None));

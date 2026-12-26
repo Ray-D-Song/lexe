@@ -4,7 +4,7 @@
 //! Node-compatible `DiffieHellman`, `DiffieHellmanGroup`, `checkPrime*`, and `generatePrime*`.
 
 use lexe_context::CtxExtension;
-use lexe_encoding::bytes_to_hex_string;
+use lexe_encoding::{bytes_to_hex_string, NodeEncoding};
 use lexe_utils::{bytes::ObjectBytes, error::ErrorExtensions, result::ResultExt};
 use num_bigint::BigUint;
 use rand::RngExt;
@@ -633,18 +633,37 @@ fn build_diffie_hellman<'js>(
         ));
     }
 
-    let prime_enc = optional_encoding(&ctx, prime_encoding_or_gen.0)?;
+    // With a binary first argument the generator can occupy the second
+    // slot. Only a recognized encoding keeps the four-argument layout.
+    let second = prime_encoding_or_gen.0;
+    let is_generator = match &second {
+        Some(v) if v.is_string() => {
+            let label = v.as_string().unwrap().to_string()?;
+            !label.is_empty() && label != "buffer" && NodeEncoding::parse(&label).is_none()
+        },
+        Some(v) => !v.is_undefined() && !v.is_null(),
+        None => false,
+    };
+    let (prime_enc, generator, generator_enc) = if is_generator {
+        (None, second, generator_arg.0)
+    } else {
+        (
+            optional_encoding(&ctx, second)?,
+            generator_arg.0,
+            generator_encoding_arg.0,
+        )
+    };
     let prime_bytes =
         value_to_bytes_with_encoding(&ctx, &size_or_key, prime_enc.as_deref(), "prime")?;
     let prime_len = prime_bytes.len();
     let prime = BigUint::from_bytes_be(&prime_bytes);
 
-    let gen = match generator_arg.0 {
+    let gen = match generator {
         Some(v) if !v.is_undefined() && !v.is_null() => {
             if let Some(n) = v.as_number() {
                 BigUint::from(n as u64)
             } else {
-                let g_enc = optional_encoding(&ctx, generator_encoding_arg.0)?;
+                let g_enc = optional_encoding(&ctx, generator_enc)?;
                 let g_bytes =
                     value_to_bytes_with_encoding(&ctx, &v, g_enc.as_deref(), "generator")?;
                 BigUint::from_bytes_be(&g_bytes)

@@ -2,43 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `fs.createWriteStream` built on embedded `stream.Writable`.
 //!
-//! Path coercion reuses [`crate::realpath::validated_path`]
-//! unless `options.fd` is supplied with `null`/`undefined` path. Supports
-//! `fd` (numeric descriptor or `FileHandle`), `signal` (`AbortSignal`),
-//! custom `fs` providers, `autoClose`, `emitClose`, and `start`.
+//! The shared factory validates and snapshots options before opening the path.
 
-use rquickjs::{function::Opt, Ctx, Function, Result, Value};
-
-use crate::read_stream::has_fd_option;
-use crate::realpath::validated_path;
-
-/// JS body. Expects pre-coerced path (string or null when `options.fd` is set).
-const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function () {
-  return function createWriteStreamImpl(path, options) {
-    let opts = {};
-    if (typeof options === "string") {
-      opts = { encoding: options };
-    } else if (options != null) {
-      if (typeof options !== "object") {
-        throw new TypeError('The "options" argument must be of type object. Received type ' + typeof options);
-      }
-      opts = options;
-    }
-
-    const fdOpt = opts.fd == null ? null : opts.fd;
-    let isFileHandle = false;
-    if (fdOpt !== null) {
-      if (typeof fdOpt === "object" && typeof fdOpt.write === "function") {
-        isFileHandle = true;
-      } else if (typeof fdOpt !== "number" || !Number.isInteger(fdOpt) || fdOpt < 0) {
-        const err = new TypeError('The "options.fd" property must be of type number or FileHandle');
-        err.code = "ERR_INVALID_ARG_TYPE";
-        throw err;
-      }
-    }
-
-    const flags = opts.flags == null ? "w" : opts.flags;
-    const encoding = opts.encoding == null ? "utf8" : opts.encoding;
+pub(crate) const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function createWriteStreamImpl(path, opts, isFileHandle, openStream) {
+    const fdOpt = opts.fd ?? null;
+    const flags = opts.flags === undefined ? "w" : opts.flags;
+    const encoding = opts.encoding || opts.defaultEncoding || "utf8";
     const mode = opts.mode === undefined ? 0o666 : opts.mode;
     const autoClose = opts.autoClose === undefined ? true : Boolean(opts.autoClose);
     const flush = opts.flush ?? false;
@@ -55,11 +24,6 @@ const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function () {
 
     if (typeof highWaterMark !== "number" || !Number.isInteger(highWaterMark) || highWaterMark <= 0) {
       throw new RangeError('The value of "options.highWaterMark" is out of range. It must be a positive integer.');
-    }
-    if (start !== undefined && start !== null) {
-      if (typeof start !== "number" || !Number.isInteger(start) || start < 0) {
-        throw new RangeError('The value of "options.start" is out of range. It must be a non-negative integer.');
-      }
     }
     if (customFs !== null) {
       if (
@@ -92,9 +56,11 @@ const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function () {
     const { Buffer } = require("buffer");
 
     let fileHandle = isFileHandle ? fdOpt : null;
+    let releaseHandle;
     let openPromise = null;
-    let position = start === undefined || start === null ? null : start;
+    let position = start === undefined ? null : start;
     let closed = false;
+    let pendingWrite = null;
     let forceClose = false;
     let abortCleanup = null;
 
@@ -119,29 +85,19 @@ const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function () {
           resolve();
           return;
         }
-        const openFn = customFs ? customFs.open : fs.open;
-        openFn(path, flags, mode, (err, openedFd) => {
-          if (err) {
-            reject(err);
-            return;
-          }
-          if (stream.destroyed) {
-            const closeFn =
-              customFs && typeof customFs.close === "function" ? customFs.close : fs.close;
-            closeFn(openedFd, () => resolve());
-            return;
-          }
-          stream.fd = openedFd;
-          stream.emit("open", openedFd);
-          stream.emit("ready");
-          resolve();
-        });
+        openStream(stream, customFs || fs, resolve, reject);
       });
       return openPromise;
     }
 
     function closeUnderlying(cb) {
       detachAbort();
+      // Never close (and potentially recycle) a descriptor during a write.
+      if (pendingWrite) {
+        const finishClose = () => closeUnderlying(cb);
+        pendingWrite.then(finishClose, finishClose);
+        return;
+      }
       if (closed) {
         if (typeof cb === "function") cb(null);
         return;
@@ -155,8 +111,10 @@ const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function () {
       const ops = customFs || fs;
       function close(syncErr) {
         const done = (err) => cb(syncErr || err || null);
-        if (fh) fh.close().then(() => done(), done);
-        else ops.close(fd, done);
+        if (fh) {
+          releaseHandle?.();
+          fh.close().then(() => done(), done);
+        } else ops.close(fd, done);
       }
       if (!flush) close();
       else if (fh) fh.sync().then(() => close(), close);
@@ -173,66 +131,74 @@ const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function () {
       throw new TypeError('The "chunk" argument must be of type string or Buffer');
     }
 
+    const ops = customFs || fs;
+
+    async function writeAll(buffers, vector) {
+      let left = 0;
+      for (const buf of buffers) left += buf.length;
+      let stalls = 0;
+      await ensureOpen();
+      do {
+        if (stream.destroyed) {
+          throw Object.assign(new Error("Cannot call write after a stream was destroyed"), {
+            code: "ERR_STREAM_DESTROYED"
+          });
+        }
+        let n;
+        try {
+          const buf = buffers[0];
+          if (fileHandle) {
+            n = (await fileHandle.write(buf, 0, buf.length, position)).bytesWritten;
+          } else {
+            n = await new Promise((resolve, reject) => {
+              const done = (err, count) => err ? reject(err) : resolve(count);
+              if (vector) ops.writev(stream.fd, buffers, position, done);
+              else ops.write(stream.fd, buf, 0, buf.length, position, done);
+            });
+          }
+        } catch (err) {
+          if (err.code !== "EAGAIN") throw err;
+          n = 0;
+        }
+        if (!Number.isInteger(n) || n < 0 || n > left || (n === 0 && ++stalls > 5)) {
+          throw Object.assign(new Error("write failed"), { code: "ERR_SYSTEM_ERROR" });
+        }
+        if (n === 0) continue;
+        stalls = 0;
+        stream.bytesWritten += n;
+        if (position !== null) stream.pos = position += n;
+        left -= n;
+        if (left > 0) {
+          // Skip complete buffers and retain only the unwritten suffix.
+          let first = 0;
+          while (n >= buffers[first].length) n -= buffers[first++].length;
+          buffers = buffers.slice(first);
+          if (n) buffers[0] = buffers[0].subarray(n);
+        }
+      } while (left > 0);
+    }
+
+    function submit(buffers, vector, cb) {
+      pendingWrite = writeAll(buffers, vector);
+      const done = (err) => {
+        pendingWrite = null;
+        cb(err);
+      };
+      pendingWrite.then(() => done(), done);
+    }
+
     const writableOpts = {
       highWaterMark,
       decodeStrings: false,
+      defaultEncoding: encoding,
       autoDestroy: autoClose,
       emitClose,
       write(chunk, enc, cb) {
-        let buf;
         try {
-          buf = toBuffer(chunk, enc);
+          submit([toBuffer(chunk, enc)], !fileHandle && typeof ops.write !== "function", cb);
         } catch (err) {
           cb(err);
-          return;
         }
-        stream.bytesWritten += buf.length;
-        ensureOpen().then(
-          () => {
-            if (stream.destroyed) {
-              cb(new Error("WriteStream destroyed"));
-              return;
-            }
-            if (fileHandle !== null) {
-              const args = position === null ? [buf, 0, buf.length] : [buf, 0, buf.length, position];
-              fileHandle.write(...args).then(
-                (result) => {
-                  if (position !== null) position += result.bytesWritten;
-                  cb();
-                },
-                (err) => cb(err)
-              );
-            } else if (customFs && typeof customFs.write === "function") {
-              customFs.write(stream.fd, buf, 0, buf.length, position, (err, bytesWritten) => {
-                if (err) {
-                  cb(err);
-                  return;
-                }
-                if (position !== null) position += bytesWritten;
-                cb();
-              });
-            } else if (customFs && typeof customFs.writev === "function") {
-              customFs.writev(stream.fd, [buf], position, (err, bytesWritten) => {
-                if (err) {
-                  cb(err);
-                  return;
-                }
-                if (position !== null) position += bytesWritten;
-                cb();
-              });
-            } else {
-              fs.write(stream.fd, buf, 0, buf.length, position, (err, bytesWritten) => {
-                if (err) {
-                  cb(err);
-                  return;
-                }
-                if (position !== null) position += bytesWritten;
-                cb();
-              });
-            }
-          },
-          (err) => cb(err)
-        );
       },
       final(cb) {
         ensureOpen().then(() => cb(), cb);
@@ -242,39 +208,19 @@ const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function () {
         if (autoClose || forceClose) {
           closeUnderlying((closeErr) => cb(err || closeErr));
         } else {
+          releaseHandle?.();
           cb(err);
         }
       },
     };
 
-    if (customFs && typeof customFs.writev === "function") {
+    if (!fileHandle && typeof ops.writev === "function") {
       writableOpts.writev = function (chunks, cb) {
-        const bufs = [];
-        let total = 0;
         try {
-          for (const entry of chunks) {
-            const b = toBuffer(entry.chunk, entry.encoding);
-            total += b.length;
-            bufs.push(b);
-          }
+          submit(chunks.map(({ chunk, encoding }) => toBuffer(chunk, encoding)), true, cb);
         } catch (err) {
           cb(err);
-          return;
         }
-        stream.bytesWritten += total;
-        ensureOpen().then(
-          () => {
-            customFs.writev(stream.fd, bufs, position, (err, bytesWritten) => {
-              if (err) {
-                cb(err);
-                return;
-              }
-              if (position !== null) position += bytesWritten;
-              cb();
-            });
-          },
-          (err) => cb(err)
-        );
       };
     }
 
@@ -304,22 +250,28 @@ const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function () {
       });
     }
 
+    stream.destroySoon = stream.end;
     stream.close = function (cb) {
       forceClose = true;
       if (typeof cb === "function") {
-        if (closed) {
+        if (stream.closed) {
           queueMicrotask(() => cb(null));
         } else {
           stream.once("close", () => cb(null));
         }
       }
-      if (!stream.destroyed) {
-        stream.destroy();
-      } else if (!closed) {
-        closeUnderlying(() => {
+      if (stream.destroyed) {
+        if (!closed) closeUnderlying(() => {
           if (emitClose) stream.emit("close");
         });
+        return;
       }
+      // close() is graceful. destroy() before finish drops buffered writes.
+      if (!autoClose) {
+        if (stream.writableFinished) return stream.destroy();
+        stream.once("finish", () => stream.destroy());
+      }
+      if (!stream.writableEnded) stream.end();
     };
 
     if (signal !== null) {
@@ -340,39 +292,6 @@ const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function () {
       }
     }
 
-    const WriteStreamCtor = globalThis.__lexeFsWriteStreamClass;
-    if (typeof WriteStreamCtor === "function") {
-      Object.setPrototypeOf(stream, WriteStreamCtor.prototype);
-    }
-    if (isFileHandle) fdOpt[Symbol.for("lexe.internal.fileHandleStream")]?.(stream, "finish");
+    if (fileHandle) releaseHandle = fileHandle[Symbol.for("lexe.internal.fileHandleStream")](stream);
     return stream;
-  };
-})()"#;
-
-fn create_impl_function<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
-    ctx.eval(CREATE_WRITE_STREAM_IMPL_JS)
-}
-
-/// `fs.createWriteStream(path[, options])` — path coercion in Rust, stream body in JS.
-pub fn create_write_stream<'js>(
-    ctx: Ctx<'js>,
-    path: Value<'js>,
-    options: Opt<Value<'js>>,
-) -> Result<Value<'js>> {
-    let coerced_path =
-        if has_fd_option(options.0.as_ref()) && (path.is_null() || path.is_undefined()) {
-            Value::new_null(ctx.clone())
-        } else {
-            rquickjs::IntoJs::into_js(validated_path(&ctx, path)?, &ctx)?
-        };
-    let impl_fn = create_impl_function(&ctx)?;
-    match options.0 {
-        Some(opts) => impl_fn.call((coerced_path, opts)),
-        None => impl_fn.call((coerced_path,)),
-    }
-}
-
-/// Build the `fs.createWriteStream` export.
-pub fn create_create_write_stream<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
-    Function::new(ctx.clone(), create_write_stream)
-}
+})"#;

@@ -6,7 +6,7 @@ import { PassThrough } from "node:stream";
 import { join } from "node:path";
 import { platform, tmpdir } from "node:os";
 import process from "node:process";
-import { promisify } from "node:util";
+import { getSystemErrorName, promisify } from "node:util";
 const IS_WINDOWS = platform() === "win32";
 
 it("node:child_process should be the same as child_process", () => {
@@ -17,6 +17,23 @@ const { spawn, spawnSync, exec, execFile, execSync, execFileSync, fork, ChildPro
   defaultImport;
 
 describe("spawn", () => {
+  it("inherits the current JS environment, including deletions, for sync and async children", () => {
+    const script = `
+      const { spawn, spawnSync } = require("node:child_process");
+      delete process.env.LEXE_ENV_DELETED;
+      process.env.LEXE_ENV_ADDED = "now";
+      const args = ["-e", 'console.log(process.env.LEXE_ENV_ADDED, "LEXE_ENV_DELETED" in process.env)'];
+      process.stdout.write(spawnSync(process.execPath, args).stdout);
+      const child = spawn(process.execPath, args);
+      child.stdout.on("data", data => process.stdout.write(data));
+    `;
+    const result = spawnSync(process.execPath, ["-e", script], {
+      env: { ...process.env, LEXE_ENV_DELETED: "before" }, encoding: "utf8", timeout: 10000,
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim().split(/\r?\n/)).toEqual(["now false", "now false"]);
+  });
+
   it("should spawn a child process", (done) => {
     // Use cross-platform commands
     const command = IS_WINDOWS ? "cmd" : "ls";
@@ -292,6 +309,20 @@ describe("fork (unix IPC)", () => {
 });
 
 describe("spawnSync, execSync, and execFileSync", () => {
+  it("encodes string input once and only sends the visible bytes of views", () => {
+    const echo = ["-e", 'process.stdout.write(require("node:fs").readFileSync(0))'];
+    const raw = Buffer.from([0x41, 0, 0xff, 0x80]);
+    for (const encoding of ["hex", "base64", "latin1", "utf16le"] as const) {
+      const input = raw.toString(encoding);
+      const result = spawnSync(process.execPath, echo, { encoding, input });
+      expect(result.status).toBe(0);
+      expect(result.stdout).toBe(input);
+    }
+    const input = new DataView(raw.buffer, raw.byteOffset + 1, 2);
+    expect(execFileSync(process.execPath, echo, { encoding: "hex", input })).toBe("00ff");
+    expect(() => spawnSync(process.execPath, echo, { input: [65] as any })).toThrow();
+  });
+
   it("spawnSync captures Buffer output, status, and output array", () => {
     const res = spawnSync("echo", ["hello-sync"]);
     expect(res.pid).toBeGreaterThan(0);
@@ -334,6 +365,7 @@ describe("spawnSync, execSync, and execFileSync", () => {
         maxBuffer: 128,
       });
       expect(capped.error?.code).toBe("ENOBUFS");
+      expect(getSystemErrorName((capped.error as any).errno)).toBe("ENOBUFS");
       expect(capped.stdout.length).toBeGreaterThan(128);
       expect(capped.output[1]).toEqual(capped.stdout);
     }
@@ -520,16 +552,23 @@ describe("spawn options, properties, stdio, and unref", () => {
     });
     expect(fileStr.trim()).toBe("async-exec-file");
 
-    if (!IS_WINDOWS) {
-      const mbErr = await new Promise<any>((resolve) => {
-        exec(
-          "head -c 1024 /dev/zero | tr '\\0' 'x'",
-          { maxBuffer: 64 },
-          (err: any) => resolve(err)
-        );
+    const bytes = ["-e", "process.stdout.write(Buffer.from([65, 255, 0, 66]))"];
+    for (const encoding of [undefined, "unsupported"]) {
+      const out = await new Promise<Buffer>((resolve, reject) => {
+        execFile(process.execPath, bytes, { encoding } as any, (err: any, stdout: any) => {
+          if (err) reject(err);
+          else resolve(stdout);
+        });
       });
-      expect(mbErr?.code).toBe("ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
+      expect(Buffer.isBuffer(out)).toBe(true);
+      expect(out.toString("hex")).toBe("41ff0042");
     }
+    const capped = await new Promise<any>((resolve) => {
+      execFile(process.execPath, bytes, { maxBuffer: 2, encoding: "buffer" },
+        (error, stdout) => resolve({ error, stdout }));
+    });
+    expect(capped.error?.code).toBe("ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
+    expect(capped.stdout.toString("hex")).toBe("41ff");
   });
 
   it("supports pipe, setEncoding, asyncIterator on stdout and write/end overloads on stdin", async () => {

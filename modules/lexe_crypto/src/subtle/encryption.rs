@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use lexe_utils::{bytes::ObjectBytes, result::ResultExt};
+use lexe_utils::result::ResultExt;
 
 use rquickjs::{ArrayBuffer, Class, Ctx, Exception, Result};
 
@@ -20,15 +20,15 @@ pub async fn subtle_decrypt<'js>(
     ctx: Ctx<'js>,
     algorithm: EncryptionAlgorithm,
     key: Class<'js, CryptoKey<'js>>,
-    data: ObjectBytes<'js>,
+    data: super::InputBytes,
 ) -> Result<ArrayBuffer<'js>> {
     let key = key.borrow();
-    key.check_validity("decrypt").or_throw(&ctx)?;
+    key.check_validity(&ctx, "decrypt")?;
     let bytes = encrypt_decrypt(
         &ctx,
         &algorithm,
         &key,
-        data.as_bytes(&ctx)?,
+        &data.0,
         EncryptionMode::Encryption,
         EncryptionOperation::Decrypt,
     )?;
@@ -39,16 +39,16 @@ pub async fn subtle_encrypt<'js>(
     ctx: Ctx<'js>,
     algorithm: EncryptionAlgorithm,
     key: Class<'js, CryptoKey<'js>>,
-    data: ObjectBytes<'js>,
+    data: super::InputBytes,
 ) -> Result<ArrayBuffer<'js>> {
     let key = key.borrow();
-    key.check_validity("encrypt").or_throw(&ctx)?;
+    key.check_validity(&ctx, "encrypt")?;
 
     let bytes = encrypt_decrypt(
         &ctx,
         &algorithm,
         &key,
-        data.as_bytes(&ctx)?,
+        &data.0,
         EncryptionMode::Encryption,
         EncryptionOperation::Encrypt,
     )?;

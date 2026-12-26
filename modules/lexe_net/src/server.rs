@@ -449,6 +449,10 @@ impl<'js> Server<'js> {
                 }
             }
 
+            // The listener stops owning a reference as soon as it stops
+            // accepting connections. Each accepted socket has its own ref.
+            drop(listener);
+            listen_loop_ref.unreference();
             if !this.borrow().sockets.is_empty() {
                 trace!("Waiting for sockets to finish");
                 close_notify.await;
@@ -465,9 +469,6 @@ impl<'js> Server<'js> {
             // so code that probes it after `close` gets the documented value
             // instead of the last bound address.
             this.borrow_mut().address = Null.into_value(ctx2.clone());
-
-            // The listening handle is gone: release its event-loop reference.
-            this.borrow().loop_ref.unreference();
 
             Self::emit_str(this.0, &ctx2, "close", vec![], false)?;
 
@@ -622,11 +623,6 @@ impl<'js> Server<'js> {
             // Building a bare handle here would give the two sides different
             // objects and the pushed bytes would never reach the stream.
             let (js_socket, socket_instance) = build_accepted_socket(&ctx, options)?;
-            let socket_index;
-            {
-                let mut server_borrow = this.borrow_mut();
-                socket_index = server_borrow.sockets.append(socket_instance.clone());
-            }
 
             if options.no_delay {
                 let _ = Socket::set_no_delay(
@@ -654,19 +650,28 @@ impl<'js> Server<'js> {
                 }
             }
 
+            // Queue the drivers and attach socket controls before publishing
+            // the socket. The connection listener runs before the first poll.
+            let (reader, writer) =
+                net_stream.start(&socket_instance, &ctx, options.allow_half_open)?;
+            let socket_index = this.borrow_mut().sockets.append(socket_instance.clone());
             let _ = lexe_utils::diagnostics::publish(&ctx, "net.server.socket", |ctx| {
                 let msg = Object::new(ctx.clone())?;
                 msg.set("socket", js_socket.clone())?;
                 Ok(msg)
             });
 
-            Self::emit_str(this.clone(), &ctx, "connection", vec![js_socket], false)?;
-
-            let had_error = net_stream
-                .process(&socket_instance, &ctx, options.allow_half_open)
-                .await?;
-
-            Socket::emit_close(socket_instance, &ctx, had_error)?;
+            if let Err(err) =
+                Self::emit_str(this.clone(), &ctx, "connection", vec![js_socket], false).catch(&ctx)
+            {
+                lexe_context::report_callback_error(&ctx, err);
+            }
+            let joined =
+                super::join_socket_io(&ctx, &socket_instance, reader, writer, Socket::is_detached)
+                    .await;
+            socket_instance.borrow_mut().tcp_control = None;
+            let result =
+                joined.and_then(|had_error| Socket::emit_close(socket_instance, &ctx, had_error));
             {
                 let mut server_borrow = this.borrow_mut();
                 server_borrow.sockets.remove(socket_index);
@@ -679,7 +684,7 @@ impl<'js> Server<'js> {
                 }
             }
 
-            Ok(())
+            result
         })?;
 
         Ok(())

@@ -26,9 +26,7 @@ fn options<'js>(ctx: &Ctx<'js>, value: Option<&Value<'js>>) -> Result<Option<Obj
     let Some(value) = value.filter(|v| !v.is_undefined() && !v.is_null()) else {
         return Ok(None);
     };
-    value
-        .as_object()
-        .filter(|_| !value.is_array() && !value.is_function())
+    crate::validate::options_object(value)?
         .cloned()
         .map(Some)
         .ok_or_else(|| {
@@ -78,6 +76,10 @@ pub(crate) fn prepare_read<'js>(
             None => ArrayBufferView::from_buffer(ctx, Buffer::alloc(16384))?,
         });
         opts
+    } else if api == ReadApi::Handle && object_offset {
+        // FileHandle.read(buffer, options) destructures the second object
+        // directly, unlike read(options) and the two descriptor entry points.
+        offset_arg.and_then(Value::as_object).cloned()
     } else if use_options {
         options(ctx, offset_arg)?
     } else {

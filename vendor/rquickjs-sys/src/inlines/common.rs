@@ -131,7 +131,7 @@ pub type JSGCHook = ::core::option::Option<
 pub type JSDynamicImportHook = ::core::option::Option<
     unsafe extern "C" fn(
         ctx: *mut JSContext,
-        basename: JSValueConst,
+        binding: JSValueConst,
         specifier: JSValueConst,
         attributes: JSValueConst,
         loader_ctx: *mut *mut JSContext,
@@ -142,6 +142,7 @@ pub type JSDynamicImportHook = ::core::option::Option<
 #[cfg(not(feature = "bindgen"))]
 extern "C" {
     pub fn JS_SetGCHook(rt: *mut JSRuntime, gc_hook: JSGCHook, opaque: *mut c_void);
+    pub fn JS_BindDynamicImport(func: JSValueConst, binding: JSValueConst);
     pub fn JS_SetDynamicImportHook(
         rt: *mut JSRuntime,
         cb: JSDynamicImportHook,
@@ -161,6 +162,10 @@ extern "C" {
         opaque: *mut core::ffi::c_void,
     );
     pub fn JS_ExecutePendingJobForContext(rt: *mut JSRuntime, target_ctx: *mut JSContext) -> c_int;
+    pub fn JS_SetJobErrorHandler(
+        ctx: *mut JSContext,
+        cb: Option<unsafe extern "C" fn(*mut JSContext)>,
+    );
     pub fn JS_DiscardPendingJobsForContext(target_ctx: *mut JSContext);
     pub fn JS_SetWorkerId(rt: *mut JSRuntime, id: u64);
     pub fn JS_SetVMInterruptHandler(rt: *mut JSRuntime, cb: JSInterruptHandler);

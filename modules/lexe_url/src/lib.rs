@@ -119,7 +119,7 @@ pub fn path_to_file_url<'js>(
 /// Returns `None` for a malformed escape (`%zz`, `%2`, `%` at end), which is what
 /// makes Node raise `URIError("URI malformed")`. The `url` crate leaves invalid
 /// escapes untouched while parsing, so this is the first place they are noticed.
-fn percent_decode(input: &str) -> Option<String> {
+pub fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;

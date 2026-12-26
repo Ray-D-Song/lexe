@@ -2,9 +2,15 @@
 // under test. Run with: node compat/process-lifecycle/check.mjs <lexe | node>
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { createServer } from "node:http";
+import { connect as connectHttp2 } from "node:http2";
+import { createConnection } from "node:net";
+import { createInterface } from "node:readline";
+import { connect as connectTls } from "node:tls";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { closeSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, test } from "node:test";
@@ -284,6 +290,98 @@ test("an idle HTTP agent does not wait for the peer's keep-alive timeout", async
   }
 });
 
+test("a peer disconnect releases an HTTP handler before or during the response", () => {
+  for (const streaming of [false, true]) {
+    const entry = fixture("http-disconnect.cjs", `
+    const http = require("node:http")
+    const net = require("node:net")
+    const streaming = ${streaming}
+    let client
+    function disconnect() {
+      client.destroy()
+      server.close(() => console.log("server"))
+    }
+    const server = http.createServer((req, res) => {
+      res.on("close", () => console.log("response"))
+      if (!streaming) return disconnect()
+      const block = Buffer.alloc(65536)
+      for (let i = 0; i < 256; i++) res.write(block)
+      res.end()
+    })
+    server.listen(0, "127.0.0.1", () => {
+      client = net.connect(server.address().port, "127.0.0.1", () => {
+        client.write("GET / HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\n\\r\\n")
+      })
+      if (streaming) client.once("data", disconnect)
+    })
+    `);
+    assert.deepEqual(run(entry).split(/\r?\n/).sort(), ["response", "server"]);
+  }
+});
+
+test("a proxy can pipe an upstream response after the client has disconnected", () => {
+  const entry = fixture("http-late-pipe.cjs", `
+    const http = require("node:http")
+    let url
+    const server = http.createServer((req, res) => {
+      if (req.url === "/data") return res.end("hello")
+      res.once("close", () => {
+        console.log("target", res.destroyed)
+        http.get(url + "/data", { agent: false }, source => {
+          server.close(() => console.log("server"))
+          let body = ""
+          source.on("data", chunk => { body += chunk })
+          source.on("end", () => console.log("end", body))
+          source.pipe(res)
+        })
+      })
+      res.destroy()
+    })
+    server.listen(0, "127.0.0.1", () => {
+      url = "http://127.0.0.1:" + server.address().port
+      http.get(url).on("error", err => console.log(err.code))
+    })
+  `);
+  assert.deepEqual(run(entry).split(/\r?\n/).sort(), ["ECONNRESET", "end hello", "server", "target true"]);
+});
+
+test("an HTTP pipe releases only its own backpressure on close", () => {
+  for (const another of [false, true]) {
+    const entry = fixture("http-pipe-drain.cjs", `
+      const http = require("node:http")
+      const { EventEmitter } = require("node:events")
+      let finish
+      const server = http.createServer((req, res) => {
+        finish = () => res.end("b")
+        res.write("a")
+      })
+      server.listen(0, "127.0.0.1", () => {
+        http.get("http://127.0.0.1:" + server.address().port, { agent: false }, source => {
+          server.close()
+          const dropped = new EventEmitter()
+          const slow = new EventEmitter()
+          dropped.write = () => {
+            setImmediate(() => {
+              dropped.emit("close")
+              console.log("paused", source.isPaused())
+              slow.emit("drain")
+              finish()
+            })
+            return false
+          }
+          slow.write = chunk => chunk.toString() === "b"
+          let body = ""
+          source.on("data", chunk => { body += chunk })
+          source.on("end", () => console.log("end", body))
+          source.pipe(dropped, { end: false })
+          if (${another}) source.pipe(slow, { end: false })
+        })
+      })
+    `);
+    assert.deepEqual(run(entry).split(/\r?\n/), [`paused ${another}`, "end ab"]);
+  }
+});
+
 test("destroying a session releases a backpressured HTTP/2 reader without resuming it", () => {
   const entry = fixture("http2-stop.cjs", `
     const http2 = require('node:http2')
@@ -307,6 +405,349 @@ test("destroying a session releases a backpressured HTTP/2 reader without resumi
     })
   `);
   assert.equal(run(entry), "stream\nsession");
+});
+
+test("socket reads distinguish a peer reset from an already requested local destroy", async () => {
+  const file = fixture("accepted-reset.cjs", `
+    const fs = require("node:fs")
+    const kind = process.argv[2]
+    const http = kind === "http" || kind === "lenient"
+    const server = http
+      ? require("node:http").createServer({ insecureHTTPParser: kind === "lenient" })
+      : require("node:net").createServer()
+    server.on("clientError", e => console.log("clientError", e.code, e.syscall))
+    server.on("connection", socket => {
+      socket.on("error", e => console.log("socket", e.code, e.syscall))
+      socket.on("close", hadError => {
+        console.log("close", hadError)
+        server.close(() => console.log("closed"))
+      })
+      function waitForReset() {
+        fs.writeSync(1, "accepted " + socket.remotePort + " " + socket.localPort + "\\n")
+        // Wait until the parent has sent RST. In the data callback both
+        // destroy and the pending read will be ready on the next poll.
+        fs.readFileSync(0)
+        if (kind === "local") socket.destroy()
+      }
+      if (kind === "local") socket.once("data", waitForReset)
+      else waitForReset()
+    })
+    server.listen(0, "127.0.0.1", () => fs.writeSync(1, server.address().port + "\\n"))
+  `);
+  for (const kind of ["net", "http", "lenient", "local"]) {
+    const child = spawn(runtime, [file, kind], { cwd: dir, timeout: 10000, killSignal: "SIGKILL" });
+    const closed = once(child, "close");
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    let stderr = "";
+    child.stderr.on("data", data => stderr += data);
+    let client;
+    try {
+      const port = Number((await lines.next()).value);
+      client = createConnection(port, "127.0.0.1");
+      await once(client, "connect");
+      if (kind === "local") client.write("read");
+      const accepted = (await lines.next()).value;
+      const local = client.localPort;
+      const reset = once(client, "close");
+      client.resetAndDestroy();
+      await reset;
+      child.stdin.end();
+      assert.equal(accepted, `accepted ${local} ${port}`, kind);
+      const events = [];
+      for await (const line of lines) events.push(line);
+      assert.deepEqual(await closed, [0, null], kind + " " + stderr);
+      const expected = kind === "local"
+        ? ["close false", "closed"]
+        : ["socket ECONNRESET read", "close true", "closed"];
+      if (kind === "http" || kind === "lenient") expected.unshift("clientError ECONNRESET read");
+      assert.deepEqual(events, expected, kind);
+    } finally {
+      client?.destroy();
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await closed;
+    }
+  }
+});
+
+const certs = fileURLToPath(new URL("../../libs/lexe_test_tls/data/", import.meta.url));
+
+async function observeServer(file, args, check) {
+  const child = spawn(runtime, [file, ...args], { cwd: certs, timeout: 10000, killSignal: "SIGKILL" });
+  const closed = once(child, "close");
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  let stderr = "";
+  child.stderr.on("data", chunk => stderr += chunk);
+  try {
+    const port = Number((await lines.next()).value);
+    assert.ok(port > 0, args.join(" ") + " " + stderr);
+    await check(port);
+    const events = [];
+    for await (const line of lines) events.push(line);
+    assert.deepEqual(await closed, [0, null], args.join(" ") + " " + stderr);
+    return events;
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await closed;
+  }
+}
+
+test("TLS servers distinguish an encrypted connection from a verified client", async () => {
+  const file = fixture("server-identity.cjs", `
+    const read = require("node:fs").readFileSync
+    const [mode, anchor] = process.argv.slice(2)
+    const opts = { key: read("server.key"), cert: read("server.pem"), ca: read(anchor) }
+    if (anchor === "intermediate.pem") opts.allowPartialTrustChain = true
+    if (mode !== "default") {
+      opts.requestCert = true
+      opts.rejectUnauthorized = mode === "strict"
+    }
+    const server = require("node:tls").createServer(opts, socket => {
+      console.log("accepted", socket.authorized, Boolean(socket.authorizationError),
+        socket.getPeerCertificate().subject?.CN || "-")
+      socket.end("ok")
+      server.close()
+    })
+    server.on("tlsClientError", () => {
+      console.log("rejected")
+      server.close()
+    })
+    server.listen(0, "127.0.0.1", () => console.log(server.address().port))
+  `);
+  // The same client certificate chains to root.pem directly. It cannot
+  // chain to the intermediate that signed the separate chain_leaf fixture.
+  for (const [mode, sendCert, anchor, expected] of [
+    ["default", false, "root.pem", "accepted false false -"],
+    ["default", true, "root.pem", "accepted false false -"],
+    ["optional", false, "root.pem", "accepted false true -"],
+    ["optional", true, "intermediate.pem", "accepted false true test-client"],
+    ["optional", true, "root.pem", "accepted true false test-client"],
+    ["strict", false, "root.pem", "rejected"],
+    ["strict", true, "intermediate.pem", "rejected"],
+    ["strict", true, "root.pem", "accepted true false test-client"],
+  ]) {
+    const label = [mode, sendCert, anchor].join(" ");
+    let body = "";
+    const events = await observeServer(file, [mode, anchor], async port => {
+      const client = connectTls({
+        host: "127.0.0.1", port, servername: "localhost",
+        ca: readFileSync(join(certs, "root.pem")),
+        ...(sendCert && {
+          cert: readFileSync(join(certs, "client.pem")),
+          key: readFileSync(join(certs, "client.key")),
+        }),
+      });
+      client.on("data", chunk => body += chunk);
+      const error = await new Promise(resolve => {
+        let failure;
+        client.on("error", e => failure = e);
+        client.on("close", () => resolve(failure));
+      });
+      if (expected !== "rejected") assert.ifError(error);
+    });
+    assert.deepEqual(events, [expected], label);
+    assert.equal(body, expected === "rejected" ? "" : "ok", label);
+  }
+});
+
+test("HTTP/2 closes the listener without discarding streams on the active session", async () => {
+  const file = fixture("h2-listener-close.cjs", `
+    const http2 = require("node:http2")
+    const read = require("node:fs").readFileSync
+    const server = process.argv[2] === "https"
+      ? http2.createSecureServer({ key: read("server.key"), cert: read("server.pem") })
+      : http2.createServer()
+    const streams = []
+    server.on("stream", stream => {
+      streams.push(stream)
+      if (streams.length !== 2) return
+      for (const s of streams) {
+        const n = s.id
+        s.on("finish", () => console.log("finish", n))
+        s.respond({ ":status": 200 })
+        s.end(Buffer.alloc(139837, n))
+      }
+      server.close(() => console.log("closed"))
+    })
+    server.listen(0, "127.0.0.1", () => console.log(server.address().port))
+  `);
+  for (const scheme of ["http", "https"]) {
+    const events = await observeServer(file, [scheme], async port => {
+      const client = connectHttp2(scheme + "://127.0.0.1:" + port, scheme === "https"
+        ? { servername: "localhost", ca: readFileSync(join(certs, "root.pem")) }
+        : {});
+      try {
+        await Promise.all([1, 3].map(async n => {
+          const req = client.request();
+          const finished = once(req, "close");
+          const chunks = [];
+          req.on("data", chunk => chunks.push(chunk));
+          req.end();
+          await finished;
+          assert.equal(req.rstCode, 0, scheme + " stream " + n);
+          const body = Buffer.concat(chunks);
+          assert.equal(body.length, 139837);
+          assert.ok(body.equals(Buffer.alloc(139837, n)));
+        }));
+        client.close();
+      } catch (err) {
+        client.destroy();
+        throw err;
+      }
+    });
+    assert.equal(events.pop(), "closed");
+    assert.deepEqual(events.sort(), ["finish 1", "finish 3"]);
+  }
+});
+
+test("HTTP/2 drains a paused upload after the client receives an early response", () => {
+  const entry = fixture("http2-upload.cjs", `
+    const fs = require("node:fs")
+    const http2 = require("node:http2")
+    const { Writable } = require("node:stream")
+    const expected = Buffer.alloc(49151)
+    for (let i = 0; i < expected.length; i++) expected[i] = i % 251
+    const server = http2.createServer()
+    server.on("stream", stream => {
+      // Leave DATA in the transport queue as well as the JS readable queue.
+      if (process.env.SINK !== "buffered") stream._readableState.highWaterMark = 1
+      const dest = new Writable({
+        highWaterMark: 1,
+        write(chunk, _, done) {
+          fs.appendFileSync("upload", chunk)
+          setTimeout(done, 20)
+        }
+      })
+      dest.on("finish", () => console.log("saved", fs.readFileSync("upload").equals(expected)))
+      stream.on("end", () => console.log("end"))
+      stream.on("close", () => console.log("close", stream.rstCode))
+      stream.session.on("close", () => console.log("session"))
+      if (process.env.SINK === "paused") {
+        stream.pause()
+        setTimeout(() => { stream.pipe(dest); stream.resume() }, 20)
+      } else {
+        stream.pipe(dest)
+      }
+      stream.respond()
+      stream.end()
+    })
+    server.listen(0, "127.0.0.1", () => {
+      const client = http2.connect("http://127.0.0.1:" + server.address().port)
+      client.on("close", () => server.close())
+      const req = client.request({ ":method": "POST" })
+      req.on("close", () => client.close())
+      req.resume()
+      req.end(expected)
+    })
+  `);
+  for (const SINK of ["blocked", "buffered", "paused"]) {
+    rmSync(join(dir, "upload"), { force: true });
+    const events = run(entry, { env: { ...process.env, SINK } }).split(/\r?\n/);
+    assert.deepEqual(events.filter(e => e !== "saved true"), ["end", "close 0", "session"]);
+    assert.equal(events.filter(e => e === "saved true").length, 1);
+  }
+});
+
+test("HTTP/2 delivers bursts of small writes and their callbacks in order in both directions", () => {
+  const entry = fixture("http2-small-writes.cjs", `
+    const assert = require("node:assert/strict")
+    const http2 = require("node:http2")
+    const blocks = Array.from({ length: 4000 }, (_, i) => Buffer.alloc(6, i % 251))
+    const expected = Buffer.concat([...blocks, Buffer.from("tail")])
+    function write(stream, side) {
+      const acks = []
+      for (const [i, chunk] of blocks.entries()) {
+        if (i % 400 === 0) stream.write(chunk, err => { assert.ifError(err); acks.push(i) })
+        else stream.write(chunk)
+      }
+      stream.end("tail", () => {
+        assert.deepEqual(acks, Array.from({ length: 10 }, (_, i) => i * 400))
+        console.log(side, "sent")
+      })
+    }
+    function read(stream, side, done) {
+      const chunks = []
+      stream.on("data", chunk => chunks.push(chunk))
+      stream.on("end", () => {
+        assert.ok(Buffer.concat(chunks).equals(expected))
+        console.log(side, "received")
+        done()
+      })
+    }
+    const server = http2.createServer()
+    server.on("stream", stream => read(stream, "server", () => write(stream, "server")))
+    server.listen(0, "127.0.0.1", () => {
+      const client = http2.connect("http://127.0.0.1:" + server.address().port)
+      const stream = client.request({ ":method": "POST" })
+      read(stream, "client", () => { client.close(); server.close() })
+      write(stream, "client")
+    })
+  `);
+  assert.deepEqual(run(entry).split(/\r?\n/).sort(), [
+    "client received", "client sent", "server received", "server sent",
+  ]);
+});
+
+test("HTTP/2 resets settle pending writes without a successful finish in either direction", () => {
+  const file = fixture("h2-cancel.cjs", `
+    const h2 = require("node:http2")
+    const { SIDE: side, ACTION: action } = process.env
+    const server = h2.createServer()
+    let client, received = 0, events = []
+    function send(s) {
+      s.on("finish", () => events.push("finish"))
+      s.on("error", e => events.push(e.code))
+      s.on("close", () => {
+        events.push("close " + s.rstCode + " " + s.writableFinished)
+        client.close()
+        server.close()
+      })
+      const body = Buffer.alloc(2 * 1024 * 1024, 42)
+      if (action !== "2") s.write(body, e => events.push("write " + (e?.code || "ok")))
+      s.end(action === "2" ? body : undefined, e => events.push("end " + (e?.code || "ok")))
+    }
+    function read(s) {
+      s.on("error", () => {})
+      s.on("data", chunk => {
+        if (!received && action !== "full") s.close(Number(action))
+        received += chunk.length
+      })
+    }
+    server.on("stream", s => {
+      if (side === "response") {
+        s.respond({ ":status": 200 })
+        send(s)
+      } else {
+        read(s)
+        if (action === "full") s.on("end", () => { s.respond({ ":status": 200 }); s.end("done") })
+      }
+    })
+    server.listen(0, "127.0.0.1", () => {
+      client = h2.connect("http://127.0.0.1:" + server.address().port)
+      if (side === "response") {
+        const s = client.request()
+        read(s)
+        s.end()
+      } else {
+        const s = client.request({ ":method": "POST" })
+        s.resume()
+        send(s)
+      }
+    })
+    process.on("exit", () => console.log(JSON.stringify([received, ...events])))
+  `);
+  for (const SIDE of ["request", "response"]) {
+    for (const [ACTION, expected] of [
+      ["full", ["write ok", "end ok", "finish", "close 0 true"]],
+      ["8", ["close 8 false", "write ECANCELED", "end ECANCELED"]],
+      ["2", ["ERR_HTTP2_STREAM_ERROR", "close 2 false", "end ERR_HTTP2_STREAM_ERROR"]],
+    ]) {
+      const output = run(file, { env: { ...process.env, SIDE, ACTION } });
+      const [bytes, ...events] = JSON.parse(output);
+      if (ACTION === "full") assert.equal(bytes, 2 * 1024 * 1024);
+      else assert.ok(bytes > 0 && bytes < 2 * 1024 * 1024);
+      assert.deepEqual(events, expected, SIDE + " " + ACTION);
+    }
+  }
 });
 
 test("an HTTP/2 handler exception reaches uncaughtException and resets only the failed stream", () => {
@@ -368,6 +809,163 @@ test("worker exit, exitCode and chdir never affect the parent", () => {
     setTimeout(() => console.log('parent', process.cwd() === cwd), 5)
   `);
   assert.equal(run(parent), "exit 7\nexit 5\nexit -2\nexit 3\nERR_WORKER_UNSUPPORTED_OPERATION\nexit 0\nparent true");
+});
+
+test("worker process.exit runs synchronous exit listeners but no pending callbacks", () => {
+  const modes = ["entry", "timer", "promise", "io", "port", "dns", "channel", "broadcast", "nested"];
+  const entry = fixture("worker-exit-jobs.cjs", `
+    const { Worker, isMainThread, parentPort, workerData, MessageChannel, BroadcastChannel } =
+      require("node:worker_threads")
+    const fs = require("node:fs")
+    if (isMainThread) {
+      ;(async () => {
+        for (const mode of ${JSON.stringify(modes)}) {
+          const messages = []
+          const w = new Worker(__filename, { workerData: mode })
+          w.on("message", value => messages.push(value))
+          const code = await new Promise((resolve, reject) => {
+            w.once("error", reject)
+            w.once("exit", resolve)
+            if (mode === "port") w.postMessage("quit")
+          })
+          console.log(mode, code, messages.join(","))
+        }
+      })().catch(error => { console.error(error); process.exitCode = 1 })
+    } else {
+      function mark(value) {
+        fs.appendFileSync("worker-effects", workerData + " " + value + "\\n")
+        parentPort.postMessage(value)
+      }
+      process.once("beforeExit", () => mark("beforeExit"))
+      let exiting = false
+      function quit() {
+        if (exiting) return mark("late")
+        exiting = true
+        process.once("exit", code => {
+          mark("exit" + code)
+          queueMicrotask(() => mark("exitJob"))
+          fs.promises.stat(".").then(() => mark("exitPromise"))
+        })
+        process.nextTick(() => mark("tick"))
+        Promise.resolve().then(() => mark("reaction"))
+        fs.stat(".", () => mark("callback"))
+        setTimeout(() => mark("timer"), 0)
+        process.exit(9)
+        mark("after")
+      }
+      if (workerData === "entry") quit()
+      if (workerData === "timer") setTimeout(quit, 0)
+      if (workerData === "promise") Promise.resolve().then(quit)
+      if (workerData === "io") fs.stat(".", quit)
+      if (workerData === "port") parentPort.once("message", quit)
+      if (workerData === "channel") {
+        const { port1, port2 } = new MessageChannel()
+        port1.on("message", quit)
+        for (let i = 0; i < 16; i++) port2.postMessage(i)
+      }
+      if (workerData === "broadcast") {
+        const sender = new BroadcastChannel(__filename)
+        const receiver = new BroadcastChannel(__filename)
+        receiver.onmessage = quit
+        for (let i = 0; i < 16; i++) sender.postMessage(i)
+      }
+      if (workerData === "nested") {
+        const child = new Worker(\`
+          const { parentPort } = require("node:worker_threads")
+          for (let i = 0; i < 16; i++) parentPort.postMessage(i)
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)
+        \`, { eval: true })
+        child.on("message", quit)
+        child.on("exit", () => mark("childExit"))
+      }
+      if (workerData === "dns") {
+        // Exit after the query is actually in flight. Never send a response.
+        const server = require("node:dgram").createSocket("udp4")
+        server.once("message", quit)
+        server.bind(0, "127.0.0.1", () => {
+          const resolver = new (require("node:dns").Resolver)({ timeout: 1000, tries: 1 })
+          resolver.setServers(["127.0.0.1:" + server.address().port])
+          resolver.resolve4("pending.test", () => mark("dns"))
+        })
+      }
+    }
+  `);
+  assert.equal(run(entry), modes.map(mode => mode + " 9 exit9").join("\n"));
+  assert.equal(readFileSync(join(dir, "worker-effects"), "utf8"),
+    modes.map(mode => mode + " exit9\n").join(""));
+});
+
+test("uncaught deferred errors stop the failing isolate and respect exception handlers", () => {
+  for (const source of ["queueMicrotask(fail)", "fs.stat('.', fail)"]) {
+    const body = `
+      const fs = require("node:fs")
+      if (!require("node:worker_threads").isMainThread) {
+        process.once("exit", code => {
+          fs.appendFileSync("deferred-exit", code + "/" + process.exitCode)
+          process.exitCode = 82
+        })
+      }
+      function fail() {
+        setTimeout(() => fs.appendFileSync("deferred-effects", "later"), 5)
+        throw Error("deferred-failure")
+      }
+      ${source}
+    `;
+    const entry = fixture("deferred-error.cjs", body);
+    const result = spawnSync(runtime, [entry], { cwd: dir, encoding: "utf8", timeout: 10000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /deferred-failure/);
+    const parent = fixture("deferred-parent.cjs", `
+      const { Worker } = require("node:worker_threads")
+      const w = new Worker("./deferred-error.cjs")
+      w.on("error", error => console.log("error", error.message))
+      w.on("exit", code => console.log("exit", code))
+    `);
+    assert.equal(run(parent), "error deferred-failure\nexit 82");
+    assert.equal(readFileSync(join(dir, "deferred-exit"), "utf8"), "1/1");
+    rmSync(join(dir, "deferred-exit"));
+    assert.throws(() => readFileSync(join(dir, "deferred-effects")), { code: "ENOENT" });
+
+    const handled = fixture("deferred-listener.cjs", `
+      process.once("uncaughtException", error => console.log("handled", error.message))
+      ${body}
+    `);
+    assert.equal(run(handled), "handled deferred-failure");
+    assert.equal(readFileSync(join(dir, "deferred-effects"), "utf8"), "later");
+    rmSync(join(dir, "deferred-effects"));
+  }
+});
+
+test("retaining exited Workers does not retain their I/O descriptors", {
+  skip: !["linux", "darwin"].includes(process.platform),
+}, () => {
+  const entry = fixture("worker-descriptors.cjs", `
+    const { Worker } = require("node:worker_threads")
+    const { once } = require("node:events")
+    const fs = require("node:fs")
+    const dir = process.platform === "linux" ? "/proc/self/fd" : "/dev/fd"
+    const retained = []
+    async function batch() {
+      for (let i = 0; i < 4; i++) {
+        const w = new Worker("require('node:worker_threads').parentPort.postMessage('ready')", { eval: true })
+        retained.push(w)
+        const [[message], [code]] = await Promise.all([once(w, "message"), once(w, "exit")])
+        if (message !== "ready" || code !== 0) throw Error("worker failed")
+      }
+      await new Promise(resolve => setImmediate(resolve))
+      return fs.readdirSync(dir).length
+    }
+    ;(async () => {
+      // Warm up the parent's own worker support before comparing counts.
+      const before = await batch()
+      const after = await batch()
+      console.log(retained.length, before, after)
+    })()
+  `);
+  const [workers, before, after] = run(entry).split(" ").map(Number);
+  assert.equal(workers, 8);
+  assert.ok(before > 0 && after <= before, `descriptor count grew from ${before} to ${after}`);
 });
 
 test("worker exit releases a listening socket before the parent reuses its port", () => {
@@ -705,6 +1303,191 @@ test("text(stdin) works with an inherited file and a slow shell pipe", unix, () 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), "false true firstsecond");
 });
+
+test("a file size limit returns EFBIG after a short write and leaves the process usable", unix, () => {
+  const kinds = ["sync", "append", "promise", "callback", "handle", "stream", "vector", "fd", "writev"];
+  const file = fixture("file-size-limit.cjs", `
+    const fs = require("node:fs")
+    const data = Buffer.alloc(65536)
+    for (let i = 0; i < data.length; i++) data[i] = i % 251
+    async function write(kind, result) {
+      switch (kind) {
+        case "sync": return fs.writeFileSync(kind, data)
+        case "append": return fs.appendFileSync(kind, data)
+        case "promise": return fs.promises.writeFile(kind, data)
+        case "callback":
+          return new Promise((resolve, reject) => {
+            fs.writeFile(kind, data, err => err ? reject(err) : resolve())
+          })
+        case "handle": {
+          const handle = await fs.promises.open(kind, "w")
+          try { await handle.writeFile(data) } finally { await handle.close() }
+          return
+        }
+        case "stream":
+        case "vector":
+          return new Promise((resolve, reject) => {
+            const stream = fs.createWriteStream(kind)
+            stream.once("error", err => {
+              result.written = stream.bytesWritten
+              reject(err)
+            })
+            stream.once("finish", () => { result.finished = true; resolve() })
+            if (kind === "stream") return stream.end(data)
+            stream.cork()
+            stream.write(data.subarray(0, 256))
+            stream.write(data.subarray(256))
+            stream.end()
+          })
+        default: {
+          const fd = fs.openSync(kind, "w")
+          try {
+            result.written = kind === "fd"
+              ? fs.writeSync(fd, data)
+              : fs.writevSync(fd, [data.subarray(0, 256), data.subarray(256)])
+            fs.writeSync(fd, data.subarray(result.written))
+          } finally { fs.closeSync(fd) }
+        }
+      }
+    }
+    ;(async () => {
+      const results = []
+      for (const kind of ${JSON.stringify(kinds)}) {
+        const result = { kind }
+        try { await write(kind, result) }
+        catch (err) { result.code = err.code; result.syscall = err.syscall }
+        results.push(result)
+      }
+      setImmediate(() => console.log(JSON.stringify(results)))
+    })()
+  `);
+  function observe(exe) {
+    const cwd = mkdtempSync(join(dir, "limit-"));
+    for (const kind of kinds) writeFileSync(join(cwd, kind), "base");
+    // The shell's limit unit is platform-dependent. Isolate it to the child
+    // and compare the actual prefix on disk with the local Node control.
+    const child = spawnSync("/bin/sh", ["-c", 'ulimit -f 1 && exec "$@"', "limited", exe, file], {
+      cwd, encoding: "utf8", timeout: 10000, killSignal: "SIGKILL",
+    });
+    assert.ifError(child.error);
+    assert.equal(child.signal, null, child.stderr);
+    assert.equal(child.status, 0, child.stderr);
+    const results = JSON.parse(child.stdout);
+    assert.deepEqual(results.map(r => r.kind), kinds);
+    return results.map(result => {
+      assert.equal(result.code, "EFBIG", result.kind);
+      assert.equal(result.syscall, "write");
+      assert.equal(result.finished, undefined);
+      const bytes = readFileSync(join(cwd, result.kind));
+      assert.ok(bytes.length > 4 && bytes.length < 65536);
+      if ("written" in result) assert.equal(result.written, bytes.length);
+      return { result, bytes };
+    });
+  }
+  const control = observe(process.execPath);
+  if (runtime !== process.execPath) assert.deepEqual(observe(runtime), control);
+});
+
+test("a thrown execFile callback reaches the parent exception handler without keeping it alive", () => {
+  const file = fixture("throw-callback.cjs", `
+    const { execFile } = require("node:child_process")
+    if (process.argv[2]) process.on("uncaughtException", err => console.log("caught", err.message))
+    execFile(process.execPath, ["-e", "0"], err => {
+      if (err) throw err
+      console.log("callback")
+      throw Error("callback failure")
+    })
+  `);
+  for (const handled of [false, true]) {
+    const child = spawnSync(runtime, handled ? [file, "catch"] : [file], {
+      cwd: dir, encoding: "utf8", timeout: 10000, killSignal: "SIGKILL",
+    });
+    assert.ifError(child.error);
+    assert.equal(child.signal, null, child.stderr);
+    assert.equal(child.status, handled ? 0 : 1, child.stderr);
+    assert.equal(child.stdout.trim(), handled ? "callback\ncaught callback failure" : "callback");
+    if (!handled) assert.match(child.stderr, /Error: callback failure/);
+  }
+});
+
+test("redirected stdin runs as a script, with and without an explicit dash", () => {
+  for (const args of [[], ["-", "--value"]]) {
+    const result = spawnSync(runtime, args, {
+      cwd: dir,
+      input: 'setImmediate(() => console.log(__filename, require("path").basename("a/b"), process.argv[2] || "none"))',
+      encoding: "utf8",
+      timeout: 10000,
+      killSignal: "SIGKILL",
+    });
+    assert.ifError(result.error);
+    assert.equal(result.signal, null, result.stderr);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.equal(result.stdout.trim(), `[stdin] b ${args[1] || "none"}`);
+  }
+});
+
+test("pausing stdin a second time permits exit while the parent still holds the pipe", async () => {
+  const file = fixture("pause-stdin.cjs", `
+    process.stdin.resume()
+    setImmediate(() => {
+      process.stdin.pause()
+      setImmediate(() => {
+        process.stdin.resume()
+        setImmediate(() => {
+          process.stdin.pause()
+          console.log("paused")
+        })
+      })
+    })
+  `);
+  const child = spawn(runtime, [file], { timeout: 10000, killSignal: "SIGKILL" });
+  let output = "";
+  child.stdout.on("data", chunk => output += chunk);
+  const [code, signal] = await new Promise((resolve, reject) => {
+    child.on("error", reject);
+    child.on("close", (code, signal) => resolve([code, signal]));
+  });
+  assert.equal(signal, null);
+  assert.equal(code, 0);
+  assert.equal(output.trim(), "paused");
+});
+
+for (const mode of ["sized", "paused"]) {
+  test(`child stdout delivers every byte before end and close (${mode})`, () => {
+    const producer = fixture("produce.cjs", `
+      const bytes = Buffer.alloc(262145)
+      for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251
+      process.stdout.write(bytes)
+    `);
+    const reader = fixture("consume.cjs", `
+      const child = require("child_process").spawn(${JSON.stringify(process.execPath)}, [${JSON.stringify(producer)}])
+      const out = child.stdout
+      let received = 0
+      function consume(bytes) {
+        for (const byte of bytes) {
+          if (byte !== received % 251) throw Error("wrong byte at " + received)
+          received++
+        }
+      }
+      if (${JSON.stringify(mode)} === "sized") {
+        out.on("readable", () => {
+          let data
+          while ((data = out.read(131072)) !== null) consume(data)
+        })
+      } else {
+        out.on("data", data => {
+          consume(data)
+          out.pause()
+          setTimeout(() => out.resume(), 12)
+        })
+      }
+      out.on("end", () => console.log("end", received))
+      child.on("close", (code, signal) => console.log("close", received, code, signal))
+    `);
+    assert.deepEqual(run(reader).split(/\r?\n/), ["end 262145", "close 262145 0 null"]);
+  });
+}
 
 test("fork delivers argv, replaces env, and captures all silent stdio before close", unix, () => {
   fixture(

@@ -2,17 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Native DNS resolver (`ResolverState`, UDP+TCP transport, `NativeResolver`).
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::future::{poll_fn, Future};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::rc::Rc;
 use std::result::Result as StdResult;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
+use std::task::{Poll, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rquickjs::function::Opt;
-use rquickjs::{Array, ArrayBuffer, Ctx, Exception, Object, Result, Value};
+use rquickjs::{Array, ArrayBuffer, Ctx, Exception, Object, Promise, Result, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::Notify;
 
 use crate::wire::{
     decode_response, encode_query, reverse_ip_to_arpa, DnsRecord, DnsWireError, TYPE_A, TYPE_AAAA,
@@ -184,8 +188,6 @@ pub struct ResolverState {
     local_v6: RwLock<Ipv6Addr>,
     timeout_ms: u64,
     tries: usize,
-    cancel_epoch: AtomicU64,
-    cancel_notify: Notify,
 }
 
 impl ResolverState {
@@ -202,8 +204,6 @@ impl ResolverState {
             local_v6: RwLock::new(Ipv6Addr::UNSPECIFIED),
             timeout_ms: resolved_timeout,
             tries: resolved_tries,
-            cancel_epoch: AtomicU64::new(0),
-            cancel_notify: Notify::new(),
         }
     }
 
@@ -225,11 +225,6 @@ impl ResolverState {
     pub fn set_local_address(&self, v4: Ipv4Addr, v6: Ipv6Addr) {
         *self.local_v4.write().unwrap_or_else(|e| e.into_inner()) = v4;
         *self.local_v6.write().unwrap_or_else(|e| e.into_inner()) = v6;
-    }
-
-    pub fn cancel(&self) {
-        self.cancel_epoch.fetch_add(1, Ordering::AcqRel);
-        self.cancel_notify.notify_waiters();
     }
 
     fn next_tx_id() -> u16 {
@@ -255,15 +250,10 @@ impl ResolverState {
         }
         let local_v4 = *self.local_v4.read().unwrap_or_else(|e| e.into_inner());
         let local_v6 = *self.local_v6.read().unwrap_or_else(|e| e.into_inner());
-        let start_epoch = self.cancel_epoch.load(Ordering::Acquire);
 
         let mut last_err = DnsWireError::Timeout;
         for _attempt in 0..self.tries {
             for &server in &servers {
-                if self.cancel_epoch.load(Ordering::Acquire) != start_epoch {
-                    return Err(DnsWireError::Cancelled);
-                }
-
                 let tx_id = Self::next_tx_id();
                 let packet = encode_query(tx_id, hostname, qtype)?;
                 let bind_addr = match server {
@@ -272,7 +262,7 @@ impl ResolverState {
                 };
 
                 match self
-                    .query_server_once(server, bind_addr, &packet, tx_id, start_epoch)
+                    .query_server_once(server, bind_addr, &packet, tx_id)
                     .await
                 {
                     Ok(records) => {
@@ -285,9 +275,6 @@ impl ResolverState {
                             return Err(DnsWireError::NoData);
                         }
                         return Ok(filtered);
-                    },
-                    Err(DnsWireError::Cancelled) => {
-                        return Err(DnsWireError::Cancelled);
                     },
                     Err(err) if !err.is_retryable() => {
                         return Err(err);
@@ -308,7 +295,6 @@ impl ResolverState {
         bind_addr: SocketAddr,
         packet: &[u8],
         tx_id: u16,
-        start_epoch: u64,
     ) -> StdResult<Vec<DnsRecord>, DnsWireError> {
         let timeout_dur = Duration::from_millis(self.timeout_ms);
         let socket = UdpSocket::bind(bind_addr)
@@ -323,47 +309,33 @@ impl ResolverState {
         let deadline = tokio::time::Instant::now() + timeout_dur;
 
         let decoded = loop {
-            if self.cancel_epoch.load(Ordering::Acquire) != start_epoch {
-                return Err(DnsWireError::Cancelled);
-            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(DnsWireError::Timeout);
             }
 
             let recv_fut = tokio::time::timeout(remaining, socket.recv_from(&mut buf));
-            tokio::select! {
-                _ = self.cancel_notify.notified() => {
-                    if self.cancel_epoch.load(Ordering::Acquire) != start_epoch {
-                        return Err(DnsWireError::Cancelled);
+            let (n, _from) = match recv_fut.await {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => {
+                    if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                        return Err(DnsWireError::ConnRefused);
                     }
-                }
-                res = recv_fut => {
-                    let (n, _from) = match res {
-                        Ok(Ok(pair)) => pair,
-                        Ok(Err(e)) => {
-                            if e.kind() == std::io::ErrorKind::ConnectionRefused {
-                                return Err(DnsWireError::ConnRefused);
-                            }
-                            return Err(DnsWireError::ServFail);
-                        },
-                        Err(_) => return Err(DnsWireError::Timeout),
-                    };
-                    if n >= 2 && u16::from_be_bytes([buf[0], buf[1]]) != tx_id {
-                        continue;
-                    }
-                    break decode_response(&buf[..n], tx_id)?;
-                }
+                    return Err(DnsWireError::ServFail);
+                },
+                Err(_) => return Err(DnsWireError::Timeout),
+            };
+            if n >= 2 && u16::from_be_bytes([buf[0], buf[1]]) != tx_id {
+                continue;
             }
+            break decode_response(&buf[..n], tx_id)?;
         };
 
         if decoded.truncated {
             let remaining = deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .max(Duration::from_millis(250));
-            return self
-                .query_tcp(server, packet, tx_id, remaining, start_epoch)
-                .await;
+            return self.query_tcp(server, packet, tx_id, remaining).await;
         }
 
         Ok(decoded.answers)
@@ -375,7 +347,6 @@ impl ResolverState {
         packet: &[u8],
         tx_id: u16,
         timeout_dur: Duration,
-        start_epoch: u64,
     ) -> StdResult<Vec<DnsRecord>, DnsWireError> {
         let tcp_fut = async {
             let mut stream = TcpStream::connect(server)
@@ -410,25 +381,9 @@ impl ResolverState {
             Ok(decoded.answers)
         };
 
-        tokio::pin!(tcp_fut);
-        let timeout_sleep = tokio::time::sleep(timeout_dur);
-        tokio::pin!(timeout_sleep);
-
-        loop {
-            tokio::select! {
-                _ = self.cancel_notify.notified() => {
-                    if self.cancel_epoch.load(Ordering::Acquire) != start_epoch {
-                        return Err(DnsWireError::Cancelled);
-                    }
-                }
-                _ = &mut timeout_sleep => {
-                    return Err(DnsWireError::Timeout);
-                }
-                res = &mut tcp_fut => {
-                    return res;
-                }
-            }
-        }
+        tokio::time::timeout(timeout_dur, tcp_fut)
+            .await
+            .map_err(|_| DnsWireError::Timeout)?
     }
 }
 
@@ -709,17 +664,95 @@ fn any_record_to_js<'js>(ctx: &Ctx<'js>, rec: DnsRecord) -> Result<Value<'js>> {
     Ok(obj.into_value())
 }
 
+// Register before yielding to JS. A cancel() in the same turn must see the
+// request, even if the executor has not started its socket work yet.
+#[derive(Default)]
+struct PendingQueries {
+    next: u64,
+    cancel_before: u64,
+    waiters: BTreeMap<u64, Option<Waker>>,
+}
+
+impl PendingQueries {
+    fn wake_cancelled(&mut self) {
+        if let Some((&id, Some(waker))) = self.waiters.first_key_value() {
+            if id < self.cancel_before {
+                waker.wake_by_ref();
+            }
+        }
+    }
+}
+
+struct Query {
+    pending: Rc<RefCell<PendingQueries>>,
+    id: u64,
+}
+
+impl Query {
+    async fn run(
+        self,
+        state: &ResolverState,
+        name: &str,
+        qtype: u16,
+    ) -> StdResult<Vec<DnsRecord>, DnsWireError> {
+        let mut lookup = std::pin::pin!(state.query(name, qtype));
+        poll_fn(|cx| {
+            let mut pending = self.pending.borrow_mut();
+            let cancelled = self.id < pending.cancel_before;
+            // Only cancelled requests wait for their predecessor. Successful
+            // queries may complete in any order, including during TCP fallback.
+            if cancelled && pending.waiters.keys().next() == Some(&self.id) {
+                return Poll::Ready(Err(DnsWireError::Cancelled));
+            }
+            pending.waiters.insert(self.id, Some(cx.waker().clone()));
+            drop(pending);
+            if cancelled {
+                Poll::Pending
+            } else {
+                lookup.as_mut().poll(cx)
+            }
+        })
+        .await
+    }
+}
+
+impl Drop for Query {
+    fn drop(&mut self) {
+        let mut pending = self.pending.borrow_mut();
+        pending.waiters.remove(&self.id);
+        if self.id < pending.cancel_before {
+            pending.wake_cancelled();
+        }
+    }
+}
+
 #[rquickjs::class]
 #[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
 pub struct NativeResolver {
     #[qjs(skip_trace)]
     state: Arc<ResolverState>,
+    #[qjs(skip_trace)]
+    pending: Rc<RefCell<PendingQueries>>,
 }
 
 impl NativeResolver {
     #[allow(dead_code)]
     pub fn from_state(state: Arc<ResolverState>) -> Self {
-        Self { state }
+        Self {
+            state,
+            pending: Rc::default(),
+        }
+    }
+
+    fn register(&self) -> Query {
+        let mut pending = self.pending.borrow_mut();
+        let id = pending.next;
+        pending.next += 1;
+        pending.waiters.insert(id, None);
+        Query {
+            pending: Rc::clone(&self.pending),
+            id,
+        }
     }
 }
 
@@ -727,12 +760,10 @@ impl NativeResolver {
 impl NativeResolver {
     #[qjs(constructor)]
     pub fn new(timeout_ms: Opt<i64>, tries: Opt<i64>) -> Self {
-        Self {
-            state: Arc::new(ResolverState::new(
-                timeout_ms.0.unwrap_or(-1),
-                tries.0.unwrap_or(4),
-            )),
-        }
+        Self::from_state(Arc::new(ResolverState::new(
+            timeout_ms.0.unwrap_or(-1),
+            tries.0.unwrap_or(4),
+        )))
     }
 
     pub fn get_servers(&self) -> Vec<String> {
@@ -812,7 +843,9 @@ impl NativeResolver {
     }
 
     pub fn cancel(&self) {
-        self.state.cancel();
+        let mut pending = self.pending.borrow_mut();
+        pending.cancel_before = pending.next;
+        pending.wake_cancelled();
     }
 
     pub fn validate_reverse_ip(&self, ctx: Ctx<'_>, ip: Value<'_>) -> Result<String> {
@@ -831,13 +864,13 @@ impl NativeResolver {
         Ok(ip_raw)
     }
 
-    pub async fn query<'js>(
+    pub fn query<'js>(
         &self,
         ctx: Ctx<'js>,
         hostname: Value<'js>,
         rrtype: String,
         ttl: Opt<bool>,
-    ) -> Result<Value<'js>> {
+    ) -> Result<Promise<'js>> {
         let Some(host_str) = hostname.as_string() else {
             return Err(throw_coded_error(
                 &ctx,
@@ -856,13 +889,16 @@ impl NativeResolver {
             ));
         };
         let state = Arc::clone(&self.state);
-        match state.query(&host, qtype).await {
-            Ok(records) => records_to_js(&ctx, records, qtype, ttl.0.unwrap_or(false)),
-            Err(err) => Err(throw_dns_error(&ctx, err.code(), syscall, Some(&host))),
-        }
+        let request = self.register();
+        Promise::wrap_future(&ctx.clone(), async move {
+            match request.run(&state, &host, qtype).await {
+                Ok(records) => records_to_js(&ctx, records, qtype, ttl.0.unwrap_or(false)),
+                Err(err) => Err(throw_dns_error(&ctx, err.code(), syscall, Some(&host))),
+            }
+        })
     }
 
-    pub async fn reverse<'js>(&self, ctx: Ctx<'js>, ip: Value<'js>) -> Result<Value<'js>> {
+    pub fn reverse<'js>(&self, ctx: Ctx<'js>, ip: Value<'js>) -> Result<Promise<'js>> {
         let Some(ip_str) = ip.as_string() else {
             return Err(throw_coded_error(
                 &ctx,
@@ -877,14 +913,17 @@ impl NativeResolver {
             .map_err(|_| throw_dns_error(&ctx, "EINVAL", "getHostByAddr", Some(&ip_raw)))?;
         let arpa = reverse_ip_to_arpa(parsed);
         let state = Arc::clone(&self.state);
-        match state.query(&arpa, TYPE_PTR).await {
-            Ok(records) => records_to_js(&ctx, records, TYPE_PTR, false),
-            Err(err) => Err(throw_dns_error(
-                &ctx,
-                err.code(),
-                "getHostByAddr",
-                Some(&ip_raw),
-            )),
-        }
+        let request = self.register();
+        Promise::wrap_future(&ctx.clone(), async move {
+            match request.run(&state, &arpa, TYPE_PTR).await {
+                Ok(records) => records_to_js(&ctx, records, TYPE_PTR, false),
+                Err(err) => Err(throw_dns_error(
+                    &ctx,
+                    err.code(),
+                    "getHostByAddr",
+                    Some(&ip_raw),
+                )),
+            }
+        })
     }
 }

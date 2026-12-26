@@ -44,7 +44,7 @@ use tokio::{
 };
 
 use crate::stream::{
-    emit_stream_error_and_close, headers_to_js_object, pump_h2_recv_stream, send_h2_bytes,
+    emit_stream_error_and_close, headers_to_js_object, pump_h2_recv_stream, ClientResponse,
     ClientStreamMsg, Http2Stream,
 };
 
@@ -123,6 +123,7 @@ pub struct ClientHttp2Session<'js> {
     // Each response keeps a receiver until it has delivered its buffered
     // frames to JS. A successful transport shutdown can precede that delivery.
     responses: watch::Sender<bool>,
+    response_ends: crate::wire::ResponseEnds,
     closed: bool,
     destroyed: bool,
     encrypted: bool,
@@ -167,6 +168,7 @@ impl<'js> ClientHttp2Session<'js> {
                 sender_rx,
                 cmd_tx: Some(cmd_tx),
                 responses: watch::Sender::new(false),
+                response_ends: Default::default(),
                 closed: false,
                 destroyed: false,
                 encrypted,
@@ -408,41 +410,59 @@ impl<'js> ClientHttp2Session<'js> {
                 },
             };
 
-            Http2Stream::ready(&stream, &ctx2, send_stream.stream_id().as_u32())?;
-            {
-                tokio::spawn(async move {
-                    let mut ended = end_stream;
-                    while let Some(msg) = write_rx.recv().await {
-                        match msg {
-                            ClientStreamMsg::Data(bytes) => {
-                                if !send_h2_bytes(&mut send_stream, bytes, false).await {
-                                    return;
+            let id = send_stream.stream_id().as_u32();
+            let end = (!end_stream).then(|| session.borrow().response_ends.track(id));
+            Http2Stream::ready(&stream, &ctx2, id)?;
+            let writer = tokio::spawn(async move {
+                let mut ended = end_stream;
+                loop {
+                    // A peer can reject an upload with NO_ERROR *after*
+                    // finishing its response, even while JS is idle.
+                    let msg = tokio::select! {
+                        msg = write_rx.recv() => match msg {
+                            Some(msg) => msg,
+                            None => {
+                                if !ended {
+                                    let _ = send_stream.send_data(Bytes::new(), true);
                                 }
+                                return None;
                             },
-                            ClientStreamMsg::End(maybe_bytes) => {
-                                let payload = maybe_bytes.unwrap_or_default();
-                                if !ended && !send_h2_bytes(&mut send_stream, payload, true).await {
-                                    return;
+                        },
+                        reset = poll_fn(|cx| send_stream.poll_reset(cx)), if !ended => {
+                            return Some(reset.unwrap_or(h2::Reason::CANCEL));
+                        }
+                    };
+                    match msg {
+                        ClientStreamMsg::Data(bytes) => {
+                            if let Err(reason) = bytes.send(&mut send_stream, false).await {
+                                return Some(reason);
+                            }
+                        },
+                        ClientStreamMsg::End(maybe_bytes) => {
+                            if !ended {
+                                if let Some(data) = maybe_bytes {
+                                    if let Err(reason) = data.send(&mut send_stream, true).await {
+                                        return Some(reason);
+                                    }
+                                } else if let Err(e) = send_stream.send_data(Bytes::new(), true) {
+                                    return Some(e.reason().unwrap_or(h2::Reason::CANCEL));
                                 }
                                 ended = true;
-                            },
-                            ClientStreamMsg::Trailers(fields) => {
-                                if !ended {
-                                    let _ = send_stream.send_trailers(fields);
-                                    ended = true;
-                                }
-                            },
-                            ClientStreamMsg::Reset(code) => {
-                                send_stream.send_reset(h2::Reason::from(code));
-                                return;
-                            },
-                        }
+                            }
+                        },
+                        ClientStreamMsg::Trailers(fields) => {
+                            if !ended {
+                                let _ = send_stream.send_trailers(fields);
+                                ended = true;
+                            }
+                        },
+                        ClientStreamMsg::Reset(code) => {
+                            send_stream.send_reset(h2::Reason::from(code));
+                            return None;
+                        },
                     }
-                    if !ended {
-                        let _ = send_stream.send_data(Bytes::new(), true);
-                    }
-                });
-            }
+                }
+            });
 
             let (push_stop_tx, mut push_stop_rx) = oneshot::channel::<()>();
             let mut push_promises = resp_future.push_promises();
@@ -532,7 +552,11 @@ impl<'js> ClientHttp2Session<'js> {
                             &push_ctx2,
                             &p_stream,
                             &mut p_body,
-                            Some(&mut shutdown),
+                            Some(ClientResponse {
+                                parts: &p_parts,
+                                shutdown: &mut shutdown,
+                                end: None,
+                            }),
                         )
                         .await?;
                         if completed {
@@ -615,11 +639,37 @@ impl<'js> ClientHttp2Session<'js> {
                 vec![header_obj.into_value(), flags.into_js(&ctx2)?],
             )?;
 
-            let (bytes_read, completed) =
-                pump_h2_recv_stream(&ctx2, &stream, &mut body, Some(&mut shutdown)).await?;
+            let (bytes_read, completed) = pump_h2_recv_stream(
+                &ctx2,
+                &stream,
+                &mut body,
+                Some(ClientResponse {
+                    parts: &parts,
+                    shutdown: &mut shutdown,
+                    end,
+                }),
+            )
+            .await?;
             let _ = push_stop_tx.send(());
             if completed {
                 Http2Stream::complete(&stream, &ctx2)?;
+                if !stream.borrow().closed {
+                    // Keep the response subscription while an upload drains.
+                    // A failed writer cannot emit finish to wake this task.
+                    let ended = stream.borrow().writable_ended();
+                    tokio::select! {
+                        result = writer => {
+                            if let Some(reason) = result.unwrap_or(Some(h2::Reason::INTERNAL_ERROR)) {
+                                // The response is already complete. Stopping the upload,
+                                // including end(data) blocked on the peer's window, must
+                                // leave any unread response bytes with the JS reader.
+                                let aborted = !stream.borrow().writable_ended();
+                                Http2Stream::finish_response(&stream, &ctx2, aborted, reason.into())?;
+                            }
+                        },
+                        _ = Http2Stream::wait_for_finish(&stream), if ended => {},
+                    }
+                }
             }
 
             if let Some(start_ms) = perf_start_ms {
@@ -766,6 +816,7 @@ where
 {
     let builder = control.client_builder(max_concurrent_cap);
     let mut transport = control.wrap(io);
+    transport.observe_responses(session.borrow().response_ends.clone());
     let (send_request, mut conn) = match builder.handshake::<_, Bytes>(&mut transport).await {
         Ok(pair) => pair,
         Err(err) => {
@@ -819,7 +870,7 @@ where
     let activity = session.borrow().activity.clone();
     let mut closing = false;
     let mut releasing = false;
-    let mut conn_err: Option<String> = None;
+    let mut conn_err = None;
 
     loop {
         control.deliver()?;
@@ -843,24 +894,24 @@ where
             _ = activity.idle(loop_ref.clone()) => break,
             res = &mut conn => {
                 control.deliver()?;
-                if let Err(e) = res {
-                    conn_err = Some(e.to_string());
-                } else {
-                    drop(conn);
-                    let responses = {
-                        let mut state = session.borrow_mut();
-                        state.closed = true;
-                        state.responses.clone()
-                    };
-                    responses.send_replace(true);
-                    if releasing {
-                        tokio::select! {
-                            _ = transport.drain_goaway() => control.deliver()?,
-                            _ = cmd_rx.recv() => {},
-                        }
+                conn_err = res.err();
+                // A connection error can follow an already decoded END_STREAM
+                // and RST_STREAM in the same poll. Let the stream tasks consume
+                // those results before session close cancels any readers left.
+                drop(conn);
+                let responses = {
+                    let mut state = session.borrow_mut();
+                    state.closed = true;
+                    state.responses.clone()
+                };
+                responses.send_replace(true);
+                if releasing && conn_err.is_none() {
+                    tokio::select! {
+                        _ = transport.drain_goaway() => control.deliver()?,
+                        _ = cmd_rx.recv() => {},
                     }
-                    responses.closed().await;
                 }
+                responses.closed().await;
                 break;
             }
             cmd = cmd_rx.recv() => {
@@ -872,17 +923,23 @@ where
         }
     }
 
-    if let Some(msg) = conn_err {
+    if let Some(error) = conn_err {
         if session.borrow().has_listener_str("error") {
-            if let Ok(err_val) = Exception::from_message(ctx.clone(), &msg) {
-                let _ = ClientHttp2Session::emit_str(
-                    session.clone(),
-                    ctx,
-                    "error",
-                    vec![err_val.into_value()],
-                    false,
-                );
-            }
+            let err = if let Some(reason) = error.reason().filter(|_| error.is_go_away()) {
+                let message = format!("Session closed with error code {}", u32::from(reason));
+                let err = Exception::from_message(ctx.clone(), &message)?;
+                err.set("code", "ERR_HTTP2_SESSION_ERROR")?;
+                err
+            } else {
+                Exception::from_message(ctx.clone(), &error.to_string())?
+            };
+            let _ = ClientHttp2Session::emit_str(
+                session.clone(),
+                ctx,
+                "error",
+                vec![err.into_value()],
+                false,
+            );
         }
     }
     let already = {
@@ -1042,8 +1099,10 @@ pub fn connect<'js>(
         )?;
     }
 
+    let mut check_identity = None;
     let tls_opts = if handoff_target.is_none() && secure {
         Some(if let Some(obj) = options {
+            check_identity = obj.get::<_, Option<Function>>("checkServerIdentity")?;
             parse_connect_options(&ctx, obj.into_value())?
         } else {
             lexe_tls::options::TlsOptions::default()
@@ -1174,10 +1233,15 @@ pub fn connect<'js>(
                             SecureContext::from_options(&tls_opts)
                                 .map_err(|e| Exception::throw_message(&ctx2, &e))?
                         };
+                        let send_sni = tls_opts.servername.as_deref() != Some("");
+                        let name = tls_opts
+                            .servername
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| host.clone());
                         let connect_opts = ConnectOptions {
                             context,
-                            identity_name: host.clone(),
-                            sni_name: Some(host.clone()),
+                            identity_name: name.clone(),
+                            sni_name: send_sni.then(|| name.clone()),
                             reject_unauthorized: tls_opts.reject_unauthorized,
                             timeout: None,
                             verify_record: (!tls_opts.reject_unauthorized).then(|| {
@@ -1193,6 +1257,21 @@ pub fn connect<'js>(
                         let tls = tls_connect(tcp, connect_opts)
                             .await
                             .map_err(|e| Exception::throw_message(&ctx2, &e.to_string()))?;
+                        if tls_opts.reject_unauthorized {
+                            // This direct connection never passes through TLSSocket.
+                            let info = lexe_tls::backend::inspect_client_connection(&tls, None);
+                            let certs =
+                                lexe_tls::certificate::parse_cert_chain_der(&info.peer_certs)
+                                    .map_err(|e| Exception::throw_message(&ctx2, &e.to_string()))?;
+                            if let Some(err) = lexe_tls::identity::check_peer_identity(
+                                &ctx2,
+                                &name,
+                                certs.first(),
+                                check_identity,
+                            )? {
+                                return Err(ctx2.throw(err));
+                            }
+                        }
                         run_h2_session(
                             tls,
                             session,

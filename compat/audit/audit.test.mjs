@@ -145,6 +145,19 @@ test("execution isolates writes, clips output, cleans up after a timeout and rep
   assert.equal(result(absent), "launch-error");
 });
 
+test("a denied process group cleanup blocks the observation without crashing the audit", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const kill = t.mock.method(process, "kill", () => {
+    throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+  });
+  const r = await execute(process.execPath, ["-e", "process.exit(0)"]);
+  assert.equal(kill.mock.callCount(), 1);
+  assert.equal(r.code, 0);
+  assert.match(r.fault, /process group cleanup: kill EPERM/);
+  assert.equal(result(r), "launch-error");
+});
+
 test("the pool schedules each item once and respects its bound", async () => {
   let live = 0,
     max = 0;
@@ -638,4 +651,110 @@ test("the stability gate requires every observation and never clears an earlier 
   assert.equal(result.passed, 412);
   assert.equal(result.failures.length, 3);
   assert.equal(result.blockers.length, 1);
+});
+
+test("native diagnostics survive parent timeouts, zero exit and clipped logs", async () => {
+  const row = { kind: "upstream", id: "test/parallel/test-worker-init-failure.js", status: "timeout" };
+  assert.equal(classify({ ...row, lexe: { stdout: "child stderr: Trace/breakpoint trap" } }).priority, "P0");
+  assert.equal(classify({ ...row, lexe: { stderr: "thread 'worker' panicked at file.rs:7" } }).priority, "P0");
+  for (const stderr of [
+    "Assertion failed: (list_empty(&rt->gc_obj_list)), function JS_FreeRuntime, file quickjs.c, line 2547.",
+    "lexe: quickjs.c:2547: JS_FreeRuntime: Assertion 'list_empty(&rt->gc_obj_list)' failed.",
+    "Error: N-API Env 1 retained JS owners after dispose",
+    "File size limit exceeded",
+    "child signal: SIGXFSZ",
+  ]) {
+    assert.equal(classify({ ...row, status: "pass", lexe: { code: 0, stderr } }).priority, "P0");
+  }
+  assert.equal(classify({ ...row, status: "signal", lexe: { signal: "SIGXFSZ" } }).priority, "P0");
+  assert.notEqual(classify({ ...row, lexe: { stderr: "Error: EFBIG: file too large, write" } }).priority, "P0");
+  assert.notEqual(classify({ ...row, lexe: { stderr: "Assertion failed: wrong exception" } }).priority, "P0");
+  assert.notEqual(classify({ ...row, lexe: { code: 133, stdout: "checking SIGTRAP handler" } }).priority, "P0");
+  const lexe = await execute(process.execPath, [
+    "-e", "console.log('a'.repeat(4000) + '\\nchild stderr: Segmentation fault\\n' + 'b'.repeat(4000))",
+  ], { limit: 256 });
+  assert.equal(lexe.code, 0);
+  assert.equal(result(lexe), "failed");
+  assert.equal(classify({ ...row, status: "failed", lexe }).priority, "P0");
+});
+
+test("a swallowed job error cannot pass with a zero exit and clipped stdout", async () => {
+  const { signals } = await import("./safety/review.mjs");
+  const lexe = await execute(process.execPath, [
+    "-e", "console.log('x'.repeat(65529) + '\\nerror executing job: Error: lost\\n' + 'y'.repeat(4000))",
+  ], { limit: 256, fileStdio: true });
+  assert.equal(lexe.code, 0);
+  assert.doesNotMatch(lexe.stdout, /error executing job/);
+  assert.equal(result(lexe), "failed");
+  const row = { kind: "upstream", id: "test/parallel/test-fs-stat.js", status: "pass", lexe };
+  assert.deepEqual(signals(row), ["job-error"]);
+  assert.equal(classify(row).priority, "P0");
+  const printed = { code: 0, stdout: "error executing job: Error: lost" };
+  assert.equal(classify({ ...row, lexe: printed }).group, "process.job-error");
+  assert.equal(classify({ ...row, node: printed, lexe: { code: 0 } }).priority, "pass");
+  assert.equal(classify({ ...row, lexe: { code: 0, stdout: "checking error executing job: " } }).priority, "pass");
+});
+
+test("safety checks require independent evidence, pinned paths and the Node reference", async () => {
+  const safety = await import("./safety.mjs");
+  const { checkSafety } = await import("./safety/check.mjs");
+  const ids = safety.cases().map((t) => t.id);
+  assert.equal(new Set(ids).size, 180);
+  assert.equal(checkSafety(new Map()).failures.length, 198);
+  const valid = (id, control) => safety.validControl(safety.cases().find(t => t.id === id), control);
+  assert.equal(valid("crypto.update/hash/hex", { value: "0".repeat(64) }), false);
+  assert.equal(valid("crypto.snapshot/sign/subview", { value: "a".repeat(64) }), false);
+  assert.equal(valid("vm.budget/context/success", {
+    error: null, atReturn: ["done"], later: ["late"],
+  }), false);
+  const t = safety.cases().find((t) => t.id === "net.bytes/end/hex");
+  const row = { ...t, kind: "safety", status: "pass" };
+  const runs = new Map([["safety\0" + t.id, row]]);
+  assert.equal(checkSafety(runs).failures.length, 198);
+  row.observed = row.control = { "server.exit": 0, "client.exit": 0, "client.done": true, "server.body": { length: 5, exact: true } };
+  assert.equal(checkSafety(runs).failures.length, 197);
+  row.observed = { ...row.control, "server.body": { exact: false } };
+  assert.equal(checkSafety(runs).failures.length, 198);
+  for (const testCase of safety.cases()) {
+    const diff = { ...testCase, kind: "safety", status: "diff", diff: [{ key: "value" }] };
+    assert.equal(classify(diff).priority, "P0");
+    assert.equal(classify({ ...diff, status: "baseline-bad-output" }).priority, "review");
+  }
+});
+
+test("safety review retains hidden timeouts and native diagnostics even if a parent succeeds", async () => {
+  const { review } = await import("./safety/review.mjs");
+  const { checkSafety } = await import("./safety/check.mjs");
+  const lexe = await execute(process.execPath, [
+    "-e", "console.error('a'.repeat(65526) + '\\nchild signal: SIGFPE\\n' + 'b'.repeat(8000))",
+  ], { limit: 256, fileStdio: true });
+  assert.equal(lexe.code, 0);
+  assert.doesNotMatch(lexe.stderr, /SIGFPE/);
+  const pass = { kind: "upstream", id: "test/parallel/test-child-process.js", status: "pass", lexe };
+  const skip = { kind: "upstream", id: "test/parallel/test-fs-write.js", status: "unsupported-flag",
+    flags: ["--expose-internals"], lexe: { timeout: true, signal: "SIGKILL" } };
+  const runs = new Map([["a", pass], ["b", skip]]);
+  assert.deepEqual(review(runs).map(r => r.flags), [["native-diagnostic"], ["deadline", "file-operation"]]);
+  assert.deepEqual(checkSafety(runs).blockers, [[pass.id, "native.diagnostic"]]);
+  assert.equal(classify({ ...pass, status: "baseline-failed", node: lexe, lexe: undefined }).priority, "review");
+});
+
+test("a clean peer exit cannot substitute for HTTP/2 finish, byte equality or the reverse HTTP/1 role", async () => {
+  const { cases } = await import("./safety.mjs");
+  const { checkSafety } = await import("./safety/check.mjs");
+  const row = (id, control) => ({ ...cases().find(t => t.id === id), kind: "safety", status: "pass", control,
+    observed: structuredClone(control) });
+  const ok = { "client.exit": 0, "server.exit": 0, "client.done": true, "client.status": 200 };
+  const upload = row("h2.upload/early/65535", { ...ok, "client.finish": false, "server.body": { exact: true, length: 65535 } });
+  const pipe = row("http.pipe/legacy", { ...ok, "server.request": ["POST", "/demo?q=1", "sample", "ok"],
+    "client.body": { length: 3, exact: true }, "server.body": { length: 3, exact: true } });
+  const runs = new Map([upload, pipe].map(r => ["safety\0" + r.id, r]));
+  const failed = () => checkSafety(runs).failures.filter(([id]) => runs.has("safety\0" + id)).length;
+  assert.equal(failed(), 2);
+  upload.observed["client.finish"] = true;
+  pipe.reverse = structuredClone(pipe.control);
+  assert.equal(failed(), 0);
+  upload.observed["server.body"].length--;
+  pipe.reverse["client.body"].exact = false;
+  assert.equal(failed(), 2);
 });

@@ -2,9 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
-// `Stats` timestamp fields. The `*Ms` fields are floats and are **not** the same
-// number as the matching `Date`'s `getTime()`, which truncates to whole
-// milliseconds. Every case below was measured against Node 24 first.
+// Node 24 keeps fractional *Ms values and rounds each Date to the nearest
+// millisecond. Exercise both sides of the half-millisecond boundary.
 //
 // When a filesystem cannot report a creation time, Node reports epoch zero for
 // both `birthtimeMs` and `birthtime` — it does not fall back to `ctime`. Measured
@@ -48,20 +47,23 @@ describe("Stats timestamps", () => {
     cleanup();
   });
 
-  it("mtimeMs !== mtime.getTime() when the timestamp has a sub-millisecond part", () => {
+  it("rounds fractional timestamp values only when making Dates", () => {
     const { file, cleanup } = tmp();
-    fs.utimesSync(file, SUB_MS, SUB_MS);
-    const stats = fs.statSync(file);
-    // This is the evidence that the `*Ms` getters cannot reuse the `Date` accessor.
-    expect(stats.mtime.getTime()).toBe(1234567890123);
-    expect(stats.mtimeMs).not.toBe(stats.mtime.getTime());
-    expect(stats.mtimeMs - stats.mtime.getTime()).toBeCloseTo(0.456, 3);
-    cleanup();
+    try {
+      fs.utimesSync(file, SUB_MS, 1234567890.123875);
+      const stats = fs.statSync(file);
+      expect(stats.atime.getTime()).toBe(1234567890123);
+      expect(stats.atimeMs - stats.atime.getTime()).toBeCloseTo(0.456, 3);
+      expect(stats.mtimeMs % 1).toBeGreaterThan(0.8);
+      expect(stats.mtime.getTime()).toBe(1234567890124);
+    } finally {
+      cleanup();
+    }
   });
 
   it("mtimeMs === mtime.getTime() on a whole-second timestamp", () => {
     const { file, cleanup } = tmp();
-    // No sub-millisecond remainder, so there is nothing to truncate and the two
+    // No sub-millisecond remainder, so there is nothing to round and the two
     // must agree. Without this case, the test above could pass on a broken
     // implementation that added a stray fraction to every value.
     fs.utimesSync(file, 1_000_000_000, 1_000_000_000);
@@ -77,10 +79,6 @@ describe("Stats timestamps", () => {
     // `ctime_nsec` is only the sub-second remainder; using it alone landed in 1970.
     expect(stats.ctime.getUTCFullYear()).toBeGreaterThan(2020);
     expect(stats.ctimeMs).toBeGreaterThan(1_600_000_000_000);
-    // The `Date` truncates, so the remainder is always in [0, 1) — not "close to
-    // zero", which would be a much tighter claim than the two can satisfy.
-    expect(stats.ctimeMs - stats.ctime.getTime()).toBeGreaterThanOrEqual(0);
-    expect(stats.ctimeMs - stats.ctime.getTime()).toBeLessThan(1);
     cleanup();
   });
 
@@ -88,12 +86,10 @@ describe("Stats timestamps", () => {
     const { file, cleanup } = tmp();
     const stats = fs.statSync(file);
     expect(stats.birthtime.getUTCFullYear()).toBeGreaterThan(2020);
-    expect(stats.birthtimeMs - stats.birthtime.getTime()).toBeGreaterThanOrEqual(0);
-    expect(stats.birthtimeMs - stats.birthtime.getTime()).toBeLessThan(1);
     cleanup();
   });
 
-  it("ctimeMs and birthtimeMs track ctime and birthtime as floats", () => {
+  it("all four Dates match their rounded millisecond fields", () => {
     const { file, cleanup } = tmp();
     const stats = fs.statSync(file);
     for (const [ms, date] of [
@@ -103,7 +99,7 @@ describe("Stats timestamps", () => {
       [stats.birthtimeMs, stats.birthtime],
     ] as [number, Date][]) {
       expect(typeof ms).toBe("number");
-      expect(Math.abs(ms - date.getTime())).toBeLessThan(1);
+      expect(date.getTime()).toBe(Math.round(ms));
     }
     cleanup();
   });

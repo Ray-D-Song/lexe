@@ -8,7 +8,7 @@
 use bytes::{Buf, BytesMut};
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io,
     pin::Pin,
     rc::Rc,
@@ -31,6 +31,7 @@ const WINDOW_UPDATE: u8 = 8;
 const CONTINUATION: u8 = 9;
 const ACK: u8 = 1;
 const END_HEADERS: u8 = 4;
+const END_STREAM: u8 = 1;
 
 #[derive(Default)]
 pub struct Link {
@@ -69,6 +70,41 @@ impl Link {
     }
 }
 
+// h2 exposes only the reset when END_STREAM and RST_STREAM arrive in one
+// read. Remember the frame boundary for live uploads, without copying data
+// or retaining IDs after a request is cancelled.
+#[derive(Clone, Default)]
+pub(super) struct ResponseEnds {
+    streams: Rc<RefCell<HashMap<u32, bool>>>,
+}
+
+pub(super) struct ResponseEnd {
+    ends: ResponseEnds,
+    id: u32,
+}
+
+impl ResponseEnds {
+    pub fn track(&self, id: u32) -> ResponseEnd {
+        self.streams.borrow_mut().insert(id, false);
+        ResponseEnd {
+            ends: self.clone(),
+            id,
+        }
+    }
+}
+
+impl ResponseEnd {
+    pub fn received(&self) -> bool {
+        self.ends.streams.borrow().get(&self.id) == Some(&true)
+    }
+}
+
+impl Drop for ResponseEnd {
+    fn drop(&mut self) {
+        self.ends.streams.borrow_mut().remove(&self.id);
+    }
+}
+
 #[derive(Default)]
 struct Cursor {
     header: [u8; HEADER],
@@ -79,6 +115,7 @@ struct Cursor {
     started: bool,
     capture: bool,
     goaway_only: bool,
+    uploads: Option<ResponseEnds>,
     body: Vec<u8>,
 }
 
@@ -165,6 +202,12 @@ impl Cursor {
                 } else if self.capture {
                     self.finish(link, incoming);
                     self.capture = false;
+                } else if self.flags() & END_STREAM != 0 && matches!(self.kind(), DATA | HEADERS) {
+                    if let Some(ends) = &self.uploads {
+                        if let Some(ended) = ends.streams.borrow_mut().get_mut(&self.id()) {
+                            *ended = true;
+                        }
+                    }
                 }
             }
         }
@@ -226,6 +269,10 @@ impl<T: AsyncWrite + Unpin> SessionIo<T> {
         }
     }
 
+    pub(super) fn observe_responses(&mut self, uploads: ResponseEnds) {
+        self.rx.uploads = Some(uploads);
+    }
+
     fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             if self.pending.is_empty() && self.tx.boundary() {
@@ -253,6 +300,18 @@ impl<T: AsyncWrite + Unpin> SessionIo<T> {
 }
 
 impl<T: AsyncRead + Unpin> SessionIo<T> {
+    // After an early response, DATA may still arrive from the client's
+    // previous flow-control window. Closing the read half with bytes queued
+    // can reset the TCP connection, even after GOAWAY. Read through EOF,
+    // allowing frame overhead, without keeping a stalled peer alive.
+    pub async fn drain_uploads(&mut self) {
+        let limit = 2 * u64::from(crate::session::CONNECTION_WINDOW);
+        let mut input = (&mut self.inner).take(limit);
+        let mut sink = tokio::io::sink();
+        let drain = tokio::io::copy(&mut input, &mut sink);
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(100), drain).await;
+    }
+
     // h2 completes a local close after shutting down the write half. When
     // both sides close together, the peer's final GOAWAY may still be in
     // flight. Continue the existing frame parser through EOF, with bounds
@@ -369,6 +428,28 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
+    fn records_only_complete_final_frames_for_live_uploads() {
+        let link = Link::new(false);
+        let ends = ResponseEnds::default();
+        let mut input = Cursor::new(false);
+        input.uploads = Some(ends.clone());
+        let first = ends.track(1);
+        let second = ends.track(3);
+        input.observe(&[0, 0, 1, DATA, END_STREAM, 0, 0, 0, 1], &link, true);
+        assert!(!first.received());
+        input.observe(
+            &[42, 0, 0, 0, HEADERS, END_HEADERS, 0, 0, 0, 3],
+            &link,
+            true,
+        );
+        assert!(first.received());
+        assert!(!second.received());
+        drop((first, second));
+        input.observe(&[0, 0, 0, DATA, END_STREAM, 0, 0, 0, 3], &link, true);
+        assert!(ends.streams.borrow().is_empty());
+    }
+
+    #[test]
     fn observes_fragmented_control_frames_without_scanning_data_payloads() {
         let link = Link::new(true);
         let mut input = Cursor::new(true);
@@ -418,6 +499,23 @@ mod tests {
             *link.events.borrow(),
             [("goaway", vec![0, 0, 0, 1, 0, 0, 0, 0])]
         );
+    }
+
+    #[tokio::test]
+    async fn closing_server_reads_in_flight_upload_past_goaway() {
+        let (sender, mut peer) = tokio::io::duplex(4096);
+        let link = Link::new(true);
+        link.received_goaway.set(true);
+        let mut io = SessionIo::new(sender, link, true);
+        let upload = async {
+            peer.write_all(&vec![0x61; 139837]).await.unwrap();
+            peer.shutdown().await.unwrap();
+        };
+        let drain = async {
+            io.drain_uploads().await;
+            drop(io);
+        };
+        tokio::join!(drain, upload);
     }
 
     #[tokio::test]

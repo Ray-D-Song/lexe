@@ -8,9 +8,12 @@
 //! async — operates on that same descriptor, so they share one file offset.
 
 use std::{
-    collections::HashMap,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
     io::{Read, Write},
     path::PathBuf,
+    sync::Arc,
+    thread::{self, ThreadId},
 };
 
 #[cfg(not(unix))]
@@ -26,15 +29,78 @@ use crate::validate::MAX_SAFE_INTEGER;
 
 /// One open descriptor, as the sync API sees it.
 pub(crate) struct FdEntry {
-    /// A clone of the caller's file, sharing the offset with the async side.
+    /// Raw descriptor or a FileHandle clone sharing the same offset.
     pub(crate) file: std::fs::File,
     pub(crate) path: PathBuf,
-    /// True when `openSync` transferred ownership of the OS/CRT descriptor.
-    pub(crate) owns_raw_fd: bool,
+    /// Only unmanaged descriptors belong to the opening worker. Managed
+    /// FileHandles own the underlying fd themselves.
+    owner: Option<ThreadId>,
 }
 
 /// Descriptor number → entry, keyed by the real OS fd like Node.
-static FDS: std::sync::Mutex<Option<HashMap<i32, FdEntry>>> = std::sync::Mutex::new(None);
+static FDS: std::sync::Mutex<Option<HashMap<i32, Arc<FdEntry>>>> = std::sync::Mutex::new(None);
+
+thread_local! {
+    static TRACKED: RefCell<Option<HashSet<i32>>> = const { RefCell::new(None) };
+}
+
+/// One JS isolate runs on one OS thread. Keep a local set for cross-worker
+/// warnings, and verify ownership under the table lock before closing: the
+/// parent may have closed the fd and reused its number.
+pub fn track_worker_fds() -> impl Drop {
+    struct Scope(std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            let Some(tracked) = TRACKED.take() else {
+                return;
+            };
+            let owner = Some(thread::current().id());
+            let mut guard = FDS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(table) = guard.as_mut() {
+                for fd in tracked {
+                    if table.get(&fd).is_some_and(|entry| entry.owner == owner) {
+                        if let Some(entry) = table.remove(&fd) {
+                            release(fd, entry);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    TRACKED.set(Some(HashSet::new()));
+    Scope(std::marker::PhantomData)
+}
+
+fn track(ctx: &Ctx<'_>, fd: i32, opening: bool) {
+    let unexpected = TRACKED.with_borrow_mut(|slot| {
+        let Some(fds) = slot else { return false };
+        if opening {
+            !fds.insert(fd)
+        } else {
+            !fds.remove(&fd)
+        }
+    });
+    if unexpected {
+        let detail = if opening {
+            "opened in unmanaged mode twice"
+        } else {
+            "closed but not opened in unmanaged mode"
+        };
+        // A custom warning handler must not change ownership of a successful
+        // operation or leave a pending QuickJS exception.
+        let warn = || -> Result<()> {
+            let process: rquickjs::Object = ctx.globals().get("process")?;
+            let emit: Function = process.get("emitWarning")?;
+            emit.call((
+                rquickjs::function::This(process),
+                format!("File descriptor {fd} {detail}"),
+            ))
+        };
+        if let Err(rquickjs::Error::Exception) = warn() {
+            ctx.catch();
+        }
+    }
+}
 
 /// Register a descriptor opened elsewhere (e.g. `fs.promises.open`) so the sync
 /// family can operate on it. `file` must be a clone sharing the offset.
@@ -42,11 +108,11 @@ pub fn register(fd: i32, file: std::fs::File, path: PathBuf) {
     let mut guard = FDS.lock().unwrap_or_else(|e| e.into_inner());
     guard.get_or_insert_with(HashMap::new).insert(
         fd,
-        FdEntry {
+        Arc::new(FdEntry {
             file,
             path,
-            owns_raw_fd: false,
-        },
+            owner: None,
+        }),
     );
 }
 
@@ -63,7 +129,12 @@ pub fn is_open(fd: i32) -> bool {
 }
 
 /// Numeric `code` on an exception, the way Node reports these.
-fn throw_with_code<'js>(ctx: &Ctx<'js>, code: &str, name: &str, message: &str) -> rquickjs::Error {
+pub(crate) fn throw_with_code<'js>(
+    ctx: &Ctx<'js>,
+    code: &str,
+    name: &str,
+    message: &str,
+) -> rquickjs::Error {
     let constructor: rquickjs::Function = match ctx.eval(name) {
         Ok(f) => f,
         Err(err) => return err,
@@ -190,41 +261,67 @@ pub(crate) fn parse_position_lenient(value: Option<&Value<'_>>) -> Option<i64> {
 
 /// Convert JS `number | Date | string` timestamp to seconds since UNIX epoch.
 pub(crate) fn utimes_value_to_secs<'js>(ctx: &Ctx<'js>, t: Value<'js>) -> Result<f64> {
-    if let Some(n) = t.as_number() {
+    use lexe_utils::primordials::{BasePrimordials, Primordial};
+    // Only negative numbers mean "now". Dates and numeric strings may
+    // represent times before 1970. Never call getTime on an arbitrary object.
+    if let Some(n) = t.as_number().filter(|n| n.is_finite()) {
+        if n < 0.0 {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            return Ok(now.as_millis() as f64 / 1000.0);
+        }
         return Ok(n);
     }
-    if let Some(obj) = t.as_object() {
-        if let Ok(get_time) = obj.get::<_, Function>("getTime") {
-            if let Ok(ms) = get_time.call::<_, f64>((rquickjs::prelude::This(obj.clone()),)) {
-                return Ok(ms / 1000.0);
-            }
+    if t.is_string() {
+        let n = rquickjs::Coerced::<f64>::from_js(ctx, t.clone())?.0;
+        if n.is_finite() {
+            return Ok(n);
         }
     }
-    if let Some(s) = t.as_string() {
-        if let Ok(text) = s.to_string() {
-            if let Ok(secs) = text.trim().parse::<f64>() {
-                return Ok(secs);
-            }
-            if let Ok(parse_fn) = ctx.eval::<Function, _>("Date.parse") {
-                if let Ok(ms) = parse_fn.call::<_, f64>((text,)) {
-                    if ms.is_finite() {
-                        return Ok(ms / 1000.0);
-                    }
-                }
-            }
-        }
+    // SAFETY: t remains rooted in this context for the class check.
+    if unsafe { rquickjs::qjs::JS_IsDate(t.as_raw()) } {
+        let get_time = BasePrimordials::get(ctx)?.function_date_get_time.clone();
+        let ms: f64 = get_time.call((rquickjs::prelude::This(t),))?;
+        return Ok(ms / 1000.0);
     }
-    Err(Exception::throw_type(
+    Err(lexe_utils::error::invalid_arg(
         ctx,
-        "time must be a number, string, or Date",
+        "time",
+        "Date or Time in seconds",
+        Some(&t),
     ))
 }
 
-fn filetime_from_secs(secs: f64) -> std::time::SystemTime {
-    if !secs.is_finite() || secs <= 0.0 {
-        return std::time::UNIX_EPOCH;
+#[cfg(unix)]
+pub(crate) fn file_timespec(secs: f64) -> std::io::Result<libc::timespec> {
+    if secs.is_nan() {
+        return Ok(libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT as _,
+        });
     }
-    std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(secs)
+    let whole = secs.floor();
+    if whole < libc::time_t::MIN as f64 || whole >= libc::time_t::MAX as f64 {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    Ok(libc::timespec {
+        tv_sec: whole as _,
+        tv_nsec: ((secs - whole) * 1_000_000_000.0).min(999_999_999.0) as _,
+    })
+}
+
+#[cfg(not(unix))]
+fn filetime_from_secs(secs: f64) -> std::io::Result<std::time::SystemTime> {
+    use std::time::{Duration, UNIX_EPOCH};
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let offset = Duration::try_from_secs_f64(secs.abs()).map_err(|_| invalid())?;
+    if secs < 0.0 {
+        UNIX_EPOCH.checked_sub(offset)
+    } else {
+        UNIX_EPOCH.checked_add(offset)
+    }
+    .ok_or_else(invalid)
 }
 
 /// Set access and modification timestamps on an open raw Unix fd.
@@ -234,19 +331,7 @@ pub(crate) fn set_file_times_raw_fd(
     atime_secs: f64,
     mtime_secs: f64,
 ) -> std::io::Result<()> {
-    let atime = filetime_from_secs(atime_secs);
-    let mtime = filetime_from_secs(mtime_secs);
-    let to_ts = |st: std::time::SystemTime| match st.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => libc::timespec {
-            tv_sec: d.as_secs() as libc::time_t,
-            tv_nsec: d.subsec_nanos() as _,
-        },
-        Err(_) => libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        },
-    };
-    let times = [to_ts(atime), to_ts(mtime)];
+    let times = [file_timespec(atime_secs)?, file_timespec(mtime_secs)?];
     let rc = unsafe { libc::futimens(raw, times.as_ptr()) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
@@ -267,13 +352,14 @@ pub(crate) fn set_file_times_fd(
     }
     #[cfg(not(unix))]
     {
-        let atime = filetime_from_secs(atime_secs);
-        let mtime = filetime_from_secs(mtime_secs);
-        file.set_times(
-            std::fs::FileTimes::new()
-                .set_accessed(atime)
-                .set_modified(mtime),
-        )
+        let mut times = std::fs::FileTimes::new();
+        if !atime_secs.is_nan() {
+            times = times.set_accessed(filetime_from_secs(atime_secs)?);
+        }
+        if !mtime_secs.is_nan() {
+            times = times.set_modified(filetime_from_secs(mtime_secs)?);
+        }
+        file.set_times(times)
     }
 }
 
@@ -336,31 +422,73 @@ fn duplicate_stdio(fd: i32) -> std::io::Result<std::fs::File> {
     }
 }
 
-/// Run `f` against `fd`, or throw `EBADF`.
+/// Pin the file at submission. A concurrent close may remove its table entry,
+/// but cannot redirect pending I/O to a reused fd. Never hold the global table
+/// lock across a potentially blocking syscall (e.g. the other end of a FIFO).
+pub(crate) struct FdRef {
+    fd: i32,
+    entry: Option<Arc<FdEntry>>,
+}
+
+impl FdRef {
+    pub(crate) fn new(fd: i32, syscall: &str) -> Self {
+        let entry = FDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|table| table.get(&fd))
+            .cloned();
+        #[cfg(any(unix, windows))]
+        if entry.is_none() && (0..=2).contains(&fd) && matches!(syscall, "fstat" | "read" | "write")
+        {
+            let entry = duplicate_stdio(fd).ok().map(|file| {
+                Arc::new(FdEntry {
+                    file,
+                    path: PathBuf::new(),
+                    owner: None,
+                })
+            });
+            return Self { fd, entry };
+        }
+        Self { fd, entry }
+    }
+
+    pub(crate) fn with<T>(
+        self,
+        ctx: &Ctx<'_>,
+        syscall: &str,
+        f: impl FnOnce(&FdEntry) -> std::io::Result<T>,
+    ) -> Result<T> {
+        let entry = self
+            .entry
+            .ok_or_else(|| throw_ebadf(ctx, self.fd, syscall))?;
+        f(&entry).map_err(|err| throw_fs_error(ctx, err, syscall, &entry.path.to_string_lossy()))
+    }
+
+    pub(crate) async fn blocking<T: Send + 'static>(
+        self,
+        ctx: &Ctx<'_>,
+        syscall: &str,
+        f: impl FnOnce(&std::fs::File) -> std::io::Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let entry = self
+            .entry
+            .ok_or_else(|| throw_ebadf(ctx, self.fd, syscall))?;
+        let owned = entry.clone();
+        tokio::task::spawn_blocking(move || f(&owned.file))
+            .await
+            .unwrap_or_else(|err| Err(std::io::Error::other(err)))
+            .map_err(|err| throw_fs_error(ctx, err, syscall, &entry.path.to_string_lossy()))
+    }
+}
+
 pub(crate) fn with_fd<T>(
     ctx: &Ctx<'_>,
     fd: i32,
     syscall: &str,
-    f: impl FnOnce(&mut FdEntry) -> std::io::Result<T>,
+    f: impl FnOnce(&FdEntry) -> std::io::Result<T>,
 ) -> Result<T> {
-    let mut guard = FDS.lock().unwrap_or_else(|e| e.into_inner());
-    let table = guard.get_or_insert_with(HashMap::new);
-    let Some(entry) = table.get_mut(&fd) else {
-        #[cfg(any(unix, windows))]
-        if (0..=2).contains(&fd) && matches!(syscall, "fstat" | "read" | "write") {
-            drop(guard);
-            let file = duplicate_stdio(fd).map_err(|_| throw_ebadf(ctx, fd, syscall))?;
-            let mut entry = FdEntry {
-                file,
-                path: PathBuf::new(),
-                owns_raw_fd: false,
-            };
-            return f(&mut entry).map_err(|err| throw_fs_error(ctx, err, syscall, ""));
-        }
-        return Err(throw_ebadf(ctx, fd, syscall));
-    };
-    let path = entry.path.to_string_lossy().into_owned();
-    f(entry).map_err(|err| throw_fs_error(ctx, err, syscall, &path))
+    FdRef::new(fd, syscall).with(ctx, syscall, f)
 }
 
 /// `fs.openSync(path[, flags[, mode]])` → descriptor number.
@@ -378,80 +506,74 @@ pub fn open_sync<'js>(
         .open(&path_buf)
         .map_err(|err| throw_fs_error(&ctx, err, "open", &path))?;
 
-    let shared = file
-        .try_clone()
-        .map_err(|err| throw_fs_error(&ctx, err, "open", &path))?;
+    register_raw(&ctx, file, path_buf, _crt)
+}
 
+pub(crate) fn register_raw(
+    ctx: &Ctx<'_>,
+    file: std::fs::File,
+    path: PathBuf,
+    _crt: i32,
+) -> Result<i32> {
     #[cfg(unix)]
-    let fd = {
-        use std::os::fd::{AsRawFd, IntoRawFd};
-        let raw = file.as_raw_fd();
-        let mut guard = FDS.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get_or_insert_with(HashMap::new).insert(
-            raw,
-            FdEntry {
-                file: shared,
-                path: path_buf,
-                owns_raw_fd: true,
-            },
-        );
-        let _ = file.into_raw_fd();
-        raw
-    };
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
     #[cfg(windows)]
-    let fd = {
+    let (fd, file) = {
         use std::os::windows::io::{AsRawHandle, IntoRawHandle};
-        // Use the same CRT namespace as FileHandle, so synchronous HANDLE values
-        // cannot collide with callback descriptors in the shared table.
+        let shared = file
+            .try_clone()
+            .map_err(|err| throw_fs_error(ctx, err, "open", &path.to_string_lossy()))?;
         let raw = unsafe { libc::open_osfhandle(file.as_raw_handle() as isize, _crt) };
         if raw < 0 {
             return Err(throw_fs_error(
-                &ctx,
+                ctx,
                 std::io::Error::other("_open_osfhandle failed"),
                 "open",
-                &path,
+                &path.to_string_lossy(),
             ));
         }
-        let _ = file.into_raw_handle(); // CRT owns the original HANDLE now.
-        let mut guard = FDS.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get_or_insert_with(HashMap::new).insert(
-            raw,
-            FdEntry {
-                file: shared,
-                path: path_buf,
-                owns_raw_fd: true,
-            },
-        );
-        raw
+        let _ = file.into_raw_handle();
+        (raw, shared)
     };
     #[cfg(not(any(unix, windows)))]
-    let fd = {
-        register(0, shared, path_buf);
-        std::mem::forget(file);
-        0
+    let fd = 0;
+    let entry = FdEntry {
+        file,
+        path,
+        owner: Some(thread::current().id()),
     };
-
+    FDS.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(fd, Arc::new(entry));
+    track(ctx, fd, true);
     Ok(fd)
+}
+
+fn release(_fd: i32, entry: Arc<FdEntry>) {
+    #[cfg(windows)]
+    if entry.owner.is_some() {
+        // The CRT owns the original HANDLE on Windows. The table owns its clone.
+        unsafe {
+            libc::close(_fd);
+        }
+    }
+    drop(entry);
 }
 
 /// `fs.closeSync(fd)`.
 pub fn close_sync(ctx: Ctx<'_>, fd: i32) -> Result<()> {
-    let removed = {
-        let mut guard = FDS.lock().unwrap_or_else(|e| e.into_inner());
-        let table = guard.get_or_insert_with(HashMap::new);
-        table.remove(&fd)
-    };
+    let removed = FDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|table| table.remove(&fd));
     if let Some(entry) = removed {
-        let owns_raw_fd = entry.owns_raw_fd;
-        drop(entry);
-        #[cfg(any(unix, windows))]
-        if owns_raw_fd {
-            unsafe {
-                libc::close(fd);
-            }
+        let unmanaged = entry.owner.is_some();
+        release(fd, entry);
+        if unmanaged {
+            track(&ctx, fd, false);
         }
-        #[cfg(not(any(unix, windows)))]
-        let _ = owns_raw_fd;
         Ok(())
     } else {
         Err(throw_ebadf(&ctx, fd, "close"))
@@ -473,7 +595,7 @@ pub fn write_sync<'js>(
     let data = data.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
     let (bytes, pos) = prepare_fd_write(&ctx, &data, arg2.0, arg3.0, position.0)?;
     with_fd(&ctx, fd, "write", |entry| {
-        write_at(&mut entry.file, &bytes, pos)
+        write_at(&entry.file, &bytes, pos)
     })
     .map(|n| n as i64)
 }
@@ -626,7 +748,7 @@ pub fn read_sync<'js>(
     }
     let dst = read_target(&ctx, &mut request.buffer, request.offset, request.length)?;
     with_fd(&ctx, fd, "read", |entry| {
-        read_at(&mut entry.file, dst, request.position)
+        read_at(&entry.file, dst, request.position)
     })
     .map(|read| read as i64)
 }
@@ -657,8 +779,8 @@ pub(crate) fn validate_read_buffer(
     Ok(())
 }
 
-// Recheck the live view after options getters have run. Both fd APIs read
-// synchronously while the runtime is locked, then fs.read defers the callback.
+// Recheck the live view after option getters or asynchronous I/O. Only
+// access its backing memory on the JS thread while the runtime is locked.
 pub(crate) fn read_target<'a>(
     ctx: &Ctx<'_>,
     buffer: &'a mut ArrayBufferView<'_>,
@@ -683,18 +805,29 @@ pub(crate) fn read_target<'a>(
 }
 
 /// `fs.fstatSync(fd[, options])`.
-pub fn fstat_sync<'js>(ctx: Ctx<'js>, fd: i32, options: Opt<Value<'js>>) -> Result<Value<'js>> {
+pub fn fstat_sync<'js>(
+    ctx: Ctx<'js>,
+    fd: Value<'js>,
+    options: Opt<Value<'js>>,
+) -> Result<Value<'js>> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
     let opts = parse_stat_options(options.0);
     let metadata = with_fd(&ctx, fd, "fstat", |entry| entry.file.metadata())?;
     metadata_to_stats(&ctx, metadata, opts.bigint)
 }
 
 /// `fs.fchmodSync(fd, mode)`.
-pub fn fchmod_sync(ctx: Ctx<'_>, fd: i32, mode: u32) -> Result<()> {
+pub fn fchmod_sync(ctx: Ctx<'_>, fd: Value<'_>, mode: Value<'_>) -> Result<()> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
+    let mode = crate::validate::mode(&ctx, &mode)?;
+    fchmod(&ctx, fd, mode)
+}
+
+pub(crate) fn fchmod(ctx: &Ctx<'_>, fd: i32, mode: u32) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        with_fd(&ctx, fd, "fchmod", |entry| {
+        with_fd(ctx, fd, "fchmod", |entry| {
             entry
                 .file
                 .set_permissions(std::fs::Permissions::from_mode(mode))
@@ -703,12 +836,25 @@ pub fn fchmod_sync(ctx: Ctx<'_>, fd: i32, mode: u32) -> Result<()> {
     #[cfg(not(unix))]
     {
         let _ = mode;
-        with_fd(&ctx, fd, "fchmod", |_entry| Ok(()))
+        with_fd(ctx, fd, "fchmod", |_entry| Ok(()))
     }
 }
 
 /// `fs.fchownSync(fd, uid, gid)`.
-pub fn fchown_sync(ctx: Ctx<'_>, fd: i32, uid: u32, gid: u32) -> Result<()> {
+pub fn fchown_sync<'js>(
+    ctx: Ctx<'js>,
+    fd: Value<'js>,
+    uid: Opt<Value<'js>>,
+    gid: Opt<Value<'js>>,
+) -> Result<()> {
+    let uid = uid.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    let gid = gid.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    let (uid, gid) = crate::validate::owner(&ctx, &uid, &gid)?;
+    let fd = crate::validate::fd(&ctx, &fd)?;
+    fchown(ctx, fd, uid, gid)
+}
+
+pub(crate) fn fchown(ctx: Ctx<'_>, fd: i32, uid: u32, gid: u32) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -751,10 +897,11 @@ pub fn ftruncate_sync<'js>(ctx: Ctx<'js>, fd: Value<'js>, len: Opt<Value<'js>>) 
 /// `fs.futimesSync(fd, atime, mtime)`.
 pub fn futimes_sync<'js>(
     ctx: Ctx<'js>,
-    fd: i32,
+    fd: Value<'js>,
     atime: Value<'js>,
     mtime: Value<'js>,
 ) -> Result<()> {
+    let fd = crate::validate::fd(&ctx, &fd)?;
     let atime_secs = utimes_value_to_secs(&ctx, atime)?;
     let mtime_secs = utimes_value_to_secs(&ctx, mtime)?;
     with_fd(&ctx, fd, "futimes", |entry| {
@@ -786,19 +933,60 @@ pub(crate) fn readv_views(
     if views.is_empty() {
         return Err(throw_einval(ctx, "read"));
     }
-    let mut total = 0usize;
-    for mut view in views {
-        let dst = view
-            .as_bytes_mut()
-            .ok_or_else(|| throw_invalid_arg_type(ctx, "Buffer is detached"))?;
-        let this_pos = pos.map(|p| p.saturating_add(total as i64));
-        let read = with_fd(ctx, fd, "read", |entry| {
-            read_at(&mut entry.file, dst, this_pos)
-        })?;
-        total += read;
-        if read < dst.len() {
+    let lengths: Vec<_> = views.iter().map(ArrayBufferView::len).collect();
+    let chunks = with_fd(ctx, fd, "read", |entry| {
+        read_chunks(&entry.file, &lengths, pos)
+    })?;
+    fill_views(ctx, views, chunks)
+}
+
+/// Use owned buffers for asynchronous operations and overlapping JS views.
+/// A pipe may have exactly enough data for the first view. A second read
+/// would wait for another write instead of returning the available bytes.
+pub(crate) fn read_chunks(
+    mut file: &std::fs::File,
+    lengths: &[usize],
+    position: Option<i64>,
+) -> std::io::Result<Vec<Vec<u8>>> {
+    if lengths.len() > 1 && position.is_none() {
+        let mut chunks: Vec<_> = lengths.iter().map(|&n| vec![0u8; n]).collect();
+        let mut dst: Vec<_> = chunks
+            .iter_mut()
+            .map(|b| std::io::IoSliceMut::new(b))
+            .collect();
+        let mut remaining = file.read_vectored(&mut dst)?;
+        for chunk in &mut chunks {
+            chunk.truncate(remaining);
+            remaining -= chunk.len();
+        }
+        return Ok(chunks);
+    }
+    let mut chunks = Vec::with_capacity(lengths.len());
+    let mut total = 0i64;
+    for &len in lengths {
+        let mut bytes = vec![0; len];
+        let pos = position.map(|p| p.saturating_add(total));
+        let read = read_at(file, &mut bytes, pos)?;
+        bytes.truncate(read);
+        chunks.push(bytes);
+        total += read as i64;
+        if read < len {
             break;
         }
+    }
+    Ok(chunks)
+}
+
+pub(crate) fn fill_views(
+    ctx: &Ctx<'_>,
+    views: Vec<ArrayBufferView<'_>>,
+    chunks: Vec<Vec<u8>>,
+) -> Result<usize> {
+    let mut total = 0;
+    for (mut view, bytes) in views.into_iter().zip(chunks) {
+        let dst = read_target(ctx, &mut view, 0, bytes.len())?;
+        dst.copy_from_slice(&bytes);
+        total += bytes.len();
     }
     Ok(total)
 }
@@ -845,15 +1033,19 @@ pub(crate) fn writev_views<'js>(
         })
         .collect::<Result<Vec<_>>>()?;
     with_fd(ctx, fd, "write", |entry| {
-        write_chunks(&mut entry.file, slices, pos)
+        write_chunks(&entry.file, slices, pos)
     })
 }
 
 pub(crate) fn write_chunks<'a>(
-    file: &mut std::fs::File,
+    mut file: &std::fs::File,
     chunks: impl IntoIterator<Item = &'a [u8]>,
     position: Option<i64>,
 ) -> std::io::Result<usize> {
+    if position.is_none() {
+        let src: Vec<_> = chunks.into_iter().map(std::io::IoSlice::new).collect();
+        return file.write_vectored(&src);
+    }
     let mut total = 0;
     for bytes in chunks {
         let pos = position
@@ -874,7 +1066,7 @@ pub(crate) fn write_chunks<'a>(
 /// Use the platform's positional write. In particular, pwrite on an
 /// O_APPEND descriptor honors the offset on Darwin and appends on Linux.
 pub(crate) fn write_at(
-    file: &mut std::fs::File,
+    mut file: &std::fs::File,
     bytes: &[u8],
     position: Option<i64>,
 ) -> std::io::Result<usize> {
@@ -897,7 +1089,7 @@ pub(crate) fn write_at(
 
 /// Read into `chunk` at `position`, or at the shared offset when `None`.
 pub(crate) fn read_at(
-    file: &mut std::fs::File,
+    mut file: &std::fs::File,
     chunk: &mut [u8],
     position: Option<i64>,
 ) -> std::io::Result<usize> {
@@ -940,7 +1132,7 @@ mod windows_tests {
             assert_eq!(&prefix, b"crt");
             let mut suffix = [0u8; 5];
             assert_eq!(
-                with_fd(&ctx, fd, "read", |entry| entry.file.read(&mut suffix)).unwrap(),
+                with_fd(&ctx, fd, "read", |entry| (&entry.file).read(&mut suffix)).unwrap(),
                 5
             );
             assert_eq!(&suffix, b"-sync");

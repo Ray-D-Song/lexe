@@ -61,19 +61,51 @@ pub fn set_extra_ca_certs_bytes(certs: Vec<Vec<u8>>) {
 }
 
 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
-pub fn load_rustls_root_store(
-    custom_ca: Option<&[Vec<u8>]>,
-) -> Result<rustls::RootCertStore, Box<dyn std::error::Error + Send + Sync>> {
-    use rustls::RootCertStore;
+#[derive(Debug)]
+pub(crate) struct TrustStore {
+    pub roots: rustls::RootCertStore,
+    pub intermediates: Vec<CertificateDer<'static>>,
+}
 
-    let mut root_certificates = RootCertStore::empty();
-
-    if let Some(ca) = custom_ca {
-        for cert in ca {
-            root_certificates.add(CertificateDer::from_pem_slice(cert)?)?;
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
+impl TrustStore {
+    fn add(
+        &mut self,
+        der: CertificateDer<'static>,
+        partial: bool,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (_, cert) = x509_parser::parse_x509_certificate(der.as_ref())
+            .map_err(|_| "Invalid CA certificate")?;
+        // A configured intermediate can fill a gap in the peer chain.
+        // It becomes a trust anchor only with explicit partial-chain trust.
+        if partial || cert.subject() == cert.issuer() {
+            self.roots.add(der)?;
+        } else {
+            self.intermediates.push(der);
         }
-        return Ok(root_certificates);
+        Ok(())
     }
+}
+
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
+pub(crate) fn load_rustls_trust(
+    custom_ca: Option<&[Vec<u8>]>,
+    partial: bool,
+) -> Result<TrustStore, Box<dyn std::error::Error + Send + Sync>> {
+    let mut trust = TrustStore {
+        roots: rustls::RootCertStore::empty(),
+        intermediates: Vec::new(),
+    };
+    if let Some(ca) = custom_ca {
+        for pem in ca {
+            for cert in CertificateDer::pem_slice_iter(pem) {
+                trust.add(cert?, partial)?;
+            }
+        }
+        // An explicit empty CA array must not silently enable system roots.
+        return Ok(trust);
+    }
+    let root_certificates = &mut trust.roots;
 
     #[cfg(feature = "webpki-roots")]
     {
@@ -94,10 +126,12 @@ pub fn load_rustls_root_store(
     }
 
     if let Some(extra_ca_certs) = get_extra_ca_certs() {
-        root_certificates.add_parsable_certificates(extra_ca_certs);
+        for der in extra_ca_certs {
+            trust.add(der, partial)?;
+        }
     }
 
-    Ok(root_certificates)
+    Ok(trust)
 }
 
 pub fn get_ca_certificates(kind: &str) -> Result<Vec<String>, String> {
@@ -174,10 +208,13 @@ pub fn load_openssl_ca_store(
     custom_ca: Option<&[Vec<u8>]>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(ca) = custom_ca {
+        let mut store = openssl::x509::store::X509StoreBuilder::new()?;
         for cert_pem in ca {
-            let cert = X509::from_pem(cert_pem)?;
-            builder.cert_store_mut().add_cert(cert)?;
+            for cert in X509::stack_from_pem(cert_pem)? {
+                store.add_cert(cert)?;
+            }
         }
+        builder.set_cert_store(store.build());
     } else {
         builder.set_default_verify_paths()?;
         if let Some(extra_certs) = get_extra_ca_certs_openssl() {

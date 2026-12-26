@@ -134,13 +134,16 @@ pub fn throw_data_clone_error<'js>(ctx: &Ctx<'js>, msg: &str) -> rquickjs::Error
     Exception::throw_type(ctx, msg)
 }
 
-pub(crate) fn is_native_transferable<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<bool> {
+pub(crate) fn native_transfer_type<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+) -> Result<Option<&'static str>> {
     for codec in clone_codecs_snapshot() {
         if codec.transfer_only && (codec.try_extract)(ctx, value, false)?.is_some() {
-            return Ok(true);
+            return Ok(Some(codec.name));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 pub(crate) fn try_clone_native<'js>(

@@ -119,6 +119,29 @@ fn key_bytes_from_value<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Vec<u
     binary_like_to_bytes(ctx, value, "key")
 }
 
+// options.encoding applies to both the serialized key and a text payload.
+// Raw buffers and offset views must not be reinterpreted as encoded strings.
+fn rsa_input<'js>(
+    ctx: &Ctx<'js>,
+    options: &Value<'js>,
+    data: &Value<'js>,
+    name: &str,
+) -> Result<Vec<u8>> {
+    if let Some(text) = data.as_string() {
+        let label = if is_direct_key(options) {
+            None
+        } else {
+            options
+                .as_object()
+                .map(|o| o.get::<_, Option<String>>("encoding"))
+                .transpose()?
+                .flatten()
+        };
+        return lexe_buffer::encode_string(text, label.as_deref());
+    }
+    binary_like_to_bytes(ctx, data, name)
+}
+
 fn parse_rsa_padding_and_oaep<'js>(
     ctx: &Ctx<'js>,
     obj: &Object<'js>,
@@ -139,39 +162,38 @@ fn parse_rsa_padding_and_oaep<'js>(
         default_padding
     };
 
-    let hash = if let Ok(h) = obj.get::<_, Value>("oaepHash") {
-        if h.is_undefined() || h.is_null() {
-            HashAlgorithm::Sha1
-        } else if let Some(s) = h.as_string() {
-            let name = s.to_string()?;
-            let algo = HashAlgorithm::try_from(name.as_str()).map_err(|err| {
-                Exception::throw_message(ctx, &format!("Unsupported OAEP hash: {}", err))
-            })?;
-            if matches!(algo, HashAlgorithm::Md5) {
-                return Err(Exception::throw_message(
-                    ctx,
-                    "MD5 is not supported for RSA-OAEP",
-                ));
-            }
-            algo
-        } else {
-            return Err(Exception::throw_type(
-                ctx,
-                "The \"options.oaepHash\" property must be of type string.",
-            ));
-        }
-    } else {
+    let h: Value = obj.get("oaepHash")?;
+    let hash = if h.is_undefined() {
         HashAlgorithm::Sha1
-    };
-
-    let label = if let Ok(l) = obj.get::<_, Value>("oaepLabel") {
-        if l.is_undefined() || l.is_null() {
-            None
-        } else {
-            Some(binary_like_to_bytes(ctx, &l, "options.oaepLabel")?)
-        }
+    } else if let Some(s) = h.as_string() {
+        let name = s.to_string()?;
+        HashAlgorithm::try_from(name.as_str())
+            .ok()
+            .filter(|a| !matches!(a, HashAlgorithm::Md5))
+            .ok_or_else(|| {
+                lexe_utils::error::with_code(
+                    ctx,
+                    Exception::throw_message(ctx, "Invalid digest"),
+                    "ERR_OSSL_EVP_INVALID_DIGEST",
+                )
+            })?
     } else {
+        return Err(lexe_utils::error::invalid_arg(
+            ctx,
+            "options.oaepHash",
+            "string",
+            Some(&h),
+        ));
+    };
+    let l: Value = obj.get("oaepLabel")?;
+    let label = if l.is_undefined() {
         None
+    } else {
+        Some(
+            binary_like_to_bytes(ctx, &l, "options.oaepLabel").map_err(|error| {
+                lexe_utils::error::with_code(ctx, error, "ERR_INVALID_ARG_TYPE")
+            })?,
+        )
     };
 
     Ok((padding, hash, label))
@@ -208,7 +230,7 @@ fn parse_public_encrypt_options<'js>(
             "The \"options.key\" property is required.",
         ));
     }
-    let key = key_bytes_from_value(ctx, &key_val)?;
+    let key = rsa_input(ctx, &key_or_options, &key_val, "key")?;
     let (padding, hash, label) = parse_rsa_padding_and_oaep(ctx, obj, RSA_PKCS1_OAEP_PADDING)?;
     if padding != RSA_PKCS1_OAEP_PADDING {
         return Err(Exception::throw_message(
@@ -457,8 +479,8 @@ pub fn public_encrypt<'js>(
     #[cfg(feature = "_rustcrypto")]
     {
         let (pkcs1_der, padding, hash, label) =
-            parse_rsa_key_and_opts(&ctx, key_or_options, RSA_PKCS1_OAEP_PADDING, false)?;
-        let plaintext = binary_like_to_bytes(&ctx, &data, "buffer")?;
+            parse_rsa_key_and_opts(&ctx, key_or_options.clone(), RSA_PKCS1_OAEP_PADDING, false)?;
+        let plaintext = rsa_input(&ctx, &key_or_options, &data, "buffer")?;
         let pub_key = RsaPublicKey::from_pkcs1_der(&pkcs1_der)
             .map_err(|e| Exception::throw_message(&ctx, &format!("Invalid RSA public key: {e}")))?;
         let mut rng = rand::rng();
@@ -505,11 +527,11 @@ pub fn public_encrypt<'js>(
 
     #[cfg(not(feature = "_rustcrypto"))]
     {
-        let options = parse_public_encrypt_options(&ctx, key_or_options)?;
+        let options = parse_public_encrypt_options(&ctx, key_or_options.clone())?;
         let _padding = options.padding;
         let normalized =
             normalize_rsa_public_key(&options.key).map_err(|err| map_rsa_key_error(&ctx, err))?;
-        let plaintext = binary_like_to_bytes(&ctx, &data, "buffer")?;
+        let plaintext = rsa_input(&ctx, &key_or_options, &data, "buffer")?;
 
         let ciphertext = CRYPTO_PROVIDER
             .rsa_oaep_encrypt(
@@ -541,7 +563,7 @@ pub fn private_decrypt<'js>(
     data: Value<'js>,
 ) -> Result<Value<'js>> {
     let (pkcs1_der, padding, hash, label) =
-        parse_rsa_key_and_opts(&ctx, key_or_options, RSA_PKCS1_OAEP_PADDING, true)?;
+        parse_rsa_key_and_opts(&ctx, key_or_options.clone(), RSA_PKCS1_OAEP_PADDING, true)?;
     if padding == RSA_PKCS1_PADDING {
         return throw_code_error(
             &ctx,
@@ -550,14 +572,19 @@ pub fn private_decrypt<'js>(
             "RSA_PKCS1_PADDING is no longer supported for private decryption",
         );
     }
-    let ciphertext = binary_like_to_bytes(&ctx, &data, "buffer")?;
+    let ciphertext = rsa_input(&ctx, &key_or_options, &data, "buffer")?;
     let priv_key = RsaPrivateKey::from_pkcs1_der(&pkcs1_der)
         .map_err(|e| Exception::throw_message(&ctx, &format!("Invalid RSA private key: {e}")))?;
     let mut rng = rand::rng();
     let plaintext = match padding {
         RSA_PKCS1_OAEP_PADDING => {
-            rsa_oaep_decrypt_with(&priv_key, hash, label.as_deref(), &ciphertext)
-                .map_err(|e| Exception::throw_message(&ctx, &e))?
+            rsa_oaep_decrypt_with(&priv_key, hash, label.as_deref(), &ciphertext).map_err(|e| {
+                lexe_utils::error::with_code(
+                    &ctx,
+                    Exception::throw_message(&ctx, &e),
+                    "ERR_OSSL_RSA_OAEP_DECODING_ERROR",
+                )
+            })?
         },
         RSA_NO_PADDING => {
             if ciphertext.len() != priv_key.size() {
@@ -591,8 +618,8 @@ pub fn private_encrypt<'js>(
     data: Value<'js>,
 ) -> Result<Value<'js>> {
     let (pkcs1_der, padding, _hash, _label) =
-        parse_rsa_key_and_opts(&ctx, key_or_options, RSA_PKCS1_PADDING, true)?;
-    let plaintext = binary_like_to_bytes(&ctx, &data, "buffer")?;
+        parse_rsa_key_and_opts(&ctx, key_or_options.clone(), RSA_PKCS1_PADDING, true)?;
+    let plaintext = rsa_input(&ctx, &key_or_options, &data, "buffer")?;
     let priv_key = RsaPrivateKey::from_pkcs1_der(&pkcs1_der)
         .map_err(|e| Exception::throw_message(&ctx, &format!("Invalid RSA private key: {e}")))?;
     let mut rng = rand::rng();
@@ -634,8 +661,8 @@ pub fn public_decrypt<'js>(
     data: Value<'js>,
 ) -> Result<Value<'js>> {
     let (pkcs1_der, padding, _hash, _label) =
-        parse_rsa_key_and_opts(&ctx, key_or_options, RSA_PKCS1_PADDING, false)?;
-    let ciphertext = binary_like_to_bytes(&ctx, &data, "buffer")?;
+        parse_rsa_key_and_opts(&ctx, key_or_options.clone(), RSA_PKCS1_PADDING, false)?;
+    let ciphertext = rsa_input(&ctx, &key_or_options, &data, "buffer")?;
     let pub_key = RsaPublicKey::from_pkcs1_der(&pkcs1_der)
         .map_err(|e| Exception::throw_message(&ctx, &format!("Invalid RSA public key: {e}")))?;
     let k = pub_key.size();

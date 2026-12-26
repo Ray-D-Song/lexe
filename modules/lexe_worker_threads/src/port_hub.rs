@@ -11,13 +11,11 @@ use std::sync::{
 
 use lexe_utils::clone_wire::{
     deserialize, register_native_codec, register_native_transfer_codec, serialize,
-    CloneWirePayload, NativeCloneCodec, NativeTransferCodec,
+    throw_data_clone_error, CloneWirePayload, NativeCloneCodec, NativeTransferCodec,
 };
 use lexe_utils::event_loop::{self, wait_until_io_unref, EventLoopRef};
-use rquickjs::{
-    function::Opt, prelude::This, qjs, Array, Ctx, Exception, Function, Object, Result, Symbol,
-    Value,
-};
+use lexe_utils::primordials::{BasePrimordials, Primordial};
+use rquickjs::{function::Opt, prelude::This, qjs, Array, Ctx, Function, Object, Result, Value};
 use tokio::sync::mpsc::{channel, Sender};
 
 struct PortEndpoint {
@@ -120,21 +118,47 @@ pub fn send_to_peer_js<'js>(
     id_f: f64,
     data: Value<'js>,
     transfer: Opt<Value<'js>>,
+    source: Opt<Value<'js>>,
 ) -> Result<()> {
-    send_to_peer(ctx, id_f as u64, data, transfer)
-}
-
-pub fn send_to_peer<'js>(
-    ctx: Ctx<'js>,
-    port_id: u64,
-    data: Value<'js>,
-    transfer: Opt<Value<'js>>,
-) -> Result<()> {
-    let transfer_obj = match transfer.0 {
-        Some(v) if !v.is_undefined() && !v.is_null() => Opt(v.into_object()),
-        _ => Opt(None),
+    let port_id = id_f as u64;
+    let mut transfers_target = None;
+    let transfer_obj = if let Some(options) = transfer.0.and_then(Value::into_object) {
+        // Materialize a user iterable only once. Never call JS with the hub
+        // locked, and do not detach anything while checking the endpoints.
+        let list: Value = options.get("transfer")?;
+        let from = BasePrimordials::get(&ctx)?.function_array_from.clone();
+        let items: Array = from.call((list,))?;
+        let peer = hub().lock().unwrap().get(&port_id).and_then(|ep| ep.peer);
+        for item in items.iter::<Value>() {
+            let item = item?;
+            if source.0.as_ref() == Some(&item) {
+                return Err(throw_data_clone_error(
+                    &ctx,
+                    "Transfer list contains source port",
+                ));
+            }
+            if let Some(peer) = peer {
+                if port_info(&ctx, &item)?.is_some_and(|(id, _)| id == peer) {
+                    transfers_target = Some(peer);
+                }
+            }
+        }
+        let opts = Object::new(ctx.clone())?;
+        opts.set("transfer", items)?;
+        Opt(Some(opts))
+    } else {
+        Opt(None)
     };
     let payload = serialize(&ctx, data, transfer_obj)?;
+    if let Some(target) = transfers_target {
+        close_port(target);
+        let process: Object = ctx.globals().get("process")?;
+        let emit: Function = process.get("emitWarning")?;
+        return emit.call((
+            This(process),
+            "The target port was posted to itself, and the communication channel was lost",
+        ));
+    }
     let mut map = hub().lock().unwrap();
     let Some(peer) = map.get(&port_id).and_then(|e| e.peer) else {
         return Ok(());
@@ -192,9 +216,20 @@ pub fn attach_port_js<'js>(ctx: Ctx<'js>, id: f64, on_message: Function<'js>) ->
                 wake = rx.recv() => if wake.is_none() { break },
                 _ = wait_until_io_unref(loop_ref.clone()) => break,
             }
+            // Deliver only the messages ready at the start of this turn.
+            // A listener posting to its own peer must not starve timers.
+            // Senders queue another wake when adding messages during delivery.
+            let ready = {
+                let map = hub().lock().unwrap();
+                let Some(ep) = map.get(&port_id) else { return };
+                ep.pending.len() + usize::from(ep.peer.is_none())
+            };
             // Never hold the hub lock during deserialization or a JS callback.
             // Either can detach the endpoint and attach it to another isolate.
-            loop {
+            for _ in 0..ready {
+                if loop_ref.is_stopping() {
+                    return;
+                }
                 let wire = {
                     let mut map = hub().lock().unwrap();
                     let Some(ep) = map.get_mut(&port_id) else {
@@ -216,6 +251,9 @@ pub fn attach_port_js<'js>(ctx: Ctx<'js>, id: f64, on_message: Function<'js>) ->
                     let _ = on_message.call::<_, ()>((val, false));
                 }
             }
+            if !rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
         }
         if let Some(ep) = hub().lock().unwrap().get_mut(&port_id) {
             if ep.generation == generation {
@@ -226,24 +264,70 @@ pub fn attach_port_js<'js>(ctx: Ctx<'js>, id: f64, on_message: Function<'js>) ->
     Ok(())
 }
 
-fn port_id_symbol<'js>(ctx: &Ctx<'js>) -> Result<Symbol<'js>> {
-    Symbol::new_global(ctx.clone(), "lexe.internal.messagePortId")
+#[derive(rquickjs::JsLifetime)]
+struct PortCodec<'js> {
+    lookup: Function<'js>,
+    rebuild: Function<'js>,
 }
 
-fn port_transfer_symbol<'js>(ctx: &Ctx<'js>) -> Result<Symbol<'js>> {
-    Symbol::new_global(ctx.clone(), "lexe.internal.messagePortTransfer")
+// The ESM loader may already be borrowing another entry in the runtime's
+// userdata map when worker_threads is first evaluated. Reserve a slot during
+// bootstrap, then populate it without borrowing that map mutably.
+#[derive(rquickjs::JsLifetime)]
+pub(crate) struct PortSlot<'js>(std::cell::RefCell<Option<PortCodec<'js>>>);
+
+impl<'js> Primordial<'js> for PortSlot<'js> {
+    fn new(_: &Ctx<'js>) -> Result<Self> {
+        Ok(Self(Default::default()))
+    }
+}
+
+pub fn install_codec<'js>(
+    ctx: Ctx<'js>,
+    lookup: Function<'js>,
+    rebuild: Function<'js>,
+) -> Result<()> {
+    PortSlot::get(&ctx)?
+        .0
+        .borrow_mut()
+        .get_or_insert(PortCodec { lookup, rebuild });
+    Ok(())
+}
+
+fn port_info<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Option<(u64, Function<'js>)>> {
+    let lookup = ctx
+        .userdata::<PortSlot>()
+        .and_then(|slot| slot.0.borrow().as_ref().map(|codec| codec.lookup.clone()));
+    let Some(lookup) = lookup else {
+        return Ok(None);
+    };
+    let Some(info) = lookup.call::<_, Option<Object>>((value.clone(),))? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        info.get::<_, f64>("id")? as u64,
+        info.get("detach")?,
+    )))
 }
 
 fn build_port_in_ctx<'js>(ctx: &Ctx<'js>, port_id: u64) -> Result<Value<'js>> {
-    if !ctx.globals().contains_key("__lexePortRebuildFromId")? {
-        let _: Value = ctx.eval("require('node:worker_threads')")?;
-    }
+    let factory = || {
+        ctx.userdata::<PortSlot>()
+            .and_then(|slot| slot.0.borrow().as_ref().map(|codec| codec.rebuild.clone()))
+    };
+    let factory = match factory() {
+        Some(factory) => factory,
+        None => {
+            let _: Value = ctx.eval("require('node:worker_threads')")?;
+            factory().ok_or_else(|| throw_data_clone_error(ctx, "MessagePort is unavailable"))?
+        },
+    };
+    let port = factory.call((port_id as f64,))?;
     let owner = port_owner(ctx);
-    if let Some(port) = hub().lock().unwrap().get_mut(&port_id) {
-        port.owner = Some(owner);
+    if let Some(endpoint) = hub().lock().unwrap().get_mut(&port_id) {
+        endpoint.owner = Some(owner);
     }
-    let factory: Function<'js> = ctx.globals().get("__lexePortRebuildFromId")?;
-    factory.call((port_id as f64,))
+    Ok(port)
 }
 
 fn extract_port_handle<'js>(
@@ -251,21 +335,18 @@ fn extract_port_handle<'js>(
     value: &Value<'js>,
     for_wire: bool,
 ) -> Result<Option<Arc<dyn Any + Send + Sync>>> {
-    let Some(obj) = value.as_object() else {
+    let Some((port_id, detach)) = port_info(ctx, value)? else {
         return Ok(None);
     };
-    let sym = port_id_symbol(ctx)?;
-    let Ok(Some(id_f)) = obj.get::<_, Option<f64>>(sym) else {
-        return Ok(None);
-    };
-    let port_id = id_f as u64;
+    let invalid: bool = detach.call((This(value.clone()), !for_wire))?;
+    if invalid {
+        return Err(throw_data_clone_error(
+            ctx,
+            "MessagePort in transfer list is already detached",
+        ));
+    }
     if !for_wire {
         return Ok(Some(Arc::new(TransferredPortHandle { port_id })));
-    }
-    // Detach the port in this isolate so the transferred port owns the endpoint.
-    let transfer_sym = port_transfer_symbol(ctx)?;
-    if let Ok(Some(detach_fn)) = obj.get::<_, Option<Function>>(transfer_sym) {
-        let _: Value = detach_fn.call((This(obj.clone()),))?;
     }
     detach_sink(port_id);
     if let Some(port) = hub().lock().unwrap().get_mut(&port_id) {
@@ -285,27 +366,25 @@ fn rebuild_port_value<'js>(
 }
 
 fn transfer_port<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Option<Value<'js>>> {
-    let Some(obj) = value.as_object() else {
+    let Some((port_id, _)) = port_info(ctx, value)? else {
         return Ok(None);
     };
-    let sym = port_id_symbol(ctx)?;
-    let Ok(Some(id_f)) = obj.get::<_, Option<f64>>(sym) else {
-        return Ok(None);
-    };
-    let port_id = id_f as u64;
-    let transfer_sym = port_transfer_symbol(ctx)?;
-    let detach_fn: Function = obj
-        .get(transfer_sym)
-        .map_err(|_| Exception::throw_type(ctx, "MessagePort has already been detached"))?;
-    let already_detached: bool = detach_fn.call((This(obj.clone()),))?;
-    if already_detached {
-        let dom_ctor: rquickjs::function::Constructor = ctx.globals().get("DOMException")?;
-        let err: Object =
-            dom_ctor.construct(("MessagePort has already been detached", "DataCloneError"))?;
-        return Err(ctx.throw(err.into_value()));
-    }
-    detach_sink(port_id);
+    // Build the destination shell first. The source is still usable if a
+    // later getter or any other member of the graph fails to clone.
     Ok(Some(build_port_in_ctx(ctx, port_id)?))
+}
+
+fn commit_port<'js>(ctx: &Ctx<'js>, source: &Value<'js>, _target: &Value<'js>) -> Result<()> {
+    let (id, detach) = port_info(ctx, source)?
+        .ok_or_else(|| throw_data_clone_error(ctx, "Invalid MessagePort"))?;
+    if detach.call::<_, bool>((This(source.clone()),))? {
+        return Err(throw_data_clone_error(
+            ctx,
+            "MessagePort in transfer list is already detached",
+        ));
+    }
+    detach_sink(id);
+    Ok(())
 }
 
 pub fn register_codecs() {
@@ -316,7 +395,7 @@ pub fn register_codecs() {
         try_rebuild: rebuild_port_value,
     });
     register_native_transfer_codec(NativeTransferCodec {
-        commit: None,
+        commit: Some(commit_port),
         name: "MessagePort",
         try_transfer: transfer_port,
     });

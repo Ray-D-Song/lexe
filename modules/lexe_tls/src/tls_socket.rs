@@ -255,7 +255,7 @@ impl<'js> TlsSocket<'js> {
                 tls_stream,
                 request_cert,
                 reject_unauthorized,
-                &secure_context.ca,
+                &secure_context,
                 selected_local_cert,
             )
             .await
@@ -359,6 +359,11 @@ impl<'js> TlsSocket<'js> {
         self.secure_connecting
     }
 
+    #[qjs(get, rename = "_secureEstablished")]
+    fn secure_established(&self) -> bool {
+        !self.secure_connecting && self.protocol.is_some()
+    }
+
     #[qjs(get, enumerable)]
     pub fn authorized(&self) -> bool {
         self.authorized
@@ -379,8 +384,11 @@ impl<'js> TlsSocket<'js> {
     }
 
     #[qjs(get, enumerable)]
-    pub fn servername(&self) -> Option<String> {
-        self.servername.clone()
+    pub fn servername(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
+        match &self.servername {
+            Some(name) => name.as_str().into_js(&ctx),
+            None => false.into_js(&ctx),
+        }
     }
 
     #[qjs(get, enumerable)]
@@ -800,7 +808,7 @@ impl<'js> TlsSocket<'js> {
         stream: ServerTlsStream<IO>,
         request_cert: bool,
         reject_unauthorized: bool,
-        custom_ca: &[Vec<u8>],
+        context: &crate::secure_context::SecureContext,
         selected_local_cert: Arc<Mutex<Option<Vec<u8>>>>,
     ) -> std::result::Result<ServerTlsStream<IO>, Value<'js>>
     where
@@ -810,14 +818,23 @@ impl<'js> TlsSocket<'js> {
             &stream,
             request_cert,
             reject_unauthorized,
-            custom_ca,
+            context,
             &selected_local_cert,
         );
-        Self::complete_handshake(this, &ctx, info, None, reject_unauthorized, TlsRole::Server)
-            .map_err(|err| {
-                err.into_value(&ctx)
-                    .unwrap_or_else(|_| Undefined.into_value(ctx.clone()))
-            })?;
+        // Without a certificate request the connection is allowed, but no
+        // client identity has been verified.
+        Self::complete_handshake(
+            this,
+            &ctx,
+            info,
+            None,
+            request_cert && reject_unauthorized,
+            TlsRole::Server,
+        )
+        .map_err(|err| {
+            err.into_value(&ctx)
+                .unwrap_or_else(|_| Undefined.into_value(ctx.clone()))
+        })?;
         Ok(stream)
     }
 
@@ -843,40 +860,29 @@ impl<'js> TlsSocket<'js> {
             return Err(Exception::from_message(ctx.clone(), &err_msg)?.throw());
         }
 
-        let mut identity_ok = true;
-        let mut identity_error: Option<Value<'js>> = None;
-
-        if role == TlsRole::Client
-            && (chain_authorized || !reject_unauthorized)
-            && !info.peer_certs.is_empty()
-        {
-            let hostname = identity_hostname.unwrap_or("");
-            if let Ok(certs) = parse_cert_chain_der(&info.peer_certs) {
-                if let Some(leaf) = certs.first() {
-                    let custom_cb = this.borrow().check_server_identity_cb.clone();
-                    if let Some(cb) = custom_cb {
-                        let cert_obj = leaf.to_js_object(ctx)?;
-                        let result = cb.call::<_, Value>((hostname, cert_obj))?;
-                        if !result.is_undefined() && !result.is_null() {
-                            identity_ok = false;
-                            identity_error = Some(result);
-                        }
-                    } else if let Some(err) =
-                        crate::identity::check_server_identity(ctx, hostname, leaf)?
-                    {
-                        identity_ok = false;
-                        identity_error = Some(err);
-                    }
-                }
+        let identity_error = if role == TlsRole::Client && chain_authorized {
+            // Release the native borrow before invoking user code.
+            let (leaf, cb) = {
+                let state = this.borrow();
+                (
+                    state.peer_certs.first().cloned(),
+                    state.check_server_identity_cb.clone(),
+                )
+            };
+            crate::identity::check_peer_identity(
+                ctx,
+                identity_hostname.unwrap_or(""),
+                leaf.as_ref(),
+                cb,
+            )?
+        } else {
+            None
+        };
+        let identity_ok = identity_error.is_none();
+        if reject_unauthorized {
+            if let Some(err) = &identity_error {
+                return Err(ctx.throw(err.clone()));
             }
-        }
-
-        if !identity_ok && reject_unauthorized {
-            return Err(if let Some(err) = identity_error {
-                Exception::from_value(err)?.throw()
-            } else {
-                Exception::from_message(ctx.clone(), "identity check failed")?.throw()
-            });
         }
 
         {

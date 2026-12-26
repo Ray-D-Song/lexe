@@ -40,6 +40,7 @@ pub struct BasePrimordials<'js> {
     pub prototype_data_view: Object<'js>,
 
     // Functions
+    pub function_date_get_time: Function<'js>,
     pub function_array_from: Function<'js>,
     pub function_array_buffer_is_view: Function<'js>,
     pub function_array_buffer_transfer: Function<'js>,
@@ -102,6 +103,7 @@ impl<'js> Primordial<'js> for BasePrimordials<'js> {
 
         let constructor_date: Constructor = globals.get(PredefinedAtom::Date)?;
         let prototype_date: Object = constructor_date.get(PredefinedAtom::Prototype)?;
+        let function_date_get_time = prototype_date.get("getTime")?;
 
         let constructor_map: Constructor = globals.get(PredefinedAtom::Map)?;
         let prototype_map: Object = constructor_map.get(PredefinedAtom::Prototype)?;
@@ -219,6 +221,7 @@ impl<'js> Primordial<'js> for BasePrimordials<'js> {
             prototype_map,
             prototype_error,
             prototype_data_view,
+            function_date_get_time,
             function_array_from,
             function_array_buffer_is_view,
             function_array_buffer_transfer,

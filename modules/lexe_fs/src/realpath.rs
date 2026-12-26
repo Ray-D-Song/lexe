@@ -27,7 +27,7 @@ enum ParsedEncoding {
 }
 
 #[derive(Clone, Default)]
-struct RealpathOptions {
+pub(crate) struct RealpathOptions {
     encoding: ParsedEncoding,
 }
 
@@ -60,7 +60,10 @@ fn validate_encoding(ctx: &Ctx<'_>, encoding: Option<String>) -> Result<ParsedEn
     }
 }
 
-fn parse_options<'js>(ctx: &Ctx<'js>, value: Option<Value<'js>>) -> Result<RealpathOptions> {
+pub(crate) fn parse_options<'js>(
+    ctx: &Ctx<'js>,
+    value: Option<Value<'js>>,
+) -> Result<RealpathOptions> {
     match value {
         None => Ok(RealpathOptions::default()),
         Some(value) if value.is_undefined() || value.is_null() => Ok(RealpathOptions::default()),
@@ -87,23 +90,30 @@ fn parse_options<'js>(ctx: &Ctx<'js>, value: Option<Value<'js>>) -> Result<Realp
 /// additionally rejects non-Uint8Array views (Node CRS parity).
 pub(crate) fn path_from_value<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<String> {
     if let Ok(url) = Class::<URL>::from_value(&value) {
-        return file_path_from_url(ctx, &url.borrow().inner());
+        return without_nul(ctx, file_path_from_url(ctx, &url.borrow().inner())?);
     }
 
     if let Some(obj) = value.as_object() {
         if let Some(bytes) = ObjectBytes::from_array_buffer(obj)? {
-            let bytes = bytes.as_bytes(ctx)?;
-            return String::from_utf8(bytes.to_vec()).map_err(|_| {
+            // Lexe also accepts other views in realpath. Preserve their
+            // filesystem errors, including invalid paths with embedded NUL.
+            let node_path = matches!(bytes, ObjectBytes::U8Array(_));
+            let path = String::from_utf8(bytes.as_bytes(ctx)?.to_vec()).map_err(|_| {
                 Exception::throw_type(
                     ctx,
                     "The argument 'path' must be a string, Uint8Array, or URL without invalid UTF-8",
                 )
-            });
+            })?;
+            return if node_path {
+                without_nul(ctx, path)
+            } else {
+                Ok(path)
+            };
         }
     }
 
     if let Some(string) = value.as_string() {
-        return string.to_string();
+        return without_nul(ctx, string.to_string()?);
     }
 
     Err(Exception::throw_type(
@@ -114,7 +124,14 @@ pub(crate) fn path_from_value<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<
 
 /// Mutating entry points only accept strings, file URLs and Uint8Array paths.
 pub(crate) fn validated_path<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<String> {
-    let path = strict_path(ctx, value)?;
+    named_path(ctx, value, "path")
+}
+
+pub(crate) fn named_path<'js>(ctx: &Ctx<'js>, value: Value<'js>, name: &str) -> Result<String> {
+    without_nul(ctx, strict_path(ctx, value, name)?)
+}
+
+fn without_nul(ctx: &Ctx<'_>, path: String) -> Result<String> {
     if path.as_bytes().contains(&0) {
         return Err(crate::fd_sync::throw_invalid_arg_value(
             ctx,
@@ -124,7 +141,7 @@ pub(crate) fn validated_path<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<S
     Ok(path)
 }
 
-fn strict_path<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<String> {
+fn strict_path<'js>(ctx: &Ctx<'js>, value: Value<'js>, name: &str) -> Result<String> {
     if let Ok(url) = Class::<URL>::from_value(&value) {
         return file_path_from_url(ctx, &url.borrow().inner());
     }
@@ -143,7 +160,7 @@ fn strict_path<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<String> {
     }
     Err(lexe_utils::error::invalid_arg(
         ctx,
-        "path",
+        name,
         "string or an instance of Buffer or URL",
         Some(&value),
     ))
@@ -168,7 +185,7 @@ fn normalize_canonical_path(path: PathBuf) -> String {
     }
 }
 
-fn encode_realpath_result<'js>(
+pub(crate) fn encode_realpath_result<'js>(
     ctx: &Ctx<'js>,
     path: String,
     options: &RealpathOptions,

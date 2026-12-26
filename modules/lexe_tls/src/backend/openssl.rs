@@ -25,12 +25,12 @@ pub fn build_client_config(
     apply_version(&mut builder, context.min_version, context.max_version)?;
 
     builder.set_verify(SslVerifyMode::PEER);
-    let custom_ca = if context.ca.is_empty() {
-        None
-    } else {
-        Some(context.ca.as_slice())
-    };
-    load_openssl_ca_store(&mut builder, custom_ca)?;
+    load_openssl_ca_store(&mut builder, context.ca.as_deref())?;
+    if context.allow_partial_trust_chain {
+        builder
+            .verify_param_mut()
+            .set_flags(openssl::x509::verify::X509VerifyFlags::PARTIAL_CHAIN)?;
+    }
 
     if !context.cert_chain.is_empty() {
         let cert = X509::from_pem(&context.cert_chain[0])?;
@@ -70,16 +70,22 @@ pub fn build_server_config(
     apply_server_identity(&mut builder, context)?;
 
     if request_cert {
-        let mode = if reject_unauthorized {
-            SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT
+        if reject_unauthorized {
+            builder.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
         } else {
-            SslVerifyMode::PEER
-        };
-        builder.set_verify(mode);
-        if !context.ca.is_empty() {
+            // Optional client authentication still checks the chain. Surface
+            // the verification result on the socket after the handshake.
+            builder.set_verify_callback(SslVerifyMode::PEER, |_, _| true);
+        }
+        if let Some(certs) = &context.ca {
             let mut store = openssl::x509::store::X509StoreBuilder::new()?;
-            for ca in &context.ca {
-                store.add_cert(X509::from_pem(ca)?)?;
+            for ca in certs {
+                for cert in X509::stack_from_pem(ca)? {
+                    store.add_cert(cert)?;
+                }
+            }
+            if context.allow_partial_trust_chain {
+                store.set_flags(openssl::x509::verify::X509VerifyFlags::PARTIAL_CHAIN)?;
             }
             builder.set_verify_cert_store(store.build())?;
         }
@@ -295,15 +301,17 @@ pub fn server_alpn<IO>(stream: &ServerTlsStream<IO>) -> Option<&[u8]> {
 
 pub fn inspect_server_connection<IO>(
     stream: &ServerTlsStream<IO>,
-    _request_cert: bool,
-    reject_unauthorized: bool,
-    _custom_ca: &[Vec<u8>],
+    request_cert: bool,
+    _reject_unauthorized: bool,
+    _context: &SecureContext,
     selected_local_cert: &Arc<Mutex<Option<Vec<u8>>>>,
 ) -> TlsConnectionInfo {
-    let (chain_authorized, chain_error) = if reject_unauthorized {
-        chain_status_from_verify_result(stream.ssl())
+    let (chain_authorized, chain_error) = if !request_cert {
+        (false, None)
+    } else if stream.ssl().peer_certificate().is_none() {
+        (false, Some("UNABLE_TO_GET_ISSUER_CERT".to_string()))
     } else {
-        (true, None)
+        chain_status_from_verify_result(stream.ssl())
     };
     build_connection_info(
         stream,
@@ -376,11 +384,20 @@ pub fn extract_peer_chain_server<IO>(stream: &ServerTlsStream<IO>) -> Vec<Vec<u8
 }
 
 pub fn extract_peer_chain<IO>(stream: &tokio_openssl::SslStream<IO>) -> Vec<Vec<u8>> {
-    stream
-        .ssl()
-        .peer_cert_chain()
-        .map(|chain| chain.iter().filter_map(|c| c.to_der().ok()).collect())
-        .unwrap_or_default()
+    let ssl = stream.ssl();
+    let mut certs = Vec::new();
+    // OpenSSL includes the leaf in the chain only on the client side.
+    // Never present the issuer as the authenticated client.
+    if ssl.is_server() {
+        let Some(leaf) = ssl.peer_certificate().and_then(|cert| cert.to_der().ok()) else {
+            return certs;
+        };
+        certs.push(leaf);
+    }
+    if let Some(chain) = ssl.peer_cert_chain() {
+        certs.extend(chain.iter().filter_map(|cert| cert.to_der().ok()));
+    }
+    certs
 }
 
 pub fn extract_local_certificate<IO>(stream: &ServerTlsStream<IO>) -> Option<Vec<u8>> {
@@ -424,7 +441,8 @@ mod tests {
     #[test]
     fn build_client_config_default() {
         let ctx = SecureContext {
-            ca: Vec::new(),
+            ca: None,
+            allow_partial_trust_chain: false,
             cert_chain: Vec::new(),
             key: None,
             passphrase: None,

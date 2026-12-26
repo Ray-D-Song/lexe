@@ -32,7 +32,7 @@ pub enum StdioSpec {
 #[derive(Clone)]
 pub struct ParsedOptions<'js> {
     pub cwd: Option<String>,
-    pub env: Option<HashMap<String, String>>,
+    pub env: HashMap<String, String>,
     pub argv0: Option<String>,
     pub shell: Option<String>,
     pub detached: bool,
@@ -194,7 +194,7 @@ pub fn parse_cmd_args_and_opts<'js>(
     opts_val: Option<Value<'js>>,
     default_shell_flag: bool,
     default_stdio: Vec<StdioSpec>,
-    validate_serialization: bool,
+    asynchronous: bool,
 ) -> Result<(String, Option<Vec<String>>, ParsedOptions<'js>)> {
     let Some(cmd_str) = cmd_val.as_string() else {
         return Err(throw_coded(
@@ -263,10 +263,40 @@ pub fn parse_cmd_args_and_opts<'js>(
         opts_obj.as_ref(),
         default_shell_flag,
         default_stdio,
-        validate_serialization,
+        asynchronous,
     )?;
 
     Ok((cmd, command_args, parsed))
+}
+
+fn child_env<'js>(ctx: &Ctx<'js>, opts: Option<&Object<'js>>) -> Result<HashMap<String, String>> {
+    if let Some(env) = opts
+        .map(|o| o.get_optional::<_, Object>("env"))
+        .transpose()?
+        .flatten()
+    {
+        // Node enumerates inherited properties and omits undefined values.
+        // Read each getter once, even when it mutates the source object.
+        let collect: Function = ctx.eval(
+            r#"(env) => {
+            const result = { __proto__: null };
+            for (const key in env) {
+                const value = env[key];
+                if (value !== undefined) result[key] = String(value);
+            }
+            return result;
+        }"#,
+        )?;
+        return collect.call((env,));
+    }
+    // Inheriting the OS environment would reintroduce values deleted from
+    // this JS environment, including inside workers.
+    let mut vars = lexe_utils::env_store::snapshot_env_map(ctx);
+    if vars.remove("LEXE_FORK_CHILD").is_some() {
+        vars.remove("LEXE_FORK_SERIALIZATION");
+        vars.remove("NODE_CHANNEL_FD");
+    }
+    Ok(vars)
 }
 
 pub fn parse_options_object<'js>(
@@ -274,11 +304,11 @@ pub fn parse_options_object<'js>(
     opts: Option<&Object<'js>>,
     default_shell_flag: bool,
     default_stdio: Vec<StdioSpec>,
-    validate_serialization: bool,
+    asynchronous: bool,
 ) -> Result<ParsedOptions<'js>> {
     let mut out = ParsedOptions {
         cwd: None,
-        env: None,
+        env: child_env(ctx, opts)?,
         argv0: None,
         shell: if default_shell_flag {
             Some(default_shell())
@@ -361,10 +391,6 @@ pub fn parse_options_object<'js>(
         }
     }
 
-    if let Some(env) = opts.get_optional::<_, HashMap<String, Coerced<String>>>("env")? {
-        out.env = Some(env.into_iter().map(|(k, v)| (k, v.to_string())).collect());
-    }
-
     if let Some(timeout_val) = opts.get_optional::<_, Value>("timeout")? {
         if !timeout_val.is_undefined() && !timeout_val.is_null() {
             let Some(n) = timeout_val.as_number() else {
@@ -437,7 +463,7 @@ pub fn parse_options_object<'js>(
         }
     }
 
-    if validate_serialization {
+    if asynchronous {
         out.serialization = parse_serialization_value(ctx, opts.get_optional("serialization")?)?;
     }
 
@@ -492,10 +518,23 @@ pub fn parse_options_object<'js>(
         }
     }
 
-    if let Some(input_val) = opts.get_optional::<_, Value>("input")? {
-        if !input_val.is_undefined() && !input_val.is_null() {
-            let bytes = lexe_utils::bytes::ObjectBytes::from(ctx, &input_val)?.into_bytes(ctx)?;
-            out.input = Some(bytes);
+    // spawn and fork do not consume options.input. The sync variants use
+    // encoding in both directions, but a view already supplies raw bytes.
+    if !asynchronous {
+        if let Some(input) = opts.get_optional::<_, Value>("input")? {
+            if !input.is_undefined() && !input.is_null() {
+                out.input = Some(if let Some(text) = input.as_string() {
+                    lexe_buffer::encode_string(text, out.encoding.as_deref())?
+                } else {
+                    let view = input.as_object()
+                        .map(lexe_utils::bytes::ObjectBytes::from_array_buffer_view)
+                        .transpose()?
+                        .flatten()
+                        .ok_or_else(|| throw_coded(ctx, true, "ERR_INVALID_ARG_TYPE",
+                            "The \"options.stdio[0]\" property must be of type string or an instance of Buffer, TypedArray, or DataView"))?;
+                    view.into_bytes(ctx)?
+                });
+            }
         }
     }
 
@@ -693,15 +732,7 @@ pub fn build_command(
         command.current_dir(cwd);
     }
 
-    if let Some(env_map) = &opts.env {
-        command.env_clear();
-        command.envs(env_map);
-    } else if std::env::var_os("LEXE_FORK_CHILD").is_some() {
-        command
-            .env_remove("LEXE_FORK_CHILD")
-            .env_remove("LEXE_FORK_SERIALIZATION")
-            .env_remove("NODE_CHANNEL_FD");
-    }
+    command.env_clear().envs(&opts.env);
 
     (command, exec_cmd, spawnargs)
 }
@@ -711,10 +742,9 @@ pub fn format_output_value<'js>(
     bytes: Vec<u8>,
     encoding: Option<&str>,
 ) -> Result<Value<'js>> {
-    let enc = encoding.map(|e| e.trim().to_ascii_lowercase());
     let buf_val = Buffer(bytes).into_js(ctx)?;
-    match enc.as_deref() {
-        None | Some("buffer") => Ok(buf_val),
+    match encoding {
+        None | Some("" | "buffer") => Ok(buf_val),
         Some(enc_str) => {
             if let Some(obj) = buf_val.as_object() {
                 if let Ok(to_str) = obj.get::<_, Function>("toString") {

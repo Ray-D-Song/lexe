@@ -95,6 +95,7 @@ impl Agent {
         let config = lexe_tls::build_client_config(lexe_tls::BuildClientConfigOptions {
             reject_unauthorized: options.reject_unauthorized.unwrap_or(true),
             ca: options.ca.take(),
+            allow_partial_trust_chain: options.allow_partial_trust_chain,
         })
         .or_throw_msg(&ctx, "Failed to build TLS config")?;
         let allow_h2 = matches!(crate::get_http_version(), crate::HttpVersion::Http2);
@@ -188,6 +189,7 @@ impl Agent {
 pub struct AgentOptions {
     reject_unauthorized: Option<bool>,
     ca: Option<Vec<Vec<u8>>>,
+    allow_partial_trust_chain: bool,
     keep_alive: Option<bool>,
     keep_alive_msecs: Option<u64>,
     max_sockets: Option<f64>,
@@ -233,6 +235,7 @@ impl<'js> FromJs<'js> for AgentOptions {
         Ok(Self {
             reject_unauthorized,
             ca,
+            allow_partial_trust_chain: obj.get_optional("allowPartialTrustChain")?.unwrap_or(false),
             keep_alive,
             keep_alive_msecs,
             max_sockets,

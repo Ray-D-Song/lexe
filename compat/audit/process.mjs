@@ -12,13 +12,42 @@ export async function pool(items, jobs, f) {
   );
 }
 
+// A shell can report a dying grandchild while its parent succeeds or hangs.
+// Match diagnostics, not test names or bare exit codes such as process.exit(133).
+const termination = /(?:^|\n)\s*(?:(?:child )?stderr:\s*|(?:\S*sh:\s*)?(?:line \d+:\s*)?(?:\d+\s+)?)(?:Trace\/breakpoint trap|Segmentation fault|Illegal instruction|Bus error|Floating point exception|File size limit exceeded|Abort trap|Aborted \(core dumped\)|fatal runtime error|free\(\): invalid pointer|thread [^\n]{0,120}panicked at)(?=\W|$)|\b(?:child (?:signal|stderr)|terminated by signal|signal)[:= ]+['"]?SIG(?:TRAP|SEGV|BUS|ILL|ABRT|FPE|XFSZ)\b/i;
+// The parent may only print the failed runtime invariant, without the
+// signal. Keep this specific to native diagnostics so JS assertions stay JS.
+const invariant =
+  /Assertion failed: [^\n]{1,200}, function \w+, file quickjs\.c, line \d+|quickjs\.c:\d+: \w+: Assertion [^\n]{1,200} failed|LEXE_QJS_GC_DIAGNOSTICS: residual|N-API (?:shutdown incomplete:|Env \d+ (?:driver has not finished|retained JS owners after dispose))/;
+export function nativeDiagnostic(text) {
+  return (text?.match(termination) ?? text?.match(invariant))?.[0].trim();
+}
+
+// The async job runner used to print uncaught exceptions to stdout, continue
+// invoking callbacks and let the process exit successfully.
+export function jobDiagnostic(text) {
+  return text?.match(/^[ \t]*(?:child (?:stderr|stdout):[ \t]*)?error executing job:[^\n]{0,160}/m)?.[0].trim();
+}
+
 // Keep the beginning and end. Huge TAP diagnostics must not exhaust the parent.
 function capture(limit) {
   let head = Buffer.alloc(0),
     tail = Buffer.alloc(0),
-    total = 0;
+    total = 0,
+    overlap = "",
+    native,
+    jobError;
+
   return {
+    get native() { return native; },
+    get jobError() { return jobError; },
     add(chunk) {
+      if (!native || !jobError) {
+        const window = overlap + chunk.toString();
+        native ??= nativeDiagnostic(window);
+        jobError ??= jobDiagnostic(window);
+        overlap = window.slice(-512);
+      }
       total += chunk.length;
       const take = Math.min(limit / 2 - head.length, chunk.length);
       if (take) head = Buffer.concat([head, chunk.subarray(0, take)]);
@@ -36,7 +65,11 @@ function reap(child) {
     if (process.platform === "win32") child.kill("SIGKILL");
     else process.kill(-child.pid, "SIGKILL");
   } catch (e) {
-    if (e.code !== "ESRCH") throw e;
+    if (e.code === "ESRCH") return;
+    // A failed group cleanup belongs to this observation. Throwing from
+    // the exit listener would discard the rest of the inventory.
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    return `process group cleanup: ${e.message}`;
   }
 }
 
@@ -85,10 +118,17 @@ export async function execute(
     child.stdout?.on("data", stdout.add);
     child.stderr?.on("data", stderr.add);
     let timeoutHit = false,
-      fault;
+      fault,
+      reaped = false;
+    const cleanup = () => {
+      if (reaped) return;
+      reaped = true;
+      const error = reap(child);
+      if (error) fault ??= error;
+    };
     const timer = setTimeout(() => {
       timeoutHit = true;
-      reap(child);
+      cleanup();
       // A detached grandchild may keep the parent end of a pipe open.
       child.stdout?.destroy();
       child.stderr?.destroy();
@@ -97,13 +137,21 @@ export async function execute(
       fault = e.message;
     });
     // Descendants may still be holding our pipes after the leader exited.
-    child.once("exit", () => reap(child));
+    child.once("exit", cleanup);
     const [code, signal] = await new Promise((r) => child.once("close", (...a) => r(a)));
     clearTimeout(timer);
     for (const [i, f] of files.entries()) {
-      const buffer = Buffer.alloc(limit);
-      const { bytesRead } = await f.read(buffer, 0, limit, 0);
-      [stdout, stderr][i].add(buffer.subarray(0, bytesRead));
+      // File-backed stdio can hide a native diagnostic beyond the first
+      // block as well. Scan everything with bounded memory, like pipes.
+      const output = i === 0 ? stdout : stderr;
+      const buffer = Buffer.alloc(65536);
+      let offset = 0;
+      for (;;) {
+        const { bytesRead } = await f.read(buffer, 0, buffer.length, offset);
+        if (!bytesRead) break;
+        output.add(buffer.subarray(0, bytesRead));
+        offset += bytesRead;
+      }
     }
     return {
       code,
@@ -113,6 +161,8 @@ export async function execute(
       stdout: clean(stdout.read()),
       stderr: clean(stderr.read()),
       fault,
+      native: stderr.native || stdout.native,
+      jobError: stderr.jobError || stdout.jobError,
     };
   } finally {
     await Promise.all(files.map((f) => f.close()));
@@ -127,7 +177,9 @@ export function outcome(r) {
   if (r.fault) return "launch-error";
   if (r.timeout) return "timeout";
   if (r.signal) return "signal";
-  if (r.code !== 0 || fatal.test(r.stderr)) return "failed";
+  if (r.code !== 0 || r.native || r.jobError || fatal.test(r.stderr) ||
+      nativeDiagnostic(r.stderr) || nativeDiagnostic(r.stdout) ||
+      jobDiagnostic(r.stderr) || jobDiagnostic(r.stdout)) return "failed";
   return "ok";
 }
 

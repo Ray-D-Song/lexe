@@ -1,4 +1,4 @@
-(function (proto, installFileResponses, retain, closeReader) {
+(function (proto, installFileResponses, retain, closeReader, discardRequest) {
   // Duplex owns readable buffering, encoding, flow mode and iteration. Native
   // events and inherited stream methods use the same listener table.
   const Duplex = typeof require === "function" && require("node:stream").Duplex;
@@ -20,11 +20,28 @@
   const cleanup = Symbol("removeAbortListener");
   const streams = Symbol("session streams");
 
+  function drainUnusedRequest(stream) {
+    // A response may finish before a POST has exhausted the receive window.
+    // Keep explicit pause and pull-mode readers in control of the request.
+    if (!stream.closed && !stream.destroyed && !stream.readableEnded &&
+        !stream.readableDidRead && stream.readableFlowing === null) {
+      stream.resume();
+      discardRequest(stream);
+    }
+  }
+
+  function onResponseFinish() {
+    if (!this.readableEnded && this.readableFlowing === null) {
+      setImmediate(drainUnusedRequest, this);
+    }
+  }
+
   Object.defineProperties(proto, {
     [Symbol.for("lexe.http2.init")]: {
       value(session, id, server, signal) {
         Object.setPrototypeOf(this, server ? ServerHttp2Stream.prototype : ClientHttp2Stream.prototype);
         if (Duplex) Duplex.call(this, { autoDestroy: false, highWaterMark: this.writableHighWaterMark });
+        if (Duplex && server) this.once("finish", onResponseFinish);
         this.session = session;
         this.id = id;
         // A blocked reader cannot observe transport EOF until it resumes.

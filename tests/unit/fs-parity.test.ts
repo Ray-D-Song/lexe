@@ -14,14 +14,72 @@ const call = <T = any>(fn: (cb: (err: any, ...rest: any[]) => void) => void): Pr
   });
 
 describe("fs and fs/promises full Node.js parity", () => {
-  it("exports all Node.js fs and fs/promises members without undefined values", () => {
+  it("honors readFile flags only for paths and validates before opening or consuming", async () => {
+    const dir = makeTmpDir();
+    const file = path.join(dir, "data");
+    try {
+      expect(await fsp.readFile(file, { flag: "a+", encoding: "utf8" })).toBe("");
+      expect(fs.existsSync(file)).toBe(true);
+      fs.writeFileSync(file, "keep");
+      await expect(call((cb) => fs.readFile(file, { flag: "ax+" }, cb))).rejects.toMatchObject({
+        code: "EEXIST",
+      });
+      expect(() => F.readFileSync(file, { encoding: "bogus", flag: "w+" })).toThrow();
+      await expect(fsp.readFile(file, { signal: AbortSignal.abort(), flag: "w+" })).rejects.toMatchObject({
+        code: "ABORT_ERR",
+      });
+      const fd = fs.openSync(file, "r");
+      try {
+        expect(() => F.readFileSync(fd, "bogus")).toThrow();
+        expect(fs.readFileSync(fd, { encoding: "utf8", flag: "w+" })).toBe("keep");
+      } finally {
+        fs.closeSync(fd);
+      }
+      expect(fs.readFileSync(file, { flag: "w+" }).length).toBe(0);
+      expect(fs.statSync(file).size).toBe(0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps mkdir on the OS-resolved path without changing existing modes", async () => {
+    const dir = makeTmpDir();
+    try {
+      const parent = path.join(dir, "parent");
+      fs.mkdirSync(parent, 0o700);
+      const mode = fs.statSync(parent).mode;
+      expect(await fsp.mkdir(parent, { recursive: true, mode: 0o777 })).toBeUndefined();
+      expect(fs.statSync(parent).mode).toBe(mode);
+      const absent = path.join(dir, "absent");
+      expect(() => F.mkdirSync(absent, { mode: "888" })).toThrow();
+      await expect(fsp.mkdtemp(path.join(absent, "tmp-"))).rejects.toMatchObject({ code: "ENOENT" });
+      expect(fs.existsSync(absent)).toBe(false);
+      if (process.platform !== "win32") {
+        fs.mkdirSync(path.join(parent, "target"));
+        const link = path.join(dir, "link");
+        fs.symlinkSync(path.join(parent, "target"), link);
+        const requested = link + "/../new";
+        expect(fs.mkdirSync(requested + "/leaf", { recursive: true })).toBe(requested);
+        expect(fs.existsSync(path.join(dir, "new"))).toBe(false);
+        const names = [];
+        for await (const entry of await fsp.opendir(parent, { recursive: true })) {
+          names.push(entry.name);
+        }
+        expect(names.sort()).toEqual(["leaf", "new", "target"]);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("exports the Node.js fs and fs/promises members for this platform", () => {
     for (const key of Object.keys(F)) {
+      if (key === "lchmod" || key === "lchmodSync") continue;
       expect(F[key]).not.toBeUndefined();
     }
     const expectedCallbacks = [
       "unlink",
       "chmod",
-      "lchmod",
       "chown",
       "lchown",
       "copyFile",
@@ -50,6 +108,10 @@ describe("fs and fs/promises full Node.js parity", () => {
     ];
     for (const fnName of expectedCallbacks) {
       expect(typeof F[fnName]).toBe("function");
+    }
+    for (const name of ["lchmod", "lchmodSync"]) {
+      expect(Object.hasOwn(F, name)).toBe(true);
+      expect(typeof F[name]).toBe(F.constants.O_SYMLINK === undefined ? "undefined" : "function");
     }
     expect(F.FileReadStream).toBe(F.ReadStream);
     expect(F.FileWriteStream).toBe(F.WriteStream);
@@ -112,6 +174,25 @@ describe("fs and fs/promises full Node.js parity", () => {
       await call((cb) => F.chmod(file, 0o600, cb));
       expect(fs.statSync(file).mode & 0o777).toBe(0o600);
 
+      const fd = fs.openSync(file, "r+");
+      try {
+        F.fchmodSync(fd, "640");
+        expect(fs.fstatSync(fd).mode & 0o777).toBe(0o640);
+        expect(() => F.fchmodSync(fd, -1)).toThrow();
+        expect(() => F.chmodSync(file, 1.5)).toThrow();
+        expect(() => F.chmod(file, "78", () => {})).toThrow();
+        expect(fs.fstatSync(fd).mode & 0o777).toBe(0o640);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const fh = await fsp.open(file, "r");
+      try {
+        await fh.chmod("600");
+        expect((await fh.stat()).mode & 0o777).toBe(0o600);
+      } finally {
+        await fh.close();
+      }
+
       const sym = path.join(dir, "chmod-sym.txt");
       fs.symlinkSync(file, sym);
       if (os.platform() === "darwin") {
@@ -122,7 +203,8 @@ describe("fs and fs/promises full Node.js parity", () => {
         await FP.lchmod(sym, 0o600);
         expect(fs.lstatSync(sym).mode & 0o777).toBe(0o600);
       } else {
-        await expect(FP.lchmod(sym, 0o700)).rejects.toMatchObject({ code: "ENOTSUP" });
+        await expect(FP.lchmod(sym, 0o700)).rejects.toMatchObject({ code: "ERR_METHOD_NOT_IMPLEMENTED" });
+        expect(fs.statSync(file).mode & 0o777).toBe(0o600);
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

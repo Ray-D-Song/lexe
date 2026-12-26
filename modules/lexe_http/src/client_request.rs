@@ -29,7 +29,7 @@ use lexe_utils::{
 use rquickjs::{
     class::{Trace, Tracer},
     function::{Opt, Rest, This},
-    Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Result, Value,
+    CatchResultExt, Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Result, Value,
 };
 use tokio::sync::Notify;
 
@@ -43,7 +43,7 @@ use upload::{Upload, UploadBody};
 
 use crate::{
     headers::{
-        header_value_to_list_with_kind, parse_write_or_end_args, throw_headers_sent,
+        header_value_to_list_with_kind, parse_write_or_end_args, reject_write, throw_headers_sent,
         validate_header_name_str, HeaderStore,
     },
     server::{build_incoming_headers_js, IncomingMessage},
@@ -138,23 +138,6 @@ pub fn https_get<'js>(
     ClientRequest::start(&ctx, parsed, true)
 }
 
-fn is_url_object(obj: &Object<'_>) -> bool {
-    obj.get_optional::<_, String>("href")
-        .ok()
-        .flatten()
-        .is_some()
-        && obj
-            .get_optional::<_, String>("protocol")
-            .ok()
-            .flatten()
-            .is_some()
-        && obj
-            .get_optional::<_, String>("hostname")
-            .ok()
-            .flatten()
-            .is_some()
-}
-
 fn parse_port_value(val: &Value<'_>) -> Option<u16> {
     if let Some(n) = val.as_number() {
         if n.is_finite() && (0.0..=65535.0).contains(&n) {
@@ -204,24 +187,24 @@ fn parse_request_args<'js>(
     force_method: Option<&str>,
     default_protocol: &str,
 ) -> Result<ParsedRequest<'js>> {
-    let mut url_str: Option<String> = None;
-    let mut url_obj: Option<Object<'js>> = None;
+    let mut url = None;
     let mut options: Option<Object<'js>> = None;
     let mut callback: Option<Function<'js>> = None;
 
     for value in &args.0 {
-        if value.is_function() {
-            callback = Some(
-                value
-                    .as_function()
-                    .ok_or_else(|| Exception::throw_type(ctx, "Callback must be a function"))?
-                    .clone(),
-            );
-        } else if value.is_string() && url_str.is_none() && url_obj.is_none() {
-            url_str = Some(value.as_string().unwrap().to_string()?);
+        if let Some(cb) = value.as_function() {
+            callback = Some(cb.clone());
+        } else if value.is_string() && url.is_none() {
+            url = Some(lexe_url::url_class::URL::new(
+                ctx.clone(),
+                Opt(Some(value.clone())),
+                Opt(None),
+            )?);
         } else if let Some(obj) = value.as_object() {
-            if url_obj.is_none() && url_str.is_none() && is_url_object(obj) {
-                url_obj = Some(obj.clone());
+            // url.parse() results and spreads are options, including method,
+            // headers and decoded auth, even if they have href and hostname.
+            if let Some(instance) = obj.as_class::<lexe_url::url_class::URL>() {
+                url = Some(instance.borrow().clone());
             } else {
                 options = Some(obj.clone());
             }
@@ -229,27 +212,29 @@ fn parse_request_args<'js>(
     }
 
     let mut parsed_url: Option<Uri> = None;
-    let mut url_auth: Option<String> = None;
-    if let Some(ref raw_url) = url_str {
-        let uri = raw_url
-            .parse::<Uri>()
-            .map_err(|_| Exception::throw_type(ctx, "Invalid URL"))?;
-        parsed_url = Some(uri);
-    } else if let Some(ref uobj) = url_obj {
-        let href: String = uobj.get("href")?;
-        let uri = href
-            .parse::<Uri>()
-            .map_err(|_| Exception::throw_type(ctx, "Invalid URL"))?;
-        parsed_url = Some(uri);
-        let uname = uobj
-            .get_optional::<_, String>("username")?
-            .unwrap_or_default();
-        let pass = uobj
-            .get_optional::<_, String>("password")?
-            .unwrap_or_default();
-        if !uname.is_empty() || !pass.is_empty() {
-            url_auth = Some(format!("{uname}:{pass}"));
+    let mut url_auth = None;
+    if let Some(url) = url {
+        let username = url.username();
+        let password = url.password();
+        if !username.is_empty() || !password.is_empty() {
+            url_auth = Some(
+                lexe_url::percent_decode(&format!("{username}:{password}"))
+                    .ok_or_else(|| Exception::throw_type(ctx, "URI malformed"))?,
+            );
         }
+        // The request target never includes userinfo or a URL fragment.
+        let target = format!(
+            "{}//{}{}{}",
+            url.protocol(),
+            url.host(),
+            url.pathname(),
+            url.search()
+        );
+        parsed_url = Some(
+            target
+                .parse()
+                .map_err(|_| Exception::throw_type(ctx, "Invalid URL"))?,
+        );
     }
 
     let mut method = force_method
@@ -323,7 +308,7 @@ fn parse_request_args<'js>(
                 .and_then(|u| u.path_and_query().map(|pq| pq.as_str().to_string()))
         })
         .unwrap_or_else(|| "/".to_string());
-    let path = if path.is_empty() || !path.starts_with('/') {
+    let path = if method != Method::CONNECT && !path.starts_with('/') {
         format!("/{path}")
     } else {
         path
@@ -340,12 +325,16 @@ fn parse_request_args<'js>(
     let mut headers = HeaderStore::default();
     if let Some(opts) = &options {
         if let Some(hdrs) = opts.get_optional::<_, Object>("headers")? {
-            for key in hdrs.keys::<String>() {
-                let key = key?;
-                validate_header_name_str(ctx, &key)?;
-                let value: Value = hdrs.get(&key)?;
-                let (values, is_array) = header_value_to_list_with_kind(ctx, &key, value)?;
-                headers.set(&key, values, is_array);
+            if let Some(raw) = hdrs.as_array() {
+                headers.append_raw(ctx, raw)?;
+            } else {
+                for key in hdrs.keys::<String>() {
+                    let key = key?;
+                    validate_header_name_str(ctx, &key)?;
+                    let value: Value = hdrs.get(&key)?;
+                    let (values, is_array) = header_value_to_list_with_kind(ctx, &key, value)?;
+                    headers.set(&key, values, is_array);
+                }
             }
         }
     }
@@ -382,10 +371,39 @@ fn parse_request_args<'js>(
 
     let tls = parse_request_tls_options(ctx, options.as_ref())?;
     let agent_tls = extract_agent(options.as_ref());
-    let multiplexed =
-        scheme == "https" && matches!(crate::get_http_version(), crate::HttpVersion::Http2);
+    // A request-specific TLS policy must run on the same connection that
+    // carries the request. Use tls.connect for identity callbacks and SNI.
+    let identity_options = [
+        "servername",
+        "checkServerIdentity",
+        "secureContext",
+        "cert",
+        "key",
+    ];
+    let custom_identity = |opts: &Object| -> Result<bool> {
+        for key in identity_options {
+            if opts.contains_key(key)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let custom_identity = scheme == "https"
+        && (options
+            .as_ref()
+            .map(&custom_identity)
+            .transpose()?
+            .unwrap_or(false)
+            || agent_tls
+                .as_ref()
+                .map(|a| custom_identity(&a.get::<_, Object>("options")?))
+                .transpose()?
+                .unwrap_or(false));
+    let multiplexed = scheme == "https"
+        && !custom_identity
+        && matches!(crate::get_http_version(), crate::HttpVersion::Http2);
     // Never reuse a socket across request-specific TLS verification settings.
-    let allow_reuse = tls.is_none() && !multiplexed;
+    let allow_reuse = tls.is_none() && !multiplexed && !custom_identity;
     let client = if let Some(path) = &socket_path {
         Transport::Unix(path.clone())
     } else if multiplexed {
@@ -424,6 +442,12 @@ fn parse_request_args<'js>(
     let connect_options = Object::new(ctx.clone())?;
     connect_options.set("host", hostname.to_ascii_lowercase())?;
     connect_options.set("port", port)?;
+    if custom_identity {
+        connect_options.set(
+            rquickjs::Symbol::new_global(ctx.clone(), "lexe.http.tlsHandshake")?,
+            true,
+        )?;
+    }
     if let Some(options) = options {
         for key in [
             "localAddress",
@@ -434,6 +458,9 @@ fn parse_request_args<'js>(
             "hints",
             "createConnection",
             "servername",
+            "checkServerIdentity",
+            "secureContext",
+            "allowPartialTrustChain",
             "rejectUnauthorized",
             "ca",
             "cert",
@@ -477,6 +504,7 @@ fn extract_agent<'js>(options: Option<&Object<'js>>) -> Option<Class<'js, Agent>
 pub struct RequestTlsOptions {
     pub reject_unauthorized: Option<bool>,
     pub ca: Option<Vec<Vec<u8>>>,
+    pub allow_partial_trust_chain: bool,
 }
 
 fn parse_request_tls_options<'js>(
@@ -493,12 +521,16 @@ fn parse_request_tls_options<'js>(
         },
         _ => None,
     };
-    if reject_unauthorized.is_none() && ca.is_none() {
+    let allow_partial_trust_chain = options
+        .get_optional("allowPartialTrustChain")?
+        .unwrap_or(false);
+    if reject_unauthorized.is_none() && ca.is_none() && !allow_partial_trust_chain {
         return Ok(None);
     }
     Ok(Some(RequestTlsOptions {
         reject_unauthorized,
         ca,
+        allow_partial_trust_chain,
     }))
 }
 
@@ -675,6 +707,11 @@ impl<'js> ClientRequest<'js> {
             Self::prepare_socket(&sock_req, &sock_ctx).await
         });
 
+        // An Expect client may wait for the peer before supplying any body.
+        // Flush the headers now so both sides cannot wait for the other.
+        if instance.borrow().headers.borrow().has("expect") {
+            Self::start_dispatch(&instance, ctx, None);
+        }
         if auto_end {
             ClientRequest::end(This(instance.clone()), ctx.clone(), Rest(Vec::new()))?;
         }
@@ -714,7 +751,12 @@ impl<'js> ClientRequest<'js> {
         if let Some(prepare) = socket.get_optional::<_, Function>(hook.clone())? {
             socket.remove(hook)?;
             let pending: rquickjs::Promise = prepare.call(())?;
-            this.borrow().loop_ref.unreference();
+            // A TLS failure releases the transport before the handshake
+            // promise rejects. Hold the request alive to deliver that error.
+            let tls = matches!(client, Transport::Https(_));
+            if !tls {
+                this.borrow().loop_ref.unreference();
+            }
             let result = tokio::select! {
                 biased;
                 _ = cancel.notified() => return Ok(()),
@@ -724,7 +766,7 @@ impl<'js> ClientRequest<'js> {
                     tokio::task::yield_now().await;
                     let handle = this.borrow().loop_ref.clone();
                     event_loop::wait_until_io_unref(handle).await;
-                } => {
+                }, if !tls => {
                     this.borrow().destroyed.set(true);
                     this.borrow().ready.notify_one();
                     return Self::release(this, ctx);
@@ -928,24 +970,32 @@ impl<'js> ClientRequest<'js> {
         let req = this.clone();
         let ctx = ctx.clone();
         ctx.clone().spawn_exit_simple(async move {
-            let result = Self::dispatch(ctx.clone(), req.clone(), body).await;
+            let result = Self::dispatch(ctx.clone(), req.clone(), body)
+                .await
+                .catch(&ctx);
             // A cancelled request owns its slot until error/close run.
             if !req.borrow().cancelled.get() {
                 Self::release(&req, &ctx)?;
             }
-            result
+            result.map_err(|err| err.throw(&ctx))
         });
     }
 
     fn current_uri(&self, ctx: &Ctx<'_>) -> Result<Uri> {
-        let path = self.path.borrow();
+        // Connect to the proxy first. Its authority is distinct from the
+        // tunnel target placed on the wire when dispatching CONNECT.
+        let requested = self.path.borrow();
+        let path = if *self.method.borrow() == Method::CONNECT {
+            "/"
+        } else {
+            requested.as_str()
+        };
         if self.socket_path.is_some() {
             return path
-                .as_str()
                 .parse::<Uri>()
                 .map_err(|_| Exception::throw_type(ctx, "Invalid URL"));
         }
-        format!("{}://{}{}", self.scheme, self.authority, *path)
+        format!("{}://{}{}", self.scheme, self.authority, path)
             .parse::<Uri>()
             .map_err(|_| Exception::throw_type(ctx, "Invalid URL"))
     }
@@ -981,7 +1031,7 @@ impl<'js> ClientRequest<'js> {
             res
         };
 
-        event_loop::adjust_http_inflight(rt_key, 1);
+        let _inflight = event_loop::track_http_request(rt_key);
         // `destroy()`/`abort()` must actually drop the in-flight request:
         // otherwise the response future keeps the runtime referenced and the
         // process never drains.
@@ -996,7 +1046,7 @@ impl<'js> ClientRequest<'js> {
             socket_val,
         );
         tokio::pin!(dispatch);
-        let result = loop {
+        loop {
             tokio::select! {
                 biased;
                 _ = cancel.notified() => break Ok(()),
@@ -1011,9 +1061,7 @@ impl<'js> ClientRequest<'js> {
                 },
                 result = &mut dispatch => break result,
             }
-        };
-        event_loop::adjust_http_inflight(rt_key, -1);
-        result
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1033,7 +1081,15 @@ impl<'js> ClientRequest<'js> {
             .then(time::monotonic_elapsed_ms);
         let perf_method = method.to_string();
         let perf_url = uri.to_string();
-        let mut builder = Request::builder().method(method).uri(uri);
+        let connect = method == Method::CONNECT;
+        let target = if connect && !matches!(client, Transport::Multiplexed(_)) {
+            // CONNECT usually carries host:port. Node sends the default
+            // path "/" verbatim if the caller omits `path`.
+            this.borrow().path.borrow().parse::<Uri>().or_throw(&ctx)?
+        } else {
+            uri
+        };
+        let mut builder = Request::builder().method(method).uri(target);
         let mut has_user_agent = false;
         let mut has_accept = false;
         for (name, value) in &headers {
@@ -1060,7 +1116,11 @@ impl<'js> ClientRequest<'js> {
                 .boxed(),
             None => UploadBody(this.borrow().upload.clone()).boxed(),
         };
-        let request = builder.body(body).or_throw(&ctx)?;
+        let mut request = builder.body(body).or_throw(&ctx)?;
+        let (info_tx, mut info_rx) = tokio::sync::mpsc::unbounded_channel();
+        hyper::ext::on_informational(&mut request, move |res| {
+            let _ = info_tx.send((res.status(), res.version(), res.headers().clone()));
+        });
 
         // Node reports transport failures through `request.emit("error")`.
         // Throwing here instead would escape as an uncaught exception before
@@ -1081,8 +1141,40 @@ impl<'js> ClientRequest<'js> {
         };
         let can_reuse = keep_alive(request.headers());
         let socket = Class::<Socket>::from_value(&socket_val)?;
-        let response_result = client.send(&ctx, socket, request).await;
-        let response = match response_result {
+        // Hyper invokes the callback on the transport task. Dispatch in
+        // order on this JS context, before the final response if both arrive
+        // in the same read.
+        let send = client.send(&ctx, socket, request);
+        tokio::pin!(send);
+        let response_result = loop {
+            tokio::select! {
+                biased;
+                Some((status, version, headers)) = info_rx.recv() => {
+                    let _scope = Self::enter(&this, &ctx)?;
+                    if status == hyper::StatusCode::CONTINUE {
+                        Self::emit_str(this.clone(), &ctx, "continue", vec![], false)?;
+                    }
+                    if this.borrow().has_listener_str("information") {
+                        let pairs: Vec<_> = headers.iter().map(|(name, value)| {
+                            (name.to_string(), value.to_str().unwrap_or("").to_owned())
+                        }).collect();
+                        let (headers, raw) = build_incoming_headers_js(&ctx, pairs)?;
+                        let info = Object::new(ctx.clone())?;
+                        let minor = u8::from(version == hyper::Version::HTTP_11);
+                        info.set("httpVersion", format!("1.{minor}"))?;
+                        info.set("httpVersionMajor", 1)?;
+                        info.set("httpVersionMinor", minor)?;
+                        info.set("statusCode", status.as_u16())?;
+                        info.set("statusMessage", status.canonical_reason().unwrap_or(""))?;
+                        info.set("headers", headers)?;
+                        info.set("rawHeaders", raw)?;
+                        Self::emit_str(this.clone(), &ctx, "information", vec![info.into_value()], false)?;
+                    }
+                }
+                result = &mut send => break result,
+            }
+        };
+        let (response, upgrade_head) = match response_result {
             Ok(response) => response,
             Err(err) => {
                 let _scope = Self::enter(&this, &ctx)?;
@@ -1130,10 +1222,33 @@ impl<'js> ClientRequest<'js> {
                 status.canonical_reason().map(str::to_string),
                 headers_obj,
                 raw_headers,
-                socket_val,
+                socket_val.clone(),
             )?,
         )?;
 
+        if let Some(head) = upgrade_head {
+            let _scope = Self::enter(&this, &ctx)?;
+            let event = if connect { "connect" } else { "upgrade" };
+            let release = this.borrow().release.borrow_mut().take();
+            if let Some(release) = release {
+                release.call::<_, ()>((false, true))?;
+            }
+            if this.borrow().has_listener_str(event) {
+                let head = lexe_buffer::Buffer(head.to_vec()).into_js(&ctx)?;
+                Self::emit_str(
+                    this.clone(),
+                    &ctx,
+                    event,
+                    vec![message.into_value(), socket_val, head],
+                    false,
+                )?;
+            } else {
+                Socket::destroy(This(Class::<Socket>::from_value(&socket_val)?), Opt(None));
+            }
+            this.borrow().completed.set(true);
+            this.borrow().destroyed.set(true);
+            return Self::emit_str(this, &ctx, "close", vec![], false).map(|_| ());
+        }
         *this.borrow().response.borrow_mut() = Some(message.clone());
         let flow_changed = message.borrow().flow_changed.clone();
         {
@@ -1509,12 +1624,10 @@ impl<'js> ClientRequest<'js> {
         ctx: Ctx<'js>,
         args: Rest<Value<'js>>,
     ) -> Result<bool> {
-        if this.borrow().ended.get() {
-            return Err(Exception::throw_type(&ctx, "Request already ended"));
-        }
         let (bytes, cb) = parse_write_or_end_args(&ctx, &args.0, false)?;
-        if this.borrow().destroyed.get() {
-            return Ok(false);
+        let ended = this.borrow().ended.get();
+        if ended || this.borrow().destroyed.get() {
+            return reject_write(&ctx, &this, cb, ended);
         }
         Self::start_dispatch(&this.0, &ctx, None);
         let writable = {
@@ -1563,7 +1676,7 @@ impl<'js> ClientRequest<'js> {
         let (bytes, cb) = parse_write_or_end_args(&ctx, &args.0, true)?;
         {
             let borrow = this.borrow();
-            if borrow.ended.get() {
+            if borrow.ended.get() || borrow.destroyed.get() {
                 drop(borrow);
                 if let Some(cb) = cb {
                     let _ = cb.defer::<()>(());
@@ -1636,7 +1749,6 @@ fn teardown<'js>(
     {
         let borrow = this.borrow();
         borrow.destroyed.set(true);
-        borrow.ended.set(true);
         borrow.idle.cancel();
         borrow.cancelled.set(true);
         borrow.cancel.notify_one();
@@ -1693,9 +1805,10 @@ fn finish_teardown<'js>(
         }
         ClientRequest::emit_str(this.clone(), ctx, "error", vec![error_value], false)?;
         ClientRequest::emit_str(this.clone(), ctx, "close", vec![], false)
-    })();
+    })()
+    .catch(ctx);
     ClientRequest::release(&this, ctx)?;
-    emitted
+    emitted.map_err(|err| err.throw(ctx))
 }
 
 pub(crate) fn chunk_to_bytes<'js>(ctx: &Ctx<'js>, chunk: Value<'js>) -> Result<Vec<u8>> {

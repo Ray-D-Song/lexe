@@ -687,7 +687,7 @@ impl<'js> Server<'js> {
                         tls_stream,
                         request_cert,
                         reject_unauthorized,
-                        &active_context.ca,
+                        &active_context,
                         selected_local_cert,
                     )
                     .await

@@ -18,10 +18,9 @@ use rquickjs::{
 use crate::{
     cache::{decode_cache, encode_cache, extract_cached_data_bytes, to_buffer, CacheKind},
     context::{
-        alloc_module_id, drain_child_microtasks_if_needed, ensure_runtime_state,
-        is_default_loader_symbol, is_non_function_object, lookup_context_meta,
-        register_named_import_hook, register_synthetic_module, set_module_unwrap_fn,
-        synthetic_module_init, DynamicImportGuard, DynamicImportSpec,
+        alloc_module_id, drain_child_microtasks_if_needed, ensure_runtime_state, import_binding,
+        is_non_function_object, lookup_context_meta, parse_dynamic_import_option,
+        register_synthetic_module, set_module_unwrap_fn, synthetic_module_init, DynamicImportSpec,
     },
     errors::{
         into_raw_value, throw_coded, throw_invalid_arg_type, throw_vm_module_already_linked,
@@ -62,9 +61,6 @@ pub struct VmModuleCore<'js> {
     #[qjs(skip_trace)]
     import_meta_initialized: Cell<bool>,
     #[qjs(skip_trace)]
-    import_kind: u8,
-    import_fn: Option<Function<'js>>,
-    #[qjs(skip_trace)]
     export_names: Vec<String>,
     #[qjs(skip_trace)]
     req_set_count: RefCell<Vec<usize>>,
@@ -102,23 +98,6 @@ impl<'js> VmModuleCore<'js> {
             _ => "unlinked",
         }
     }
-
-    fn import_spec(&self, referencing: &Value<'js>) -> DynamicImportSpec<'js> {
-        match self.import_kind {
-            1 => DynamicImportSpec::MainContextDefaultLoader,
-            2 => {
-                if let Some(f) = &self.import_fn {
-                    DynamicImportSpec::Custom {
-                        callback: f.clone(),
-                        referencing: referencing.clone(),
-                    }
-                } else {
-                    DynamicImportSpec::Missing
-                }
-            },
-            _ => DynamicImportSpec::Missing,
-        }
-    }
 }
 
 fn resolve_module_context<'js>(
@@ -150,6 +129,7 @@ fn compile_source_text_module<'js>(
     ctx: &Ctx<'js>,
     code: Value<'js>,
     options: Option<Value<'js>>,
+    referencing: &Value<'js>,
 ) -> Result<VmModuleCore<'js>> {
     ensure_runtime_state(ctx)?;
     if !code.is_string() {
@@ -163,8 +143,7 @@ fn compile_source_text_module<'js>(
     let mut context_opt = Value::new_undefined(ctx.clone());
     let mut cached_data_bytes: Option<Vec<u8>> = None;
     let mut initialize_import_meta: Option<Function<'js>> = None;
-    let mut import_kind: u8 = 0;
-    let mut import_fn: Option<Function<'js>> = None;
+    let mut spec = DynamicImportSpec::Missing;
 
     if let Some(opts_val) = options {
         if !opts_val.is_undefined() {
@@ -229,24 +208,16 @@ fn compile_source_text_module<'js>(
             }
 
             let dyn_val: Value = opts.get("importModuleDynamically")?;
-            if !dyn_val.is_undefined() {
-                if is_default_loader_symbol(ctx, &dyn_val)? {
-                    import_kind = 1;
-                } else if let Some(f) = dyn_val.clone().into_function() {
-                    import_kind = 2;
-                    import_fn = Some(f);
-                } else {
-                    return Err(throw_invalid_arg_type(
-                        ctx,
-                        "options.importModuleDynamically",
-                        "of type function or vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER",
-                        &dyn_val,
-                    ));
-                }
-            }
+            spec = parse_dynamic_import_option(
+                ctx,
+                &dyn_val,
+                referencing,
+                "options.importModuleDynamically",
+            )?;
         }
     }
 
+    let binding = import_binding(ctx, spec)?;
     let id_cstr = validated_cstring(ctx, "options.identifier", &identifier)?;
     let (context_obj, target_ctx, ctx_alive, microtask_mode_after_eval) =
         resolve_module_context(ctx, context_opt, "options.context")?;
@@ -316,7 +287,10 @@ fn compile_source_text_module<'js>(
         unsafe { qjs::JS_FreeValue(target_ctx, mod_val) };
         return Err(Error::Unknown);
     }
-    unsafe { qjs::JS_SetModuleResolved(m_ptr, true) };
+    unsafe {
+        qjs::JS_SetModuleResolved(m_ptr, true);
+        qjs::JS_BindDynamicImport(mod_val, binding.as_raw());
+    }
 
     // Serialize bytecode NOW while m->func_obj is still JS_TAG_FUNCTION_BYTECODE.
     let bytecode = unsafe { serialize_bytecode(target_ctx, mod_val) };
@@ -351,8 +325,6 @@ fn compile_source_text_module<'js>(
         dep_specifiers,
         initialize_import_meta,
         import_meta_initialized: Cell::new(false),
-        import_kind,
-        import_fn,
         export_names: Vec::new(),
         req_set_count: RefCell::new(Vec::new()),
     })
@@ -455,8 +427,6 @@ fn create_synthetic_module<'js>(
         dep_specifiers: Vec::new(),
         initialize_import_meta: None,
         import_meta_initialized: Cell::new(false),
-        import_kind: 0,
-        import_fn: None,
         export_names,
         req_set_count: RefCell::new(Vec::new()),
     })
@@ -468,8 +438,12 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     natives.set(
         "createSourceTextModule",
         Func::from(
-            |ctx: Ctx<'js>, code: Value<'js>, options: Option<Value<'js>>| -> Result<Value<'js>> {
-                let core = compile_source_text_module(&ctx, code, options)?;
+            |ctx: Ctx<'js>,
+             code: Value<'js>,
+             referencing: Value<'js>,
+             options: Option<Value<'js>>|
+             -> Result<Value<'js>> {
+                let core = compile_source_text_module(&ctx, code, options, &referencing)?;
                 let rejected = core.cached_data_rejected;
                 let id = core.identifier.clone();
                 let deps = core.dep_specifiers.clone();
@@ -717,7 +691,6 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         Func::from(
             |ctx: Ctx<'js>,
              core: Class<'js, VmModuleCore<'js>>,
-             referencing: Value<'js>,
              options: Option<Value<'js>>|
              -> Result<Value<'js>> {
                 let (timeout_ms, break_on_sigint) = if let Some(opts_val) = &options {
@@ -744,7 +717,7 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                     (None, false)
                 };
 
-                let (target_ctx, m_ptr, after_eval, identifier, spec) = {
+                let (target_ctx, m_ptr, after_eval) = {
                     let b = core.borrow();
                     b.assert_alive(&ctx)?;
                     let st = b.status_str();
@@ -754,29 +727,28 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                             "Module status must be one of linked, evaluated, or errored",
                         ));
                     }
-                    (
-                        b.target_ctx,
-                        b.module_ptr,
-                        b.microtask_mode_after_eval,
-                        b.identifier.clone(),
-                        b.import_spec(&referencing),
-                    )
+                    (b.target_ctx, b.module_ptr, b.microtask_mode_after_eval)
                 };
 
-                register_named_import_hook(&ctx, target_ctx, &identifier, &spec)?;
-                let _import_guard = DynamicImportGuard::enter(&ctx, target_ctx, &spec)?;
                 let interrupt_guard = InterruptGuard::enter(&ctx, timeout_ms, break_on_sigint);
 
                 let prom_raw = unsafe { qjs::JS_VmEvaluateModule(target_ctx, m_ptr) };
-                if let Some(err) = unsafe { interrupt_guard.map_triggered_error(target_ctx, &ctx) }
+                if let Some(err) =
+                    unsafe { interrupt_guard.map_triggered_error(target_ctx, &ctx, after_eval) }
                 {
+                    // The host reports the mapped timeout. Its internal
+                    // evaluation promise is never exposed to JS and must
+                    // not also trigger an unhandled rejection next turn.
+                    let mapped = rquickjs::CaughtError::from_error(&ctx, err);
+                    drop(interrupt_guard);
                     let eval_exc = unsafe { qjs::JS_GetModuleEvalException(target_ctx, m_ptr) };
                     unsafe {
                         qjs::JS_ResetUncatchableError(target_ctx);
+                        qjs::JS_MarkPromiseHandled(target_ctx, prom_raw);
                         qjs::JS_FreeValue(target_ctx, eval_exc);
                         qjs::JS_FreeValue(target_ctx, prom_raw);
                     }
-                    return Err(err);
+                    return Err(mapped.throw(&ctx));
                 }
                 if unsafe { qjs::JS_VALUE_GET_NORM_TAG(prom_raw) == qjs::JS_TAG_EXCEPTION } {
                     unsafe { qjs::JS_FreeValue(target_ctx, prom_raw) };
@@ -1014,7 +986,7 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                     };
                     initMetaGraph(this);
 
-                    const p = natives.evaluateModule(this[kCore], this, options);
+                    const p = natives.evaluateModule(this[kCore], options);
                     return await p;
                 }
             }
@@ -1022,7 +994,7 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             class SourceTextModule extends Module {
                 constructor(code, options) {
                     super(kInit);
-                    const info = natives.createSourceTextModule(code, options);
+                    const info = natives.createSourceTextModule(code, this, options);
                     this[kCore] = info.core;
                     if ("cachedDataRejected" in info) {
                         Object.defineProperty(this, "cachedDataRejected", {

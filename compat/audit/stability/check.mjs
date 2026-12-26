@@ -52,7 +52,6 @@ export function check(runs, mode) {
     }
   }
   for (const row of runs.values()) {
-    if (row.status === "pass") continue;
     const issue = classify(row);
     if (issue.priority === "P0") blockers.push([row.kind, row.id, issue.group]);
   }

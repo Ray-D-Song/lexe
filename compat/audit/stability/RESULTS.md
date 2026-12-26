@@ -1,5 +1,7 @@
 # Node 24 stability results
 
+> Historical run. The later [safety audit](../safety/RESULTS.md) reproduced missed failures on this build, including a child process signal hidden by its parent timeout. The figures below retain the original classifications.
+
 The [acceptance criteria](README.md) and [six inventories](../scope.json) were fixed against Lexe `44117033`. The December 25, 2026 audit used Node v24.3.0 on the same OS and architecture, seed 12345. The discovery run used a Linux arm64 GNU release build with five workers and a 15 s case limit. The [four pressure producers](../regressions/pressure.txt) each ran alone in a fresh, memory-limited container with a 30 s limit.
 
 ## Required behavior

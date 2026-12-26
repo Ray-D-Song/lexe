@@ -12,19 +12,43 @@ use super::{
     },
 };
 
+pub enum ImportData<'js> {
+    Bytes(Vec<u8>),
+    Other(Value<'js>),
+}
+
+impl<'js> FromJs<'js> for ImportData<'js> {
+    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+        if let Some(obj) = value.as_object() {
+            if let Some(bytes) = ObjectBytes::from_array_buffer(obj)? {
+                return Ok(Self::Bytes(bytes.into_bytes(ctx)?));
+            }
+        }
+        Ok(Self::Other(value))
+    }
+}
+
 pub async fn subtle_import_key<'js>(
     ctx: Ctx<'js>,
     format: KeyFormat,
-    key_data: Value<'js>,
+    key_data: ImportData<'js>,
     algorithm: Value<'js>,
     extractable: bool,
     key_usages: Array<'js>,
 ) -> Result<Class<'js, CryptoKey<'js>>> {
-    let format = match format {
-        KeyFormat::Raw => KeyFormatData::Raw(ObjectBytes::from_js(&ctx, key_data)?),
-        KeyFormat::Pkcs8 => KeyFormatData::Pkcs8(ObjectBytes::from_js(&ctx, key_data)?),
-        KeyFormat::Spki => KeyFormatData::Spki(ObjectBytes::from_js(&ctx, key_data)?),
-        KeyFormat::Jwk => KeyFormatData::Jwk(key_data.into_object_or_throw(&ctx, "keyData")?),
+    let format = match (format, key_data) {
+        (KeyFormat::Jwk, ImportData::Other(data)) => {
+            KeyFormatData::Jwk(data.into_object_or_throw(&ctx, "keyData")?)
+        },
+        (KeyFormat::Raw, ImportData::Bytes(data)) => KeyFormatData::Raw(ObjectBytes::Vec(data)),
+        (KeyFormat::Pkcs8, ImportData::Bytes(data)) => KeyFormatData::Pkcs8(ObjectBytes::Vec(data)),
+        (KeyFormat::Spki, ImportData::Bytes(data)) => KeyFormatData::Spki(ObjectBytes::Vec(data)),
+        _ => {
+            return Err(rquickjs::Exception::throw_type(
+                &ctx,
+                "Invalid keyData for import format",
+            ))
+        },
     };
 
     import_key(ctx, format, algorithm, extractable, key_usages)

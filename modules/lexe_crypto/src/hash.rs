@@ -1,6 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 use lexe_buffer::Buffer;
+use lexe_encoding::NodeEncoding;
 use lexe_utils::{bytes::ObjectBytes, iterable_enum, result::ResultExt};
 use rquickjs::{
     class::Trace, function::Opt, prelude::This, Class, Ctx, IntoJs, JsLifetime, Result, Value,
@@ -104,6 +105,56 @@ pub struct Hash {
     hmac: Option<ProviderHmac>,
 }
 
+// BufferSource input is already bytes. Keep its borrowed view on this
+// synchronous path, including the original offset of a sliced Buffer.
+fn update_input<'js>(
+    ctx: &Ctx<'js>,
+    data: &Value<'js>,
+    encoding: Opt<Value<'js>>,
+) -> Result<ObjectBytes<'js>> {
+    if let Some(text) = data.as_string() {
+        let label = encoding
+            .0
+            .as_ref()
+            .and_then(Value::as_string)
+            .map(|s| s.to_string())
+            .transpose()?;
+        let enc = label
+            .as_deref()
+            .and_then(NodeEncoding::parse)
+            .unwrap_or(NodeEncoding::Utf8);
+        if enc == NodeEncoding::Utf8 {
+            return Ok(ObjectBytes::Vec(lexe_buffer::encode_string(text, None)?));
+        }
+        let units = lexe_buffer::string_units(text)?;
+        if enc == NodeEncoding::Hex && units.len() % 2 == 1 {
+            return Err(lexe_utils::error::with_code(
+                ctx,
+                rquickjs::Exception::throw_type(
+                    ctx,
+                    &format!(
+                        "The argument 'encoding' is invalid for data of length {}",
+                        units.len()
+                    ),
+                ),
+                "ERR_INVALID_ARG_VALUE",
+            ));
+        }
+        return Ok(ObjectBytes::Vec(enc.encode_units(&units)));
+    }
+    if let Some(obj) = data.as_object() {
+        if let Some(view) = ObjectBytes::from_array_buffer_view(obj)? {
+            return Ok(view);
+        }
+    }
+    Err(lexe_utils::error::invalid_arg(
+        ctx,
+        "data",
+        "string, Buffer, TypedArray, or DataView",
+        Some(data),
+    ))
+}
+
 impl Hash {
     pub fn new(ctx: Ctx<'_>, algorithm: String) -> Result<Self> {
         let algorithm = HashAlgorithm::try_from(algorithm.as_str()).or_throw(&ctx)?;
@@ -170,9 +221,11 @@ impl Hash {
     fn hash_update<'js>(
         this: This<Class<'js, Self>>,
         ctx: Ctx<'js>,
-        bytes: ObjectBytes<'js>,
+        data: Value<'js>,
+        encoding: Opt<Value<'js>>,
     ) -> Result<Class<'js, Self>> {
-        let bytes = bytes.as_bytes(&ctx)?;
+        let input = update_input(&ctx, &data, encoding)?;
+        let bytes = input.as_bytes(&ctx)?;
         this.0.borrow_mut().do_update(bytes);
         Ok(this.0)
     }
@@ -225,9 +278,11 @@ impl Hmac {
     fn update<'js>(
         this: This<Class<'js, Self>>,
         ctx: Ctx<'js>,
-        bytes: ObjectBytes<'js>,
+        data: Value<'js>,
+        encoding: Opt<Value<'js>>,
     ) -> Result<Class<'js, Self>> {
-        let bytes = bytes.as_bytes(&ctx)?;
+        let input = update_input(&ctx, &data, encoding)?;
+        let bytes = input.as_bytes(&ctx)?;
         this.0.borrow_mut().hash.do_update(bytes);
         Ok(this.0)
     }

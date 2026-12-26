@@ -254,7 +254,7 @@ async fn schedule_signals(vm: &Vm) -> Result<bool, Box<dyn std::error::Error + S
                     })
                 })
                 .await;
-            if !handled && name != "SIGWINCH" {
+            if !handled && !signal_bridge::ignored_by_default(&name) {
                 lexe_process::lifecycle::terminate_by_default(&name);
             }
         }

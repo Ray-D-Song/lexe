@@ -7,7 +7,8 @@ use std::{io, time::Duration};
 use tokio::fs;
 
 /// `fs.promises.unlink(path)`.
-pub async fn unlink(ctx: Ctx<'_>, path: String) -> Result<()> {
+pub async fn unlink<'js>(ctx: Ctx<'js>, path: Value<'js>) -> Result<()> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
     fs::remove_file(&path)
         .await
@@ -16,7 +17,8 @@ pub async fn unlink(ctx: Ctx<'_>, path: String) -> Result<()> {
 }
 
 /// `fs.unlinkSync(path)`.
-pub fn unlink_sync(ctx: Ctx<'_>, path: String) -> Result<()> {
+pub fn unlink_sync<'js>(ctx: Ctx<'js>, path: Value<'js>) -> Result<()> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
     std::fs::remove_file(&path).map_err(|err| throw_fs_error(&ctx, err, "unlink", &path))?;
     Ok(())
@@ -50,9 +52,7 @@ impl Removal {
             retry_delay: 100,
         };
         if let Some(value) = options.0.filter(|v| !v.is_undefined()) {
-            let obj = value
-                .as_object()
-                .filter(|_| !value.is_array() && !value.is_function())
+            let obj = crate::validate::options_object(&value)?
                 .ok_or_else(|| invalid_arg(ctx, "options", "object", Some(&value)))?;
             for entry in obj.props::<String, Value>() {
                 let (name, value) = entry?;

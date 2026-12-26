@@ -37,14 +37,16 @@ declare global {
   };
   var __lexePortCreatePair: (() => [number, number]) | undefined;
   var __lexePortReceive: (id: number) => { message: unknown } | undefined;
+  var __lexeMarkObject: (value: unknown, transfer: boolean) => void;
+  var __lexeIsUntransferable: (value: unknown) => boolean;
   var __lexePortClose: ((id: number) => void) | undefined;
   var __lexePortSend:
-    | ((id: number, data: unknown, transfer?: { transfer: TransferList }) => void)
+    | ((id: number, data: unknown, transfer?: { transfer: TransferList }, source?: object) => void)
     | undefined;
   var __lexePortAttach:
     | ((id: number, onMsg: (data: unknown, closed: boolean) => void) => void)
     | undefined;
-  var __lexePortRebuildFromId: ((id: number) => unknown) | undefined;
+  var __lexeInstallPortCodec: (lookup: (key: object) => unknown, rebuild: (id: number) => object) => void;
   var __lexePortDetachSink: ((id: number) => void) | undefined;
   var __lexeVmMovePort:
     | ((sandbox: unknown, script: string, bridge: unknown) => unknown)
@@ -132,6 +134,42 @@ function argumentError(name: string, expected: string): TypeError {
   });
 }
 
+function received(value: unknown): string {
+  if (value == null) return String(value);
+  if (typeof value === "function") return "function " + value.name;
+  if (typeof value === "object" && value.constructor?.name) {
+    return "an instance of " + value.constructor.name;
+  }
+  return `type ${typeof value} (${require("node:util").inspect(value)})`;
+}
+
+// Reject a bad entry before cloning workerData or committing any transfers.
+function workerEntry(filename: string | URL, evaluate: boolean): string {
+  if (evaluate) {
+    if (typeof filename !== "string") {
+      throw Object.assign(new TypeError(
+        "The property 'options.eval' must be false when 'filename' is not a string. Received true"
+      ), { code: "ERR_INVALID_ARG_VALUE" });
+    }
+    return filename;
+  }
+  if (filename instanceof URL) {
+    return filename.protocol === "data:" ? filename.href : require("node:url").fileURLToPath(filename);
+  }
+  if (typeof filename !== "string") {
+    throw Object.assign(new TypeError(
+      'The "filename" argument must be of type string or an instance of URL. Received ' + received(filename)
+    ), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  if (/^\.\.?[\\/]/.test(filename) || require("node:path").isAbsolute(filename)) return filename;
+  const scheme = filename.startsWith("file://") ? "file://" : filename.startsWith("data:") ? "data:" : "";
+  const hint = scheme ? " Wrap " + scheme + " URLs with `new URL`." : "";
+  throw Object.assign(new TypeError(
+    "The worker script or module filename must be an absolute path or a relative path starting with './' or '../'." +
+    hint + " Received " + JSON.stringify(filename)
+  ), { code: "ERR_WORKER_PATH" });
+}
+
 function transferOptions(input?: MessageTransfer): { transfer: TransferList } | undefined {
   if (input == null) return undefined;
   if (typeof input !== "object") throw argumentError("transferList", "an object");
@@ -171,7 +209,7 @@ export interface ResourceLimits {
 
 export interface WorkerOptions {
   workerData?: unknown;
-  env?: Record<string, string> | typeof SHARE_ENV;
+  env?: Record<string, string> | typeof SHARE_ENV | null;
   argv?: unknown[];
   execArgv?: string[];
   name?: string;
@@ -220,9 +258,18 @@ function toDataCloneError(err: unknown): DOMException {
 
 type MessageListener = (data: unknown) => void;
 
-const portIdSymbol = Symbol.for("lexe.internal.messagePortId");
-const portTransferSymbol = Symbol.for("lexe.internal.messagePortTransfer");
+// A port is identified by its wrapper, never by properties inherited or
+// copied from a real port. Looking up a transfer must not invoke getters.
+const portToken = Symbol();
+const portStates = new WeakMap<object, { id: number; detach(checkOnly?: boolean): boolean }>();
+const registerPort = portStates.set.bind(portStates);
+const lookupPort = portStates.get.bind(portStates);
 const receivePortMessage = Symbol("receiveMessageOnPort");
+
+function reportListenerError(error: unknown): void {
+  // EventTarget continues dispatch, then surfaces the exception to the host.
+  process.nextTick(() => { throw error; });
+}
 
 export class MessagePort {
   #onmessage: ((ev: { data: unknown }) => void) | null = null;
@@ -240,31 +287,24 @@ export class MessagePort {
   #explicitUnref = false;
   readonly #loopRef: LoopRefController;
 
-  constructor(portId = 0) {
+  constructor(portId = 0, token?: symbol) {
     this.#loopRef =
       typeof globalThis.__lexeCreateLoopRefController === "function"
         ? globalThis.__lexeCreateLoopRefController()
         : { ref() {}, unref() {} };
-    if (portId > 0) {
+    if (token === portToken && portId > 0) {
       this.#portId = portId;
-      Object.defineProperty(this, portIdSymbol, {
-        value: portId,
-        enumerable: false,
-        configurable: true,
-        writable: false,
-      });
-      Object.defineProperty(this, portTransferSymbol, {
-        value: () => {
-          if (this.#detached) return true;
+      registerPort(this, {
+        id: portId,
+        detach(this: MessagePort, checkOnly = false) {
+          if (this.#closed || this.#detached) return true;
+          if (checkOnly) return false;
           this.#detached = true;
           this.#closed = true;
           this.#referenced = false;
           this.#loopRef.unref();
           return false;
         },
-        enumerable: false,
-        configurable: true,
-        writable: false,
       });
     }
   }
@@ -327,7 +367,8 @@ export class MessagePort {
     }
   }
 
-  close(): void {
+  close(callback?: () => void): void {
+    if (typeof callback === "function") queueMicrotask(() => callback.call(this));
     if (this.#closed) return;
     this.#closed = true;
     if (this.#portId > 0) {
@@ -342,9 +383,10 @@ export class MessagePort {
   }
 
   postMessage(message: unknown, transfer?: MessageTransfer): void {
-    if (this.#closed || this.#detached) return;
-
-    globalThis.__lexePortSend?.(this.#portId, message, transferOptions(transfer));
+    // Closed ports still validate the message and the transfer list. Never
+    // send through a stale id after ownership has moved to another isolate.
+    const id = this.#closed || this.#detached ? 0 : this.#portId;
+    globalThis.__lexePortSend?.(id, message, transferOptions(transfer), this);
   }
 
   #messageEvent(data: unknown) {
@@ -358,10 +400,14 @@ export class MessagePort {
     if (typeof this.onmessage === "function") {
       try {
         this.onmessage(this.#messageEvent(data));
-      } catch {
-        // Node continues after onmessage throws; other listeners already ran.
+      } catch (error) {
+        reportListenerError(error);
       }
     }
+  }
+
+  [Symbol.for("nodejs.util.inspect.custom")](): string {
+    return "MessagePort { active: " + !this.#closed + ", refed: " + this.#referenced + " }";
   }
 
   hasRef(): boolean {
@@ -452,8 +498,8 @@ export class MessagePort {
     for (const fn of [...set]) {
       try {
         fn.call(this, data);
-      } catch {
-        // Match Node: one listener throwing must not skip the rest.
+      } catch (error) {
+        reportListenerError(error);
       }
     }
   }
@@ -508,7 +554,8 @@ export class Worker extends EventEmitter {
     if (typeof globalThis.__lexeWorkerSpawn !== "function") {
       throw new Error("worker_threads.Worker is unavailable in this build");
     }
-    const path = filename instanceof URL ? filename.href : String(filename);
+    const evaluate = Boolean(options.eval);
+    const path = workerEntry(filename, evaluate);
     const resolvedLimits = normalizeResourceLimits(options.resourceLimits);
     this.#resourceLimits = resolvedLimits;
 
@@ -524,12 +571,20 @@ export class Worker extends EventEmitter {
       workerData: options.workerData ?? null,
       lexeEnvironmentSnapshot: environmentSnapshotForSpawn(),
       lexeResourceLimits: resolvedLimits,
+      trackUnmanagedFds: Boolean(options.trackUnmanagedFds ?? true),
     };
-    if (options.env === SHARE_ENV) {
+    const env: unknown = options.env;
+    if (env === SHARE_ENV) {
       spawnOptions.lexeEnvShare = true;
-    } else if (options.env != null && typeof options.env === "object") {
-      const envCopy: Record<string, string> = {};
-      for (const [k, v] of Object.entries(options.env)) {
+    } else if (env != null) {
+      if (typeof env !== "object") {
+        throw Object.assign(new TypeError(
+          'The "options.env" property must be of type object or one of undefined, null, ' +
+          'or worker_threads.SHARE_ENV. Received ' + received(env)
+        ), { code: "ERR_INVALID_ARG_TYPE" });
+      }
+      const envCopy: Record<string, string> = Object.create(null);
+      for (const [k, v] of Object.entries(env)) {
         envCopy[k] = String(v);
       }
       if (envCopy.NODE_OPTIONS) {
@@ -537,11 +592,21 @@ export class Worker extends EventEmitter {
       }
       spawnOptions.lexeEnvMap = envCopy;
     }
-    if (options.name != null) spawnOptions.name = options.name;
-    if (options.eval) spawnOptions.eval = true;
+    const name = options.name;
+    if (name) {
+      if (typeof name !== "string") {
+        throw Object.assign(new TypeError(
+          'The "options.name" property must be of type string. Received ' + received(name)
+        ), { code: "ERR_INVALID_ARG_TYPE" });
+      }
+      spawnOptions.name = name.trim();
+    }
+    if (evaluate) spawnOptions.eval = true;
     if (options.stdin) spawnOptions.stdin = true;
-    const transferObj = transferOptions(options.transferList);
-    if (transferObj) spawnOptions.lexeWorkerDataTransfer = transferObj;
+    // The Worker constructor reads indexed entries. MessagePort.postMessage
+    // separately accepts iterables and the { transfer } overload.
+    const list = options.transferList;
+    if (list) spawnOptions.lexeWorkerDataTransfer = { transfer: Array.prototype.values.call(list) };
 
     const { PassThrough, Writable } = require("node:stream");
     const stdoutStream = new PassThrough();
@@ -627,17 +692,15 @@ export class Worker extends EventEmitter {
   }
 }
 
-globalThis.__lexePortRebuildFromId = (portId: number) => {
-  return new MessagePort(portId);
-};
+globalThis.__lexeInstallPortCodec(lookupPort, id => new MessagePort(id, portToken));
 
 export class MessageChannel {
   port1: MessagePort;
   port2: MessagePort;
   constructor() {
     const [id1, id2] = globalThis.__lexePortCreatePair!();
-    this.port1 = new MessagePort(id1);
-    this.port2 = new MessagePort(id2);
+    this.port1 = new MessagePort(id1, portToken);
+    this.port2 = new MessagePort(id2, portToken);
   }
 }
 
@@ -663,16 +726,20 @@ export function setEnvironmentData(key: unknown, value: unknown): void {
   }
 }
 
-export function markAsUntransferable(_object: unknown): void {}
+export function markAsUntransferable(object: unknown): void {
+  globalThis.__lexeMarkObject(object, true);
+}
 
-export function markAsUncloneable(_object: unknown): void {}
+export function markAsUncloneable(object: unknown): void {
+  globalThis.__lexeMarkObject(object, false);
+}
 
-export function isMarkedAsUntransferable(_object: unknown): boolean {
-  return false;
+export function isMarkedAsUntransferable(object: unknown): boolean {
+  return globalThis.__lexeIsUntransferable(object);
 }
 
 const vmPortFactoryScript = `(function(bridge) {
-  const { portId, portIdSym, portTransferSym, postMessage, attach, close, loopRef, toCloneErr } = bridge;
+  const { portId, registerPort, postMessage, attach, close, loopRef, toCloneErr } = bridge;
   class MessagePort {
     constructor() {
       this._onmessage = null;
@@ -685,23 +752,16 @@ const vmPortFactoryScript = `(function(bridge) {
       this._attached = false;
       this._explicitUnref = false;
       this._loopRef = loopRef();
-      Object.defineProperty(this, portIdSym, {
-        value: portId,
-        enumerable: false,
-        configurable: true,
-        writable: false,
-      });
-      Object.defineProperty(this, portTransferSym, {
-        value: () => {
-          if (this._detached) return true;
+      registerPort(this, {
+        id: portId,
+        detach(checkOnly = false) {
+          if (this._closed || this._detached) return true;
+          if (checkOnly) return false;
           this._detached = true;
           this._closed = true;
           this._loopRef.unref();
           return false;
         },
-        enumerable: false,
-        configurable: true,
-        writable: false,
       });
     }
     get onmessage() { return this._onmessage; }
@@ -738,9 +798,8 @@ const vmPortFactoryScript = `(function(bridge) {
       }
     }
     postMessage(value, transfer) {
-      if (this._closed || this._detached) return;
       try {
-        postMessage(portId, value, transfer);
+        postMessage(this._closed || this._detached ? 0 : portId, value, transfer, this);
       } catch (err) {
         throw toCloneErr(err);
       }
@@ -793,12 +852,8 @@ export function moveMessagePortToContext(
   port: unknown,
   contextifiedSandbox: unknown
 ): unknown {
-  if (
-    !port ||
-    typeof port !== "object" ||
-    !(portIdSymbol in port) ||
-    !(portTransferSymbol in port)
-  ) {
+  const state = port && typeof port === "object" ? lookupPort(port) : undefined;
+  if (!state) {
     const err = new TypeError('The "port" argument must be an instance of MessagePort.');
     (err as { code?: string }).code = "ERR_INVALID_ARG_TYPE";
     throw err;
@@ -809,20 +864,16 @@ export function moveMessagePortToContext(
   if (typeof globalThis.__lexeVmMovePort !== "function") {
     throw new Error("node:vm is unavailable for moveMessagePortToContext");
   }
-  const portObj = port as Record<symbol, unknown>;
-  const portId = portObj[portIdSymbol] as number;
-  const detachFn = portObj[portTransferSymbol] as () => boolean;
-  const alreadyDetached = detachFn.call(port);
-  if (alreadyDetached) {
+  const { id: portId, detach } = state;
+  if (detach.call(port, true)) {
     throw new DOMException("MessagePort has already been detached", "DataCloneError");
   }
-  globalThis.__lexePortDetachSink?.(portId);
-  return globalThis.__lexeVmMovePort(contextifiedSandbox, vmPortFactoryScript, {
+  // A rejected context must leave ownership and pending messages intact.
+  const moved = globalThis.__lexeVmMovePort(contextifiedSandbox, vmPortFactoryScript, {
     portId,
-    portIdSym: portIdSymbol,
-    portTransferSym: portTransferSymbol,
-    postMessage: (id: number, value: unknown, transfer?: unknown[]) =>
-      globalThis.__lexePortSend?.(id, value, transferOptions(transfer)),
+    registerPort,
+    postMessage: (id: number, value: unknown, transfer?: unknown[], source?: object) =>
+      globalThis.__lexePortSend?.(id, value, transferOptions(transfer), source),
     attach: (id: number, cb: (data: unknown) => void) => globalThis.__lexePortAttach?.(id, cb),
     close: (id: number) => globalThis.__lexePortClose?.(id),
     loopRef: () =>
@@ -831,6 +882,9 @@ export function moveMessagePortToContext(
         : { ref() {}, unref() {} },
     toCloneErr: toDataCloneError,
   });
+  detach.call(port);
+  globalThis.__lexePortDetachSink?.(portId);
+  return moved;
 }
 
 export async function postMessageToThread(

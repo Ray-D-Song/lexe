@@ -1149,7 +1149,10 @@ JS_EXTERN void JS_SetPromiseHook(JSRuntime *rt, JSPromiseHook promise_hook,
 typedef void JSGCHook(JSRuntime *rt, int phase, int flags, void *opaque);
 JS_EXTERN void JS_SetGCHook(JSRuntime *rt, JSGCHook *gc_hook, void *opaque);
 
-typedef JSValue JSDynamicImportHook(JSContext *ctx, JSValueConst basename,
+/* binding is undefined outside vm, null for a missing loader, true for
+   the main loader, or an opaque GC-managed object for a custom callback. */
+JS_EXTERN void JS_BindDynamicImport(JSValueConst func, JSValueConst binding);
+typedef JSValue JSDynamicImportHook(JSContext *ctx, JSValueConst binding,
                                     JSValueConst specifier,
                                     JSValueConst attributes,
                                     JSContext **loader_ctx,
@@ -1245,6 +1248,8 @@ JS_EXTERN JSValue JS_RequireModule(JSContext *ctx, const char *base,
 /* JS Job support */
 
 typedef JSValue JSJobFunc(JSContext *ctx, int argc, JSValueConst *argv);
+typedef void JSJobErrorHandler(JSContext *ctx);
+JS_EXTERN void JS_SetJobErrorHandler(JSContext *ctx, JSJobErrorHandler *cb);
 JS_EXTERN int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
                             int argc, JSValueConst *argv);
 

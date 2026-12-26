@@ -7,12 +7,91 @@ import wtDefault, {
   isMainThread,
   threadId,
   markAsUncloneable,
+  markAsUntransferable,
+  isMarkedAsUntransferable,
 } from "node:worker_threads";
 
 describe("worker_threads MessageChannel", () => {
   it("exposes main-thread constants", () => {
     expect(isMainThread).toBe(true);
     expect(threadId).toBe(0);
+  });
+
+  it("checks identity marks and validates the entire graph before committing transfers", () => {
+    const { port1, port2 } = new MessageChannel();
+    const { port1: source, port2: peer } = new MessageChannel();
+    try {
+      const bytes = new ArrayBuffer(7);
+      const privateData = Object.freeze({ value: 1 });
+      markAsUncloneable(privateData);
+      expect(() => structuredClone({ nested: [privateData] })).toThrow();
+      expect(() => port1.postMessage({ source, privateData }, [bytes, source])).toThrow();
+      expect(() => port1.postMessage({ source, get invalid() { throw Error("stop"); } }, [bytes, source])).toThrow("stop");
+      expect(() => port1.postMessage(null, [bytes, port1])).toThrow();
+      expect(bytes.byteLength).toBe(7);
+      source.postMessage("still owned");
+      expect(receiveMessageOnPort(peer)?.message).toBe("still owned");
+      source.close();
+      expect(() => port1.postMessage(null, [bytes, source])).toThrow();
+      expect(bytes.byteLength).toBe(7);
+      markAsUntransferable(bytes);
+      expect(isMarkedAsUntransferable(bytes)).toBe(true);
+      expect(isMarkedAsUntransferable(Object.create(bytes))).toBe(false);
+      expect(() => port1.postMessage(bytes, [bytes])).toThrow();
+      expect(bytes.byteLength).toBe(7);
+      expect(structuredClone(bytes).byteLength).toBe(7);
+    } finally {
+      port1.close();
+      port2.close();
+      source.close();
+      peer.close();
+    }
+  });
+
+  it("leaves a port attached when its wrapper or target context is invalid", () => {
+    const { port1, port2 } = new MessageChannel();
+    try {
+      for (const fake of [Object.create(port1), new Proxy(port1, {})]) {
+        expect(() => structuredClone(fake, { transfer: [fake] })).toThrow();
+      }
+      expect(() => wtDefault.moveMessagePortToContext(port1, {})).toThrow();
+      port1.postMessage("still owned");
+      expect(receiveMessageOnPort(port2)?.message).toBe("still owned");
+    } finally {
+      port1.close();
+      port2.close();
+    }
+  });
+
+  it("delivers queued signals between immediate batches without starving timers", async () => {
+    const { transferableAbortController } = await import("node:util");
+    const { setImmediate: turn } = await import("node:timers/promises");
+    const { port1, port2 } = new MessageChannel();
+    const { signal } = transferableAbortController();
+    let received = false;
+    let count = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const done = new Promise<void>((resolve, reject) => {
+        port1.on("message", data => {
+          if (count++ === 0) {
+            received = data instanceof AbortSignal;
+            timer = setTimeout(resolve, 0);
+          }
+          if (count > 10000) reject(new Error("timer starved by postMessage"));
+          else port2.postMessage(null);
+        });
+      });
+      port2.postMessage(signal, [signal]);
+      await turn();
+      await turn();
+      expect(received).toBe(true);
+      await done;
+    } finally {
+      clearTimeout(timer);
+      port1.close();
+      port2.close();
+    }
   });
 
   it("delivers structured clones (no reference pass-through)", async () => {
@@ -116,25 +195,27 @@ describe("worker_threads MessageChannel", () => {
     }
   });
 
-  it("runs later message listeners even if an earlier listener throws", async () => {
-    const { port1, port2 } = new MessageChannel();
-    try {
-      const seen: string[] = [];
+  it("runs later listeners before reporting an uncaught message listener error", async () => {
+    const { spawnSync } = await import("node:child_process");
+    const child = spawnSync(process.execPath, ["-e", `
+      const { port1, port2 } = new MessageChannel();
+      const seen = [];
+      process.once("uncaughtException", (err) => {
+        console.log([...seen, err.message].join(","));
+      });
       port2.on("message", () => {
         seen.push("first");
         throw new Error("listener boom");
       });
-      const done = new Promise<void>(resolve => port2.on("message", () => {
+      port2.on("message", () => {
         seen.push("second");
-        resolve();
-      }));
+        port1.close();
+        port2.close();
+      });
       port1.postMessage(1);
-      await done;
-      expect(seen).toEqual(["first", "second"]);
-    } finally {
-      port1.close();
-      port2.close();
-    }
+    `], { encoding: "utf8", timeout: 5000 });
+    expect(child.status).toBe(0);
+    expect(child.stdout.trim()).toBe("first,second,listener boom");
   });
 
   it("isolates environment data via clone on get", () => {
@@ -384,6 +465,41 @@ describe("worker_threads Worker spawn", () => {
     );
     const err = await new Promise<unknown>((resolve) => w2.once("error", resolve));
     expect(String((err as { message?: string })?.message ?? err)).toContain("boom-worker");
+  });
+
+  it("validates the entry and worker options before detaching transferables", async () => {
+    const { Worker } = await import("node:worker_threads");
+    const bytes = new Uint8Array([42]);
+    const data = new URL("data:text/javascript,void%200");
+    for (const [entry, options, expected] of [
+      [{ toString: () => "./unused.cjs" }, {}, /filename/],
+      [data, { eval: true }, /options.eval/],
+      [data.href, {}, /Wrap data:/],
+      ["worker.cjs", {}, /absolute path/],
+      [new URL("https://example.org/"), {}, /scheme file/],
+      ["", { eval: true, name: 42 }, /options.name/],
+      ["", { eval: true, env: 42 }, /options.env/],
+    ] as const) {
+      expect(() => new Worker(entry as any, {
+        ...options, workerData: bytes, transferList: [bytes.buffer],
+      } as any)).toThrow(expected);
+      expect(bytes[0]).toBe(42);
+    }
+    // Worker receives an array-like list, even if it has a custom iterator.
+    const list = [bytes.buffer];
+    list[Symbol.iterator] = () => [][Symbol.iterator]();
+    const worker = new Worker(data, { workerData: bytes, transferList: list });
+    expect(bytes.byteLength).toBe(0);
+    expect(await new Promise<number>((resolve) => worker.once("exit", resolve))).toBe(0);
+  });
+
+  it("rejects invalid environment definitions before mutation", () => {
+    const key = "LEXE_WT_INVALID_DEFINE";
+    const previous = process.env[key];
+    for (const desc of [{ value: "changed" }, { get: () => "changed" }]) {
+      expect(() => Object.defineProperty(process.env, key, desc)).toThrow(TypeError);
+      expect(process.env[key]).toBe(previous);
+    }
   });
 
   it("supports SHARE_ENV and isolated env snapshots", async () => {
@@ -669,6 +785,29 @@ it("transfers iterable entries only after successful traversal", () => {
   } finally {
     port1.close();
     port2.close();
+  }
+});
+
+it("loads uncached worker builtins when the current directory cannot be resolved", async () => {
+  if (process.platform === "win32") return;
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const os = await import("node:os");
+  const { spawnSync } = await import("node:child_process");
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "worker-cwd-"));
+  try {
+    // Force getcwd to fail without relying on a particular descriptor count
+    // or the scheduling of workers contending for the last descriptor.
+    const code = `
+      require('node:fs').rmdirSync(${JSON.stringify(cwd)});
+      const threads = require('worker_threads');
+      console.log(threads.isMainThread, threads === require('node:worker_threads'));
+    `;
+    const child = spawnSync(process.execPath, ["-e", code], { cwd, encoding: "utf8" });
+    expect(child.status).toBe(0);
+    expect(child.stdout.trim()).toBe("true true");
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
   }
 });
 

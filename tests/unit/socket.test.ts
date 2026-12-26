@@ -150,7 +150,10 @@ describe("socket readable/writable state", () => {
     });
     server.listen(() => {
       const client = net.connect((server.address() as any).port);
+      const chunks: Buffer[] = [];
+      client.on("data", chunk => chunks.push(chunk));
       client.on("end", () => {
+        expect(Buffer.concat(chunks).toString()).toBe("bye");
         expect(client.readable).toBe(false);
         expect(client.readableEnded).toBe(true);
         client.destroy();

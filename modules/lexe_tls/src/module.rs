@@ -126,16 +126,6 @@ const TLS_SOCKET_GLUE_JS: &str = r#"(function () {
         super._final(callback);
       }
 
-      // Let the end listener apply the half-open policy once the consumer
-      // has seen the final bytes. Starting shutdown here can put finish first.
-      _onEof() {
-        if (this._readableState && this._readableState.ended) return;
-        this.push(null);
-        if (this._readableState && this._readableState.flowing !== true) {
-          this.resume();
-        }
-      }
-
       // --- TLS-only surface -------------------------------------------------
 
       get _secureEstablishedFlag() {

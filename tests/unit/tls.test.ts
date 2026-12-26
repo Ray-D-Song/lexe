@@ -161,6 +161,34 @@ it("exposes rootCertificates and getCACertificates", () => {
   expect(() => (legacyImport as any).getCACertificates("bogus")).toThrow();
 });
 
+it("keeps the destroy reason when a pending TLS write races shutdown", async () => {
+  const server = legacyImport.createServer({ key: SERVER_KEY, cert: SERVER_CERT }, (peer) => {
+    peer.on("error", () => peer.destroy());
+    peer.resume();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  try {
+    for (const reason of [undefined, new Error("intentional close")]) {
+      const errors: Error[] = [];
+      const closedWithError = await new Promise<boolean>((resolve) => {
+        const socket = legacyImport.connect({ host: "127.0.0.1", port, rejectUnauthorized: false });
+        socket.on("error", (err) => errors.push(err));
+        socket.once("close", resolve);
+        socket.once("secureConnect", () => setImmediate(() => {
+          socket.write(Buffer.alloc(65537));
+          socket.destroy(reason);
+        }));
+      });
+      expect(closedWithError).toBe(!!reason);
+      expect(errors.length).toBe(reason ? 1 : 0);
+      if (reason) expect(errors[0]).toBe(reason);
+    }
+  } finally {
+    server.close();
+  }
+});
+
 it("delivers a failed handshake to the TLSSocket before close", async () => {
   const server = legacyImport.createServer({
     key: SERVER_KEY,

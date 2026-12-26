@@ -5,7 +5,7 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     task::{Context, Poll},
 };
 
@@ -62,34 +62,25 @@ pub(crate) enum WriteCmd {
     Shutdown(oneshot::Sender<io::Result<()>>),
 }
 
-#[derive(Clone)]
-struct SharedWriteError(Arc<Mutex<Option<(io::ErrorKind, String)>>>);
+#[derive(Default)]
+pub(crate) struct TransportErrors {
+    write: OnceLock<(io::ErrorKind, String)>,
+    pub(crate) read_reset: OnceLock<Option<i32>>,
+}
 
-impl SharedWriteError {
-    fn new() -> Self {
-        Self(Arc::new(Mutex::new(None)))
+impl TransportErrors {
+    fn set_write(&self, err: &io::Error) {
+        self.write.get_or_init(|| (err.kind(), err.to_string()));
     }
 
-    fn set(&self, err: &io::Error) {
-        let mut guard = self.0.lock().unwrap();
-        if guard.is_none() {
-            *guard = Some((err.kind(), err.to_string()));
-        }
+    fn write_or_broken_pipe(&self) -> io::Error {
+        self.write_error()
+            .unwrap_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "HTTP writer closed"))
     }
 
-    fn take_or_broken_pipe(&self) -> io::Error {
-        if let Some((kind, msg)) = self.0.lock().unwrap().as_ref() {
-            io::Error::new(*kind, msg.clone())
-        } else {
-            io::Error::new(io::ErrorKind::BrokenPipe, "HTTP writer closed")
-        }
-    }
-
-    fn current(&self) -> Option<io::Error> {
-        self.0
-            .lock()
-            .unwrap()
-            .as_ref()
+    fn write_error(&self) -> Option<io::Error> {
+        self.write
+            .get()
             .map(|(kind, msg)| io::Error::new(*kind, msg.clone()))
     }
 }
@@ -98,7 +89,7 @@ pub(crate) struct HttpServerIo<T> {
     read: ReadHalf<T>,
     eof: bool,
     write_tx: mpsc::UnboundedSender<WriteCmd>,
-    write_err: SharedWriteError,
+    pub(crate) errors: Arc<TransportErrors>,
     flush_rx: Option<oneshot::Receiver<io::Result<()>>>,
     shutdown_rx: Option<oneshot::Receiver<io::Result<()>>>,
     pub(crate) trailers: ResponseTrailers,
@@ -119,18 +110,14 @@ where
     ) {
         let (read, write) = tokio::io::split(stream);
         let (write_tx, write_rx) = mpsc::unbounded_channel();
-        let write_err = SharedWriteError::new();
-        let writer_handle = tokio::spawn(run_writer_task(
-            write,
-            write_rx,
-            write_err.clone(),
-            destroy_rx,
-        ));
+        let errors = Arc::new(TransportErrors::default());
+        let writer_handle =
+            tokio::spawn(run_writer_task(write, write_rx, errors.clone(), destroy_rx));
         let io = Self {
             read,
             eof: false,
             write_tx: write_tx.clone(),
-            write_err,
+            errors,
             flush_rx: None,
             shutdown_rx: None,
             trailers: ResponseTrailers::default(),
@@ -155,6 +142,13 @@ impl<T: AsyncRead + Unpin> AsyncRead for HttpServerIo<T> {
         }
         let remaining = buf.remaining();
         let result = Pin::new(&mut self.read).poll_read(cx, buf);
+        // Hyper treats a reset before the next request header as a clean
+        // connection close. Preserve the actual result for socket listeners.
+        if let Poll::Ready(Err(error)) = &result {
+            if error.kind() == io::ErrorKind::ConnectionReset {
+                let _ = self.errors.read_reset.set(error.raw_os_error());
+            }
+        }
         if matches!(result, Poll::Ready(Ok(()))) && remaining > 0 && buf.remaining() == remaining {
             // Hyper drains reads before polling the service. If a complete
             // request and FIN arrive together, give that request its first
@@ -174,7 +168,7 @@ impl<T: Unpin> AsyncWrite for HttpServerIo<T> {
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Some(err) = self.write_err.current() {
+        if let Some(err) = self.errors.write_error() {
             return Poll::Ready(Err(err));
         }
         let bytes = if let Some((matched, mut end)) = self.final_chunk.take() {
@@ -196,13 +190,13 @@ impl<T: Unpin> AsyncWrite for HttpServerIo<T> {
             buf.to_vec()
         };
         if self.write_tx.send(WriteCmd::Bytes(bytes)).is_err() {
-            return Poll::Ready(Err(self.write_err.take_or_broken_pipe()));
+            return Poll::Ready(Err(self.errors.write_or_broken_pipe()));
         }
         Poll::Ready(Ok(buf.len()))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(err) = self.write_err.current() {
+        if let Some(err) = self.errors.write_error() {
             self.flush_rx = None;
             return Poll::Ready(Err(err));
         }
@@ -215,7 +209,7 @@ impl<T: Unpin> AsyncWrite for HttpServerIo<T> {
         if self.flush_rx.is_none() {
             let (tx, rx) = oneshot::channel();
             if self.write_tx.send(WriteCmd::Flush(tx)).is_err() {
-                return Poll::Ready(Err(self.write_err.take_or_broken_pipe()));
+                return Poll::Ready(Err(self.errors.write_or_broken_pipe()));
             }
             self.flush_rx = Some(rx);
         }
@@ -228,20 +222,20 @@ impl<T: Unpin> AsyncWrite for HttpServerIo<T> {
             },
             Poll::Ready(Err(_)) => {
                 self.flush_rx = None;
-                Poll::Ready(Err(self.write_err.take_or_broken_pipe()))
+                Poll::Ready(Err(self.errors.write_or_broken_pipe()))
             },
         }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(err) = self.write_err.current() {
+        if let Some(err) = self.errors.write_error() {
             self.shutdown_rx = None;
             return Poll::Ready(Err(err));
         }
         if self.shutdown_rx.is_none() {
             let (tx, rx) = oneshot::channel();
             if self.write_tx.send(WriteCmd::Shutdown(tx)).is_err() {
-                return Poll::Ready(Err(self.write_err.take_or_broken_pipe()));
+                return Poll::Ready(Err(self.errors.write_or_broken_pipe()));
             }
             self.shutdown_rx = Some(rx);
         }
@@ -254,7 +248,7 @@ impl<T: Unpin> AsyncWrite for HttpServerIo<T> {
             },
             Poll::Ready(Err(_)) => {
                 self.shutdown_rx = None;
-                Poll::Ready(Err(self.write_err.take_or_broken_pipe()))
+                Poll::Ready(Err(self.errors.write_or_broken_pipe()))
             },
         }
     }
@@ -311,10 +305,10 @@ fn rewrite_header_with_close(head: &[u8]) -> Vec<u8> {
 async fn write_bytes_checked<T: AsyncWrite + Unpin>(
     writer: &mut WriteHalf<T>,
     bytes: &[u8],
-    err_store: &SharedWriteError,
+    err_store: &TransportErrors,
 ) -> bool {
     if let Err(err) = writer.write_all(bytes).await {
-        err_store.set(&err);
+        err_store.set_write(&err);
         false
     } else {
         true
@@ -332,7 +326,7 @@ pub(crate) async fn wait_destroy(destroy_rx: &mut watch::Receiver<bool>) {
 async fn run_writer_task<T: AsyncWrite + Unpin>(
     mut writer: WriteHalf<T>,
     mut write_rx: mpsc::UnboundedReceiver<WriteCmd>,
-    err_store: SharedWriteError,
+    err_store: Arc<TransportErrors>,
     mut destroy_rx: watch::Receiver<bool>,
 ) {
     tokio::select! {
@@ -345,7 +339,7 @@ async fn run_writer_task<T: AsyncWrite + Unpin>(
 async fn run_writer_loop<T: AsyncWrite + Unpin>(
     writer: &mut WriteHalf<T>,
     write_rx: &mut mpsc::UnboundedReceiver<WriteCmd>,
-    err_store: &SharedWriteError,
+    err_store: &TransportErrors,
 ) {
     let mut inject_close_next = false;
     let mut suppress_header: Option<usize> = None;
@@ -451,7 +445,7 @@ async fn run_writer_loop<T: AsyncWrite + Unpin>(
                     inject_close_next = false;
                 }
                 if failed {
-                    let _ = ack.send(Err(err_store.take_or_broken_pipe()));
+                    let _ = ack.send(Err(err_store.write_or_broken_pipe()));
                     continue;
                 }
                 match writer.flush().await {
@@ -459,7 +453,7 @@ async fn run_writer_loop<T: AsyncWrite + Unpin>(
                         let _ = ack.send(Ok(()));
                     },
                     Err(err) => {
-                        err_store.set(&err);
+                        err_store.set_write(&err);
                         failed = true;
                         let _ = ack.send(Err(err));
                     },
@@ -473,7 +467,7 @@ async fn run_writer_loop<T: AsyncWrite + Unpin>(
                     }
                 }
                 if failed {
-                    let _ = ack.send(Err(err_store.take_or_broken_pipe()));
+                    let _ = ack.send(Err(err_store.write_or_broken_pipe()));
                     break;
                 }
                 match writer.shutdown().await {
@@ -481,7 +475,7 @@ async fn run_writer_loop<T: AsyncWrite + Unpin>(
                         let _ = ack.send(Ok(()));
                     },
                     Err(err) => {
-                        err_store.set(&err);
+                        err_store.set_write(&err);
                         let _ = ack.send(Err(err));
                     },
                 }

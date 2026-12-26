@@ -34,12 +34,14 @@ pub static TLS_CONFIG: Lazy<Result<SslConnectorBuilder, Box<dyn std::error::Erro
         build_client_config(BuildClientConfigOptions {
             reject_unauthorized: true,
             ca: None,
+            allow_partial_trust_chain: false,
         })
     });
 
 pub struct BuildClientConfigOptions {
     pub reject_unauthorized: bool,
     pub ca: Option<Vec<Vec<u8>>>,
+    pub allow_partial_trust_chain: bool,
 }
 
 pub fn build_client_config(
@@ -61,5 +63,10 @@ pub fn build_client_config(
         load_openssl_ca_store(&mut builder, None)?;
     }
 
+    if options.allow_partial_trust_chain {
+        builder
+            .verify_param_mut()
+            .set_flags(openssl::x509::verify::X509VerifyFlags::PARTIAL_CHAIN)?;
+    }
     Ok(builder)
 }

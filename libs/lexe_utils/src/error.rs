@@ -53,6 +53,15 @@ impl From<CaughtError<'_>> for WorkerError {
 }
 
 impl WorkerError {
+    pub fn init_failed(message: String) -> Self {
+        Self {
+            name: "Error".into(),
+            message,
+            code: Some("ERR_WORKER_INIT_FAILED".into()),
+            ..Self::default()
+        }
+    }
+
     pub fn capture(error: &Exception<'_>) -> Self {
         let obj = error.as_object();
         // User-defined accessors can throw. An error reporting a failure
@@ -95,6 +104,17 @@ pub fn system_error<'js>(ctx: &Ctx<'js>, message: &str) -> Result<Exception<'js>
     error
         .as_object()
         .prop("message", Property::from(message).writable().configurable())?;
+    Ok(error)
+}
+
+pub fn read_connection_reset<'js>(ctx: &Ctx<'js>, errno: Option<i32>) -> Result<Exception<'js>> {
+    let error = system_error(ctx, "read ECONNRESET")?;
+    let obj = error.as_object();
+    obj.set("code", "ECONNRESET")?;
+    obj.set("syscall", "read")?;
+    if let Some(errno) = errno {
+        obj.set("errno", -errno)?;
+    }
     Ok(error)
 }
 
@@ -144,8 +164,41 @@ pub fn invalid_arg(
     expected: &str,
     value: Option<&Value<'_>>,
 ) -> rquickjs::Error {
-    let received = describe_argument(value);
-    let msg = format!("The \"{name}\" argument must be of type {expected}. Received {received}");
+    let target = match value.map(crate::object::proxy_target).transpose() {
+        Ok(target) => target,
+        Err(err) => return err,
+    };
+    let received = match target.as_ref() {
+        Some(value) if value.is_symbol() => {
+            let label = match value.as_symbol().unwrap().description() {
+                Ok(label) => label,
+                Err(err) => return err,
+            };
+            let label = label
+                .as_string()
+                .and_then(|s| s.to_string().ok())
+                .unwrap_or_default();
+            format!("type symbol (Symbol({label}))")
+        },
+        Some(value) if value.is_function() => {
+            let label: Value = match value.as_object().unwrap().get("name") {
+                Ok(label) => label,
+                Err(err) => return err,
+            };
+            let label = label
+                .as_string()
+                .and_then(|s| s.to_string().ok())
+                .unwrap_or_default();
+            format!("function {label}")
+        },
+        other => describe_argument(other),
+    };
+    let kind = if name.contains('.') {
+        "property"
+    } else {
+        "argument"
+    };
+    let msg = format!("The \"{name}\" {kind} must be of type {expected}. Received {received}");
     with_code(
         ctx,
         rquickjs::Exception::throw_type(ctx, &msg),

@@ -173,10 +173,12 @@ impl<'js> Emitter<'js> for Socket<'js> {
         self.js_owner.clone()
     }
 
-    fn on_event_changed(&mut self, _event: EventKey<'js>, _added: bool) -> Result<()> {
-        // Readable/writable state is owned by the JS Duplex; mirroring listener
-        // changes here would make `ReadableStreamInner.state` a second, unsynced
-        // authority over "should we keep reading".
+    fn on_event_changed(&mut self, event: EventKey<'js>, added: bool) -> Result<()> {
+        // A JS Duplex owns its own flow state. HTTP client sockets handed
+        // directly to a CONNECT listener have no wrapper to resume reads.
+        if self.js_owner.is_none() {
+            self.readable_stream_inner.on_event_changed(event, added)?;
+        }
         Ok(())
     }
 }
@@ -232,6 +234,20 @@ impl<'js> Socket<'js> {
     #[qjs(get, enumerable)]
     pub fn transport_attached(&self) -> bool {
         self.raw_writer.is_some() || self.transport_state != TransportState::Closed
+    }
+
+    // CONNECT hands the native socket to JS directly, without the usual
+    // Duplex wrapper. Resume must also drain bytes already in the queue.
+    pub fn pause(this: This<Class<'js, Self>>) -> Class<'js, Self> {
+        ReadableStream::pause(this)
+    }
+
+    pub fn resume(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> Result<Class<'js, Self>> {
+        ReadableStream::resume(this, ctx)
+    }
+
+    pub fn is_paused(this: This<Class<'js, Self>>) -> bool {
+        ReadableStream::is_paused(this)
     }
 
     /// `_read` told us the consumer drained: let the native read loop continue.
@@ -734,6 +750,7 @@ impl<'js> Socket<'js> {
                         },
                     )
                     .await?;
+                    Self::set_addresses(&this2, &ctx3, &stream)?;
                     Self::process_tcp_stream(&this2, &ctx3, stream, allow_half_open)
                 } else {
                     unreachable!()
@@ -1135,8 +1152,6 @@ impl<'js> Socket<'js> {
         stream: TcpStream,
         allow_half_open: bool,
     ) -> Result<(Receiver<bool>, Receiver<bool>)> {
-        Self::set_addresses(this, ctx, &stream)?;
-
         let std_stream = stream.into_std().or_throw(ctx)?;
         let control_std = std_stream.try_clone().or_throw(ctx)?;
         let control = Arc::new(control_std);
@@ -1192,11 +1207,38 @@ impl<'js> Socket<'js> {
         this.borrow_mut().raw_destroy = Some(destroy_tx);
     }
 
+    /// The peer closed only its write half. Keep the application writer
+    /// until Duplex._final, and allow queued replies to flush on autoDestroy.
+    pub fn finish_raw_read(this: &Class<'js, Self>) {
+        let mut borrow = this.borrow_mut();
+        borrow.raw_destroy = None;
+        borrow.raw_reader = None;
+    }
+
     pub fn clear_raw_handles(this: &Class<'js, Self>) {
         let mut borrow = this.borrow_mut();
         borrow.raw_destroy = None;
         borrow.raw_writer = None;
         borrow.raw_reader = None;
+    }
+
+    /// A protocol driver owns this socket instead of the net read loop.
+    /// A reset still finishes the public socket exactly once.
+    pub fn close_raw_reset(
+        this: Class<'js, Self>,
+        ctx: &Ctx<'js>,
+        error: Exception<'js>,
+    ) -> Result<()> {
+        Self::clear_raw_handles(&this);
+        // HTTP may load before the JS net.Socket class is registered. In
+        // that case the native handle is the public event emitter itself.
+        let owner = this.borrow().js_owner_ref();
+        let target = owner.as_ref().unwrap_or_else(|| this.as_inner());
+        let count: Function = target.get("listenerCount")?;
+        if count.call::<_, usize>((This(target.clone()), "error"))? > 0 {
+            Self::emit_str(this.clone(), ctx, "error", vec![error.into_value()], false)?;
+        }
+        Self::emit_close(this, ctx, true)
     }
 
     pub fn loop_ref(&self) -> Arc<EventLoopRef> {
@@ -1226,6 +1268,32 @@ impl<'js> Socket<'js> {
     ) -> Result<(Receiver<bool>, Receiver<bool>)> {
         let (reader, writer) = stream.into_split();
         Self::process_stream(this, ctx, reader, writer, allow_half_open, drop)
+    }
+
+    /// Continue using the original JS socket after an HTTP/1 protocol switch.
+    pub fn adopt_io<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        this: &Class<'js, Self>,
+        ctx: &Ctx<'js>,
+        stream: T,
+    ) -> Result<()> {
+        if this.borrow().is_detached() || this.borrow().destroyed() {
+            return Err(Exception::throw_message(
+                ctx,
+                "Socket is no longer attached",
+            ));
+        }
+        Self::clear_raw_handles(this);
+        let (read, write) = Self::process_io(this, ctx, stream, false)?;
+        let socket = Self::js_ref(This(this.clone()));
+        let js = ctx.clone();
+        ctx.spawn_exit_simple(async move {
+            let had_error = join_socket_io(&js, &socket, read, write, Self::is_detached).await?;
+            if !socket.borrow().is_detached() {
+                Self::emit_close(socket, &js, had_error)?;
+            }
+            Ok(())
+        });
+        Ok(())
     }
 
     pub fn process_io<T: AsyncRead + AsyncWrite + Send + 'static + 'js + Unpin>(
@@ -1258,9 +1326,13 @@ impl<'js> Socket<'js> {
             let borrow = this.borrow();
             borrow.js_owner_ref()
         };
+        // Duplex applies allowHalfOpen after its end listeners, then drains
+        // queued writes through _final. Ending the native writer on EOF can
+        // race the last echo writes that are still in the JS queue.
+        let end_native = owner.is_none() && !allow_half_open;
         let end_this = this.clone();
         let on_end = move || {
-            if !allow_half_open && !end_this.borrow().is_detached() {
+            if end_native && !end_this.borrow().is_detached() {
                 WritableStream::end(This(end_this.clone()));
             }
         };

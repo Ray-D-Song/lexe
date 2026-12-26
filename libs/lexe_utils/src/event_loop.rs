@@ -20,8 +20,35 @@ static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Installed only on worker contexts. Native jobs must release JS handles
 /// before a worker runtime can be destroyed, even with I/O still in flight.
-#[derive(rquickjs::JsLifetime)]
-pub struct WorkerTasks(pub tokio::sync::watch::Receiver<bool>);
+#[derive(Clone, rquickjs::JsLifetime)]
+pub struct WorkerTasks {
+    rt: RtKey,
+    stop: tokio::sync::watch::Sender<bool>,
+}
+
+impl WorkerTasks {
+    pub fn new(rt: RtKey) -> Self {
+        Self {
+            rt,
+            stop: tokio::sync::watch::Sender::new(false),
+        }
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.stop.subscribe()
+    }
+
+    pub fn stopped(&self) -> bool {
+        *self.stop.borrow()
+    }
+
+    pub fn stop(&self) {
+        if !self.stopped() {
+            stop_runtime(self.rt);
+            self.stop.send_replace(true);
+        }
+    }
+}
 
 #[derive(Debug)]
 struct RuntimeLoopState {
@@ -123,19 +150,23 @@ pub fn has_http_inflight(rt: RtKey) -> bool {
     state_for(rt).http_inflight.load(Ordering::Acquire) > 0
 }
 
-/// Track active HTTP `request` handlers so unref timers still fire during SSR.
-pub fn adjust_http_inflight(rt: RtKey, delta: i32) {
-    let state = state_for(rt);
-    if delta >= 0 {
-        state
-            .http_inflight
-            .fetch_add(delta as usize, Ordering::AcqRel);
-    } else {
-        state
-            .http_inflight
-            .fetch_sub((-delta) as usize, Ordering::AcqRel);
+/// Keep unref timers running while an HTTP request is in flight. The peer
+/// may disconnect at any await point, dropping the entire dispatch future.
+#[must_use]
+pub fn track_http_request(rt: RtKey) -> impl Drop {
+    struct InFlight(RtKey, Arc<RuntimeLoopState>);
+
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            self.1.http_inflight.fetch_sub(1, Ordering::AcqRel);
+            crate::driver_poll::wake_native_drivers(self.0 as *mut rquickjs::qjs::JSRuntime);
+        }
     }
+
+    let state = state_for(rt);
+    state.http_inflight.fetch_add(1, Ordering::AcqRel);
     crate::driver_poll::wake_native_drivers(rt as *mut rquickjs::qjs::JSRuntime);
+    InFlight(rt, state)
 }
 
 /// Whether a handle and the runtime as a whole still require background I/O tasks.

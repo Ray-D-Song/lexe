@@ -1,4 +1,4 @@
-use rquickjs::{Ctx, Exception, Result};
+use rquickjs::{Ctx, Exception, Result, Value};
 #[cfg(unix)]
 use std::os::unix::prelude::PermissionsExt;
 
@@ -33,16 +33,24 @@ pub(crate) fn set_mode_sync(ctx: Ctx<'_>, path: &str, mode: u32) -> Result<()> {
     Ok(())
 }
 
-pub async fn chmod(ctx: Ctx<'_>, path: String, mode: u32) -> Result<()> {
+pub async fn chmod<'js>(ctx: Ctx<'js>, path: Value<'js>, mode: Value<'js>) -> Result<()> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
+    let mode = crate::validate::mode(&ctx, &mode)?;
     set_mode(ctx, &path, mode).await
 }
 
-pub fn chmod_sync(ctx: Ctx<'_>, path: String, mode: u32) -> Result<()> {
+pub fn chmod_sync<'js>(ctx: Ctx<'js>, path: Value<'js>, mode: Value<'js>) -> Result<()> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
+    let mode = crate::validate::mode(&ctx, &mode)?;
     set_mode_sync(ctx, &path, mode)
 }
 
+pub(crate) const HAS_LCHMOD: bool = cfg!(any(target_os = "macos", target_os = "ios"));
+
 /// `fs.lchmodSync(path, mode)` — change symlink permissions without following.
-pub fn lchmod_sync(ctx: Ctx<'_>, path: String, mode: u32) -> Result<()> {
+pub fn lchmod_sync<'js>(ctx: Ctx<'js>, path: Value<'js>, mode: Value<'js>) -> Result<()> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
+    let mode = crate::validate::mode(&ctx, &mode)?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
     #[cfg(unix)]
     {
@@ -79,6 +87,14 @@ pub fn lchmod_sync(ctx: Ctx<'_>, path: String, mode: u32) -> Result<()> {
 }
 
 /// `fs.promises.lchmod(path, mode)`.
-pub async fn lchmod(ctx: Ctx<'_>, path: String, mode: u32) -> Result<()> {
+pub async fn lchmod<'js>(ctx: Ctx<'js>, path: Value<'js>, mode: Value<'js>) -> Result<()> {
+    if !HAS_LCHMOD {
+        return Err(crate::fd_sync::throw_with_code(
+            &ctx,
+            "ERR_METHOD_NOT_IMPLEMENTED",
+            "Error",
+            "The lchmod() method is not implemented",
+        ));
+    }
     lchmod_sync(ctx, path, mode)
 }

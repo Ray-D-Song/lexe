@@ -69,7 +69,7 @@ fn spawn_exit_boxed<'js>(
     let ctx_clone = ctx.clone();
     let stop = ctx
         .userdata::<lexe_utils::event_loop::WorkerTasks>()
-        .map(|s| s.0.clone());
+        .map(|s| s.subscribe());
     let task = async move {
         if let Err(err) = future.await.catch(&ctx_clone) {
             handle_spawn_error(&ctx_clone, err, stack);

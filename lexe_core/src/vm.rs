@@ -124,32 +124,55 @@ impl Vm {
 
         let environment_ns = time::monotonic_elapsed_nanos();
         let ctx = AsyncContext::full(&runtime).await?;
-        ctx.with(|ctx| {
-            let rt = unsafe {
-                let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
-                lexe_utils::shared_array_buffer::install_on_runtime(rt);
-                lexe_utils::perf::install_gc_hook(rt);
-                rt
-            };
-            (|| {
-                BasePrimordials::init(&ctx)?;
-                global_attachment.attach(&ctx)?;
-                self::init(&ctx)?;
-                let bootstrap_complete_ns = time::monotonic_elapsed_nanos();
-                lexe_utils::perf::set_boot_milestones(
-                    rt as usize,
-                    node_start_ns,
-                    v8_start_ns,
-                    environment_ns,
-                    bootstrap_complete_ns,
-                );
-                Ok(())
-            })()
-            .catch(&ctx)
-            .unwrap_or_else(|err| print_error_and_exit(&ctx, err));
-            Ok::<_, Error>(())
-        })
-        .await?;
+        let (rt_key, initialized) = ctx
+            .with(|ctx| {
+                let rt = unsafe {
+                    let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+                    lexe_utils::shared_array_buffer::install_on_runtime(rt);
+                    lexe_utils::perf::install_gc_hook(rt);
+                    rt
+                };
+                let initialized = (|| {
+                    BasePrimordials::init(&ctx)?;
+                    global_attachment.attach(&ctx)?;
+                    self::init(&ctx)?;
+                    #[cfg(feature = "process")]
+                    unsafe {
+                        rquickjs::qjs::JS_SetJobErrorHandler(
+                            ctx.as_raw().as_ptr(),
+                            Some(job_error),
+                        );
+                    }
+                    let bootstrap_complete_ns = time::monotonic_elapsed_nanos();
+                    lexe_utils::perf::set_boot_milestones(
+                        rt as usize,
+                        node_start_ns,
+                        v8_start_ns,
+                        environment_ns,
+                        bootstrap_complete_ns,
+                    );
+                    Ok(())
+                })()
+                .catch(&ctx)
+                .map_err(|err| err.to_string());
+                (
+                    lexe_utils::event_loop::rt_key_from_ptr(rt.cast()),
+                    initialized,
+                )
+            })
+            .await;
+        // A worker shares its host process. A partially initialized VM must
+        // release its runtime roots and return the bootstrap error to the caller.
+        if let Err(message) = initialized {
+            Vm {
+                runtime,
+                ctx,
+                rt_key,
+            }
+            .shutdown()
+            .await;
+            return Err(message.into());
+        }
 
         // Always register the Promise hook when async-hooks is built in.
         // The hook fast-paths when no AsyncLocalStorage consumers or enabled
@@ -168,14 +191,6 @@ impl Vm {
                 },
             )))
             .await;
-
-        let rt_key = ctx
-            .with(|c| {
-                Ok::<_, Error>(lexe_utils::event_loop::rt_key_from_ptr(unsafe {
-                    rquickjs::qjs::JS_GetRuntime(c.as_raw().as_ptr()) as *mut std::ffi::c_void
-                }))
-            })
-            .await?;
 
         Ok(Vm {
             runtime,
@@ -423,9 +438,25 @@ fn rejection_tracker_cache<'js>(ctx: &Ctx<'js>) -> Result<RejectionTrackerCache<
     Ok(cache)
 }
 
+// AsyncRuntime::idle otherwise logs exceptions thrown by deferred callbacks
+// and continues executing jobs, even when the process should be exiting.
+#[cfg(feature = "process")]
+unsafe extern "C" fn job_error(raw: *mut rquickjs::qjs::JSContext) {
+    // QuickJS is running a job on this live context under the runtime lock.
+    let ctx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+    let err = rquickjs::CaughtError::from_error(&ctx, Error::Exception);
+    handle_uncaught_error(&ctx, err);
+}
+
 fn handle_uncaught_error<'js>(ctx: &Ctx<'js>, err: rquickjs::CaughtError<'js>) {
     #[cfg(feature = "process")]
     {
+        if ctx
+            .userdata::<lexe_utils::event_loop::WorkerTasks>()
+            .is_some_and(|tasks| tasks.stopped())
+        {
+            return;
+        }
         let value = match &err {
             rquickjs::CaughtError::Exception(ex) => Some(ex.clone().into_value()),
             rquickjs::CaughtError::Value(value) => Some(value.clone()),
@@ -440,7 +471,7 @@ fn handle_uncaught_error<'js>(ctx: &Ctx<'js>, err: rquickjs::CaughtError<'js>) {
     #[cfg(feature = "process")]
     if let Some(worker) = crate::modules::process::lifecycle::WorkerExit::current(ctx) {
         if !worker.requested() {
-            worker.fail(err.into());
+            worker.fail(ctx, err.into());
         }
         return;
     }
@@ -544,4 +575,23 @@ pub fn run_final_context_gc<'js>(ctx: &Ctx<'js>) {
             rquickjs::qjs::JS_RunGC(rt);
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn bootstrap_failure_returns_to_the_host() {
+    let mut options = VmOptions::default();
+    options.module_builder = options
+        .module_builder
+        .with_global(|ctx| Err(rquickjs::Exception::throw_message(ctx, "bootstrap fixture")));
+    let err = Vm::from_options(options)
+        .await
+        .err()
+        .expect("failed attachment");
+    assert!(err.to_string().contains("bootstrap fixture"), "{err}");
+    Vm::new()
+        .await
+        .expect("host can create a new VM")
+        .shutdown()
+        .await;
 }

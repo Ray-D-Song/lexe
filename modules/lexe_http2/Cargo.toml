@@ -22,7 +22,7 @@ bytes = { version = "1", default-features = false }
 http = "1"
 httpdate = "1"
 http-body-util = { version = "0.1", default-features = false }
-h2 = "0.4"
+h2 = "0.4.21"
 hyper = { version = "1", features = ["client", "http2"], default-features = false }
 hyper-util = { version = "0.1", features = ["client-legacy", "server", "tokio", "http2"], default-features = false }
 lexe_async_hooks = { version = "0.1.19", path = "../lexe_async_hooks" }
@@ -39,7 +39,7 @@ once_cell = { version = "1", features = ["std"], default-features = false }
 
 [dev-dependencies]
 bytes = "1"
-h2 = "0.4"
+h2 = "0.4.21"
 http = "1"
 lexe_test = { path = "../../libs/lexe_test" }
 lexe_test_tls = { path = "../../libs/lexe_test_tls", features = ["tls-ring"] }

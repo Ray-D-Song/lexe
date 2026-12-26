@@ -2,41 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `fs.createReadStream` built on embedded `stream.Readable`.
 //!
-//! Path coercion reuses [`crate::realpath::validated_path`]
-//! unless `options.fd` is supplied with `null`/`undefined` path. Supports
-//! `fd` (numeric descriptor or `FileHandle`), `signal` (`AbortSignal`),
-//! custom `fs` providers, `autoClose`, `emitClose`, `start`, and `end`.
+//! The shared factory validates and snapshots options before opening the path.
 
-use rquickjs::{function::Opt, Ctx, Function, Result, Value};
-
-use crate::realpath::validated_path;
-
-/// JS implementation that expects `path` (string or null when `options.fd` is set).
-const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function () {
-  return function createReadStreamImpl(path, options) {
-    let opts = {};
-    if (typeof options === "string") {
-      opts = { encoding: options };
-    } else if (options != null) {
-      if (typeof options !== "object") {
-        throw new TypeError('The "options" argument must be of type object. Received type ' + typeof options);
-      }
-      opts = options;
-    }
-
-    const fdOpt = opts.fd == null ? null : opts.fd;
-    let isFileHandle = false;
-    if (fdOpt !== null) {
-      if (typeof fdOpt === "object" && typeof fdOpt.read === "function") {
-        isFileHandle = true;
-      } else if (typeof fdOpt !== "number" || !Number.isInteger(fdOpt) || fdOpt < 0) {
-        const err = new TypeError('The "options.fd" property must be of type number or FileHandle');
-        err.code = "ERR_INVALID_ARG_TYPE";
-        throw err;
-      }
-    }
-
-    const flags = opts.flags == null ? "r" : opts.flags;
+pub(crate) const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function createReadStreamImpl(path, opts, isFileHandle, openStream) {
+    const fdOpt = opts.fd ?? null;
+    const flags = opts.flags === undefined ? "r" : opts.flags;
     const mode = opts.mode === undefined ? 0o666 : opts.mode;
     const encoding = opts.encoding == null ? null : opts.encoding;
     const autoClose = opts.autoClose === undefined ? true : Boolean(opts.autoClose);
@@ -50,24 +20,10 @@ const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function () {
     if (typeof highWaterMark !== "number" || !Number.isInteger(highWaterMark) || highWaterMark <= 0) {
       throw new RangeError('The value of "options.highWaterMark" is out of range. It must be a positive integer.');
     }
-    if (start !== undefined && start !== null) {
-      if (typeof start !== "number" || !Number.isInteger(start) || start < 0) {
-        throw new RangeError('The value of "options.start" is out of range. It must be a non-negative integer.');
-      }
-    }
-    if (end !== undefined && end !== null && end !== Infinity) {
-      if (typeof end !== "number" || !Number.isInteger(end) || end < 0) {
-        throw new RangeError('The value of "options.end" is out of range. It must be a non-negative integer.');
-      }
-    }
-    if (
-      start !== undefined &&
-      start !== null &&
-      end !== undefined &&
-      end !== null &&
-      end < start
-    ) {
-      throw new RangeError('The value of "options.end" is out of range. It must be >= options.start.');
+    if (start !== undefined && end !== undefined && end < start) {
+      throw Object.assign(new RangeError('The value of "start" is out of range. It must be <= end.'), {
+        code: "ERR_OUT_OF_RANGE"
+      });
     }
     if (customFs !== null) {
       if (typeof customFs !== "object" || typeof customFs.read !== "function") {
@@ -92,12 +48,13 @@ const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function () {
     const { Buffer } = require("buffer");
 
     let fileHandle = isFileHandle ? fdOpt : null;
+    let releaseHandle;
     let openPromise = null;
     let forceClose = false;
     let closed = false;
     let eof = false;
-    let position = start === undefined || start === null ? null : start;
-    let cursorPos = start === undefined || start === null ? 0 : start;
+    let position = start === undefined ? null : start;
+    let cursorPos = start === undefined ? 0 : start;
     const rangeEnd = end === undefined ? null : end;
     let abortCleanup = null;
 
@@ -126,6 +83,7 @@ const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function () {
         const fh = fileHandle;
         fileHandle = null;
         stream.fd = null;
+        releaseHandle?.();
         fh.close().then(
           () => { if (typeof cb === "function") cb(null); },
           (e) => { if (typeof cb === "function") cb(e); }
@@ -188,7 +146,9 @@ const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function () {
               if (hitEnd) {
                 eof = true;
               }
-              stream.push(buf.subarray(0, bytesRead));
+              // A retained short chunk must not keep a whole highWaterMark
+              // allocation (or uninitialized spare capacity) alive.
+              stream.push(bytesRead === buf.length ? buf : Buffer.from(buf.subarray(0, bytesRead)));
               if (hitEnd) {
                 stream.push(null);
               }
@@ -203,17 +163,17 @@ const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function () {
               const readFn = customFs ? customFs.read : fs.read;
               readFn(stream.fd, buf, 0, toRead, position, onRead);
             }
-          },
-          (err) => {
-            if (!stream.destroyed) stream.destroy(err);
           }
-        );
+        ).catch(err => {
+          if (!stream.destroyed) stream.destroy(err);
+        });
       },
       destroy(err, cb) {
         detachAbort();
         if (autoClose || forceClose) {
           closeUnderlying((closeErr) => cb(err || closeErr));
         } else {
+          releaseHandle?.();
           cb(err);
         }
       },
@@ -249,23 +209,7 @@ const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function () {
           resolve();
           return;
         }
-        const openFn = customFs ? customFs.open : fs.open;
-        openFn(path, flags, mode, (err, openedFd) => {
-          if (err) {
-            reject(err);
-            return;
-          }
-          if (stream.destroyed) {
-            const closeFn =
-              customFs && typeof customFs.close === "function" ? customFs.close : fs.close;
-            closeFn(openedFd, () => resolve());
-            return;
-          }
-          stream.fd = openedFd;
-          stream.emit("open", openedFd);
-          stream.emit("ready");
-          resolve();
-        });
+        openStream(stream, customFs || fs, resolve, reject);
       });
       return openPromise;
     }
@@ -283,7 +227,7 @@ const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function () {
     stream.close = function (cb) {
       forceClose = true;
       if (typeof cb === "function") {
-        if (closed) {
+        if (stream.closed) {
           queueMicrotask(() => cb(null));
         } else {
           stream.once("close", () => cb(null));
@@ -316,46 +260,6 @@ const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function () {
       }
     }
 
-    const ReadStreamCtor = globalThis.__lexeFsReadStreamClass;
-    if (typeof ReadStreamCtor === "function" && stream instanceof Readable) {
-      Object.setPrototypeOf(stream, ReadStreamCtor.prototype);
-    }
-    if (isFileHandle) fdOpt[Symbol.for("lexe.internal.fileHandleStream")]?.(stream, "end");
+    if (fileHandle) releaseHandle = fileHandle[Symbol.for("lexe.internal.fileHandleStream")](stream);
     return stream;
-  };
-})()"#;
-
-fn create_impl_function<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
-    ctx.eval(CREATE_READ_STREAM_IMPL_JS)
-}
-
-pub(crate) fn has_fd_option(options: Option<&Value<'_>>) -> bool {
-    options
-        .and_then(|v| v.as_object())
-        .and_then(|o| o.get::<_, Option<Value>>("fd").ok().flatten())
-        .is_some_and(|v| !v.is_null() && !v.is_undefined())
-}
-
-/// `fs.createReadStream(path[, options])` — path coercion in Rust, stream body in JS.
-pub fn create_read_stream<'js>(
-    ctx: Ctx<'js>,
-    path: Value<'js>,
-    options: Opt<Value<'js>>,
-) -> Result<Value<'js>> {
-    let coerced_path =
-        if has_fd_option(options.0.as_ref()) && (path.is_null() || path.is_undefined()) {
-            Value::new_null(ctx.clone())
-        } else {
-            rquickjs::IntoJs::into_js(validated_path(&ctx, path)?, &ctx)?
-        };
-    let impl_fn = create_impl_function(&ctx)?;
-    match options.0 {
-        Some(opts) => impl_fn.call((coerced_path, opts)),
-        None => impl_fn.call((coerced_path,)),
-    }
-}
-
-/// Build the `fs.createReadStream` export.
-pub fn create_create_read_stream<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
-    Function::new(ctx.clone(), create_read_stream)
-}
+})"#;

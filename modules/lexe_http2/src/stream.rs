@@ -3,10 +3,10 @@
 
 use lexe_timers::IdleTimeout;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::poll_fn,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -31,9 +31,18 @@ use tokio::sync::{mpsc, oneshot, Notify};
 
 const HIGH_WATER_MARK: usize = if cfg!(windows) { 16 * 1024 } else { 64 * 1024 };
 
+// Keep JS callbacks on their isolate. Only completion signals cross the
+// transport boundary. A reset settles anything still pending after close.
+#[derive(Default)]
+struct WriteCallbacks<'js> {
+    writes: VecDeque<Function<'js>>,
+    end: Option<Function<'js>>,
+}
+
 #[derive(Default)]
 struct PendingWrites {
     bytes: AtomicUsize,
+    failed: AtomicBool,
     empty: Notify,
 }
 
@@ -53,9 +62,38 @@ impl PendingWrites {
 
 // h2 can keep a DATA frame pending after accepting it. Account for it until
 // the last slice is sent or discarded, including resets and connection errors.
-struct WriteChunk {
+pub struct WriteChunk {
     bytes: Vec<u8>,
     pending: Arc<PendingWrites>,
+    submitted: bool,
+    callbacks: Vec<oneshot::Sender<()>>,
+}
+
+impl WriteChunk {
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn into_bytes(mut self) -> Bytes {
+        self.submitted = true;
+        Bytes::from_owner(self)
+    }
+
+    pub async fn send(
+        self,
+        stream: &mut h2::SendStream<Bytes>,
+        end: bool,
+    ) -> std::result::Result<(), h2::Reason> {
+        let pending = self.pending.clone();
+        // Hold the owner until the result is known. A failed capacity wait
+        // can release the last DATA slice on a different thread.
+        let bytes = self.into_bytes();
+        let result = send_h2_bytes(stream, &bytes, end).await;
+        if result.is_err() {
+            pending.failed.store(true, Ordering::Release);
+        }
+        result
+    }
 }
 
 impl AsRef<[u8]> for WriteChunk {
@@ -66,6 +104,14 @@ impl AsRef<[u8]> for WriteChunk {
 
 impl Drop for WriteChunk {
     fn drop(&mut self) {
+        if !self.submitted {
+            // The writer went away with messages still in its channel.
+            self.pending.failed.store(true, Ordering::Release);
+        } else if !self.pending.failed.load(Ordering::Acquire) {
+            for done in self.callbacks.drain(..) {
+                let _ = done.send(());
+            }
+        }
         let size = self.bytes.len();
         if self.pending.bytes.fetch_sub(size, Ordering::AcqRel) == size {
             self.pending.empty.notify_waiters();
@@ -74,15 +120,15 @@ impl Drop for WriteChunk {
 }
 
 pub enum ClientStreamMsg {
-    Data(Bytes),
-    End(Option<Bytes>),
+    Data(WriteChunk),
+    End(Option<WriteChunk>),
     Trailers(HeaderMap),
     Reset(u32),
 }
 
 pub type PushStreamHandle = (
     mpsc::UnboundedSender<ServerStreamMsg>,
-    oneshot::Receiver<()>,
+    oneshot::Receiver<Option<u32>>,
     u32,
 );
 pub type PushPromiseReplyTx = oneshot::Sender<std::result::Result<PushStreamHandle, String>>;
@@ -95,9 +141,9 @@ pub enum ServerStreamMsg {
         headers: Vec<(String, String)>,
         end_stream: bool,
     },
-    Data(Bytes),
+    Data(WriteChunk),
     End {
-        body: Option<Bytes>,
+        body: Option<WriteChunk>,
         trailers: HeaderMap,
     },
     PushPromise {
@@ -152,15 +198,18 @@ pub struct Http2Stream<'js> {
     rst_code: u32,
     aborted: bool,
     read_blocked: bool,
-    resume_notify: Arc<Notify>,
+    progress: Arc<Notify>,
     pending: Arc<PendingWrites>,
+    callbacks: Option<Box<WriteCallbacks<'js>>>,
     need_drain: bool,
     writable_ended: bool,
     writable_finished: bool,
     close_after_finish: bool,
     write_tx: Option<mpsc::UnboundedSender<ClientStreamMsg>>,
     server_tx: Option<mpsc::UnboundedSender<ServerStreamMsg>>,
-    server_end: Option<Bytes>,
+    flush_scheduled: bool,
+    buffered_write: Option<WriteChunk>,
+    server_end: Option<WriteChunk>,
 }
 
 unsafe impl<'js> JsLifetime<'js> for Http2Stream<'js> {
@@ -172,6 +221,12 @@ impl<'js> Trace<'js> for Http2Stream<'js> {
         self.emitter.trace(t);
         self.headers.trace(t);
         self.server_response_headers.trace(t);
+        if let Some(callbacks) = &self.callbacks {
+            for cb in &callbacks.writes {
+                cb.trace(t);
+            }
+            callbacks.end.trace(t);
+        }
     }
 }
 
@@ -294,30 +349,67 @@ impl<'js> Http2Stream<'js> {
             if state.closed {
                 return Ok(());
             }
-            if state.writable_ended && !state.writable_finished {
+            // A response EOF only closes the inbound half. In particular a
+            // POST source can still be paused on flow control. Pushed streams
+            // have no client writer, so they never wait for a local end().
+            if (!state.writable_finished && (state.writable_ended || state.write_tx.is_some()))
+                || (state.write_tx.is_some()
+                    && matches!(
+                        state.trailer_state,
+                        TrailerState::Waiting | TrailerState::Ready
+                    ))
+            {
                 state.close_after_finish = true;
                 return Ok(());
             }
         }
-        if this.borrow().role == StreamRole::Request
-            && !this.borrow().closed
-            && this.get::<_, Option<usize>>("readableLength")?.unwrap_or(0) > 0
+        Self::finish_response(this, ctx, false, 0)
+    }
+
+    pub(crate) fn finish_response(
+        this: &Class<'js, Self>,
+        ctx: &Ctx<'js>,
+        abort_upload: bool,
+        code: u32,
+    ) -> Result<()> {
+        if this.borrow().closed() {
+            return Ok(());
+        }
+        if this.get::<_, Option<usize>>("readableLength")?.unwrap_or(0) > 0
+            && (this.borrow().role == StreamRole::Request || Self::has_request_consumer(this)?)
         {
             // The transport is done but a late reader still owns the queued
             // body. Closing now would make async iteration stop before EOF.
             this.borrow_mut().awaiting_end = true;
             let on_end = Function::new(
                 ctx.clone(),
-                |stream: This<Class<'js, Self>>, ctx: Ctx<'js>| {
+                move |stream: This<Class<'js, Self>>, ctx: Ctx<'js>| {
                     ctx.clone().spawn_exit_simple(async move {
-                        Self::terminate(&stream, &ctx, 0, None, false, false)
+                        Self::terminate(&stream, &ctx, code, reset_error(&ctx, code)?, false, false)
                     });
                 },
             )?;
             Self::add_event_listener_str(this.clone(), ctx, "end", on_end, false, true)?;
+            if abort_upload {
+                // The peer is done with the upload. The response is still
+                // readable, even to an iterator created by the abort listener.
+                {
+                    let mut state = this.borrow_mut();
+                    state.write_tx.take();
+                    state.aborted = true;
+                }
+                Self::emit_in_scope(this.clone(), ctx, "aborted", vec![])?;
+            }
             return Ok(());
         }
-        Self::terminate(this, ctx, 0, None, false, false)
+        Self::terminate(
+            this,
+            ctx,
+            code,
+            reset_error(ctx, code)?,
+            abort_upload,
+            false,
+        )
     }
 
     pub(crate) fn reject_pending(this: &Class<'js, Self>, ctx: &Ctx<'js>) -> Result<()> {
@@ -329,9 +421,37 @@ impl<'js> Http2Stream<'js> {
         Self::terminate(this, ctx, 0, Some(err.into_value()), false, false)
     }
 
+    pub(crate) fn has_request_consumer(this: &Class<'js, Self>) -> Result<bool> {
+        {
+            let state = this.borrow();
+            if state.role != StreamRole::Response || !state.writable_ended || state.closed {
+                return Ok(false);
+            }
+        }
+        // Match drainUnusedRequest. Explicit pause and pull-mode reads retain
+        // ownership even between two reads, with no data listener attached.
+        Ok(this.get::<_, Option<bool>>("readableFlowing")?.is_some()
+            || this
+                .get::<_, Option<bool>>("readableDidRead")?
+                .unwrap_or(false))
+    }
+
     pub(crate) fn close_reader(this: Class<'js, Self>, ctx: Ctx<'js>) -> Result<()> {
-        if this.borrow().read_blocked || this.borrow().awaiting_end {
+        if this.borrow().read_blocked
+            || this.borrow().awaiting_end
+            || (this.borrow().close_after_finish && !this.borrow().writable_ended)
+        {
             Self::reset_by_peer(&this, &ctx, h2::Reason::CANCEL.into())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn discard_request(this: Class<'js, Self>, ctx: Ctx<'js>) -> Result<()> {
+        // Drop the receive half only after END_STREAM was queued. h2 sends
+        // NO_ERROR behind the response when the remote writer is still open.
+        if !this.borrow().closed && this.borrow().server_tx.is_none() {
+            Self::push_readable(&this, &ctx, Null.into_js(&ctx)?)?;
+            Self::complete(&this, &ctx)?;
         }
         Ok(())
     }
@@ -344,18 +464,20 @@ impl<'js> Http2Stream<'js> {
         aborted: bool,
         reset: bool,
     ) -> Result<()> {
-        {
+        let notify_abort = {
             let mut state = this.borrow_mut();
             if state.closed {
                 return Ok(());
             }
             state.closed = true;
-            state.destroyed = code != 0 || aborted || error.is_some();
+            let notify_abort = aborted && !state.aborted;
+            state.aborted |= aborted;
+            state.destroyed = code != 0 || state.aborted || error.is_some();
             state.rst_code = code;
-            state.aborted = aborted;
+            state.buffered_write.take();
             state.idle.cancel();
             state.read_blocked = false;
-            state.resume_notify.notify_waiters();
+            state.progress.notify_waiters();
             if let Some(tx) = state.write_tx.take() {
                 if reset {
                     let _ = tx.send(ClientStreamMsg::Reset(code));
@@ -366,7 +488,8 @@ impl<'js> Http2Stream<'js> {
                     let _ = tx.send(ServerStreamMsg::Reset(code));
                 }
             }
-        }
+            notify_abort
+        };
         let release: Function = this.get(rquickjs::Symbol::new_global(
             ctx.clone(),
             "lexe.http2.release",
@@ -376,9 +499,13 @@ impl<'js> Http2Stream<'js> {
             // Run behind the write callback, after the caller has had a
             // chance to install an error listener, before later user ticks.
             let notify = Function::new(ctx.clone(), Self::notify_terminated)?;
-            next_tick(ctx, notify.into_value(), (this.clone(), error, aborted))
+            next_tick(
+                ctx,
+                notify.into_value(),
+                (this.clone(), error, notify_abort),
+            )
         } else {
-            Self::notify_terminated(this.clone(), ctx.clone(), error, aborted)
+            Self::notify_terminated(this.clone(), ctx.clone(), error, notify_abort)
         }
     }
 
@@ -391,10 +518,10 @@ impl<'js> Http2Stream<'js> {
         if aborted {
             Self::emit_in_scope(stream.clone(), &js, "aborted", vec![])?;
         }
-        if let Some(error) = error {
+        if let Some(error) = &error {
             Self::publish(&stream, &js, "error", None, Some(error.clone()))?;
             if stream.borrow().has_listener_str("error") {
-                Self::emit_in_scope(stream.clone(), &js, "error", vec![error])?;
+                Self::emit_in_scope(stream.clone(), &js, "error", vec![error.clone()])?;
             }
         }
         // Normal close diagnostics observe a closed, still live stream.
@@ -402,6 +529,19 @@ impl<'js> Http2Stream<'js> {
         Self::publish(&stream, &js, "close", None, None)?;
         stream.borrow_mut().destroyed = true;
         let result = Self::emit_in_scope(stream.clone(), &js, "close", vec![]);
+        let callbacks = stream.borrow_mut().callbacks.take();
+        if let Some(callbacks) = callbacks {
+            let canceled = lexe_utils::error::system_error(&js, "write ECANCELED")?;
+            canceled.set("code", "ECANCELED")?;
+            canceled.set("syscall", "write")?;
+            let canceled = canceled.into_value();
+            for cb in callbacks.writes {
+                cb.defer((canceled.clone(),))?;
+            }
+            if let Some(cb) = callbacks.end {
+                cb.defer((error.unwrap_or(canceled),))?;
+            }
+        }
         let resource = stream.borrow_mut().resource.take();
         if let Some(resource) = resource {
             resource.destroy(&js);
@@ -410,19 +550,15 @@ impl<'js> Http2Stream<'js> {
     }
 
     pub(crate) fn reset_by_peer(this: &Class<'js, Self>, ctx: &Ctx<'js>, code: u32) -> Result<()> {
-        let error = reset_error(ctx, code)?;
         // A reset aborts only a still-open writable side. A completed
         // request can receive an error on its response without being aborted.
         let aborted = !this.borrow().writable_ended;
+        let error = reset_error(ctx, code)?;
         Self::terminate(this, ctx, code, error, aborted, false)
     }
 
-    fn enqueue(this: &Class<'js, Self>, ctx: &Ctx<'js>, bytes: Vec<u8>) -> Bytes {
-        if bytes.is_empty() {
-            return Bytes::new();
-        }
+    fn track_write(this: &Class<'js, Self>, ctx: &Ctx<'js>, size: usize) -> Arc<PendingWrites> {
         let pending = this.borrow().pending.clone();
-        let size = bytes.len();
         let queued = pending.bytes.fetch_add(size, Ordering::AcqRel) + size;
         let limit = this
             .get::<_, Object>("_writableState")
@@ -458,7 +594,10 @@ impl<'js> Http2Stream<'js> {
                 let emit = {
                     let mut s = stream.borrow_mut();
                     s.need_drain = false;
-                    !s.destroyed && !s.closed && !s.writable_ended
+                    !s.destroyed
+                        && !s.closed
+                        && !s.writable_ended
+                        && !state.failed.load(Ordering::Acquire)
                 };
                 if emit {
                     Self::emit_in_scope(stream, &context, "drain", vec![])?;
@@ -466,11 +605,60 @@ impl<'js> Http2Stream<'js> {
                 Ok(())
             });
         }
-        Bytes::from_owner(WriteChunk { bytes, pending })
+        pending
+    }
+
+    fn enqueue(this: &Class<'js, Self>, ctx: &Ctx<'js>, bytes: Vec<u8>) -> WriteChunk {
+        WriteChunk {
+            pending: Self::track_write(this, ctx, bytes.len()),
+            bytes,
+            submitted: false,
+            callbacks: Vec::new(),
+        }
+    }
+
+    fn flush_write(&mut self) -> bool {
+        let Some(data) = self.buffered_write.take() else {
+            return true;
+        };
+        if self.role == StreamRole::Response {
+            self.server_tx
+                .as_ref()
+                .is_some_and(|tx| tx.send(ServerStreamMsg::Data(data)).is_ok())
+        } else {
+            self.write_tx
+                .as_ref()
+                .is_some_and(|tx| tx.send(ClientStreamMsg::Data(data)).is_ok())
+        }
     }
 
     pub(crate) fn wait_for_trailers(&mut self) {
         self.trailer_state = TrailerState::Waiting;
+    }
+
+    async fn wait_while(this: &Class<'js, Self>, pending: impl Fn(&Self) -> bool) {
+        let progress = this.borrow().progress.clone();
+        loop {
+            let changed = progress.notified();
+            {
+                let state = this.borrow();
+                if state.closed || state.destroyed || !pending(&state) {
+                    return;
+                }
+            }
+            changed.await;
+        }
+    }
+
+    // A response can reach EOF in the same turn that end(data) queues
+    // the last upload frames. The session still owns the writable
+    // completion until its finish task runs or the stream is reset.
+    pub(crate) async fn wait_for_finish(this: &Class<'js, Self>) {
+        Self::wait_while(this, |state| !state.writable_finished).await;
+    }
+
+    pub(crate) async fn wait_for_delivery(this: &Class<'js, Self>) {
+        Self::wait_while(this, |state| state.awaiting_end || state.close_after_finish).await;
     }
 
     pub(crate) fn finish(this: &Class<'js, Self>, ctx: &Ctx<'js>) {
@@ -483,12 +671,20 @@ impl<'js> Http2Stream<'js> {
         ctx.spawn_exit_simple(async move {
             let state = stream.borrow().pending.clone();
             state.wait_empty().await;
-            if !stream.borrow().destroyed {
-                stream.borrow_mut().writable_finished = true;
-                Self::emit_in_scope(stream.clone(), &context, "finish", vec![])?;
-                if stream.borrow().close_after_finish {
-                    return Self::complete(&stream, &context);
+            if !state.failed.load(Ordering::Acquire) && !stream.borrow().destroyed {
+                let callbacks = {
+                    let mut state = stream.borrow_mut();
+                    state.writable_finished = true;
+                    state.progress.notify_waiters();
+                    state.callbacks.take()
+                };
+                if let Some(callbacks) = callbacks {
+                    let _scope = Self::enter(&stream, &context)?;
+                    for cb in callbacks.writes.into_iter().chain(callbacks.end) {
+                        cb.call::<_, ()>(())?;
+                    }
                 }
+                Self::emit_in_scope(stream.clone(), &context, "finish", vec![])?;
                 if !stream.borrow().closed && stream.borrow().trailer_state == TrailerState::Waiting
                 {
                     stream.borrow_mut().trailer_state = TrailerState::Ready;
@@ -498,6 +694,8 @@ impl<'js> Http2Stream<'js> {
                         let empty = Object::new(context.clone())?;
                         Self::send_trailers(This(stream), context, empty.into_value())?;
                     }
+                } else if stream.borrow().close_after_finish {
+                    return Self::complete(&stream, &context);
                 }
             }
             Ok(())
@@ -562,12 +760,15 @@ impl<'js> Http2Stream<'js> {
                 rst_code: 0,
                 aborted: false,
                 read_blocked: false,
-                resume_notify: Arc::default(),
+                progress: Arc::default(),
                 pending: Arc::default(),
+                callbacks: None,
                 need_drain: false,
                 writable_ended: false,
                 writable_finished: false,
                 close_after_finish: false,
+                flush_scheduled: false,
+                buffered_write: None,
                 server_end: None,
                 write_tx: None,
                 server_tx: Some(server_tx),
@@ -609,12 +810,15 @@ impl<'js> Http2Stream<'js> {
                 rst_code: 0,
                 aborted: false,
                 read_blocked: false,
-                resume_notify: Arc::default(),
+                progress: Arc::default(),
                 pending: Arc::default(),
+                callbacks: None,
                 need_drain: false,
                 writable_ended: false,
                 writable_finished: false,
                 close_after_finish: false,
+                flush_scheduled: false,
+                buffered_write: None,
                 server_end: None,
                 write_tx: Some(write_tx),
                 server_tx: None,
@@ -661,12 +865,15 @@ impl<'js> Http2Stream<'js> {
                 rst_code: 0,
                 aborted: false,
                 read_blocked: false,
-                resume_notify: Arc::default(),
+                progress: Arc::default(),
                 pending: Arc::default(),
+                callbacks: None,
                 need_drain: false,
                 writable_ended: false,
                 writable_finished: false,
                 close_after_finish: false,
+                flush_scheduled: false,
+                buffered_write: None,
                 server_end: None,
                 write_tx: None,
                 server_tx: None,
@@ -827,31 +1034,40 @@ pub fn headers_to_js_object_no_status<'js>(ctx: &Ctx<'js>, map: &HeaderMap) -> R
 }
 
 pub async fn send_h2_bytes(
-    send_stream: &mut h2::SendStream<Bytes>,
-    bytes: Bytes,
+    stream: &mut h2::SendStream<Bytes>,
+    bytes: &Bytes,
     end_stream: bool,
-) -> bool {
-    if bytes.is_empty() {
-        return send_stream.send_data(bytes, end_stream).is_ok();
-    }
+) -> std::result::Result<(), h2::Reason> {
     let mut offset = 0;
-    while offset < bytes.len() {
+    let reason = loop {
+        let start = offset;
         let remaining = bytes.len() - offset;
-        send_stream.reserve_capacity(remaining);
-        match poll_fn(|cx| send_stream.poll_capacity(cx)).await {
-            Some(Ok(cap)) if cap > 0 => {
-                let take = cap.min(remaining);
-                let chunk = bytes.slice(offset..offset + take);
-                offset += take;
-                let is_end = end_stream && offset == bytes.len();
-                if send_stream.send_data(chunk, is_end).is_err() {
-                    return false;
-                }
-            },
-            _ => return false,
+        if remaining != 0 {
+            stream.reserve_capacity(remaining);
+            match poll_fn(|cx| stream.poll_capacity(cx)).await {
+                Some(Ok(0)) => continue,
+                Some(Ok(cap)) => offset += cap.min(remaining),
+                Some(Err(e)) => break e.reason(),
+                None => break None,
+            }
         }
-    }
-    true
+        let chunk = bytes.slice(start..offset);
+        let last = offset == bytes.len();
+        if let Err(e) = stream.send_data(chunk, end_stream && last) {
+            break e.reason();
+        }
+        if last {
+            return Ok(());
+        }
+    };
+    // poll_capacity can just return None on reset. Query the stream once
+    // without waiting for another frame on a failed transport.
+    use std::task::Poll;
+    let reset = poll_fn(|cx| Poll::Ready(stream.poll_reset(cx))).await;
+    Err(match reset {
+        Poll::Ready(Ok(code)) => code,
+        _ => reason.unwrap_or(h2::Reason::CANCEL),
+    })
 }
 
 fn reset_error<'js>(ctx: &Ctx<'js>, code: u32) -> Result<Option<Value<'js>>> {
@@ -881,17 +1097,34 @@ pub fn emit_stream_error_and_close<'js>(
     Http2Stream::terminate(stream, ctx, 2, Some(err.into_value()), emit_aborted, false)
 }
 
-pub async fn pump_h2_recv_stream<'js>(
+pub(super) struct ClientResponse<'a> {
+    pub parts: &'a http::response::Parts,
+    pub shutdown: &'a mut tokio::sync::watch::Receiver<bool>,
+    pub end: Option<crate::wire::ResponseEnd>,
+}
+
+pub(super) async fn pump_h2_recv_stream<'js>(
     ctx: &Ctx<'js>,
     stream: &Class<'js, Http2Stream<'js>>,
     body: &mut h2::RecvStream,
-    mut client_shutdown: Option<&mut tokio::sync::watch::Receiver<bool>>,
+    mut client: Option<ClientResponse<'_>>,
 ) -> Result<(u64, bool)> {
+    let mut reset_after_end = None;
     let mut bytes_read = 0u64;
-    while let Some(chunk_res) = body.data().await {
+    let reader = stream.borrow().progress.clone();
+    loop {
         if stream.borrow().destroyed || stream.borrow().closed {
             return Ok((bytes_read, false));
         }
+        let data = tokio::select! {
+            data = body.data() => data,
+            _ = reader.notified(), if client.is_none() => continue,
+        };
+        // A DATA frame can become ready in the same turn as local close.
+        if stream.borrow().closed {
+            return Ok((bytes_read, false));
+        }
+        let Some(chunk_res) = data else { break };
         match chunk_res {
             Ok(chunk) => {
                 stream.borrow().activity();
@@ -904,20 +1137,20 @@ pub async fn pump_h2_recv_stream<'js>(
                     // synchronously. Never borrow the JS object across await.
                     while ctx.execute_pending_job() {}
                     while stream.borrow().read_blocked && !stream.borrow().closed {
-                        let resume = stream.borrow().resume_notify.clone();
                         // A paused reader cannot reach EOF by itself. Release it
                         // on transport teardown just like explicit destroy().
-                        if let Some(shutdown) = client_shutdown.as_deref_mut() {
+                        if let Some(response) = &mut client {
+                            let shutdown = &mut response.shutdown;
                             if *shutdown.borrow() {
                                 Http2Stream::close_reader(stream.clone(), ctx.clone())?;
                                 return Ok((bytes_read, false));
                             }
                             tokio::select! {
-                                _ = resume.notified() => {},
+                                _ = reader.notified() => {},
                                 _ = shutdown.changed() => {},
                             }
                         } else {
-                            resume.notified().await;
+                            reader.notified().await;
                         }
                     }
                     if stream.borrow().closed {
@@ -927,15 +1160,42 @@ pub async fn pump_h2_recv_stream<'js>(
                 }
             },
             Err(e) => {
+                // A reset after a complete response stops only the upload.
+                // h2 can report the reset in place of EOF. Never infer EOF
+                // from a cancellation alone when DATA may still be missing.
+                let after_end = e.is_remote()
+                    && e.is_reset()
+                    && client
+                        .as_ref()
+                        .and_then(|c| c.end.as_ref())
+                        .is_some_and(|end| end.received());
+                if let Some(response) = client
+                    .as_ref()
+                    .filter(|_| after_end || e.reason() == Some(h2::Reason::NO_ERROR))
+                {
+                    let parts = response.parts;
+                    // A reset that arrived before END_STREAM bypasses h2's
+                    // final length check. Never acknowledge a short response.
+                    let expected = parts
+                        .headers
+                        .get(http::header::CONTENT_LENGTH)
+                        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+                    if stream.borrow().method != "HEAD"
+                        && !matches!(parts.status.as_u16(), 204 | 304)
+                        && expected.is_some_and(|length| length != bytes_read)
+                    {
+                        Http2Stream::reset_by_peer(stream, ctx, h2::Reason::PROTOCOL_ERROR.into())?;
+                        return Ok((bytes_read, false));
+                    }
+                    if after_end {
+                        reset_after_end = e.reason().filter(|r| *r != h2::Reason::NO_ERROR);
+                    }
+                    break;
+                }
                 if let Some(reason) = e.reason() {
                     Http2Stream::reset_by_peer(stream, ctx, reason.into())?;
                 } else {
-                    emit_stream_error_and_close(
-                        ctx,
-                        stream,
-                        &e.to_string(),
-                        client_shutdown.is_none(),
-                    )?;
+                    emit_stream_error_and_close(ctx, stream, &e.to_string(), client.is_none())?;
                 }
                 return Ok((bytes_read, false));
             },
@@ -968,6 +1228,11 @@ pub async fn pump_h2_recv_stream<'js>(
                 .call::<_, ()>((This(stream.clone()), 0))?;
         }
         while ctx.execute_pending_job() {}
+    }
+    if let Some(reason) = reset_after_end {
+        let aborted = !stream.borrow().writable_ended;
+        Http2Stream::finish_response(stream, ctx, aborted, reason.into())?;
+        return Ok((bytes_read, false));
     }
     Ok((bytes_read, true))
 }
@@ -1045,7 +1310,7 @@ impl<'js> Http2Stream<'js> {
     #[qjs(rename = "_read")]
     fn read(&mut self) {
         if std::mem::take(&mut self.read_blocked) {
-            self.resume_notify.notify_waiters();
+            self.progress.notify_waiters();
         }
     }
 
@@ -1203,7 +1468,7 @@ impl<'js> Http2Stream<'js> {
     }
 
     #[qjs(get, enumerable)]
-    fn writable_ended(&self) -> bool {
+    pub(crate) fn writable_ended(&self) -> bool {
         self.writable_ended
     }
 
@@ -1214,7 +1479,7 @@ impl<'js> Http2Stream<'js> {
 
     #[qjs(get, enumerable)]
     fn writable(&self) -> bool {
-        !self.closed && !self.destroyed && !self.writable_ended
+        !self.closed() && !self.destroyed && !self.writable_ended
     }
 
     pub fn write(
@@ -1225,8 +1490,14 @@ impl<'js> Http2Stream<'js> {
         cb: Opt<Function<'js>>,
     ) -> Result<bool> {
         this.borrow().activity();
-        let callback =
-            cb.0.or_else(|| encoding_or_cb.0.and_then(|v| v.into_function()));
+        let encoding = encoding_or_cb.0.as_ref().filter(|v| v.is_string());
+        let callback = cb.0.or_else(|| {
+            encoding_or_cb
+                .0
+                .as_ref()
+                .and_then(Value::as_function)
+                .cloned()
+        });
         if !this.borrow().writable() {
             if this.borrow().writable_ended {
                 let err = Exception::from_message(ctx.clone(), "write after end")?;
@@ -1242,7 +1513,9 @@ impl<'js> Http2Stream<'js> {
                     (state.server_tx.take(), state.server_end.take())
                 };
                 if let Some(tx) = tx {
-                    let _ = tx.send(ServerStreamMsg::ResetAfterWrite(data.unwrap_or_default()));
+                    let _ = tx.send(ServerStreamMsg::ResetAfterWrite(
+                        data.map(WriteChunk::into_bytes).unwrap_or_default(),
+                    ));
                 }
                 Self::terminate(
                     &this,
@@ -1255,29 +1528,73 @@ impl<'js> Http2Stream<'js> {
             }
             return Ok(false);
         }
-        let bytes = value_to_bytes(&ctx, chunk)?;
+        let bytes = value_to_bytes(&ctx, chunk, encoding)?;
         if !bytes.is_empty() {
-            let data = Self::enqueue(&this, &ctx, bytes);
-            let mut stream = this.borrow_mut();
-            let sent = if stream.role == StreamRole::Response {
-                stream.send_server_head(false, true)?;
-                stream
-                    .server_tx
-                    .as_ref()
-                    .is_some_and(|tx| tx.send(ServerStreamMsg::Data(data)).is_ok())
-            } else {
-                stream
-                    .write_tx
-                    .as_ref()
-                    .is_some_and(|tx| tx.send(ClientStreamMsg::Data(data)).is_ok())
-            };
-            if !sent {
+            // Send the first write immediately, as Node does before queueing
+            // further writes from the same turn. Coalesce that queue so a
+            // burst of tiny writes does not trip the peer's DATA frame limit.
+            const FRAME_SIZE: usize = 16 * 1024;
+            let large = bytes.len() >= FRAME_SIZE;
+            if large && !this.borrow_mut().flush_write() {
                 return Ok(false);
+            }
+            let buffered = this.borrow_mut().buffered_write.take();
+            let mut data = if let Some(mut queued) = buffered {
+                Self::track_write(&this, &ctx, bytes.len());
+                queued.bytes.extend_from_slice(&bytes);
+                queued
+            } else {
+                Self::enqueue(&this, &ctx, bytes)
+            };
+            if let Some(cb) = callback {
+                let (done, result) = oneshot::channel();
+                data.callbacks.push(done);
+                this.borrow_mut()
+                    .callbacks
+                    .get_or_insert_default()
+                    .writes
+                    .push_back(cb);
+                let target = this.0.clone();
+                let context = ctx.clone();
+                ctx.spawn_exit_simple(async move {
+                    if result.await.is_ok() {
+                        let cb = {
+                            let mut state = target.borrow_mut();
+                            if state.closed {
+                                return Ok(());
+                            }
+                            state.callbacks.as_mut().and_then(|c| c.writes.pop_front())
+                        };
+                        if let Some(cb) = cb {
+                            let _scope = Self::enter(&target, &context)?;
+                            cb.call::<_, ()>(())?;
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            let mut stream = this.borrow_mut();
+            if stream.role == StreamRole::Response {
+                stream.send_server_head(false, true)?;
+            }
+            let full = data.len() >= FRAME_SIZE;
+            stream.buffered_write = Some(data);
+            if (full || !stream.flush_scheduled) && !stream.flush_write() {
+                return Ok(false);
+            }
+            if !stream.flush_scheduled {
+                stream.flush_scheduled = true;
+                let stream = this.0.clone();
+                ctx.spawn_exit_simple(async move {
+                    let mut state = stream.borrow_mut();
+                    state.flush_scheduled = false;
+                    state.flush_write();
+                    Ok(())
+                });
             }
             drop(stream);
             Self::announce_headers(&this, &ctx)?;
-        }
-        if let Some(cb) = callback {
+        } else if let Some(cb) = callback {
             cb.defer(())?;
         }
         Ok(!this.borrow().need_drain)
@@ -1371,6 +1688,11 @@ impl<'js> Http2Stream<'js> {
         } else if let Some(tx) = &state.write_tx {
             let _ = tx.send(ClientStreamMsg::Trailers(fields));
         }
+        let complete = state.close_after_finish;
+        drop(state);
+        if complete {
+            return Self::complete(&this, &ctx);
+        }
         Ok(())
     }
 
@@ -1380,20 +1702,20 @@ impl<'js> Http2Stream<'js> {
         args: Rest<Value<'js>>,
     ) -> Result<Class<'js, Self>> {
         this.borrow().activity();
-        let mut data_val = None;
-        let mut callback = None;
-        for arg in args.0 {
-            if arg.is_function() {
-                callback = arg.into_function();
-            } else if !arg.is_undefined() && !arg.is_null() && data_val.is_none() {
-                data_val = Some(arg);
-            }
-        }
-        if this.borrow().closed || this.borrow().writable_ended {
+        let data_val = args
+            .0
+            .first()
+            .filter(|v| !v.is_function() && !v.is_undefined() && !v.is_null());
+        let encoding = args.0.get(1).filter(|v| v.is_string());
+        let callback = args.0.iter().find_map(Value::as_function).cloned();
+        if this.borrow().closed() || this.borrow().writable_ended {
             if let Some(cb) = callback {
                 cb.defer(())?;
             }
             return Ok(this.0);
+        }
+        if let Some(cb) = callback {
+            this.borrow_mut().callbacks.get_or_insert_default().end = Some(cb);
         }
         if this.borrow().trailer_state == TrailerState::Waiting {
             // Keep the write side open after the last DATA frame. The finish
@@ -1402,20 +1724,19 @@ impl<'js> Http2Stream<'js> {
                 Self::write(
                     This(this.0.clone()),
                     ctx.clone(),
-                    value,
-                    Opt(None),
+                    value.clone(),
+                    Opt(encoding.cloned()),
                     Opt(None),
                 )?;
             }
             Self::finish(&this, &ctx);
-            if let Some(cb) = callback {
-                cb.defer(())?;
-            }
             return Ok(this.0);
         }
+        this.borrow_mut().flush_write();
         let body = data_val
-            .map(|v| value_to_bytes(&ctx, v))
+            .map(|v| value_to_bytes(&ctx, v.clone(), encoding))
             .transpose()?
+            .filter(|bytes| !bytes.is_empty())
             .map(|bytes| Self::enqueue(&this, &ctx, bytes));
         Self::finish(&this, &ctx);
 
@@ -1438,9 +1759,6 @@ impl<'js> Http2Stream<'js> {
         } else if let Some(tx) = this.borrow().write_tx.as_ref() {
             // RST_STREAM is still valid while waiting for response data.
             let _ = tx.send(ClientStreamMsg::End(body));
-        }
-        if let Some(cb) = callback {
-            cb.defer(())?;
         }
         Ok(this.0)
     }
@@ -1569,8 +1887,11 @@ impl<'js> Http2Stream<'js> {
                     let ctx_done = ctx2.clone();
                     let p_stream_done = push_stream;
                     ctx2.spawn_exit_simple(async move {
-                        let _ = done_rx.await;
-                        Self::complete(&p_stream_done, &ctx_done)?;
+                        if let Some(code) = done_rx.await.unwrap_or(Some(2)) {
+                            Self::reset_by_peer(&p_stream_done, &ctx_done, code)?;
+                        } else {
+                            Self::complete(&p_stream_done, &ctx_done)?;
+                        }
                         Ok(())
                     });
                 },
@@ -1612,6 +1933,12 @@ impl<'js> Http2Stream<'js> {
             } else {
                 Self::add_event_listener_str(this.0.clone(), &ctx, "close", cb, true, false)?;
             }
+        }
+        // end() schedules END_STREAM after this JS turn. A NO_ERROR reset
+        // here would discard queued DATA and the deferred last chunk. The
+        // server pump owns normal completion and waits for both directions.
+        if code == 0 && this.borrow().role == StreamRole::Response && this.borrow().writable_ended {
+            return Ok(());
         }
         let error = reset_error(&ctx, code)?;
         let aborted = !this.borrow().writable_ended;
@@ -1696,6 +2023,17 @@ fn value_to_string<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<String> {
     Ok(s)
 }
 
-fn value_to_bytes<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Vec<u8>> {
+fn value_to_bytes<'js>(
+    ctx: &Ctx<'js>,
+    value: Value<'js>,
+    encoding: Option<&Value<'js>>,
+) -> Result<Vec<u8>> {
+    if let Some(text) = value.as_string() {
+        let label = encoding
+            .and_then(Value::as_string)
+            .map(|s| s.to_string())
+            .transpose()?;
+        return lexe_buffer::encode_string(text, label.as_deref());
+    }
     ObjectBytes::from(ctx, &value)?.into_bytes(ctx)
 }

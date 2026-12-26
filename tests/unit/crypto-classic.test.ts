@@ -512,6 +512,19 @@ describe("crypto classic & KeyObject & X509", () => {
     expect(decRaw.equals(rawBlock)).toBe(true);
   });
 
+  it("keeps generator and encoding positions for binary and string arguments", () => {
+    const prime = getDiffieHellman("modp14").getPrime();
+    const generator = Buffer.from([0, 5, 0]).subarray(1, 2);
+    for (const custom of [
+      createDiffieHellman(prime, generator),
+      createDiffieHellman(prime, "05", "hex"),
+      createDiffieHellman(prime.toString("hex"), "hex", "05", "hex"),
+    ]) {
+      expect(custom.getPrime().equals(prime)).toBe(true);
+      expect(custom.getGenerator("hex")).toBe("05");
+    }
+  });
+
   it("supports DiffieHellman, DiffieHellmanGroup, primes, ChaCha20-Poly1305, and getCipherInfo", async () => {
     const dh1 = getDiffieHellman("modp14");
     const dh2 = getDiffieHellman("modp14");

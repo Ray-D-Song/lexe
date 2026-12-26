@@ -58,6 +58,7 @@ pub struct WorkerIsolateStart {
     pub env_snapshot: CloneWirePayload,
     pub env_mode: WorkerEnvMode,
     pub piped_stdin: bool,
+    pub track_unmanaged_fds: bool,
     pub resource_limits: WorkerResourceLimits,
     pub to_main: UnboundedSender<WorkerToMain>,
     pub from_main: UnboundedReceiver<MainToWorker>,
@@ -122,7 +123,7 @@ pub fn start_thread_inbox_pump(ctx: &Ctx<'_>) {
 
     ctx.spawn(async move {
         let mut channel_closed = false;
-        loop {
+        while !loop_ref.is_stopping() {
             tokio::select! {
                 maybe = rx.recv() => {
                     let Some(item) = maybe else {
@@ -132,7 +133,8 @@ pub fn start_thread_inbox_pump(ctx: &Ctx<'_>) {
                     dispatch_thread_message(&ctx_clone, item);
                 }
                 _ = wait_until_io_unref(Arc::clone(&loop_ref)) => {
-                    while let Ok(item) = rx.try_recv() {
+                    while !loop_ref.is_stopping() {
+                        let Ok(item) = rx.try_recv() else { break };
                         dispatch_thread_message(&ctx_clone, item);
                     }
                     break;
@@ -188,7 +190,12 @@ impl WorkerState {
     }
 }
 
-type WorkerRegistry = Mutex<HashMap<u64, Arc<WorkerState>>>;
+struct RunningWorker {
+    state: Arc<WorkerState>,
+    thread: thread::JoinHandle<()>,
+}
+
+type WorkerRegistry = Mutex<HashMap<u64, RunningWorker>>;
 
 fn registry() -> &'static WorkerRegistry {
     static WORKERS: OnceLock<WorkerRegistry> = OnceLock::new();
@@ -283,6 +290,9 @@ fn spawn_worker<'js>(
         WorkerEnvMode::Snapshot(lexe_utils::env_store::snapshot_env_map(&ctx))
     };
 
+    let track_unmanaged_fds = options
+        .get::<_, Option<bool>>("trackUnmanagedFds")?
+        .unwrap_or(true);
     let piped_stdin = options.get::<_, bool>("stdin").unwrap_or(false);
 
     let resource_limits = if let Ok(rl_obj) = options.get::<_, Object>("lexeResourceLimits") {
@@ -308,8 +318,10 @@ fn spawn_worker<'js>(
     let stack_size = resource_limits
         .thread_stack_bytes()
         .ok_or_else(|| lexe_utils::error::out_of_range(&ctx, "worker stackSizeMb is too large"))?;
-    let worker_wire = serialize(&ctx, worker_data, Opt(worker_transfer))?;
     let env_wire = serialize(&ctx, env_snapshot, Opt(None))?;
+    // Serializing workerData commits transfers, so do all other fallible
+    // option conversions first.
+    let worker_wire = serialize(&ctx, worker_data, Opt(worker_transfer))?;
 
     let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed);
     let (to_main_tx, mut to_main_rx) = unbounded_channel::<WorkerToMain>();
@@ -337,7 +349,7 @@ fn spawn_worker<'js>(
         id: thread_id,
     });
 
-    thread::Builder::new()
+    let thread = thread::Builder::new()
         .name(format!("lexe-worker-{thread_id}"))
         .stack_size(stack_size)
         .spawn({
@@ -354,6 +366,7 @@ fn spawn_worker<'js>(
                     env_snapshot: env_wire,
                     env_mode,
                     piped_stdin,
+                    track_unmanaged_fds,
                     resource_limits,
                     to_main: to_main_tx,
                     from_main: to_worker_rx,
@@ -362,36 +375,53 @@ fn spawn_worker<'js>(
                 });
             }
         })
-        .inspect_err(|_| unregister_thread_inbox(thread_id))
-        .or_throw(&ctx)?;
-    registry().lock().unwrap().insert(thread_id, state.clone());
+        .map_err(|error| {
+            unregister_thread_inbox(thread_id);
+            loop_ref.unreference();
+            messaging_error(&ctx, "ERR_WORKER_INIT_FAILED", &error.to_string())
+        })?;
+    registry().lock().unwrap().insert(
+        thread_id,
+        RunningWorker {
+            state: state.clone(),
+            thread,
+        },
+    );
 
     let out = Object::new(ctx.clone())?;
     out.set("threadId", thread_id)?;
 
-    let state_post = state.clone();
+    // A JS Worker can outlive its thread. The mailbox stores the receiver's
+    // last waker, which in turn owns the worker's I/O driver. Only the
+    // registry and event pump should keep the mailbox alive.
+    let handle = Arc::downgrade(&state);
+    let state_post = handle.clone();
     out.set(
         "postMessage",
         Func::from(
             move |ctx: Ctx<'js>, data: Value<'js>, transfer: Opt<Value<'js>>| {
                 let wire = serialize(&ctx, data, transfer_options(transfer))?;
-                let _ = state_post.to_worker.send(MainToWorker::Message(wire));
+                if let Some(state) = state_post.upgrade() {
+                    let _ = state.to_worker.send(MainToWorker::Message(wire));
+                }
                 Ok::<(), rquickjs::Error>(())
             },
         ),
     )?;
 
-    let state_snapshot = state.clone();
+    let state_snapshot = handle.clone();
     out.set(
         "getHeapSnapshot",
         Func::from(rquickjs::prelude::Async(
             move |ctx: Ctx<'js>, filename: String| {
-                let sender = state_snapshot.to_worker.clone();
+                let worker = state_snapshot.clone();
                 async move {
                     let (response, receiver) = tokio::sync::oneshot::channel();
-                    sender
-                        .send(MainToWorker::HeapSnapshot { filename, response })
-                        .map_err(|_| {
+                    let request = MainToWorker::HeapSnapshot { filename, response };
+                    worker
+                        .upgrade()
+                        .and_then(|state| state.to_worker.send(request).ok())
+                        .ok_or_else(|| {
                             rquickjs::Exception::throw_message(&ctx, "worker is not running")
                         })?;
                     receiver
@@ -408,29 +438,34 @@ fn spawn_worker<'js>(
         )),
     )?;
 
-    let state_term = state.clone();
+    let state_term = handle.clone();
     out.set(
         "terminate",
         Func::from(move || {
-            state_term.stop();
+            if let Some(state) = state_term.upgrade() {
+                state.stop();
+            }
         }),
     )?;
 
-    let state_stdin = state.clone();
+    let state_stdin = handle.clone();
     out.set(
         "writeStdin",
         Func::from(move |ctx: Ctx<'js>, chunk: Value<'js>| {
             let bytes = extract_chunk_bytes(&ctx, &chunk)?;
-            let _ = state_stdin.to_worker.send(MainToWorker::StdinData(bytes));
+            if let Some(state) = state_stdin.upgrade() {
+                let _ = state.to_worker.send(MainToWorker::StdinData(bytes));
+            }
             Ok::<(), rquickjs::Error>(())
         }),
     )?;
 
-    let state_stdin_end = state.clone();
     out.set(
         "endStdin",
         Func::from(move || {
-            let _ = state_stdin_end.to_worker.send(MainToWorker::StdinEnd);
+            if let Some(state) = handle.upgrade() {
+                let _ = state.to_worker.send(MainToWorker::StdinEnd);
+            }
             Ok::<(), rquickjs::Error>(())
         }),
     )?;
@@ -453,8 +488,8 @@ fn spawn_worker<'js>(
         }),
     )?;
 
-    // Only the receive task roots the JS callback. It must finish before its
-    // parent VM goes away, even if that VM is itself a terminating worker.
+    // A message listener can exit its own isolate synchronously. Check the
+    // stop state between messages, even when the receiver is always ready.
     let ctx_events = ctx.clone();
     ctx.spawn(async move {
         let mut stopping = false;
@@ -463,7 +498,7 @@ fn spawn_worker<'js>(
                 event = to_main_rx.recv() => match event {
                     Some(WorkerToMain::Exit { code, .. }) => break code,
                     None => break 1,
-                    Some(event) if !stopping => {
+                    Some(event) if !stopping && !loop_ref.is_stopping() => {
                         if let Err(err) = dispatch_worker_event(&ctx_events, &on_event, event).catch(&ctx_events) {
                             lexe_context::report_callback_error(&ctx_events, err);
                         }
@@ -478,8 +513,9 @@ fn spawn_worker<'js>(
         };
         unregister_thread_inbox(thread_id);
         registry().lock().unwrap().remove(&thread_id);
+        drop(state);
         loop_ref.unreference();
-        if !stopping {
+        if !stopping && !loop_ref.is_stopping() {
             if let Err(err) = on_event.call::<_, ()>(("exit", code)).catch(&ctx_events) {
                 lexe_context::report_callback_error(&ctx_events, err);
             }
@@ -511,13 +547,24 @@ pub fn set_worker_parent_channel(tx: UnboundedSender<WorkerToMain>) {
     PARENT_TO_MAIN.with(|c| *c.borrow_mut() = Some(tx));
 }
 
-/// Request shutdown only for direct children of this isolate. Their event
-/// pumps release the remaining registry entries after executor teardown.
+/// Stop direct children without polling any more JS callbacks. A worker
+/// must finish its own children before reporting exit to its parent.
 pub fn shutdown_workers() {
     let parent = worker_thread_id();
-    for worker in registry().lock().unwrap().values() {
-        if worker.parent_id == parent {
-            worker.stop();
+    let children: Vec<_> = registry()
+        .lock()
+        .unwrap()
+        .extract_if(|_, child| child.state.parent_id == parent)
+        .collect();
+    for (_, child) in &children {
+        child.state.stop();
+    }
+    // Never hold the registry lock while a descendant is tearing down.
+    // The main process has its own bounded shutdown in the CLI.
+    if !worker_is_main_thread() {
+        for (id, child) in children {
+            let _ = child.thread.join();
+            unregister_thread_inbox(id);
         }
     }
 }
@@ -653,7 +700,7 @@ fn worker_broadcast_env<'js>(ctx: Ctx<'js>, key: Value<'js>, value: Value<'js>) 
     let key_wire = serialize(&ctx, key, Opt(None))?;
     let value_wire = serialize(&ctx, value, Opt(None))?;
     for worker in registry().lock().unwrap().values() {
-        let _ = worker.to_worker.send(MainToWorker::EnvPatch {
+        let _ = worker.state.to_worker.send(MainToWorker::EnvPatch {
             key: key_wire.clone(),
             value: value_wire.clone(),
         });
@@ -669,10 +716,16 @@ pub fn worker_thread_id_ctx(_ctx: Ctx<'_>) -> u64 {
     worker_thread_id()
 }
 
+fn is_untransferable<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<bool> {
+    lexe_utils::clone::is_marked(&ctx, &value, true)
+}
+
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     lexe_events::init(ctx)?;
     lexe_exceptions::init(ctx)?;
     port_hub::register_codecs();
+    <port_hub::PortSlot as lexe_utils::primordials::Primordial>::init(ctx)?;
+    lexe_utils::clone::init_clone_marks(ctx)?;
 
     let globals = ctx.globals();
     if !globals.contains_key("BroadcastChannel")? {
@@ -680,6 +733,12 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         BroadcastChannel::install_prototype(ctx, &globals)?;
     }
 
+    globals.set("__lexeMarkObject", Func::from(lexe_utils::clone::mark))?;
+    globals.set("__lexeIsUntransferable", Func::from(is_untransferable))?;
+    globals.set(
+        "__lexeInstallPortCodec",
+        Func::from(port_hub::install_codec),
+    )?;
     globals.set("__lexePortCreatePair", Func::from(port_hub::create_pair))?;
     globals.set("__lexePortReceive", Func::from(port_hub::receive_message))?;
     globals.set(

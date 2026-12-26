@@ -286,19 +286,12 @@ describe("transferableAbortController and transferableAbortSignal", () => {
     expect(clonedSig).not.toBe(ac.signal);
     expect(clonedSig.aborted).toBe(false);
 
-    // Re-transferring detached signal throws DataCloneError; non-transferred AbortSignal throws DataCloneError.
-    let detachedErr: any;
-    try {
-      structuredClone(ac.signal, { transfer: [ac.signal] });
-    } catch (e) {
-      detachedErr = e;
-    }
-    expect(detachedErr?.name).toBe("DataCloneError");
-
+    const second = structuredClone(ac.signal, { transfer: [ac.signal] });
+    expect(second).not.toBe(clonedSig);
     const plain = new AbortController().signal;
     let plainErr: any;
     try {
-      structuredClone(plain);
+      structuredClone(plain, { transfer: [plain] });
     } catch (e) {
       plainErr = e;
     }
@@ -312,6 +305,7 @@ describe("transferableAbortController and transferableAbortSignal", () => {
     await new Promise((r) => setTimeout(r, 15));
     expect(clonedSig.aborted).toBe(true);
     expect(clonedSig.reason).toBe("stop-now");
+    expect(second.reason).toBe("stop-now");
     expect(fired).toBe(true);
 
     // Cross-worker propagation with transferableAbortSignal(new AbortController().signal)

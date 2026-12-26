@@ -9,7 +9,6 @@ use lexe_context::CtxExtension;
 use lexe_events::{EmitError, Emitter, EventEmitter, EventList};
 use lexe_utils::{
     bytes::ObjectBytes,
-    error::ErrorExtensions,
     event_loop::{self, EventLoopRef},
     result::ResultExt,
 };
@@ -361,48 +360,18 @@ where
     fn do_write_encoded(
         this: This<Class<'js, Self>>,
         ctx: Ctx<'js>,
-        mut value: Value<'js>,
+        value: Value<'js>,
         encoding_or_cb: Option<Value<'js>>,
         cb: Option<Function<'js>>,
         flush: bool,
     ) -> Result<bool> {
-        let mut encoding: Option<String> = None;
-        let callback = if let Some(explicit) = cb {
-            if let Some(enc_val) = encoding_or_cb {
-                if let Some(s) = enc_val.as_string() {
-                    encoding = Some(s.to_string()?);
-                }
-            }
-            Some(explicit)
-        } else if let Some(enc_or_cb) = encoding_or_cb {
-            if let Some(f) = enc_or_cb.as_function().cloned() {
-                Some(f)
-            } else {
-                if let Some(s) = enc_or_cb.as_string() {
-                    encoding = Some(s.to_string()?);
-                }
-                None
-            }
-        } else {
-            None
-        };
-
-        if value.is_string() {
-            if let Some(ref enc) = encoding {
-                if !enc.is_empty()
-                    && !enc.eq_ignore_ascii_case("utf8")
-                    && !enc.eq_ignore_ascii_case("utf-8")
-                {
-                    if let Ok(encode_fn) = ctx.eval::<Function, _>(
-                        "(str, enc) => typeof Buffer !== 'undefined' ? Buffer.from(str, enc) : str",
-                    ) {
-                        value = encode_fn.call((value, enc.as_str()))?;
-                    }
-                }
-            }
-        }
-
-        Self::do_write(this, ctx, value, Opt(Some(callback)), flush)
+        let encoding = encoding_or_cb
+            .as_ref()
+            .and_then(Value::as_string)
+            .map(|label| label.to_string())
+            .transpose()?;
+        let callback = cb.or_else(|| encoding_or_cb.and_then(Value::into_function));
+        Self::queue_write(this, ctx, value, encoding.as_deref(), callback, flush)
     }
 
     fn do_write(
@@ -412,8 +381,17 @@ where
         cb: Opt<Option<Function<'js>>>,
         flush: bool,
     ) -> Result<bool> {
-        let callback = cb.0.flatten();
+        Self::queue_write(this, ctx, value, None, cb.0.flatten(), flush)
+    }
 
+    fn queue_write(
+        this: This<Class<'js, Self>>,
+        ctx: Ctx<'js>,
+        value: Value<'js>,
+        encoding: Option<&str>,
+        callback: Option<Function<'js>>,
+        flush: bool,
+    ) -> Result<bool> {
         let already_ended = {
             let borrow = this.borrow();
             let inner = borrow.inner();
@@ -432,7 +410,11 @@ where
 
         // Own the encoded bytes across await. A JS view can be detached while
         // the pipe is full. Count the in-flight write until it completes too.
-        let bytes = ObjectBytes::from(&ctx, &value)?.into_bytes(&ctx)?;
+        let bytes = if let Some(text) = value.as_string() {
+            lexe_buffer::encode_string(text, encoding)?
+        } else {
+            ObjectBytes::from(&ctx, &value)?.into_bytes(&ctx)?
+        };
         let size = bytes.len();
         let mut borrow = this.borrow_mut();
         let inner = borrow.inner_mut();
@@ -564,9 +546,9 @@ where
                                             result = async {
                                                 writer.write_all(&data).await?;
                                                 if flush {
-                                                    writer.flush().await.or_throw(&ctx3)?;
+                                                    writer.flush().await?;
                                                 }
-                                                Ok::<_, Error>(())
+                                                Ok::<_, std::io::Error>(())
                                             } => result,
                                             // Never wait on a backpressured peer after destroy.
                                             error = destroy_rx.recv() => {
@@ -594,13 +576,28 @@ where
                                                     () = cb.call(())?;
                                                 }
                                             },
+                                            Err(_) if this2.borrow().inner().is_destroyed => {
+                                                // destroy() can close the transport just before a
+                                                // queued write gets its first poll. Preserve the
+                                                // caller's reason, including a clean shutdown.
+                                                set_destroyed_and_error(
+                                                    &mut is_destroyed, &mut error_value, destroy_rx.recv().await,
+                                                );
+                                                break;
+                                            }
                                             Err(err) => {
-                                                let err2 = Exception::throw_message(&ctx3, &err.to_string());
+                                                // Keep one error object. Throwing before calling
+                                                // JS would let a callback consume the exception.
+                                                let error = Exception::from_message(ctx3.clone(), &err.to_string())?;
                                                 if let Some(cb) = cb {
-                                                    let err = err.into_value(&ctx3)?;
-                                                    () = cb.call((err,))?;
+                                                    let owned = this2.borrow().js_owner(&ctx3).is_some();
+                                                    cb.call::<_, ()>((error.clone(),))?;
+                                                    if owned {
+                                                        // The Duplex's _write callback reports it.
+                                                        return Ok(());
+                                                    }
                                                 }
-                                                return Err(err2);
+                                                return Err(error.throw());
                                             }
                                         }
                                     },

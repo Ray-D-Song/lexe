@@ -136,6 +136,7 @@ mod openssl_client {
                     lexe_tls::build_client_config(lexe_tls::BuildClientConfigOptions {
                         reject_unauthorized: true,
                         ca: None,
+                        allow_partial_trust_chain: false,
                     })?
                 },
                 Err(e) => return Err(e.to_string().into()),
@@ -184,6 +185,7 @@ pub(crate) fn connector_for_request(
     let config = lexe_tls::build_client_config(lexe_tls::BuildClientConfigOptions {
         reject_unauthorized: options.reject_unauthorized.unwrap_or(true),
         ca: options.ca,
+        allow_partial_trust_chain: options.allow_partial_trust_chain,
     })
     .map_err(|err| rquickjs::Exception::throw_message(ctx, &err.to_string()))?;
     build_connector(Some(config), allow_h2)

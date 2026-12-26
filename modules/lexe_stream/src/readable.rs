@@ -70,6 +70,7 @@ pub struct ReadableStreamInner<'js> {
     is_closed: bool,
     errored: bool,
     buffer: BytearrayBuffer,
+    decoder: lexe_string_decoder::StreamDecoder,
     emit_close: bool,
     state: ReadableState,
     high_water_mark: AtomicUsize,
@@ -92,10 +93,11 @@ impl<'js> ReadableStreamInner<'js> {
             match event.as_ref() {
                 "data" => {
                     if added {
-                        if self.state == ReadableState::Paused {
-                            let _ = self.data_listener_attached_tx.send(());
+                        // The reader may be parked before the very first listener.
+                        let _ = self.data_listener_attached_tx.send(());
+                        if !self.paused.load(Ordering::Acquire) {
+                            self.state = ReadableState::Flowing;
                         }
-                        self.state = ReadableState::Flowing;
                         self.listener = Some("data");
                     } else {
                         self.listener = None;
@@ -128,6 +130,7 @@ impl<'js> ReadableStreamInner<'js> {
             is_ended: false,
             data_listener_attached_tx: listener_attached_tx,
             buffer: BytearrayBuffer::new(DEFAULT_BUFFER_SIZE),
+            decoder: Default::default(),
             state: ReadableState::Init,
             high_water_mark: DEFAULT_BUFFER_SIZE.into(),
             listener: None,
@@ -237,6 +240,7 @@ where
             .or_throw_msg(ctx, &["Prototype for ", Self::NAME, " not found"].concat())?;
 
         proto.set("read", Func::from(Self::js_read))?;
+        proto.set("setEncoding", Func::from(Self::set_encoding))?;
 
         proto.set("destroy", Func::from(Self::destroy))?;
 
@@ -254,10 +258,6 @@ where
   Object.defineProperty(proto, "__lexeReadableHooked", { value: true });
 
   const kPipes = Symbol("lexe.readable.pipes");
-  const kDecoder = Symbol("lexe.readable.decoder");
-  const kEncoding = Symbol("lexe.readable.encoding");
-  const kWrappedListeners = Symbol("lexe.readable.wrapped");
-
   Object.defineProperties(proto, {
     readable: { get() { const s = stateFn.call(this); return !s[0] && !s[1]; }, enumerable: true, configurable: true },
     readableEnded: { get() { return stateFn.call(this)[0]; }, enumerable: true, configurable: true },
@@ -265,39 +265,10 @@ where
     closed: { get() { return stateFn.call(this)[2]; }, enumerable: true, configurable: true },
     readableFlowing: { get() { return stateFn.call(this)[3]; }, enumerable: true, configurable: true },
     readableObjectMode: { value: false, enumerable: true, configurable: true },
+    readableEncoding: { get() { return stateFn.call(this)[4] ?? null; }, configurable: true },
+    readableLength: { get() { return stateFn.call(this)[5]; }, configurable: true },
+    readableHighWaterMark: { get() { return stateFn.call(this)[6]; }, configurable: true },
   });
-
-  function decodeChunk(stream, chunk) {
-    if (chunk === null || chunk === undefined) return chunk;
-    const dec = stream[kDecoder];
-    if (!dec) return chunk;
-    if (typeof chunk === "string") return chunk;
-    if (typeof dec.write === "function") return dec.write(chunk);
-    if (typeof dec.decode === "function") return dec.decode(chunk, { stream: true });
-    return Buffer.isBuffer(chunk) ? chunk.toString(stream[kEncoding]) : chunk;
-  }
-
-  const origRead = proto.read;
-  if (typeof origRead === "function") {
-    proto.read = function (size) {
-      const chunk = origRead.call(this, size);
-      return decodeChunk(this, chunk);
-    };
-  }
-
-  proto.setEncoding = function (encoding) {
-    const enc = String(encoding);
-    this[kEncoding] = enc;
-    if (typeof require === "function") {
-      try {
-        const { StringDecoder } = require("node:string_decoder");
-        this[kDecoder] = new StringDecoder(enc);
-        return this;
-      } catch {}
-    }
-    this[kDecoder] = new TextDecoder(enc);
-    return this;
-  };
 
   proto.pipe = function (dest, options) {
     const src = this;
@@ -415,39 +386,14 @@ where
     const orig = proto[m];
     if (typeof orig !== "function") continue;
     proto[m] = function (ev, listener) {
-      if (ev === "data" && typeof listener === "function") {
-        let map = this[kWrappedListeners];
-        if (!map) {
-          map = new WeakMap();
-          this[kWrappedListeners] = map;
-        }
-        let wrapped = map.get(listener);
-        if (!wrapped) {
-          const stream = this;
-          wrapped = function (chunk) {
-            return listener.call(this, decodeChunk(stream, chunk));
-          };
-          map.set(listener, wrapped);
-        }
-        const ret = orig.call(this, ev, wrapped);
+      if ((ev === "data" || ev === "readable") && typeof listener === "function") {
+        const ret = orig.call(this, ev, listener);
         queueMicrotask(() => {
           try {
-            if (!this.isPaused()) drainFn.call(this);
+            if (ev === "readable" || !this.isPaused()) drainFn.call(this);
           } catch {}
         });
         return ret;
-      }
-      return orig.call(this, ev, listener);
-    };
-  }
-
-  for (const m of ["off", "removeListener"]) {
-    const orig = proto[m];
-    if (typeof orig !== "function") continue;
-    proto[m] = function (ev, listener) {
-      if (ev === "data" && typeof listener === "function" && this[kWrappedListeners]) {
-        const wrapped = this[kWrappedListeners].get(listener);
-        if (wrapped) return orig.call(this, ev, wrapped);
       }
       return orig.call(this, ev, listener);
     };
@@ -509,6 +455,9 @@ where
             ReadableState::Paused => false.into_js(&ctx)?,
         };
         arr.set(3, flowing)?;
+        arr.set(4, inner.decoder.encoding())?;
+        arr.set(5, inner.buffer.len() + inner.decoder.buffered_units())?;
+        arr.set(6, inner.high_water_mark.load(Ordering::Relaxed))?;
         arr.into_js(&ctx)
     }
 
@@ -563,12 +512,71 @@ where
         Self::read(this, ctx, Opt(size.0.flatten()))
     }
 
-    fn read(this: This<Class<'js, Self>>, ctx: Ctx<'js>, size: Opt<usize>) -> Result<Value<'js>> {
-        if let Some(data) = this.borrow().inner().buffer.read(size.0) {
-            return Buffer(data).into_js(&ctx);
-        }
+    fn set_encoding(
+        this: This<Class<'js, Self>>,
+        ctx: Ctx<'js>,
+        label: Opt<Option<rquickjs::CString<'js>>>,
+    ) -> Result<Class<'js, Self>> {
+        this.borrow_mut().inner_mut().decoder.set(ctx, label)?;
+        Ok(this.0)
+    }
 
-        Ok(Null.into_value(ctx))
+    fn read(this: This<Class<'js, Self>>, ctx: Ctx<'js>, size: Opt<usize>) -> Result<Value<'js>> {
+        let mut stream = this.borrow_mut();
+        let inner = stream.inner_mut();
+        let size = size.0;
+        lexe_string_decoder::StreamDecoder::check_size(&ctx, size)?;
+        if let Some(n) = size {
+            inner
+                .high_water_mark
+                .fetch_max(n.next_power_of_two(), Ordering::Relaxed);
+        }
+        if size == Some(0) {
+            return Ok(Null.into_value(ctx));
+        }
+        let bytes = if inner.decoder.encoding().is_some() {
+            if size.is_some_and(|n| n <= inner.decoder.buffered_units()) {
+                Vec::new()
+            } else {
+                inner.buffer.read(None).unwrap_or_default()
+            }
+        } else {
+            inner.buffer.read(size).unwrap_or_default()
+        };
+        let eof = inner.buffer.is_closed() && inner.buffer.is_empty();
+        let value = inner.decoder.read(&ctx, bytes, eof, size)?;
+        // A consumer can drain buffered data or increase its requested size
+        // while the producer is parked at the previous high water mark.
+        if inner.data_listener_attached_tx.is_empty() {
+            let _ = inner.data_listener_attached_tx.send(());
+        }
+        Ok(value)
+    }
+
+    fn emit_data(this: Class<'js, Self>, ctx: &Ctx<'js>, bytes: Vec<u8>, eof: bool) -> Result<()> {
+        let chunk = this
+            .borrow_mut()
+            .inner_mut()
+            .decoder
+            .read(ctx, bytes, eof, None)?;
+        if !chunk.is_null() {
+            Self::emit_str(this, ctx, "data", vec![chunk], false)?;
+        }
+        Ok(())
+    }
+
+    // After exit, an untouched pipe still has to reach EOF before the child
+    // emits close. Never override a consumer's pause or readable listener.
+    fn finish_unconsumed(this: Class<'js, Self>, ctx: &Ctx<'js>) -> Result<()> {
+        let unconsumed = {
+            let borrow = this.borrow();
+            let inner = borrow.inner();
+            !inner.is_destroyed && !inner.is_ended && !inner.has_consumer()
+        };
+        if unconsumed {
+            Self::resume(This(this), ctx.clone())?;
+        }
+        Ok(())
     }
 
     fn drain(this: Class<'js, Self>, ctx: &Ctx<'js>) -> Result<()> {
@@ -579,24 +587,13 @@ where
 
         if let Some(listener) = listener {
             let ba_buffer = inner.buffer.clone();
-            if !ba_buffer.is_empty() {
+            if !ba_buffer.is_empty() || inner.decoder.buffered_units() > 0 {
                 drop(borrow);
-                let args = match listener {
-                    "data" => {
-                        let buffer = ba_buffer.read(None).unwrap_or_default();
-                        if buffer.is_empty() {
-                            return Ok(());
-                        }
-                        vec![Buffer(buffer).into_js(ctx)?]
-                    },
-                    "readable" => {
-                        vec![]
-                    },
-                    _ => {
-                        vec![]
-                    },
-                };
-                Self::emit_str(this, ctx, listener, args, false)?;
+                if listener == "data" {
+                    Self::emit_data(this, ctx, ba_buffer.read(None).unwrap_or_default(), false)?;
+                } else {
+                    Self::emit_str(this, ctx, listener, vec![], false)?;
+                }
             }
         }
         Ok(())
@@ -674,6 +671,7 @@ where
             drop(borrow);
 
             let read_function = async move {
+                let read_size: Option<Function> = owner.get("_nextReadSize")?;
                 let mut reader = Some(BufReader::new(readable));
                 let mut buffer = Vec::<u8>::with_capacity(DEFAULT_BUFFER_SIZE);
                 let mut error_value = None;
@@ -717,17 +715,37 @@ where
                             }
                         }
 
+                        // net.Socket's optional onread view can be smaller than
+                        // our read buffer. Keep unread bytes in the BufReader.
+                        let size = match &read_size {
+                            Some(get) => get.call::<_, u32>(())? as u64,
+                            None => u64::MAX,
+                        };
+                        let mut limited = reader.as_mut().expect("reader").take(size);
                         tokio::select! {
-                            result = reader.as_mut().expect("reader").read_buf(&mut buffer) => {
+                            // A local destroy shuts the socket down before the read task
+                            // runs again. Do not turn that shutdown into a peer reset
+                            // or deliver buffered data after cancellation.
+                            biased;
+                            error = destroy_rx.recv() => {
+                                set_destroyed_and_error(&mut is_destroyed, &mut error_value, error);
+                                break;
+                            }
+                            _ = handoff_rx.recv() => {
+                                if complete_readable_handoff(
+                                    &mut reader,
+                                    &ba_buffer,
+                                    &mut buffer,
+                                    &handoff_waiter,
+                                )? {
+                                    handoff_completed2.store(true, Ordering::SeqCst);
+                                    return Ok(());
+                                }
+                            }
+                            result = limited.read_buf(&mut buffer) => {
                                 let bytes_read = match result {
                                     Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {
-                                        let error = lexe_utils::error::system_error(&ctx3, "read ECONNRESET")?;
-                                        let obj = error.as_object();
-                                        obj.set("code", "ECONNRESET")?;
-                                        obj.set("syscall", "read")?;
-                                        if let Some(errno) = err.raw_os_error() {
-                                            obj.set("errno", -errno)?;
-                                        }
+                                        let error = lexe_utils::error::read_connection_reset(&ctx3, err.raw_os_error())?;
                                         return Err(error.throw());
                                     },
                                     other => other.or_throw(&ctx3)?,
@@ -772,32 +790,11 @@ where
                                     None => {
                                         // No `push` on the owner after all;
                                         // fall back to the classic signal.
-                                        Self::emit_str(
-                                            this2.clone(),
-                                            &ctx3,
-                                            "data",
-                                            vec![Buffer(buffer.clone()).into_js(&ctx3)?],
-                                            false
-                                        )?;
+                                        Self::emit_data(this2.clone(), &ctx3, buffer.clone(), false)?;
                                     }
                                 }
                                 buffer.clear();
 
-                                if complete_readable_handoff(
-                                    &mut reader,
-                                    &ba_buffer,
-                                    &mut buffer,
-                                    &handoff_waiter,
-                                )? {
-                                    handoff_completed2.store(true, Ordering::SeqCst);
-                                    return Ok(());
-                                }
-                            }
-                            error = destroy_rx.recv() => {
-                                set_destroyed_and_error(&mut is_destroyed, &mut error_value, error);
-                                break;
-                            }
-                            _ = handoff_rx.recv() => {
                                 if complete_readable_handoff(
                                     &mut reader,
                                     &ba_buffer,
@@ -919,7 +916,6 @@ where
             let ba_buffer = inner.buffer.clone();
             let handoff_waiter = inner.handoff_waiter.clone();
             let mut handoff_rx = inner.handoff_notify.subscribe();
-            let mut has_data = false;
             drop(borrow);
 
             let read_function = async move {
@@ -929,202 +925,79 @@ where
                 let io_loop_ref = io_loop_ref;
 
                 if !is_ended && !is_destroyed {
-                    if complete_readable_handoff(
-                        &mut reader,
-                        &ba_buffer,
-                        &mut buffer,
-                        &handoff_waiter,
-                    )?
-                    {
-                        handoff_completed2.store(true, Ordering::SeqCst);
-                        return Ok(());
-                    }
-
                     loop {
-                        if let Some(ref lr) = io_loop_ref {
-                            if !event_loop::keeps_event_loop_alive(lr) {
-                                break;
-                            }
+                        if io_loop_ref.as_ref().is_some_and(|lr| !event_loop::keeps_event_loop_alive(lr)) {
+                            break;
                         }
-
                         if complete_readable_handoff(
-                            &mut reader,
-                            &ba_buffer,
-                            &mut buffer,
-                            &handoff_waiter,
-                        )?
-                        {
+                            &mut reader, &ba_buffer, &mut buffer, &handoff_waiter,
+                        )? {
                             handoff_completed2.store(true, Ordering::SeqCst);
                             return Ok(());
                         }
 
+                        let (flowing, buffered, pending, high_water_mark) = {
+                            let borrow = this2.borrow();
+                            let inner = borrow.inner();
+                            (inner.state == ReadableState::Flowing,
+                             ba_buffer.len() + inner.decoder.buffered_units(),
+                             inner.decoder.has_pending(),
+                             inner.high_water_mark.load(Ordering::Relaxed))
+                        };
+                        let eof = ba_buffer.is_closed();
+                        if flowing && (buffered != 0 || (eof && pending)) {
+                            let queued = ba_buffer.read(None).unwrap_or_default();
+                            Self::emit_data(this2.clone(), &ctx3, queued, eof)?;
+                            continue;
+                        }
+                        if eof && buffered == 0 && !pending {
+                            break;
+                        }
+
+                        // A paused stream keeps at most one read beyond its high
+                        // water mark. Park the producer instead of dropping output.
+                        // A handoff can always take the queued prefix in order.
                         tokio::select! {
                             _ = async {
                                 if let Some(lr) = io_loop_ref.clone() {
                                     event_loop::wait_until_io_unref(lr).await;
                                 }
-                            }, if io_loop_ref.is_some() => {
-                                break;
-                            }
-                            result = reader.as_mut().expect("reader").read_buf(&mut buffer) => {
-                                let bytes_read = result.or_throw(&ctx3)?;
-
-                                let mut state = this2.borrow().inner().state.clone();
-                                if !has_data && state == ReadableState::Init && bytes_read > 0 {
-                                    this2.borrow_mut().inner_mut().state = ReadableState::Paused;
-                                    state =  ReadableState::Paused;
-                                    has_data = true;
-                                }
-
-                                match state {
-                                    ReadableState::Flowing => {
-                                        if let Some(buffered) = ba_buffer.read(None) {
-                                            if !buffered.is_empty() {
-                                                let mut merged = buffered;
-                                                merged.extend_from_slice(&buffer);
-                                                buffer = merged;
-                                            }
-                                        }
-
-                                        if buffer.is_empty() {
-                                            if complete_readable_handoff(
-                                                &mut reader,
-                                                &ba_buffer,
-                                                &mut buffer,
-                                                &handoff_waiter,
-                                            )?
-                                            {
-                                                handoff_completed2.store(true, Ordering::SeqCst);
-                                                return Ok(());
-                                            }
-                                            break;
-                                        }
-
-                                        Self::emit_str(
-                                            this2.clone(),
-                                            &ctx3,
-                                            "data",
-                                            vec![Buffer(buffer.clone()).into_js(&ctx3)?],
-                                            false
-                                        )?;
-                                        buffer.clear();
-                                    },
-                                    ReadableState::Paused => {
-                                        if bytes_read == 0 {
-                                            if complete_readable_handoff(
-                                                &mut reader,
-                                                &ba_buffer,
-                                                &mut buffer,
-                                                &handoff_waiter,
-                                            )?
-                                            {
-                                                handoff_completed2.store(true, Ordering::SeqCst);
-                                                return Ok(());
-                                            }
-                                            break;
-                                        } else if !this2.borrow().inner().has_consumer() {
-                                            // Buffer initial bytes up to the high-water mark so an
-                                            // async consumer attaching on a later tick (e.g. `.pipe`)
-                                            // receives early output, without blocking unconsumed pipes.
-                                            let avail =
-                                                DEFAULT_BUFFER_SIZE.saturating_sub(ba_buffer.len());
-                                            if avail > 0 && !buffer.is_empty() {
-                                                let take = buffer.len().min(avail);
-                                                ba_buffer.write_forced(&buffer[..take]);
-                                            }
-                                            buffer.clear();
-                                            buffer.reserve(DEFAULT_BUFFER_SIZE);
-                                        } else {
-                                            let write_buffer_future = ba_buffer.write_consuming(&mut buffer);
-                                            Self::emit_str(
-                                                this2.clone(),
-                                                &ctx3,
-                                                "readable",
-                                                vec![],
-                                                false
-                                            )?;
-                                            let mut handoff_requested = false;
-                                            tokio::select!{
-                                                capacity = write_buffer_future => {
-                                                    buffer.clear();
-                                                    buffer.reserve(buffer.capacity()-capacity);
-                                                }
-                                                error = destroy_rx.recv()  => {
-                                                    set_destroyed_and_error(&mut is_destroyed,  &mut error_value, error);
-                                                    break;
-                                                }
-                                                _ = listener_attached_tx.recv() => {}
-                                                _ = handoff_rx.recv() => {
-                                                    handoff_requested = true;
-                                                }
-                                            }
-                                            if handoff_requested
-                                                && complete_readable_handoff(
-                                                    &mut reader,
-                                                    &ba_buffer,
-                                                    &mut buffer,
-                                                    &handoff_waiter,
-                                                )?
-                                            {
-                                                handoff_completed2.store(true, Ordering::SeqCst);
-                                                return Ok(());
-                                            }
-                                        }
-                                    },
-                                    _ => {
-                                        // Init (or an unexpected state): no consumer has
-                                        // switched us to Flowing yet. Once the pipe hits
-                                        // EOF `read` keeps returning 0 forever, so stop
-                                        // instead of spinning at 100% CPU and stalling the
-                                        // whole event loop (which also blocks the child
-                                        // reap path that emits `exit`).
-                                        if bytes_read == 0 {
-                                            break;
-                                        }
-                                        if !this2.borrow().inner().has_consumer() {
-                                            // Nobody will read these bytes; drain and drop.
-                                            buffer.clear();
-                                            buffer.reserve(DEFAULT_BUFFER_SIZE);
-                                        }
-                                    },
-                                }
-                            }
-                            error = destroy_rx.recv()  => {
-                                set_destroyed_and_error(&mut is_destroyed,  &mut error_value, error);
+                            }, if io_loop_ref.is_some() => break,
+                            _ = listener_attached_tx.recv() => continue,
+                            _ = handoff_rx.recv() => continue,
+                            error = destroy_rx.recv() => {
+                                set_destroyed_and_error(&mut is_destroyed, &mut error_value, error);
                                 break;
                             },
-                            _ = handoff_rx.recv() => {
-                                if complete_readable_handoff(
-                                    &mut reader,
-                                    &ba_buffer,
-                                    &mut buffer,
-                                    &handoff_waiter,
-                                )?
-                                {
-                                    handoff_completed2.store(true, Ordering::SeqCst);
-                                    return Ok(());
+                            result = reader.as_mut().expect("reader").read_buf(&mut buffer),
+                                if !eof && (flowing || buffered < high_water_mark) => {
+                                let count = result.or_throw(&ctx3)?;
+                                if count == 0 {
+                                    ba_buffer.close().await;
+                                } else if this2.borrow().inner().state == ReadableState::Flowing {
+                                    Self::emit_data(this2.clone(), &ctx3, buffer.clone(), false)?;
+                                    buffer.clear();
+                                    continue;
+                                } else {
+                                    // Make the entire chunk visible before 'readable' fires.
+                                    ba_buffer.write_forced(&buffer);
+                                    buffer.clear();
                                 }
-                            },
+                                if this2.borrow().inner().listener == Some("readable") {
+                                    Self::emit_str(this2.clone(), &ctx3, "readable", vec![], false)?;
+                                }
+                            }
                         }
                     }
                 }
 
-                if handoff_completed2.load(Ordering::SeqCst) {
-                    return Ok(());
+                if !ba_buffer.is_closed() {
+                    ba_buffer.close().await;
                 }
-
-                let mut borrow = this2.borrow_mut();
-                let inner = borrow.inner_mut();
-                inner.buffer.close().await;
                 if is_destroyed {
-                    inner.is_destroyed = true;
+                    this2.borrow_mut().inner_mut().is_destroyed = true;
                 } else {
-                    inner.is_ended = true;
-                }
-
-                drop(borrow);
-
-                if !is_destroyed {
+                    this2.borrow_mut().inner_mut().is_ended = true;
                     on_end();
                     Self::emit_str(this2.clone(), &ctx3, "end", vec![], false)?;
                 }

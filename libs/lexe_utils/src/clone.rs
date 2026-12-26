@@ -12,7 +12,7 @@ use rquickjs::{
 
 use super::{
     clone_wire::{
-        is_native_transferable, throw_data_clone_error, try_clone_native, try_transfer_native,
+        native_transfer_type, throw_data_clone_error, try_clone_native, try_transfer_native,
         PendingTransfer,
     },
     primordials::{BasePrimordials, Primordial},
@@ -96,6 +96,80 @@ enum Pending<'js> {
     Set(Object<'js>, Object<'js>),
 }
 
+// Identity-based marks live in the runtime and never become properties of
+// the object. A WeakSet supports frozen values and does not retain its keys.
+#[derive(rquickjs::JsLifetime)]
+struct CloneMarks<'js> {
+    clone: Object<'js>,
+    transfer: Object<'js>,
+    has: Function<'js>,
+    add: Function<'js>,
+    active: std::cell::Cell<bool>,
+}
+
+impl<'js> Primordial<'js> for CloneMarks<'js> {
+    fn new(ctx: &Ctx<'js>) -> Result<Self> {
+        let ctor: Constructor = ctx.globals().get("WeakSet")?;
+        let set: Object = ctor.construct(())?;
+        Ok(Self {
+            has: set.get("has")?,
+            add: set.get("add")?,
+            clone: set,
+            transfer: ctor.construct(())?,
+            active: std::cell::Cell::new(false),
+        })
+    }
+}
+
+pub fn init_clone_marks(ctx: &Ctx<'_>) -> Result<()> {
+    CloneMarks::init(ctx)
+}
+
+pub fn mark<'js>(ctx: Ctx<'js>, value: Value<'js>, transfer: bool) -> Result<()> {
+    if value.is_object() {
+        let marks = CloneMarks::get(&ctx)?;
+        let set = if transfer {
+            &marks.transfer
+        } else {
+            &marks.clone
+        };
+        marks.add.call::<_, ()>((This(set.clone()), value))?;
+        marks.active.set(true);
+    }
+    Ok(())
+}
+
+pub fn is_marked<'js>(ctx: &Ctx<'js>, value: &Value<'js>, transfer: bool) -> Result<bool> {
+    if let Some(marks) = ctx.userdata::<CloneMarks>() {
+        if marks.active.get() && value.is_object() {
+            let set = if transfer {
+                &marks.transfer
+            } else {
+                &marks.clone
+            };
+            return marks.has.call((This(set.clone()), value.clone()));
+        }
+    }
+    Ok(false)
+}
+
+fn validate_transfer<'js>(ctx: &Ctx<'js>, item: &Value<'js>) -> Result<&'static str> {
+    if is_marked(ctx, item, true)? {
+        return Err(throw_data_clone_error(
+            ctx,
+            "Cannot transfer object of unsupported type.",
+        ));
+    }
+    if unsafe { qjs::JS_IsArrayBuffer(item.as_raw()) } {
+        if ArrayBuffer::from_value(item.clone()).is_none() {
+            return Err(throw_data_clone_error(ctx, "Detached ArrayBuffer"));
+        }
+        return Ok("ArrayBuffer");
+    }
+    native_transfer_type(ctx, item)?
+        .ok_or_else(|| throw_data_clone_error(ctx, "Invalid value in transfer list"))
+}
+
 struct CloneGraph<'a, 'js> {
     ctx: &'a Ctx<'js>,
     primordials: &'a BasePrimordials<'js>,
@@ -129,18 +203,12 @@ pub fn structured_clone<'js>(
             let items: Array = primordials.function_array_from.call((list,))?;
             for item in items.iter::<Value>() {
                 let item = item?;
-                if unsafe { qjs::JS_IsArrayBuffer(item.as_raw()) } {
-                    if ArrayBuffer::from_value(item.clone()).is_none() {
-                        return Err(throw_data_clone_error(ctx, "Detached ArrayBuffer"));
-                    }
-                } else if !is_native_transferable(ctx, &item)? {
+                let name = validate_transfer(ctx, &item)?;
+                if !transfer.insert(item) {
                     return Err(throw_data_clone_error(
                         ctx,
-                        "Invalid value in transfer list",
+                        &format!("Transfer list contains duplicate {name}"),
                     ));
-                }
-                if !transfer.insert(item) {
-                    return Err(throw_data_clone_error(ctx, "Duplicate transferable"));
                 }
             }
         }
@@ -160,6 +228,9 @@ pub fn structured_clone<'js>(
     // A view can occur before or after its backing buffer. Don't detach the
     // source until all offsets, lengths and contents have been read.
     for item in &graph.transfer {
+        // Property getters can close a port or detach a buffer during traversal.
+        // Recheck before the first irreversible native transfer.
+        validate_transfer(ctx, item)?;
         if !unsafe { qjs::JS_IsArrayBuffer(item.as_raw()) } && !graph.copies.contains_key(item) {
             try_transfer_native(ctx, item, &mut graph.native_transfers)?;
         }
@@ -279,6 +350,14 @@ impl<'js> CloneGraph<'_, 'js> {
                 .as_bytes()
                 .ok_or_else(|| throw_data_clone_error(ctx, "Detached ArrayBuffer"))?;
             return Ok(ArrayBuffer::new_copy(ctx.clone(), bytes)?.into_value());
+        }
+        // Node's clone mark applies to ordinary and host objects. Built-in
+        // containers, binary views and ArrayBuffers retain their own semantics.
+        if is_marked(ctx, source.as_value(), false)? {
+            return Err(throw_data_clone_error(
+                ctx,
+                "Cannot clone object of unsupported type",
+            ));
         }
         if let Some(cloned) = try_clone_native(ctx, source.as_value())? {
             return Ok(cloned);

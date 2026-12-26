@@ -114,7 +114,7 @@
   // Requests normally let Hyper open the transport. A custom connection
   // factory can also supply a TCP socket synchronously or via its callback.
   proto.createConnection = function createConnection(options, cb) {
-    if (options[native]) return options[native]();
+    if (options[native] && !options[Symbol.for("lexe.http.tlsHandshake")]) return options[native]();
     if (this.protocol === "https:") {
       return require("node:tls").connect({ ...this.options, ...options }, ...(cb ? [cb] : []));
     }
@@ -272,7 +272,15 @@
             socket.encrypted = true;
             socket.once("close", () => value.destroy());
           }
-          socket[prepare] = () => waitConnect(value, tlsHandoff);
+          socket[prepare] = async () => {
+            const handle = await waitConnect(value, tlsHandoff);
+            if (tlsHandoff) {
+              socket.authorized = value.authorized;
+              socket.authorizationError = value.authorizationError;
+              socket.servername = value.servername;
+            }
+            return handle;
+          };
         }
         else if (req.protocol === "http:" && typeof options.lookup === "function" &&
                  !require("node:net").isIP(options.host)) {
@@ -344,7 +352,7 @@
       waiters.add(tryStart);
     }
 
-    function release(complete) {
+    function release(complete, detached) {
       cleanup?.();
       active.delete(req);
       finishOpening();
@@ -360,6 +368,15 @@
       socket.off("end", ended);
       socket._httpMessage = null;
       remove(sockets, key, socket);
+      if (detached) {
+        socket.off("end", remoteEnd);
+        socket.off("timeout", onSocketTimeout);
+        delete socket.setTimeout;
+        delete socket.writableLength;
+        socket.emit("agentRemove");
+        wakePending(agent);
+        return;
+      }
       const replace = socket.destroyed && requests[key]?.length;
       // The close notification can still be queued behind this response.
       // takeIdle always checks transport liveness before the next assignment.

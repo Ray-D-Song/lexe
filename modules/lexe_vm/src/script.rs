@@ -12,9 +12,8 @@ use crate::{
     cache::{decode_cache, encode_cache, extract_cached_data_bytes, to_buffer, CacheKind},
     context::{
         create_context_with_prefix, drain_child_microtasks_if_needed, ensure_runtime_state,
-        is_default_loader_symbol, is_non_function_object, lookup_context_meta,
-        parse_dynamic_import_option, register_named_import_hook, DynamicImportGuard,
-        DynamicImportSpec,
+        import_binding, is_default_loader_symbol, is_non_function_object, lookup_context_meta,
+        parse_dynamic_import_option, DynamicImportSpec,
     },
     errors::{
         into_raw_value, throw_invalid_arg_type, transfer_exception, validated_cstring, JsCString,
@@ -161,8 +160,6 @@ pub struct VmScriptNative<'js> {
     #[qjs(skip_trace)]
     source_map_url: String,
     #[qjs(skip_trace)]
-    filename: String,
-    #[qjs(skip_trace)]
     import_kind: u8, // 0=none, 1=defaultLoader, 2=custom
     import_fn: Option<Function<'js>>,
     #[qjs(skip_trace)]
@@ -231,10 +228,7 @@ impl<'js> VmScriptNative<'js> {
         run_options: Option<Value<'js>>,
     ) -> Result<Value<'js>> {
         let (timeout_ms, break_on_sigint) = parse_run_options(caller_ctx, run_options.as_ref())?;
-        let spec = self.import_spec(referencing);
-        register_named_import_hook(caller_ctx, target_ctx, &self.filename, &spec)?;
-
-        let _import_guard = DynamicImportGuard::enter(caller_ctx, target_ctx, &spec)?;
+        let binding = import_binding(caller_ctx, self.import_spec(referencing))?;
         let interrupt_guard = InterruptGuard::enter(caller_ctx, timeout_ms, break_on_sigint);
 
         let fun_obj = unsafe {
@@ -250,11 +244,14 @@ impl<'js> VmScriptNative<'js> {
             return Err(unsafe { transfer_exception(target_ctx, caller_ctx) });
         }
 
-        let res = unsafe { qjs::JS_EvalFunction(target_ctx, fun_obj) };
+        let res = unsafe {
+            qjs::JS_BindDynamicImport(fun_obj, binding.as_raw());
+            qjs::JS_EvalFunction(target_ctx, fun_obj)
+        };
         if unsafe { qjs::JS_VALUE_GET_NORM_TAG(res) == qjs::JS_TAG_EXCEPTION } {
             unsafe { qjs::JS_FreeValue(target_ctx, res) };
             if let Some(err) =
-                unsafe { interrupt_guard.map_triggered_error(target_ctx, caller_ctx) }
+                unsafe { interrupt_guard.map_triggered_error(target_ctx, caller_ctx, after_eval) }
             {
                 return Err(err);
             }
@@ -472,7 +469,6 @@ fn compile_script_native<'js>(
             meta_key,
             source_url,
             source_map_url,
-            filename: opts.filename,
             import_kind: opts.import_kind,
             import_fn: opts.import_fn,
             cached_data_rejected,
@@ -1077,15 +1073,14 @@ pub fn compile_function_impl<'js>(
 
     let func_val = unsafe { Value::from_raw(ctx.clone(), func_raw) };
 
-    if !import_option.is_undefined() {
-        let spec = parse_dynamic_import_option(
-            &ctx,
-            &import_option,
-            &func_val,
-            "options.importModuleDynamically",
-        )?;
-        register_named_import_hook(&ctx, target_ctx_raw, &eff_filename, &spec)?;
-    }
+    let spec = parse_dynamic_import_option(
+        &ctx,
+        &import_option,
+        &func_val,
+        "options.importModuleDynamically",
+    )?;
+    let binding = import_binding(&ctx, spec)?;
+    unsafe { qjs::JS_BindDynamicImport(func_val.as_raw(), binding.as_raw()) };
 
     if let Some(func_obj) = func_val.as_object() {
         if produce_cached_data {

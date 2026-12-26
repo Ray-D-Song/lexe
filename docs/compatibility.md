@@ -5,7 +5,9 @@
 >
 > The table excludes internal names. The Node 24.3 entry points `node:test/reporters`, `node:trace_events`, `node:domain`, `node:punycode` and `node:sys` are currently unavailable.
 >
-> The [Node 24 stability gate](../compat/audit/stability/README.md) freezes 415 required cases inside a 100,265-case audit. CI checks 404 of these, including the original 108 regressions. The full run adds seven WPT registrations and [four isolated pressure tests](../compat/audit/README.md#run-pressure-tests-separately). The [225 file safety comparisons](../compat/audit/stability/fs.mjs) check the actual file contents and directory entries after each operation. See the [audit results](../compat/audit/stability/RESULTS.md) for the remaining differences and the [0.1.18 baseline](../compat/audit/BASELINE.md) for historical context.
+> The [26 December audit](../compat/audit/safety/RESULTS.md) found no remaining P0 within the [five frozen boundaries](../compat/audit/safety/README.md). All 433 required Linux IDs and 429 macOS IDs passed, including the [14 repair groups](../compat/audit/safety/RESULTS.md#fourteen-groups-from-the-original-triage). Both builds passed 180 additional probes, [225 file argument checks](../compat/audit/stability/fs.mjs), [265 path and stream checks](../compat/audit/safety/paths.cjs) and [51 process tests](../compat/process-lifecycle/check.mjs).
+>
+> The full Linux inventory still contains 3,184 P1 and 488 P2 observations, with 12,367 more requiring review. Compare the [previous stability run](../compat/audit/stability/RESULTS.md) and [0.1.18 baseline](../compat/audit/BASELINE.md).
 
 | [Node.js API](https://nodejs.org/api/index.html) | Node.js | lexe | Key differences from Node.js |
 | --- | --- | --- | --- |
@@ -20,10 +22,10 @@
 | node:crypto | ✔︎ | ✔︎⚠️ | WebCrypto + classic APIs (`hash`, `Hash`/`Hmac`, `createSign`/`createVerify`, `pbkdf2*`, `scrypt*`, `generateKey*`/`generateKeyPair*`, `DiffieHellman*`, `checkPrime*`/`generatePrime*`, RSA encrypt/decrypt, `chacha20-poly1305`, `getCipherInfo`, Ed448/X448); omits OpenSSL engine/FIPS/SPKAC `Certificate` ([details](#nodecrypto)) |
 | node:dgram | ✔︎ | ✔︎⚠️ | `sendBlockList` rejects blocked UDP destinations on send or connect. `receiveBlockList` drops matching datagrams before the `message` event. Missing internal `_createSocketHandle` |
 | node:diagnostics_channel | ✔︎ | ✔︎ | — |
-| node:dns | ✔︎ | ✔︎ | `Resolver.setLocalAddress` accepts IPv4 and IPv6 in either order and rejects two addresses of the same family |
-| node:dns/promises | ✔︎ | ✔︎ | `Resolver.setLocalAddress` accepts IPv4 and IPv6 in either order and rejects two addresses of the same family |
+| node:dns | ✔︎ | ✔︎ | [Resolver cancellation and local addresses](#nodedns) |
+| node:dns/promises | ✔︎ | ✔︎ | [Resolver cancellation and local addresses](#nodedns) |
 | node:events | ✔︎ | ✔︎ | `EventTarget` accepts listener objects with `handleEvent`. Aborting the registration signal removes the listener, including before the first dispatch |
-| node:fs | ✔︎ | ✔︎⚠️ | [Copy and write behavior](#nodefspromises). `lchmod`/`lchmodSync` return `ENOTSUP` on Linux |
+| node:fs | ✔︎ | ✔︎⚠️ | [Copy and write behavior](#nodefspromises). `lchmod` and `lchmodSync` are undefined on Linux, matching Node |
 | node:fs/promises | ✔︎ | ✔︎⚠️ | [File copying, handles and cancellation](#nodefspromises) |
 | node:http | ✔︎ | ✔︎\* | [Streaming, connection pooling and limits](#nodehttp) |
 | node:http2 | ✔︎ | ✔︎⚠️ | Native HTTP/2 (`createServer`, `createSecureServer`, `connect`, `performServerHandshake`, streaming request/response bodies & trailers, multiplexed streams, server push) ([notes](#nodehttp2)) |
@@ -182,9 +184,19 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:child_process`
 
+- `spawn`, `spawnSync` and `fork` take the current JavaScript environment when called. Updating or deleting a `process.env` key changes the next child's default environment. Explicit environments omit undefined entries.
+- A synchronous shell command can still wait for inherited output pipes after the shell receives its timeout signal. A direct executable with the same timeout returned promptly in the Linux comparison.
+- `spawnSync`, `execSync` and `execFileSync` apply the requested encoding to string input. A typed array or DataView contributes only the bytes in the view. `exec` and `execFile` default to UTF-8 when the encoding option is omitted. An explicit `undefined`, `null`, `"buffer"` or unknown encoding requests binary output. A `maxBuffer` error preserves the prefix returned by Node's per-stream limit.
+- The child can exit before its pipes finish. `close` waits for pending stdout and stderr reads. Large `read(n)` requests increase the buffering limit without reserving all the requested memory up front. The [lifecycle tests](../compat/process-lifecycle/check.mjs) verify the actual bytes at both `end` and `close` with a slow reader and a 128 KiB read.
 - `child.stdin.write()` counts queued and in-flight bytes. After it returns `false`, wait for `drain` before resuming. The exact threshold depends on the platform and how quickly the child reads. Calling `end()` with pending data flushes those writes before `finish`.
+- An exception thrown by an `exec` or `execFile` callback reaches the parent process. Handling it through `uncaughtException` permits normal exit. Without a handler the process exits with code 1.
 - A successful `spawn` event precedes pipe data and exit events, even for short-lived commands. A failed spawn emits `error` followed by `close` without an `exit` event. `spawnSync` preserves the chunk that triggers `ENOBUFS`.
 - `util.promisify(execFile)` and `util.promisify(exec)` expose `.child` on the promise. Both output streams are available on the result or the rejection error.
+
+### `node:dns`
+
+- `Resolver.cancel()` includes requests made in the same turn. Outstanding lookups and reverse lookups reject with `ECANCELLED` in submission order. New queries can use the resolver immediately. Normal replies are delivered as they arrive.
+- `Resolver.setLocalAddress` accepts IPv4 and IPv6 in either order and rejects two addresses of the same family.
 
 ### `node:sqlite`
 
@@ -205,10 +217,20 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:fs/promises`
 
+- `stat`, `lstat` and `fstat` expose writable numeric fields on each result. A first read caches each `Date` using the rounded millisecond value. Assigning a date field before or after that read changes only that instance. The number and BigInt forms have separate prototypes. Explicitly calling the deprecated `fs.Stats` constructor emits `DEP0180`.
+- Promise-based `readFile`, `writeFile` and `appendFile` accept a path or a `FileHandle`. Numeric descriptors work in the sync and callback variants. `fs.read`, `fs.readSync`, `rm` and `rmdir` reject array options, including nested proxies. `FileHandle.read(buffer, options)` follows Node's separate destructuring rules.
+- `WriteStream` retries short writes from the first unacknowledged byte. Six consecutive zero-byte or `EAGAIN` attempts fail the stream. With `start` and a partial `writev`, Lexe advances by the acknowledged bytes. Node 24.3.0 can leave a gap on that retry. The [regression](../tests/unit/fs-streams.test.ts) checks contiguous output.
+- On Unix, a process file size limit can cause a short write followed by `EFBIG`. The CLI catches `SIGXFSZ` so the caller can handle the error. The written prefix remains on disk. File streams report the accepted byte count and emit an error without a successful `finish`.
+- An invalid stream encoding fails before the file is opened. In particular, `createWriteStream(path, { encoding: "buffer" })` preserves the existing file on `ERR_UNKNOWN_ENCODING`. Node 24.3.0 can truncate it before returning that error.
+- `createReadStream` and `createWriteStream` read enumerable options once. A descriptor takes precedence over the path. Supplying both a `FileHandle` and a custom `fs` provider throws `ERR_METHOD_NOT_IMPLEMENTED`. `WriteStream.close()` drains queued writes. Closing a shared handle waits for its streams to release it.
+- Callback reads and writes on file descriptors run off the JS thread. The operation retains the file it was given even if the caller closes that descriptor. A short read from a stream copies the returned bytes into a smaller buffer.
+- Recursive `mkdir` applies the requested mode and umask when creating a directory, preserves existing modes and respects symlinks before `..`. `mkdtemp` requires an existing parent. Recursive `opendir` traverses descendants and iteration closes the directory on early return.
+- `rename` decodes file URLs once and accepts raw Buffer paths on Unix. On platforms without `O_SYMLINK`, `fs.promises.lchmod()` rejects with `ERR_METHOD_NOT_IMPLEMENTED`.
+- `utimes`, `lutimes`, `futimes` and `FileHandle.utimes` accept numeric timestamps, numeric strings and dates. Invalid timestamp arguments leave both times unchanged.
 - `fs.writeSync`, `fs.write` and `FileHandle.write` validate byte offsets and lengths against the supplied view before writing. An invalid range leaves file contents and the shared cursor unchanged. The sync and callback APIs throw at the call site without invoking the callback. `FileHandle.write` rejects its promise. An empty view passed to `FileHandle.write` returns zero before reading options.
 - Truncation lengths, open modes, copy and removal options, write encodings and abort signals are checked before filesystem mutations. Vector I/O validates all views before transferring data. A failed validation leaves the destination and cursor unchanged.
 - Single-buffer reads accept BigInt file positions, including `-1n` for the current cursor. Positions outside the supported signed 64-bit range fail without wrapping.
-- `readdir` and `readdirSync` return names relative to the requested directory for both `.` and `./`. A Dirent reports its basename and the containing `parentPath`. Recursive Buffer encoding still differs from Node 24.3.0 on some inputs.
+- `readdir` and `readdirSync` return names relative to the requested directory for both `.` and `./`. A Dirent reports its basename and the containing `parentPath`. Both APIs use the type from the directory entry when available so that a concurrent rename does not require reopening the old path. Recursive Buffer encoding still differs from Node 24.3.0 on some inputs.
 - Positional writes preserve the shared cursor on Unix, including vector writes and FileHandle calls. On append descriptors, macOS honors the explicit offset and Linux appends. Both behaviors follow the host Node runtime.
 
 - `copyFile` preserves the source when both paths identify the same file, including hard links. On macOS, if `COPYFILE_FICLONE_FORCE` fails on an existing target, Lexe preserves that entry. Node 24.3 can remove it on failure.
@@ -217,16 +239,32 @@ All previously tracked architectural/product decisions have been resolved: Quick
 - `FileHandle.writeFile` and `appendFile` respect the open descriptor's position and flags. Open with `"a"` for append-only writes. Opening a path with `"w"` truncates it.
 - Reads and writes check `AbortSignal` before starting and between chunks. Cancellation can leave bytes that have already been written in the file.
 - A transferred file handle keeps its open descriptor and position. The sender loses access once the transfer succeeds.
+- The `FileHandle.readLines()` and `readableWebStream()` convenience methods are still missing. Use the Node-style file stream APIs for incremental reads.
+- When `fs.watchFile()` starts on a missing file, Lexe omits Node's initial notification with two zeroed stat objects. It reports subsequent file creation. Code that waits for the first notification before creating the file can stall.
+- Recursive watch events can differ across platforms. A file update on macOS produced `rename` where Node reported `change`. A watched symlink on Linux produced the opposite difference.
 
 ### `node:worker_threads`
 
+- `trackUnmanagedFds` defaults to true. A worker releases raw descriptors from sync and callback opens before emitting `exit`. With `false`, the caller retains responsibility for closing them. Retaining a finished `Worker` object does not keep its I/O driver open. A failure during VM or I/O driver initialization reports `ERR_WORKER_INIT_FAILED` to the parent.
+- Worker entries accept absolute paths, paths starting with `./` or `../`, and `file:` or `data:` URL objects. With `eval: true` the source must be a string. Entry, environment and name validation runs before detaching the caller's buffers. The Worker constructor reads indexed entries of `transferList`.
+- An explicit worker `env` object replaces the inherited environment. Use `SHARE_ENV` to share updates. A first `require()` of a built-in module still works if the current directory becomes unavailable.
+- Transfer validation checks `markAsUntransferable`, `markAsUncloneable`, port identity and file-handle state before detaching the sender. A failed clone leaves unrelated transferable buffers usable. Port delivery yields between batches so a self-posting channel can coexist with timers.
 - A worker receives its own `argv` and `execArgv`. Explicit worker options support `--import`, `--no-warnings`, `--trace-warnings`, `--enable-source-maps`, `--no-addons`, `--no-experimental-sqlite` and `--experimental-vm-modules`. File and data URL workers await imports before the entry point. CommonJS eval workers expose the flags without running those imports. Worker code cannot replace the process with `process.execve`.
 - `await worker.terminate()` waits for the worker runtime and its listeners to shut down. The parent receives one `exit` event and sees `threadId === -1`. Nested workers release their own message handlers. A transferred port retains pending messages and stops keeping the sender alive.
 - `postMessageToThread()` waits for the destination to dispatch the message and reports a missing listener, a handler error or a timeout.
 - Worker threads reserve space for native calls in addition to the QuickJS stack budget. Exceeding `stackSizeMb` raises a `RangeError` on the worker and exits it with code 1. The parent can continue starting workers. Termination cancels outstanding jobs and releases timer callbacks before the isolate is freed.
 - A worker's `process.exit()`, `process.exitCode` and uncaught failures affect that worker. The parent receives the worker's `exit` event. Workers cannot change the process working directory. Worker-owned listeners are released before the parent receives the exit code.
+- An explicit worker `process.exit()` runs synchronous `exit` listeners once. Pending promise reactions, I/O callbacks, timers and queued port messages cannot run afterward. The worker stops its own children before reporting exit. This does not roll back work already issued to the operating system.
+- A worker with an unsettled top-level `await` can stay alive where Node exits with code 13. Calling `ref()` from the parent's `beforeExit` after an earlier `unref()` can also leave the parent waiting. The [audit](../compat/audit/safety/RESULTS.md) records both timeouts.
 - Uses **OS-thread worker isolates** (QuickJS per thread) with structured-clone `postMessage`, in-process `MessageChannel`, environment data sync, `SHARE_ENV`, `postMessageToThread()`, `moveMessagePortToContext()`, piped worker stdio (`stdin`, `stdout`, `stderr`), QuickJS-backed `resourceLimits` (`stackSizeMb` via QuickJS max stack size, `maxOldGenerationSizeMb` via `JS_SetMemoryLimit`), and **SharedArrayBuffer** hooks for shared memory within the process.
 - `Worker.prototype.getHeapSnapshot()` requests a QuickJS snapshot on the worker thread and returns a file-backed Readable; see [Memory diagnostics](memory-diagnostics.md).
+
+### `node:vm`
+
+- In an `afterEvaluate` context, a deadline interrupt discards that context's pending jobs before returning to the caller. Subsequent turns and context reuse cannot run the timed-out jobs. The caller's own queue remains intact.
+- This also applies to `SourceTextModule.evaluate()`. In the Node 24.3.0 comparison, explicitly re-entering a context after a module timeout could run an earlier queued job. Lexe keeps only work submitted after the interruption.
+- A conflicting global lexical declaration can produce a `SyntaxError` at `new vm.Script()` in Lexe. The Node 24.3.0 control reports it at evaluation.
+- VM imports use the loader selected for that compilation. Scripts, linked modules, cached code and functions cannot inherit another script's loader by sharing its filename. Direct `eval` inherits the enclosing VM loader. In VM code, indirect `eval` and `Function` have no loader. Calling `import()` with no loader rejects with `ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING`.
 
 ### `ECMASCRIPT`
 
@@ -250,6 +288,14 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:http`
 
+- `IncomingMessage.setEncoding()` uses a single decoder per request or response. Split characters and Base64 groups survive chunk boundaries. All data listeners see the same decoded strings. Sized reads count JavaScript string units, including the last partial group at EOF.
+- A write to a destroyed HTTP/1 message returns `false` and reports `ERR_STREAM_DESTROYED` to its callback on the next tick. A write after `end()` reports `ERR_STREAM_WRITE_AFTER_END` to the callback before emitting `error` on a live message.
+- Outgoing requests and responses expose `writable` for legacy pipe sources. A legacy `url.parse()` result preserves request options, including the method, headers and explicit authorization.
+- Piping a response into an already disconnected client no longer waits indefinitely for `drain`. If a destination closes while the source is paused, any other blocked destinations must still drain before reading resumes.
+- `Expect: 100-continue` sends the headers before the body and dispatches `continue` on the interim response. A successful `CONNECT` passes the socket and unread bytes to the application and removes the socket from the HTTP agent pool.
+- A `101` upgrade preserves binary bytes following the headers. Client requests accept flat header arrays and arrays of name/value pairs.
+- An HTTP/1 client disconnect releases a pending request even if the handler never responds. If a streaming body is dropped before the transport accepts all its data, the response emits `close` without reporting a successful `finish`. A local `finish` does not establish peer receipt.
+- TCP and HTTP/1 servers publish accepted addresses before invoking `connection` listeners. A reset during that callback reaches socket listeners as `read ECONNRESET` followed by `close(true)`. HTTP reports `clientError` even if the reset arrived before the first request header. Lexe retains the address returned by `accept` when a peer has already disconnected. Node can report an unset remote address in that case.
 - `server.getConnections(callback)` returns the server and reports `(null, count)` on a later tick. The callback can close the server. HTTP/1.1 chunked responses support `addTrailers()` after data has been sent.
 
 - `IncomingMessage.headersDistinct` and `trailersDistinct` expose arrays of values. An idle keep-alive connection returned to the pool can be unreferenced so the process can exit.
@@ -265,17 +311,24 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:tls`
 
+- Server sockets report `authorized === false` if the server never requested a client certificate. With `requestCert: true`, a verified client reports `true`. With `rejectUnauthorized: false`, an absent or untrusted client certificate leaves the socket unauthorized and sets `authorizationError`. The OpenSSL backend includes the client leaf in `getPeerCertificate()`.
+- With certificate verification enabled, a configured intermediate can complete a chain to a trusted root. Treating that intermediate as the trust anchor requires `allowPartialTrustChain: true`. An explicit empty CA list supplies no anchors. HTTPS and HTTP/2 clients check the peer identity after chain verification.
+- An empty client `servername` disables the SNI extension. The HTTPS client still checks the certificate against the destination host when verification is enabled.
+- The default Rustls build rejects some legacy certificates accepted by Node, including X.509 v1 fixtures. This can prevent a connection before a custom hostname callback runs.
 - A TLS socket flushes application data before sending `close_notify`. If the peer has already closed, a failed reciprocal shutdown after EOF can still complete cleanly. Application write and flush errors reach the caller.
 - Supports `pfx`/passphrase, encrypted PKCS#8 PEMs, async `SNICallback`, `ALPNCallback`, soft mTLS (`requestCert: true, rejectUnauthorized: false`), TLS session resumption (`session` / `ticket` / `"session"` event / `isSessionReused()`), `tls.rootCertificates`, `tls.getCACertificates()`, and write backpressure / `"drain"` signaling.
 - Intentionally enforces TLS 1.2+ (`TLS < 1.2` unsupported), rejects weak/custom `ciphers`/`sigalgs`/`dhparam`/`crl`/`psk`/`ocsp`, and disables `TLSSocket.renegotiate()` for security.
 
 ### `WEBCRYPTO`
 
+- WebCrypto copies the supplied input and signature ranges at invocation time. Reusing the backing buffer immediately after calling `digest`, `sign` or `verify` does not change the pending operation. Typed array offsets are honored.
+- Classic `Hash.update`, `Hmac.update` and RSA operations decode encoded strings and preserve binary views. The default crypto backend reads legacy DSA keys and supports DER and IEEE P1363 signature formats for interoperability.
 - Supports `AES-CBC`/`CTR`/`GCM`/`KW`, `HMAC`, `RSASSA-PKCS1-v1_5`, `RSA-PSS`, `RSA-OAEP`, `ECDSA`, `ECDH`, `Ed25519`, `Ed448`, `X25519`, `X448`, `HKDF`, `PBKDF2`, `Argon2d`/`Argon2i`/`Argon2id`, `ChaCha20-Poly1305`, and `SHA-*`.
 - Omits `AES-OCB`, and availability varies on non-default crypto backends (e.g. `graviola`).
 
 ### `FETCH`
 
+- A peer that closes an HTTP/1.1 connection without declaring `Connection: close` can race a subsequent request on that connection. In the loopback test, the next POST could fail with `SendRequest`. Lexe does not automatically replay that POST.
 - Each redirect resolves `Location` against the current URL. A `Request` carries its `redirect` mode, including `manual` and `error`. A manual response retains the original response URL. Repeated header values are combined, while `getSetCookie()` preserves separate cookies.
 - Aborting after headers arrive stops a pending reader or a body helper such as `text()`. Already delivered bytes are unaffected.
 - Supports HTTP/1.1 & HTTP/2 (`h2` over TLS ALPN) streaming `Request`/`Response` bodies (`duplex: "half"`, abort & mid-stream error reset propagation), `Response.clone()`/`Request.clone()`, `data:`, `blob:`, and local `file:` URLs (`GET`/`HEAD` reading with HTTP `200`/`403`/`404`/`500` status mapping).
@@ -284,6 +337,17 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:http2`
 
+- The first write is submitted immediately. Lexe can combine later writes from the same JS turn into larger DATA frames while preserving byte order, backpressure and write callbacks.
+- Closing the listener drains active sessions before the server close callback. Flow-controlled responses can span several windows even when `server.close()` or `session.close()` follows `stream.end(data)` immediately.
+- When a server responds before finishing a POST, a paused reader or a slow file stream can still consume queued request data. On a normal shutdown the server emits request `end`, stream `close` and then session `close`. Explicit destruction still cancels a blocked reader.
+- A reset during a blocked write preserves the peer's reset code. An interrupted upload or download does not report a successful `finish`. Pending write callbacks receive `ECANCELED`. A protocol error reaches the end callback as `ERR_HTTP2_STREAM_ERROR`.
+- A secure HTTP/2 server enforces required client certificates at the handshake. Its native server session does not expose TLS peer details through `session.socket`. A connection lost without a reset can also produce a different stream error or close code from Node.
+- An early response can end the readable side of a request while an upload continues. A graceful server-side `close(0)` after `end(data)` drains pending frames under flow control. Explicit stream errors still reset the stream.
+- When a response ends before a POST upload, a graceful session close waits for the stream's pending writes. A reset decoded before a connection error retains its stream code. The client delivers that result before emitting session `close`. A nonzero peer GOAWAY reports `ERR_HTTP2_SESSION_ERROR`.
+- A peer can send `RST_STREAM(NO_ERROR)` after its response to stop the upload. The client keeps buffered data available to a late reader and emits `end` before `close`. If a response that should carry a body is shorter than its declared length, the client reports `ERR_HTTP2_STREAM_ERROR`.
+- For an open upload, a peer `CANCEL` after a complete response preserves the response's `end` and the reset code. Cancellation before the end of the response does not signal a successful read.
+- If a server finishes its response without reading a request body, it releases the unread input so the client can stop uploading. Explicitly paused readers remain under application control.
+- TCP and HTTP/2 writes honor the encoding for strings and preserve byte views. The safety probes check the receiver at 65,535, 65,536 and 65,537 bytes and across larger transfers.
 - On normal completion the stream publishes its close diagnostic with `closed === true` and `destroyed === false`. Public `close` listeners see `destroyed === true`. An invalid connection preface reaches the server's `sessionError` listener without terminating the process.
 - A clean transport shutdown lets active response readers deliver buffered bytes before the client session emits `close`. Explicit destruction still releases paused readers.
 - The upstream TLS tunnelling case that forwards a raw socket to `createSecureServer()` and wraps a CONNECT stream in another TLS socket remains unsupported. Its setup can time out before the proxy sends a response.
@@ -320,7 +384,10 @@ All previously tracked architectural/product decisions have been resolved: Quick
 
 ### `node:process`
 
+- Exceptions thrown by `queueMicrotask` and deferred filesystem callbacks reach `uncaughtException`. Without a handler the failing isolate exits. In a worker the parent receives the error and exit code, including an override set by the worker's synchronous `exit` listener.
+- With redirected stdin and no script argument, or with an explicit `-`, the CLI reads a program from stdin. It uses `[stdin]` for the filename and leaves arguments after `-` in `process.argv`. Pausing a pipe-backed `process.stdin` releases the pending native read so an otherwise idle child can exit while the parent still holds the write end.
 - `emitWarning` checks `noDeprecation` and `throwDeprecation` when called. A suppressed deprecation emits no event. A deprecation configured to throw raises the error on the next tick.
+- Defining a string key on `process.env` requires a writable, enumerable, configurable data descriptor. A rejected definition leaves the environment unchanged.
 - `beforeExit` handlers can schedule more work. Once final exit starts, timers and immediates created or refreshed by `exit` handlers cannot restart the event loop. On Unix, `SIGUSR1` listeners receive the signal name and platform signal number.
 - The CLI drains `nextTick` callbacks at host callback boundaries and reports unhandled promise rejections before the next timer turn. Referenced work started in `beforeExit` can cause a later `beforeExit` event. An otherwise idle entry module with an unsettled top-level `await` exits with code 13. The [process tests](../compat/process-lifecycle/check.mjs) check the exit code and absence of a terminating signal for the entry point, a static dependency and an awaited dynamic import, including macOS debug builds.
 - For process RSS and live buffer accounting, see [Memory diagnostics](memory-diagnostics.md#process-memory).

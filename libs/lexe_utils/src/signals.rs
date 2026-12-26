@@ -43,6 +43,7 @@ generate_signal_from_str_fn!(
     libc::SIGTSTP,
     libc::SIGUSR1,
     libc::SIGUSR2,
+    libc::SIGXFSZ,
     libc::SIGWINCH
 );
 

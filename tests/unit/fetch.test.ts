@@ -33,16 +33,18 @@ beforeAll((done) => {
     socket.on("data", (data) => {
       requestData += data.toString();
 
+      // These raw redirect handlers serve one request per socket. Tell the
+      // HTTP/1.1 pool before it can send another request ahead of the FIN.
       if (requestData.includes(" /jump/")) {
-        socket.end("HTTP/1.1 302 Found\r\nLocation: ../next\r\nContent-Length: 0\r\n\r\n");
+        socket.end("HTTP/1.1 302 Found\r\nLocation: ../next\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
       } else if (requestData.includes(" /next ")) {
-        socket.end("HTTP/1.1 307 Temporary Redirect\r\nLocation: /target\r\nContent-Length: 0\r\n\r\n");
+        socket.end("HTTP/1.1 307 Temporary Redirect\r\nLocation: /target\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
       } else if (requestData.includes(" /target ")) {
         const method = requestData.split(" ")[0];
         const bodyHeaders = requestData.match(/^content-(?:length|type):/gim) ?? [];
         const result = [method, ...bodyHeaders.map(name => name.toLowerCase()).sort()].join(" ");
         socket.end(
-          "HTTP/1.1 200 OK\r\nX-List: one\r\nX-List: two\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n" +
+          "HTTP/1.1 200 OK\r\nConnection: close\r\nX-List: one\r\nX-List: two\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n" +
           `Content-Length: ${result.length}\r\n\r\n${result}`
         );
       } else if (requestData.includes("GET /hold ")) {

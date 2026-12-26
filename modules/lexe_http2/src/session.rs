@@ -11,7 +11,7 @@ use tokio::io::AsyncWrite;
 // h2 couples stream and connection credit. Leave room for other streams when
 // a slow reader occupies its full stream window. This grants credit only, it
 // does not allocate a buffer or enlarge the individual stream windows.
-const CONNECTION_WINDOW: u32 = 1024 * 1024;
+pub(super) const CONNECTION_WINDOW: u32 = 1024 * 1024;
 
 pub(crate) struct Control<'js> {
     link: Rc<Link>,

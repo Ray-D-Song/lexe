@@ -3,11 +3,31 @@
 use std::collections::BTreeMap;
 
 use rquickjs::{
-    atom::PredefinedAtom, function::IntoJsFunc, prelude::Func, Array, Coerced, Ctx, Error,
+    atom::PredefinedAtom, function::IntoJsFunc, prelude::Func, qjs, Array, Coerced, Ctx, Error,
     Exception, FromJs, IntoAtom, IntoJs, Object, Result, Undefined, Value,
 };
 
 use crate::primordials::{BasePrimordials, Primordial};
+
+/// Follow proxies for native brand checks. Property access should still go
+/// through the original receiver so application traps run normally.
+pub fn proxy_target<'js>(value: &Value<'js>) -> Result<Value<'js>> {
+    let mut target = value.clone();
+    while unsafe { qjs::JS_IsProxy(target.as_raw()) } {
+        let ctx = value.ctx();
+        // JS_GetProxyTarget returns an owned reference or throws on revocation.
+        target = unsafe {
+            Value::from_raw(
+                ctx.clone(),
+                qjs::JS_GetProxyTarget(ctx.as_raw().as_ptr(), target.as_raw()),
+            )
+        };
+        if target.is_exception() {
+            return Err(Error::Exception);
+        }
+    }
+    Ok(target)
+}
 
 pub trait ObjectExt<'js> {
     fn get_optional<K: IntoAtom<'js> + Clone, V: FromJs<'js>>(&self, k: K) -> Result<Option<V>>;

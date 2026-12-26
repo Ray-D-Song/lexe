@@ -49,7 +49,7 @@ impl BytearrayBuffer {
         inner.extend(item);
         let capacity = inner.capacity();
         self.len.fetch_add(item.len(), Ordering::Relaxed);
-        self.max_capacity.store(capacity, Ordering::Relaxed);
+        self.max_capacity.fetch_max(capacity, Ordering::Relaxed);
     }
 
     pub async fn write(&self, item: &mut [u8]) -> usize {
@@ -139,34 +139,16 @@ impl BytearrayBuffer {
         let mut inner = self.inner.lock().unwrap();
         let done = self.closed.load(Ordering::Relaxed);
 
-        let items = if done {
-            Some(inner.drain(0..).collect())
-        } else if let Some(desired_len) = desired_size {
-            let max_capacity = self.max_capacity.load(Ordering::Relaxed);
-            if desired_len > max_capacity {
-                let diff = desired_len - max_capacity;
-                inner.reserve(diff - 1);
-                let mut max_capacity = inner.capacity();
-                if desired_len > max_capacity {
-                    inner.reserve(desired_len - max_capacity);
-                    max_capacity = inner.capacity();
-                }
-                drop(inner);
-                self.max_capacity.store(max_capacity, Ordering::Relaxed);
-                self.notify.notify_one();
-                return None;
-            }
-
-            let len = self.len.load(Ordering::Relaxed);
-            if desired_len > len {
-                self.notify.notify_one();
-                return None;
-            }
-
-            Some(inner.drain(0..desired_len).collect())
-        } else {
-            Some(inner.drain(0..).collect())
-        };
+        // read(n) raises the queue's limit, not its allocation. Only real input
+        // should consume memory. At EOF a final short read is allowed.
+        let take = desired_size.unwrap_or(inner.len());
+        if take > inner.len() && !done {
+            self.max_capacity.fetch_max(take, Ordering::Relaxed);
+            self.notify.notify_one();
+            return None;
+        }
+        let available = take.min(inner.len());
+        let items = Some(inner.drain(..available).collect());
         self.len.store(inner.len(), Ordering::Relaxed);
         drop(inner);
         self.notify.notify_one();
@@ -177,6 +159,18 @@ impl BytearrayBuffer {
 #[cfg(test)]
 mod tests {
     use super::BytearrayBuffer;
+
+    #[tokio::test]
+    async fn large_read_waits_for_input_and_allows_a_short_final_chunk() {
+        let queue = BytearrayBuffer::new(4);
+        let capacity = queue.inner.lock().unwrap().capacity();
+        assert_eq!(queue.read(Some(131072)), None);
+        assert_eq!(queue.inner.lock().unwrap().capacity(), capacity);
+        queue.write_forced(&[1, 2, 3, 4, 5]);
+        queue.close().await;
+        assert_eq!(queue.read(Some(3)), Some(vec![1, 2, 3]));
+        assert_eq!(queue.read(Some(3)), Some(vec![4, 5]));
+    }
 
     #[tokio::test]
     async fn clear_while_writing() {

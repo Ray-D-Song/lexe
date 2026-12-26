@@ -250,11 +250,18 @@ impl InterruptGuard {
         &self,
         target_raw: *mut qjs::JSContext,
         parent_ctx: &Ctx<'_>,
+        after_eval: bool,
     ) -> Option<Error> {
         let reason = self.triggered_reason()?;
         qjs::JS_ResetUncatchableError(target_raw);
         let stale = qjs::JS_GetException(target_raw);
         qjs::JS_FreeValue(target_raw, stale);
+        // Interruption can occur before the first microtask checkpoint or
+        // during a job that queued its successor. Only afterEvaluate owns a
+        // private queue. Never clear jobs belonging to the caller.
+        if after_eval && target_raw != parent_ctx.as_raw().as_ptr() {
+            qjs::JS_DiscardPendingJobsForContext(target_raw);
+        }
         let err = match reason {
             TriggeredReason::Timeout(ms) => throw_script_timeout(parent_ctx, ms),
             TriggeredReason::Sigint => throw_script_interrupted(parent_ctx),

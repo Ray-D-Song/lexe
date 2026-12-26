@@ -197,7 +197,9 @@ pub(crate) fn build_std_open_options(
     let mut options = std::fs::OpenOptions::new();
     let (needs_read, needs_write, crt) = match flags.0 {
         None => configure_string_flags(ctx, "r", &mut options)?,
-        Some(v) if v.is_undefined() => configure_string_flags(ctx, "r", &mut options)?,
+        Some(v) if v.is_undefined() || v.is_null() => {
+            configure_string_flags(ctx, "r", &mut options)?
+        },
         Some(v) if v.is_string() => {
             let s = v.as_string().unwrap().to_string()?;
             configure_string_flags(ctx, &s, &mut options)?
@@ -251,7 +253,22 @@ pub fn open_callback<'js>(
     mode: Opt<Value<'js>>,
 ) -> Result<rquickjs::Promise<'js>> {
     let open = prepare_open(&ctx, path, flags, mode)?;
-    rquickjs::Promise::wrap_future(&ctx, open.execute(ctx.clone()))
+    let js = ctx.clone();
+    // Callback open transfers ownership of a raw fd to the caller. A JS
+    // FileHandle kept in this isolate would close it on GC even on opt-out.
+    rquickjs::Promise::wrap_future(&ctx, async move {
+        let file = open
+            .options
+            .open(&open.path)
+            .await
+            .map_err(|err| throw_fs_error(&js, err, "open", &open.path))?;
+        crate::fd_sync::register_raw(
+            &js,
+            file.into_std().await,
+            PathBuf::from(open.path),
+            open.crt,
+        )
+    })
 }
 
 struct Open {

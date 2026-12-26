@@ -1,8 +1,8 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 use lexe_json::{parse::json_parse, stringify::json_stringify};
-use lexe_utils::{bytes::ObjectBytes, object::ObjectExt, result::ResultExt};
-use rquickjs::{Array, ArrayBuffer, Class, Ctx, Exception, Result, Value};
+use lexe_utils::{bytes::ObjectBytes, object::ObjectExt};
+use rquickjs::{Array, ArrayBuffer, Class, Ctx, Result, Value};
 
 use crate::subtle::CryptoKey;
 
@@ -35,7 +35,7 @@ pub async fn subtle_wrap_key<'js>(
     };
 
     let wrapping_key = wrapping_key.borrow();
-    wrapping_key.check_validity("wrapKey").or_throw(&ctx)?;
+    wrapping_key.check_validity(&ctx, "wrapKey")?;
 
     let bytes = encrypt_decrypt(
         &ctx,
@@ -52,20 +52,18 @@ pub async fn subtle_wrap_key<'js>(
 //cant take more than 7 args
 pub async fn subtle_unwrap_key<'js>(
     format: KeyFormat,
-    wrapped_key: ArrayBuffer<'js>,
+    wrapped_key: super::InputBytes,
     unwrapping_key: Class<'js, CryptoKey<'js>>,
     unwrap_algo: EncryptionAlgorithm,
     unwrapped_key_algo: Value<'js>,
     extractable: bool,
     key_usages: Array<'js>,
 ) -> Result<Class<'js, CryptoKey<'js>>> {
+    let ctx = unwrapping_key.ctx().clone();
     let unwrapping_key = unwrapping_key.borrow();
-    let ctx = wrapped_key.ctx().clone();
-    unwrapping_key.check_validity("unwrapKey").or_throw(&ctx)?;
+    unwrapping_key.check_validity(&ctx, "unwrapKey")?;
 
-    let bytes = wrapped_key
-        .as_bytes()
-        .ok_or_else(|| Exception::throw_message(&ctx, "ArrayBuffer is detached"))?;
+    let bytes = &wrapped_key.0;
 
     let padding = match format {
         KeyFormat::Jwk => b' ',

@@ -594,6 +594,29 @@ describe("dns and dns/promises Node.js parity", () => {
       await expect(pending).rejects.toMatchObject({
         code: "ECANCELLED",
       });
+
+      const reverse = rc.reverse("192.0.2.1");
+      rc.cancel();
+      await expect(reverse).rejects.toMatchObject({ code: "ECANCELLED", hostname: "192.0.2.1" });
+
+      const callbacks = new D.Resolver({ timeout: 1000, tries: 1 });
+      callbacks.setServers([`127.0.0.1:${port}`]);
+      const names = Array.from({ length: 16 }, (_, i) => `cancel${i}.test`);
+      const observed: string[] = [];
+      udpSrv!.once("message", () => callbacks.cancel());
+      await Promise.all(names.map(name => new Promise<void>((resolve, reject) => {
+        callbacks.resolve4(name, (err: any) => {
+          if (err?.code !== "ECANCELLED" || err.hostname !== name) {
+            reject(err || new Error("uncancelled query"));
+            return;
+          }
+          observed.push(name);
+          resolve();
+        });
+      })));
+      expect(observed).toEqual(names);
+      mode = "tc";
+      expect(await rc.resolve4("reused.test")).toEqual(["192.0.2.77"]);
     } finally {
       udpSrv?.close();
       await new Promise<void>((resolve) => tcpSrv?.close(() => resolve()));

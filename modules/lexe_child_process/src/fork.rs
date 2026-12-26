@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use lexe_utils::{env_store::snapshot_env_map, object::ObjectExt, result::ResultExt};
+use lexe_utils::{object::ObjectExt, result::ResultExt};
 use rquickjs::{prelude::Rest, Class, Ctx, IntoJs, Result, Value};
 
 use crate::{options::StdioSpec, parse_cmd_args_and_opts, spawn_with_options, ChildProcess};
@@ -46,7 +46,6 @@ pub fn fork<'js>(
     let mut argv = vec![module];
     argv.extend(args.unwrap_or_default());
     opts.shell = None;
-    let env = opts.env.get_or_insert_with(|| snapshot_env_map(&ctx));
-    env.insert("LEXE_FORK_CHILD".into(), "1".into());
+    opts.env.insert("LEXE_FORK_CHILD".into(), "1".into());
     spawn_with_options(ctx, exe, Some(argv), opts)
 }
