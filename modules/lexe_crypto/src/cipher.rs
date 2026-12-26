@@ -8,7 +8,9 @@ use aes::{
     Aes128, Aes192, Aes256,
 };
 use chacha20poly1305::{aead::AeadInOut, ChaCha20Poly1305};
+use constant_time::ConstantTimeEq;
 use ctr::Ctr128BE;
+use ghash::{universal_hash::UniversalHash, GHash};
 use lexe_utils::{bytes::ObjectBytes, object::ObjectExt};
 use rquickjs::{
     atom::PredefinedAtom, class::Trace, function::Opt, prelude::This, Class, Ctx, Exception,
@@ -165,27 +167,8 @@ impl AesGcmCtr {
     }
 }
 
-fn gf_mul_be(x: [u8; 16], y: [u8; 16]) -> [u8; 16] {
-    let x = u128::from_be_bytes(x);
-    let mut v = u128::from_be_bytes(y);
-    let mut z = 0u128;
-    const R: u128 = 0xe100_0000_0000_0000_0000_0000_0000_0000;
-    for i in (0..128).rev() {
-        if (x >> i) & 1 != 0 {
-            z ^= v;
-        }
-        let lsb = v & 1;
-        v >>= 1;
-        if lsb != 0 {
-            v ^= R;
-        }
-    }
-    z.to_be_bytes()
-}
-
 struct GHashAcc {
-    h: [u8; 16],
-    acc: [u8; 16],
+    hash: GHash,
     buf: [u8; 16],
     buf_len: usize,
     aad_len: u64,
@@ -196,8 +179,7 @@ struct GHashAcc {
 impl GHashAcc {
     fn new(h: [u8; 16]) -> Self {
         Self {
-            h,
-            acc: [0u8; 16],
+            hash: GHash::new(&h.into()),
             buf: [0u8; 16],
             buf_len: 0,
             aad_len: 0,
@@ -207,10 +189,7 @@ impl GHashAcc {
     }
 
     fn ghash_block(&mut self, block: &[u8; 16]) {
-        for (a, &b) in self.acc.iter_mut().zip(block.iter()) {
-            *a ^= b;
-        }
-        self.acc = gf_mul_be(self.acc, self.h);
+        self.hash.update(&[(*block).into()]);
     }
 
     fn pad_zero_and_flush(&mut self) {
@@ -272,7 +251,7 @@ impl GHashAcc {
         len_block[..8].copy_from_slice(&(self.aad_len * 8).to_be_bytes());
         len_block[8..].copy_from_slice(&(self.data_len * 8).to_be_bytes());
         self.ghash_block(&len_block);
-        let mut tag = self.acc;
+        let mut tag: [u8; 16] = self.hash.finalize().into();
         for (t, &m) in tag.iter_mut().zip(tag_mask.iter()) {
             *t ^= m;
         }
@@ -292,6 +271,45 @@ struct GcmState {
     tag_len: usize,
     computed_tag: Option<Vec<u8>>,
     expected_tag: Option<Vec<u8>>,
+}
+
+/// Reuse the streaming cipher for WebCrypto IV and tag sizes that the
+/// fixed-size AEAD interface does not represent. Decryption only returns
+/// plaintext after the entire tag has been verified.
+pub(crate) fn gcm_with_iv(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    data: &[u8],
+    tag_bits: u8,
+    decrypt: bool,
+) -> std::result::Result<Vec<u8>, String> {
+    if !matches!(tag_bits, 32 | 64 | 96 | 104 | 112 | 120 | 128) {
+        return Err("Invalid authentication tag length".into());
+    }
+    let tag_len = usize::from(tag_bits / 8);
+    let mut state = GcmState::new(key, iv, tag_len)?;
+    state.ghash.as_mut().unwrap().update_aad(aad)?;
+    if decrypt {
+        let end = data
+            .len()
+            .checked_sub(tag_len)
+            .ok_or("Missing authentication tag")?;
+        state.expected_tag = Some(data[end..].to_vec());
+        let mut engine = CipherEngine::Gcm(state);
+        let bytes = engine.decrypt_update(&data[..end])?;
+        engine.decrypt_final()?;
+        Ok(bytes)
+    } else {
+        let mut engine = CipherEngine::Gcm(state);
+        let mut bytes = engine.encrypt_update(data)?;
+        engine.encrypt_final()?;
+        let CipherEngine::Gcm(state) = engine else {
+            unreachable!()
+        };
+        bytes.extend_from_slice(&state.computed_tag.ok_or("Missing authentication tag")?);
+        Ok(bytes)
+    }
 }
 
 impl GcmState {
@@ -660,11 +678,7 @@ impl CipherEngine {
                 if expected.len() != g.tag_len {
                     return Err("Unsupported state or unable to authenticate data".to_string());
                 }
-                let mut diff = 0u8;
-                for (&a, &b) in expected.iter().zip(full_tag[..expected.len()].iter()) {
-                    diff |= a ^ b;
-                }
-                if diff != 0 {
+                if !bool::from(expected.ct_eq(&full_tag[..expected.len()])) {
                     return Err("Unsupported state or unable to authenticate data".to_string());
                 }
                 Ok(Vec::new())

@@ -1,6 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use lexe_utils::{bytes::ObjectBytes, object::ObjectExt};
+use lexe_utils::bytes::ObjectBytes;
 use rquickjs::{Array, Class, Ctx, FromJs, Result, Value};
 
 use crate::subtle::CryptoKey;
@@ -21,7 +21,7 @@ impl<'js> FromJs<'js> for ImportData<'js> {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         if let Some(obj) = value.as_object() {
             if let Some(bytes) = ObjectBytes::from_array_buffer(obj)? {
-                return Ok(Self::Bytes(bytes.into_bytes(ctx)?));
+                return Ok(Self::Bytes(super::copy_input(ctx, bytes)?));
             }
         }
         Ok(Self::Other(value))
@@ -37,16 +37,19 @@ pub async fn subtle_import_key<'js>(
     key_usages: Array<'js>,
 ) -> Result<Class<'js, CryptoKey<'js>>> {
     let format = match (format, key_data) {
-        (KeyFormat::Jwk, ImportData::Other(data)) => {
-            KeyFormatData::Jwk(data.into_object_or_throw(&ctx, "keyData")?)
-        },
+        (KeyFormat::Jwk, ImportData::Other(data)) => KeyFormatData::Jwk(
+            data.into_object()
+                .ok_or_else(|| super::dom_error(&ctx, "DataError", "Invalid keyData"))?,
+        ),
         (KeyFormat::Raw, ImportData::Bytes(data)) => KeyFormatData::Raw(ObjectBytes::Vec(data)),
         (KeyFormat::Pkcs8, ImportData::Bytes(data)) => KeyFormatData::Pkcs8(ObjectBytes::Vec(data)),
         (KeyFormat::Spki, ImportData::Bytes(data)) => KeyFormatData::Spki(ObjectBytes::Vec(data)),
         _ => {
-            return Err(rquickjs::Exception::throw_type(
+            return Err(lexe_utils::error::invalid_arg(
                 &ctx,
-                "Invalid keyData for import format",
+                "keyData",
+                "ArrayBuffer, Buffer, TypedArray, or DataView",
+                None,
             ))
         },
     };

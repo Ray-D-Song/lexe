@@ -10,6 +10,26 @@ const LIMITED_CRYPTO = process.env.LEXE_LIMITED_CRYPTO === "1";
 const fullCrypto = LIMITED_CRYPTO ? describe.skip : describe;
 
 describe("SubtleCrypto digest", () => {
+  it("rejects shared input and invalid receivers through promises", async () => {
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    for (const shared of [new SharedArrayBuffer(8), memory.buffer]) {
+      for (const input of [shared, new Uint8Array(shared), new DataView(shared)]) {
+        await expect(crypto.subtle.digest("SHA-256", input as BufferSource)).rejects.toThrow(TypeError);
+      }
+    }
+    const { digest } = crypto.subtle;
+    await expect(digest("SHA-256", new ArrayBuffer(0))).rejects.toThrow(TypeError);
+  });
+
+  it("copies input before returning and normalizes only ASCII algorithm names", async () => {
+    const bytes = new Uint8Array([1, 2]);
+    const result = crypto.subtle.digest("sha-256", bytes);
+    bytes.fill(0);
+    const expected = await crypto.subtle.digest("SHA-256", new Uint8Array([1, 2]));
+    expect(new Uint8Array(await result)).toEqual(new Uint8Array(expected));
+    await expect(crypto.subtle.digest("ſHA-256", bytes)).rejects.toThrow(DOMException);
+  });
+
   it("should calculate correctly SHA-1/256/384/512 digest", async () => {
     const parameters: [string, number[]][] = [
       [
@@ -54,6 +74,52 @@ describe("SubtleCrypto digest", () => {
 
       expect(result).toEqual(new Uint8Array(digest));
     }
+  });
+});
+
+fullCrypto("SubtleCrypto key formats and algorithm validation", () => {
+  it("round trips an Ed25519 private JWK without wrapping the seed twice", async () => {
+    const { privateKey, publicKey } = (await crypto.subtle.generateKey("Ed25519", true, [
+      "sign",
+      "verify",
+    ])) as CryptoKeyPair;
+    const jwk = await crypto.subtle.exportKey("jwk", privateKey);
+    expect(jwk.alg).toBe("Ed25519");
+    expect(Buffer.from(jwk.d!, "base64url").length).toBe(32);
+    const copy = await crypto.subtle.importKey("jwk", jwk, "Ed25519", true, ["sign"]);
+    expect(await crypto.subtle.exportKey("jwk", copy)).toEqual(jwk);
+    const signature = await crypto.subtle.sign("Ed25519", copy, ENCODED_DATA);
+    expect(await crypto.subtle.verify("Ed25519", publicKey, signature, ENCODED_DATA)).toBe(true);
+  });
+
+  it("keeps derivation private, masks partial bytes, and validates peer keys", async () => {
+    const { privateKey, publicKey } = (await crypto.subtle.generateKey("X25519", true, [
+      "deriveBits",
+    ])) as CryptoKeyPair;
+    expect(publicKey.usages).toEqual([]);
+    const pkcs8 = await crypto.subtle.exportKey("pkcs8", privateKey);
+    const copy = await crypto.subtle.importKey("pkcs8", pkcs8, "X25519", true, ["deriveBits"]);
+    const alg = { name: "X25519", public: publicKey };
+    const bytes = new Uint8Array(await crypto.subtle.deriveBits(alg, privateKey, null));
+    const partial = new Uint8Array(await crypto.subtle.deriveBits(alg, copy, 11));
+    expect(partial).toEqual(Uint8Array.of(bytes[0], bytes[1] & 0xe0));
+    await expect(crypto.subtle.deriveBits("X25519", copy, 16)).rejects.toThrow();
+    await expect(crypto.subtle.deriveBits({ ...alg, public: copy }, copy, 16)).rejects.toThrow(DOMException);
+  });
+
+  it("authenticates AES-GCM with non-default IV and tag sizes", async () => {
+    const data = Uint8Array.of(3, 4, 5);
+    const key = await crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", false, [
+      "encrypt",
+      "decrypt",
+    ]);
+    const alg = { name: "AES-GCM", iv: new Uint8Array(16), additionalData: Uint8Array.of(1, 2, 3), tagLength: 64 };
+    const encrypted = new Uint8Array(await crypto.subtle.encrypt(alg, key, data));
+    expect(Buffer.from(encrypted).toString("hex")).toBe("a0b62e6e0969518f1a9f57");
+    expect(new Uint8Array(await crypto.subtle.decrypt(alg, key, encrypted))).toEqual(data);
+    encrypted[encrypted.length - 1] ^= 1;
+    await expect(crypto.subtle.decrypt(alg, key, encrypted)).rejects.toThrow(DOMException);
+    await expect(crypto.subtle.encrypt({ ...alg, name: "AES-CBC" }, key, data)).rejects.toThrow(DOMException);
   });
 });
 

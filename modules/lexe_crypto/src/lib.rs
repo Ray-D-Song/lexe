@@ -51,7 +51,7 @@ use lexe_encoding::{bytes_to_b64_string, bytes_to_hex_string};
 use lexe_utils::{
     bytes::ObjectBytes,
     error::{invalid_arg, out_of_range, ErrorExtensions},
-    error_messages::{ERROR_MSG_ARRAY_BUFFER_DETACHED, ERROR_MSG_NOT_ARRAY_BUFFER},
+    error_messages::ERROR_MSG_ARRAY_BUFFER_DETACHED,
     module::{export_default, ModuleInfo},
     result::ResultExt,
 };
@@ -221,37 +221,41 @@ fn random_fill_sync<'js>(
     Ok(buf)
 }
 
-fn get_random_values<'js>(ctx: Ctx<'js>, obj: Object<'js>) -> Result<Object<'js>> {
-    if let Some(object_bytes) = ObjectBytes::from_array_buffer(&obj)? {
-        if matches!(
-            object_bytes,
-            ObjectBytes::F64Array(_) | ObjectBytes::F32Array(_)
-        ) {
-            return Err(Exception::throw_message(&ctx, "Unsupported TypedArray"));
-        }
-
-        let (array_buffer, source_length, source_offset) = object_bytes
-            .get_array_buffer()?
-            .expect(ERROR_MSG_NOT_ARRAY_BUFFER);
-        let raw = array_buffer
+fn get_random_values<'js>(ctx: Ctx<'js>, input: Opt<Value<'js>>) -> Result<Object<'js>> {
+    let mismatch = || {
+        subtle::dom_error(
+            &ctx,
+            "TypeMismatchError",
+            "The data argument must be an integer-type TypedArray",
+        )
+    };
+    let obj = input.0.and_then(Value::into_object).ok_or_else(mismatch)?;
+    let view = ObjectBytes::from_array_buffer_view(&obj)?.ok_or_else(mismatch)?;
+    if matches!(
+        view,
+        ObjectBytes::F64Array(_) | ObjectBytes::F32Array(_) | ObjectBytes::DataView(_)
+    ) {
+        return Err(mismatch());
+    }
+    let (buffer, len, offset) = view.get_array_buffer()?.ok_or_else(mismatch)?;
+    if len > 65536 {
+        return Err(subtle::dom_error(
+            &ctx,
+            "QuotaExceededError",
+            "The requested length exceeds 65,536 bytes",
+        ));
+    }
+    if len != 0 {
+        let raw = buffer
             .as_raw()
             .ok_or(ERROR_MSG_ARRAY_BUFFER_DETACHED)
             .or_throw(&ctx)?;
-
-        if source_length > 0x10000 {
-            return Err(Exception::throw_message(
-                &ctx,
-                "QuotaExceededError: The requested length exceeds 65,536 bytes",
-            ));
+        if offset > raw.len || len > raw.len - offset {
+            return Err(mismatch());
         }
-
-        let bytes = unsafe {
-            std::slice::from_raw_parts_mut(raw.ptr.as_ptr().add(source_offset), source_length)
-        };
-
-        rand::rng().fill(bytes)
+        let bytes = unsafe { std::slice::from_raw_parts_mut(raw.ptr.as_ptr().add(offset), len) };
+        rand::rng().fill(bytes);
     }
-
     Ok(obj)
 }
 
@@ -299,7 +303,11 @@ struct Crypto {}
 impl Crypto {
     #[qjs(constructor)]
     pub fn new(ctx: Ctx<'_>) -> Result<Self> {
-        Err(Exception::throw_type(&ctx, "Illegal constructor"))
+        Err(lexe_utils::error::with_code(
+            &ctx,
+            Exception::throw_type(&ctx, "Illegal constructor"),
+            "ERR_ILLEGAL_CONSTRUCTOR",
+        ))
     }
 
     #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
@@ -339,7 +347,7 @@ enum ClonedKeyAlgorithm {
     ChaCha20Poly1305,
     Hmac {
         hash: HashAlgorithm,
-        length: u16,
+        length: u32,
     },
     Rsa {
         modulus_length: u32,
@@ -495,7 +503,8 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     subtle.set("verify", Func::from(Async(subtle_verify)))?;
     subtle.set("wrapKey", Func::from(Async(subtle_wrap_key)))?;
     subtle.set("unwrapKey", Func::from(Async(subtle_unwrap_key)))?;
-    crypto.set("subtle", subtle)?;
+    let install: rquickjs::Function = ctx.eval(include_str!("subtle/bindings.js"))?;
+    install.call::<_, ()>((crypto.clone(), subtle))?;
 
     globals.set("crypto", crypto)?;
 

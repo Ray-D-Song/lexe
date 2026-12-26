@@ -81,7 +81,11 @@ impl<'js> Trace<'js> for CryptoKey<'js> {
 impl<'js> CryptoKey<'js> {
     #[qjs(constructor)]
     fn constructor(ctx: Ctx<'_>) -> Result<Self> {
-        Err(Exception::throw_type(&ctx, "Illegal constructor"))
+        Err(lexe_utils::error::with_code(
+            &ctx,
+            Exception::throw_type(&ctx, "Illegal constructor"),
+            "ERR_ILLEGAL_CONSTRUCTOR",
+        ))
     }
 
     #[qjs(get, rename = "type")]
@@ -126,10 +130,13 @@ impl CryptoKey<'_> {
         if self.usages.iter().any(|key| key == usage) {
             return Ok(());
         }
-        Err(super::dom_error(
-            ctx,
-            "InvalidAccessError",
-            &format!("Unable to use this key to {usage}"),
-        ))
+        let message = match usage {
+            "deriveKey" | "deriveBits" => format!("baseKey does not have {usage} usage"),
+            "encrypt" | "decrypt" | "wrapKey" | "unwrapKey" => {
+                "The requested operation is not valid for the provided key".to_owned()
+            },
+            _ => format!("Unable to use this key to {usage}"),
+        };
+        Err(super::dom_error(ctx, "InvalidAccessError", &message))
     }
 }

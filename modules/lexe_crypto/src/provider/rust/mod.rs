@@ -216,22 +216,25 @@ impl CryptoProvider for RustCryptoProvider {
             EllipticCurve::P256 => {
                 let verifying_key = P256VerifyingKey::from_sec1_bytes(public_key_sec1)
                     .map_err(|_| CryptoError::InvalidKey(None))?;
-                let sig = P256Signature::from_slice(signature)
-                    .map_err(|_| CryptoError::InvalidSignature(None))?;
+                let Ok(sig) = P256Signature::from_slice(signature) else {
+                    return Ok(false);
+                };
                 Ok(verifying_key.verify_prehash(digest, &sig).is_ok())
             },
             EllipticCurve::P384 => {
                 let verifying_key = P384VerifyingKey::from_sec1_bytes(public_key_sec1)
                     .map_err(|_| CryptoError::InvalidKey(None))?;
-                let sig = P384Signature::from_slice(signature)
-                    .map_err(|_| CryptoError::InvalidSignature(None))?;
+                let Ok(sig) = P384Signature::from_slice(signature) else {
+                    return Ok(false);
+                };
                 Ok(verifying_key.verify_prehash(digest, &sig).is_ok())
             },
             EllipticCurve::P521 => {
                 let verifying_key = P521VerifyingKey::from_sec1_bytes(public_key_sec1)
                     .map_err(|_| CryptoError::InvalidKey(None))?;
-                let sig = P521Signature::from_slice(signature)
-                    .map_err(|_| CryptoError::InvalidSignature(None))?;
+                let Ok(sig) = P521Signature::from_slice(signature) else {
+                    return Ok(false);
+                };
                 Ok(verifying_key.verify_prehash(digest, &sig).is_ok())
             },
         }
@@ -258,11 +261,10 @@ impl CryptoProvider for RustCryptoProvider {
                 .map_err(|_| CryptoError::InvalidKey(None))?,
         )
         .map_err(|_| CryptoError::InvalidKey(None))?;
-        let signature = Signature::from_bytes(
-            signature
-                .try_into()
-                .map_err(|_| CryptoError::InvalidSignature(None))?,
-        );
+        let Ok(bytes) = signature.try_into() else {
+            return Ok(false);
+        };
+        let signature = Signature::from_bytes(bytes);
         Ok(public_key.verify(data, &signature).is_ok())
     }
 
@@ -278,6 +280,9 @@ impl CryptoProvider for RustCryptoProvider {
             .map_err(|_| CryptoError::InvalidKey(None))?;
 
         match hash_alg {
+            HashAlgorithm::Sha1 => private_key
+                .sign_with_rng(&mut rng, Pss::<Sha1>::new_with_salt(salt_length), digest)
+                .map_err(|_| CryptoError::SigningFailed(None)),
             HashAlgorithm::Sha256 => private_key
                 .sign_with_rng(&mut rng, Pss::<Sha256>::new_with_salt(salt_length), digest)
                 .map_err(|_| CryptoError::SigningFailed(None)),
@@ -303,6 +308,9 @@ impl CryptoProvider for RustCryptoProvider {
             .map_err(|_| CryptoError::InvalidKey(None))?;
 
         match hash_alg {
+            HashAlgorithm::Sha1 => Ok(public_key
+                .verify(Pss::<Sha1>::new_with_salt(salt_length), digest, signature)
+                .is_ok()),
             HashAlgorithm::Sha256 => Ok(public_key
                 .verify(Pss::<Sha256>::new_with_salt(salt_length), digest, signature)
                 .is_ok()),
@@ -327,6 +335,9 @@ impl CryptoProvider for RustCryptoProvider {
             .map_err(|_| CryptoError::InvalidKey(None))?;
 
         match hash_alg {
+            HashAlgorithm::Sha1 => private_key
+                .sign_with_rng(&mut rng, Pkcs1v15Sign::new::<Sha1>(), digest)
+                .map_err(|_| CryptoError::SigningFailed(None)),
             HashAlgorithm::Sha256 => private_key
                 .sign_with_rng(&mut rng, Pkcs1v15Sign::new::<Sha256>(), digest)
                 .map_err(|_| CryptoError::SigningFailed(None)),
@@ -351,6 +362,9 @@ impl CryptoProvider for RustCryptoProvider {
             .map_err(|_| CryptoError::InvalidKey(None))?;
 
         match hash_alg {
+            HashAlgorithm::Sha1 => Ok(public_key
+                .verify(Pkcs1v15Sign::new::<Sha1>(), digest, signature)
+                .is_ok()),
             HashAlgorithm::Sha256 => Ok(public_key
                 .verify(Pkcs1v15Sign::new::<Sha256>(), digest, signature)
                 .is_ok()),
@@ -613,6 +627,17 @@ impl CryptoProvider for RustCryptoProvider {
                 Ok(ciphertext)
             },
             AesMode::Gcm { tag_length } => {
+                if iv.len() != 12 || tag_length < 96 {
+                    return crate::cipher::gcm_with_iv(
+                        key,
+                        iv,
+                        additional_data.unwrap_or_default(),
+                        data,
+                        tag_length,
+                        false,
+                    )
+                    .map_err(|_| CryptoError::EncryptionFailed(None));
+                }
                 let variant = AesGcmVariant::new((key.len() * 8) as u16, tag_length, key)?;
                 let nonce: &Array<_, _> =
                     &Nonce::<U12>::try_from(iv).map_err(|_| CryptoError::InvalidData(None))?;
@@ -679,6 +704,17 @@ impl CryptoProvider for RustCryptoProvider {
                 self.aes_encrypt(mode, key, iv, data, additional_data)
             },
             AesMode::Gcm { tag_length } => {
+                if iv.len() != 12 || tag_length < 96 {
+                    return crate::cipher::gcm_with_iv(
+                        key,
+                        iv,
+                        additional_data.unwrap_or_default(),
+                        data,
+                        tag_length,
+                        true,
+                    )
+                    .map_err(|_| CryptoError::DecryptionFailed(None));
+                }
                 let variant = AesGcmVariant::new((key.len() * 8) as u16, tag_length, key)?;
                 let nonce: &Array<_, _> =
                     &Nonce::<U12>::try_from(iv).map_err(|_| CryptoError::InvalidData(None))?;
@@ -1079,10 +1115,24 @@ impl CryptoProvider for RustCryptoProvider {
     fn import_ec_public_key_sec1(
         &self,
         data: &[u8],
-        _curve: EllipticCurve,
+        curve: EllipticCurve,
     ) -> Result<super::EcImportResult, CryptoError> {
+        macro_rules! uncompressed {
+            ($key:ty) => {
+                <$key>::from_sec1_bytes(data)
+                    .map_err(|_| CryptoError::InvalidKey(None))?
+                    .to_sec1_point(false)
+                    .as_bytes()
+                    .to_vec()
+            };
+        }
+        let key_data = match curve {
+            EllipticCurve::P256 => uncompressed!(p256::PublicKey),
+            EllipticCurve::P384 => uncompressed!(p384::PublicKey),
+            EllipticCurve::P521 => uncompressed!(p521::PublicKey),
+        };
         Ok(super::EcImportResult {
-            key_data: data.to_vec(),
+            key_data,
             is_private: false,
         })
     }
@@ -1547,19 +1597,13 @@ impl CryptoProvider for RustCryptoProvider {
     ) -> Result<super::OkpJwkExport, CryptoError> {
         if is_private {
             if is_ed25519 {
-                // Ed25519: key_data is PKCS8
-                use der::Decode;
-                let pk_info = pkcs8::PrivateKeyInfoRef::from_der(key_data)
+                // RFC 8410 makes the public component optional. Rebuild it
+                // from the private key using the provider when absent.
+                let signing_key = ed25519_dalek::SigningKey::from_pkcs8_der(key_data)
                     .map_err(|_| CryptoError::InvalidKey(None))?;
-                let d = pk_info.private_key.as_bytes();
-                let x = pk_info
-                    .public_key
-                    .ok_or(CryptoError::InvalidKey(None))?
-                    .raw_bytes()
-                    .to_vec();
                 Ok(super::OkpJwkExport {
-                    x,
-                    d: Some(d.to_vec()),
+                    x: signing_key.verifying_key().to_bytes().to_vec(),
+                    d: Some(signing_key.to_bytes().to_vec()),
                 })
             } else {
                 // X25519: key_data is raw 32-byte secret

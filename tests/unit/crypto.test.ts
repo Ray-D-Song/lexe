@@ -443,14 +443,14 @@ describe("random", () => {
 
   it("should be an error, if it exceeds 65536 bytes", () => {
     const int8Array = new BigInt64Array(65536 / 8 + 1);
-    let errorMessage = "";
+    let error: unknown;
     try {
       getRandomValues(int8Array);
-    } catch (ex: any) {
-      errorMessage = ex.message;
+    } catch (ex) {
+      error = ex;
     }
-    expect(errorMessage).toEqual(
-      "QuotaExceededError: The requested length exceeds 65,536 bytes"
-    );
+    expect(error).toBeInstanceOf(DOMException);
+    expect((error as DOMException).name).toBe("QuotaExceededError");
+    expect((error as DOMException).message).toBe("The requested length exceeds 65,536 bytes");
   });
 });

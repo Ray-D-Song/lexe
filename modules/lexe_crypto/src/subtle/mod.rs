@@ -54,8 +54,44 @@ pub struct InputBytes(Vec<u8>);
 
 impl<'js> rquickjs::FromJs<'js> for InputBytes {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let bytes = lexe_utils::bytes::ObjectBytes::from(ctx, &value)?;
-        Ok(Self(bytes.into_bytes(ctx)?))
+        let invalid = || {
+            lexe_utils::error::invalid_arg(
+                ctx,
+                "data",
+                "ArrayBuffer, Buffer, TypedArray, or DataView",
+                Some(&value),
+            )
+        };
+        let obj = value.as_object().ok_or_else(invalid)?;
+        let bytes = lexe_utils::bytes::ObjectBytes::from_array_buffer(obj)?.ok_or_else(invalid)?;
+        Ok(Self(copy_input(ctx, bytes)?))
+    }
+}
+
+fn copy_input(ctx: &Ctx<'_>, bytes: lexe_utils::bytes::ObjectBytes<'_>) -> Result<Vec<u8>> {
+    if let Some((buffer, _, _)) = bytes.get_array_buffer()? {
+        if unsafe { rquickjs::qjs::JS_IsSharedArrayBuffer(buffer.as_value().as_raw()) } {
+            return Err(Exception::throw_type(
+                ctx,
+                "SharedArrayBuffer is not allowed in Web Crypto",
+            ));
+        }
+    }
+    bytes.into_bytes(ctx)
+}
+
+fn canonical_name(name: String) -> String {
+    // Algorithm identifiers use ASCII case folding only.
+    let upper = name.to_ascii_uppercase();
+    match upper.as_str() {
+        "ED25519" => "Ed25519".into(),
+        "ED448" => "Ed448".into(),
+        "RSASSA-PKCS1-V1_5" => "RSASSA-PKCS1-v1_5".into(),
+        "CHACHA20-POLY1305" => "ChaCha20-Poly1305".into(),
+        "ARGON2D" => "Argon2d".into(),
+        "ARGON2I" => "Argon2i".into(),
+        "ARGON2ID" => "Argon2id".into(),
+        _ => upper,
     }
 }
 
@@ -71,7 +107,11 @@ pub struct SubtleCrypto {}
 impl SubtleCrypto {
     #[qjs(constructor)]
     pub fn new(ctx: Ctx<'_>) -> Result<Self> {
-        Err(Exception::throw_type(&ctx, "Illegal constructor"))
+        Err(lexe_utils::error::with_code(
+            &ctx,
+            Exception::throw_type(&ctx, "Illegal constructor"),
+            "ERR_ILLEGAL_CONSTRUCTOR",
+        ))
     }
 
     #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
@@ -105,16 +145,6 @@ pub fn rsa_hash_digest<'a>(
         KeyAlgorithm::Rsa { hash, .. } => hash,
         _ => return algorithm_mismatch_error(ctx, algorithm_name),
     };
-    if !matches!(
-        hash,
-        HashAlgorithm::Sha256 | HashAlgorithm::Sha384 | HashAlgorithm::Sha512
-    ) {
-        return Err(Exception::throw_message(
-            ctx,
-            "Only Sha-256, Sha-384 or Sha-512 is supported for RSA",
-        ));
-    }
-
     let mut hasher = crate::CRYPTO_PROVIDER.digest(*hash);
     hasher.update(data);
     let digest = hasher.finalize();
@@ -128,6 +158,13 @@ pub fn validate_aes_length(
     handle: &[u8],
     expected_algorithm: &str,
 ) -> Result<()> {
+    if key.name.as_ref() != expected_algorithm {
+        return Err(dom_error(
+            ctx,
+            "InvalidAccessError",
+            "The requested operation is not valid for the provided key",
+        ));
+    }
     let length = match key.algorithm {
         KeyAlgorithm::Aes { length } => length,
         _ => return algorithm_mismatch_error(ctx, expected_algorithm),
@@ -168,7 +205,20 @@ pub fn to_name_and_maybe_object<'js, 'a>(
             "algorithm must be a string or an object",
         ));
     };
-    Ok((name, obj))
+    Ok((canonical_name(name), obj))
+}
+
+fn required_option<'js, T: rquickjs::FromJs<'js>>(obj: &Object<'js>, name: &str) -> Result<T> {
+    let value: Value = obj.get(name)?;
+    let ctx = obj.ctx();
+    if value.is_undefined() {
+        return Err(lexe_utils::error::with_code(
+            ctx,
+            Exception::throw_type(ctx, &format!("The 'algorithm.{name}' option is required")),
+            "ERR_MISSING_OPTION",
+        ));
+    }
+    T::from_js(ctx, value)
 }
 
 pub(crate) fn dom_error(ctx: &Ctx<'_>, name: &str, message: &str) -> rquickjs::Error {
@@ -193,7 +243,11 @@ pub fn algorithm_mismatch_error<T>(ctx: &Ctx<'_>, expected_algorithm: &str) -> R
 }
 
 pub fn algorithm_not_supported_error<T>(ctx: &Ctx<'_>) -> Result<T> {
-    Err(Exception::throw_message(ctx, "Algorithm not supported"))
+    Err(dom_error(
+        ctx,
+        "NotSupportedError",
+        "Unrecognized algorithm name",
+    ))
 }
 
 // Stub implementations for providers without _subtle-full

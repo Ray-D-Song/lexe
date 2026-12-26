@@ -8,7 +8,7 @@ use crate::{provider::CryptoProvider, subtle::CryptoKey, CRYPTO_PROVIDER};
 #[cfg(feature = "_rustcrypto")]
 use super::key_algorithm::Argon2Variant;
 use super::{
-    algorithm_mismatch_error, algorithm_not_supported_error,
+    algorithm_not_supported_error,
     crypto_key::KeyKind,
     derive_algorithm::DeriveAlgorithm,
     key_algorithm::{
@@ -42,9 +42,10 @@ fn truncate_shared_secret(
     };
     let max_bits = (secret.len() as u64) * 8;
     if (bits as u64) > max_bits {
-        return Err(Exception::throw_message(
+        return Err(super::dom_error(
             ctx,
-            "Requested length exceeds derived secret length",
+            "OperationError",
+            "The derived bit length is too small",
         ));
     }
     if bits == 0 {
@@ -52,6 +53,9 @@ fn truncate_shared_secret(
     }
     let byte_len = (bits as usize).div_ceil(8);
     secret.truncate(byte_len);
+    if bits % 8 != 0 {
+        secret[byte_len - 1] &= 0xff << (8 - bits % 8);
+    }
     Ok(secret)
 }
 
@@ -59,14 +63,25 @@ pub async fn subtle_derive_bits<'js>(
     ctx: Ctx<'js>,
     algorithm: DeriveAlgorithm,
     base_key: Class<'js, CryptoKey<'js>>,
-    length: Value<'js>,
+    length: rquickjs::function::Opt<Value<'js>>,
 ) -> Result<ArrayBuffer<'js>> {
     let base_key = base_key.borrow();
     base_key.check_validity(&ctx, "deriveBits")?;
-    let bits_len = parse_derive_bits_length(&ctx, length)?;
+    let bits_len = parse_derive_bits_length(
+        &ctx,
+        length.0.unwrap_or_else(|| Value::new_null(ctx.clone())),
+    )?;
 
     let bytes = derive_bits(&ctx, &algorithm, &base_key, bits_len)?;
     ArrayBuffer::new(ctx, bytes)
+}
+
+fn algorithm_mismatch_error<T>(ctx: &Ctx<'_>, _: &str) -> Result<T> {
+    Err(super::dom_error(
+        ctx,
+        "InvalidAccessError",
+        "Key algorithm mismatch",
+    ))
 }
 
 fn derive_bits(
@@ -92,9 +107,10 @@ fn derive_bits(
                         .or_throw(ctx)?;
                     return truncate_shared_secret(ctx, secret, length);
                 }
-                return Err(Exception::throw_message(
+                return Err(super::dom_error(
                     ctx,
-                    "ECDH curve must be same as baseKey",
+                    "InvalidAccessError",
+                    "Named curve mismatch",
                 ));
             }
             algorithm_mismatch_error(ctx, "ECDH")
@@ -150,15 +166,17 @@ fn derive_bits(
                 return algorithm_mismatch_error(ctx, "HKDF");
             }
             let Some(bits) = length else {
-                return Err(Exception::throw_message(
+                return Err(super::dom_error(
                     ctx,
-                    "HKDF requires explicit bit length",
+                    "OperationError",
+                    "length cannot be null",
                 ));
             };
             if bits % 8 != 0 {
-                return Err(Exception::throw_message(
+                return Err(super::dom_error(
                     ctx,
-                    "HKDF length must be a multiple of 8",
+                    "OperationError",
+                    "length must be a multiple of 8",
                 ));
             }
             let out_length = (bits / 8) as usize;
@@ -178,15 +196,17 @@ fn derive_bits(
                 return algorithm_mismatch_error(ctx, "PBKDF2");
             }
             let Some(bits) = length else {
-                return Err(Exception::throw_message(
+                return Err(super::dom_error(
                     ctx,
-                    "PBKDF2 requires explicit bit length",
+                    "OperationError",
+                    "length cannot be null",
                 ));
             };
             if bits % 8 != 0 {
-                return Err(Exception::throw_message(
+                return Err(super::dom_error(
                     ctx,
-                    "PBKDF2 length must be a multiple of 8",
+                    "OperationError",
+                    "length must be a multiple of 8",
                 ));
             }
             let out_length = (bits / 8) as usize;

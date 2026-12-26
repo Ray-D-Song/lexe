@@ -2310,6 +2310,7 @@ dependencies = [
  "ed25519-dalek",
  "ed448-goldilocks",
  "elliptic-curve",
+ "ghash",
  "graviola",
  "hkdf",
  "hmac",

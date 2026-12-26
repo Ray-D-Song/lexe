@@ -36,7 +36,41 @@ impl SigningAlgorithm {
                 &format!("Unable to use this key to {usage}"),
             ));
         }
-        key.check_validity(ctx, usage)
+        key.check_validity(ctx, usage)?;
+        if let (
+            Self::RsaPss { salt_length },
+            super::key_algorithm::KeyAlgorithm::Rsa {
+                hash,
+                modulus_length,
+                ..
+            },
+        ) = (self, &key.algorithm)
+        {
+            let max = (modulus_length.saturating_sub(1).div_ceil(8) as usize)
+                .checked_sub(hash.digest_len() + 2);
+            if max.is_none_or(|limit| *salt_length as usize > limit) {
+                let max = max.unwrap_or_default();
+                let message = format!("The value of \"algorithm.saltLength\" is out of range. It must be >= 0 && <= {max}. Received {salt_length}");
+                let _ = lexe_utils::error::out_of_range(ctx, &message);
+                let cause = ctx.catch();
+                let _ = super::dom_error(
+                    ctx,
+                    "OperationError",
+                    "The operation failed for an operation-specific reason",
+                );
+                let error = ctx.catch();
+                if let Some(obj) = error.as_object() {
+                    obj.prop(
+                        "cause",
+                        rquickjs::object::Property::from(cause)
+                            .writable()
+                            .configurable(),
+                    )?;
+                }
+                return Err(ctx.throw(error));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -46,7 +80,20 @@ impl<'js> FromJs<'js> for SigningAlgorithm {
 
         let algorithm = match name.as_str() {
             "Ed25519" => SigningAlgorithm::Ed25519,
-            "Ed448" => SigningAlgorithm::Ed448,
+            "Ed448" => {
+                if let Ok(opts) = obj {
+                    if let Some(context) = opts.get_optional::<_, super::InputBytes>("context")? {
+                        if !context.0.is_empty() {
+                            return Err(super::dom_error(
+                                ctx,
+                                "NotSupportedError",
+                                "Non zero-length context is not supported",
+                            ));
+                        }
+                    }
+                }
+                SigningAlgorithm::Ed448
+            },
             "HMAC" => SigningAlgorithm::Hmac,
             "RSASSA-PKCS1-v1_5" => SigningAlgorithm::RsassaPkcs1v15,
             "ECDSA" => {

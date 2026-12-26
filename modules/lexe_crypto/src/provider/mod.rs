@@ -814,7 +814,8 @@ impl_hybrid_provider!(
     graviola::GraviolaRustHmac::new,
     |m: AesMode, k: &[u8], iv: &[u8], d: &[u8], aad: Option<&[u8]>| {
         if graviola_aes_supported()
-            && matches!(m, AesMode::Gcm { .. })
+            && matches!(m, AesMode::Gcm { tag_length: 128 })
+            && iv.len() == 12
             && matches!(k.len(), 16 | 32)
         {
             graviola::GraviolaProvider.aes_encrypt(m, k, iv, d, aad)
@@ -824,7 +825,8 @@ impl_hybrid_provider!(
     },
     |m: AesMode, k: &[u8], iv: &[u8], d: &[u8], aad: Option<&[u8]>| {
         if graviola_aes_supported()
-            && matches!(m, AesMode::Gcm { .. })
+            && matches!(m, AesMode::Gcm { tag_length: 128 })
+            && iv.len() == 12
             && matches!(k.len(), 16 | 32)
         {
             graviola::GraviolaProvider.aes_decrypt(m, k, iv, d, aad)

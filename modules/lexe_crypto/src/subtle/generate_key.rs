@@ -86,7 +86,12 @@ fn generate_key(ctx: &Ctx<'_>, algorithm: &KeyAlgorithm) -> Result<(Vec<u8>, Vec
         },
         KeyAlgorithm::Hmac { hash, length } => {
             let key = CRYPTO_PROVIDER
-                .generate_hmac_key(*hash, *length)
+                .generate_hmac_key(
+                    *hash,
+                    u16::try_from(*length).map_err(|_| {
+                        super::dom_error(ctx, "OperationError", "Invalid HMAC key length")
+                    })?,
+                )
                 .map_err(|e| {
                     Exception::throw_message(ctx, &format!("HMAC key generation failed: {}", e))
                 })?;
@@ -187,7 +192,7 @@ fn generate_symmetric_key(_ctx: &Ctx<'_>, length: usize) -> Result<Vec<u8>> {
 }
 
 #[allow(dead_code)]
-pub fn get_hash_length(ctx: &Ctx, hash: &HashAlgorithm, length: u16) -> Result<usize> {
+pub fn get_hash_length(ctx: &Ctx, hash: &HashAlgorithm, length: u32) -> Result<usize> {
     if length == 0 {
         return Ok(hash.block_len());
     }

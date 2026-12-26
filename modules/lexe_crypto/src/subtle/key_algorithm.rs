@@ -86,10 +86,11 @@ impl KeyUsage {
             let usage = KeyUsage::try_from(value.as_str()).or_throw(ctx)?;
             let usage = usage.mask();
             if allowed_usages & usage != usage {
-                return Err(Exception::throw_message(
-                    ctx,
-                    &["Invalid key usage '", &value, "'"].concat(),
-                ));
+                let message = match key_usage_algorithm {
+                    KeyUsageAlgorithm::Hmac => "Unsupported key usage for an HMAC key",
+                    _ => "Unsupported key usage",
+                };
+                return Err(super::dom_error(ctx, "SyntaxError", message));
             }
 
             if private_usages_mask == public_usages_mask {
@@ -105,8 +106,21 @@ impl KeyUsage {
         *private_usages = generated_private_usages;
         *public_usages = generated_public_usages;
 
+        if !has_any_usages && kind == Some(&KeyKind::Public) {
+            return Ok(());
+        }
         if !has_any_usages {
-            return Err(Exception::throw_message(ctx, "Key usages empty"));
+            return Err(super::dom_error(
+                ctx,
+                "SyntaxError",
+                match kind {
+                    Some(KeyKind::Private) => {
+                        "Usages cannot be empty when importing a private key."
+                    },
+                    Some(KeyKind::Secret) => "Usages cannot be empty when importing a secret key.",
+                    _ => "Usages cannot be empty when creating a key.",
+                },
+            ));
         }
 
         if private_usages_mask > 0 && private_usages.is_empty() {
@@ -152,10 +166,10 @@ pub enum KeyUsageAlgorithm {
     Hmac = (KeyUsage::Sign.mask()) | (KeyUsage::Verify.mask()),
 
     //two mask algorithms (asymmetric) - use high bits as for private, low bits for public
-    //HKDF, PBKDF2, X25519
-    Derive = ((KeyUsage::DeriveKey.mask() | KeyUsage::DeriveBits.mask()) << 8)
-        | KeyUsage::DeriveKey.mask()
-        | KeyUsage::DeriveBits.mask(),
+    // HKDF and PBKDF2 use a secret key. ECDH and X25519/X448 only
+    // authorize derivation on the private half of a pair.
+    Derive = KeyUsage::DeriveKey.mask() | KeyUsage::DeriveBits.mask(),
+    Agreement = (KeyUsage::DeriveKey.mask() | KeyUsage::DeriveBits.mask()) << 8,
 
     RsaOaep = ((KeyUsage::Decrypt.mask() | KeyUsage::UnwrapKey.mask()) << 8) //private
     | KeyUsage::Encrypt.mask() | KeyUsage::WrapKey.mask(), //public
@@ -243,14 +257,12 @@ impl KeyDerivation {
     pub fn for_hkdf_object<'js>(ctx: &Ctx<'js>, obj: Object<'js>) -> Result<Self> {
         let hash = extract_sha_hash(ctx, &obj)?;
 
-        let salt = obj
-            .get_required::<_, ObjectBytes>("salt", "algorithm")?
-            .into_bytes(ctx)?
+        let salt = super::required_option::<super::InputBytes>(&obj, "salt")?
+            .0
             .into_boxed_slice();
 
-        let info = obj
-            .get_required::<_, ObjectBytes>("info", "algorithm")?
-            .into_bytes(ctx)?
+        let info = super::required_option::<super::InputBytes>(&obj, "info")?
+            .0
             .into_boxed_slice();
 
         Ok(KeyDerivation::Hkdf { hash, salt, info })
@@ -259,9 +271,8 @@ impl KeyDerivation {
     pub fn for_pbkf2_object<'js>(ctx: &&Ctx<'js>, obj: Object<'js>) -> Result<Self> {
         let hash = extract_sha_hash(ctx, &obj)?;
 
-        let salt = obj
-            .get_required::<_, ObjectBytes>("salt", "algorithm")?
-            .into_bytes(ctx)?
+        let salt = super::required_option::<super::InputBytes>(&obj, "salt")?
+            .0
             .into_boxed_slice();
 
         let iterations = obj.get_required("iterations", "algorithm")?;
@@ -295,7 +306,7 @@ pub enum KeyAlgorithm {
     ChaCha20Poly1305,
     Hmac {
         hash: HashAlgorithm,
-        length: u16,
+        length: u32,
     },
     Rsa {
         modulus_length: u32,
@@ -329,9 +340,14 @@ impl<'js> FromJs<'js> for KeyFormat {
                 _ => {},
             };
         }
-        Err(Exception::throw_message(
+        let value = rquickjs::Coerced::<String>::from_js(ctx, value)?.0;
+        Err(lexe_utils::error::with_code(
             ctx,
-            "Key import/export format must be 'jwk','raw','spki' or 'pkcs8'",
+            Exception::throw_type(
+                ctx,
+                &format!("'{value}' is not a valid enum value of type KeyFormat"),
+            ),
+            "ERR_INVALID_ARG_VALUE",
         ))
     }
 }
@@ -491,7 +507,7 @@ fn from_x25519<'js>(
     let key_kind = import(ctx, mode, algorithm_name)?;
     KeyUsage::classify_and_check_usages(
         ctx,
-        KeyUsageAlgorithm::Derive,
+        KeyUsageAlgorithm::Agreement,
         usages,
         private_usages,
         public_usages,
@@ -527,7 +543,7 @@ fn from_x448<'js>(
 
     KeyUsage::classify_and_check_usages(
         ctx,
-        KeyUsageAlgorithm::Derive,
+        KeyUsageAlgorithm::Agreement,
         usages,
         private_usages,
         public_usages,
@@ -729,7 +745,8 @@ fn from_hmac<'js>(
 ) -> Result<KeyAlgorithm> {
     let obj = obj.or_throw(ctx)?;
     let hash = extract_sha_hash(ctx, &obj)?;
-    let mut length: u16 = obj.get_optional("length")?.unwrap_or_default();
+    let requested: Option<u32> = obj.get_optional("length")?;
+    let mut length = requested.unwrap_or_default();
 
     #[cfg(feature = "_subtle-full")]
     #[inline]
@@ -738,13 +755,17 @@ fn from_hmac<'js>(
         mode: KeyAlgorithmMode<'_, 'js>,
         algorithm_name: &str,
         hash: &HashAlgorithm,
-        length: &mut u16,
+        length: &mut u32,
     ) -> Result<Option<KeyKind>> {
         if let KeyAlgorithmMode::Import { data, format, kind } = mode {
             let data_length =
                 import_symmetric_key(ctx, format, kind, data, algorithm_name, Some(hash))?;
+            if *length != 0 && *length % 8 == 0 && *length as usize != data_length {
+                return Err(super::dom_error(ctx, "DataError", "Invalid key length"));
+            }
             if *length == 0 {
-                *length = data_length as u16;
+                *length = u32::try_from(data_length)
+                    .map_err(|_| super::dom_error(ctx, "DataError", "Invalid key length"))?;
             }
             Ok(Some(*kind))
         } else {
@@ -759,12 +780,28 @@ fn from_hmac<'js>(
         _mode: KeyAlgorithmMode<'_, 'js>,
         _algorithm_name: &str,
         _hash: &HashAlgorithm,
-        _length: &mut u16,
+        _length: &mut u32,
     ) -> Result<Option<KeyKind>> {
         Ok(None)
     }
 
     let key_kind = import(ctx, mode, algorithm_name, &hash, &mut length)?;
+    if key_kind.is_some() {
+        if requested == Some(0) || length == 0 {
+            return Err(super::dom_error(
+                ctx,
+                "DataError",
+                "Zero-length key is not supported",
+            ));
+        }
+        if length % 8 != 0 {
+            return Err(super::dom_error(
+                ctx,
+                "NotSupportedError",
+                "Unsupported algorithm.length",
+            ));
+        }
+    }
 
     KeyUsage::classify_and_check_usages(
         ctx,
@@ -1096,7 +1133,7 @@ impl KeyAlgorithm {
                 &usages,
                 &mut private_usages,
                 &mut public_usages,
-                KeyUsageAlgorithm::Derive,
+                KeyUsageAlgorithm::Agreement,
             )?,
             "ECDSA" => Self::from_ec(
                 ctx,
@@ -1485,9 +1522,18 @@ fn import_ec_key<'js>(
         CRYPTO_PROVIDER,
     };
 
-    let validate_oid = |other_oid: const_oid::ObjectIdentifier| -> Result<()> {
-        if other_oid != EC_ALGORITHM_OID {
-            return algorithm_mismatch_error(ctx, algorithm_name);
+    let invalid = || super::dom_error(ctx, "DataError", "Invalid keyData");
+    let validate = |algorithm: &spki::AlgorithmIdentifierRef<'_>| -> Result<()> {
+        if algorithm.oid != EC_ALGORITHM_OID {
+            return Err(super::dom_error(ctx, "DataError", "Invalid key type"));
+        }
+        let oid = match curve {
+            EllipticCurve::P256 => ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7"),
+            EllipticCurve::P384 => ObjectIdentifier::new_unwrap("1.3.132.0.34"),
+            EllipticCurve::P521 => ObjectIdentifier::new_unwrap("1.3.132.0.35"),
+        };
+        if algorithm.parameters_oid().ok() != Some(oid) {
+            return Err(invalid());
         }
         Ok(())
     };
@@ -1501,23 +1547,52 @@ fn import_ec_key<'js>(
 
     match format {
         KeyFormatData::Jwk(object) => {
-            let kty: String = object.get_required("kty", "keyData")?;
-            if kty != "EC" {
-                return algorithm_mismatch_error(ctx, algorithm_name);
+            if object.get_optional::<_, String>("kty")?.as_deref() != Some("EC") {
+                return Err(invalid());
             }
-
-            let jwk_crv: String = object.get_required("crv", "keyData")?;
-            if curve_name != jwk_crv {
-                return Err(Exception::throw_type(
+            let expected_use = if algorithm_name == "ECDH" {
+                "enc"
+            } else {
+                "sig"
+            };
+            if object
+                .get_optional::<_, String>("use")?
+                .is_some_and(|u| u != expected_use)
+            {
+                return Err(super::dom_error(
                     ctx,
-                    &["Key is using a ", curve_name].concat(),
+                    "DataError",
+                    "Invalid JWK \"use\" Parameter",
                 ));
             }
-
-            let x: String = object.get_required("x", "keyData")?;
-            let y: String = object.get_required("y", "keyData")?;
-            let mut x_bytes = bytes_from_b64_url_safe(x.as_bytes()).or_throw(ctx)?;
-            let mut y_bytes = bytes_from_b64_url_safe(y.as_bytes()).or_throw(ctx)?;
+            if object.get_optional::<_, String>("crv")?.as_deref() != Some(curve_name) {
+                return Err(super::dom_error(
+                    ctx,
+                    "DataError",
+                    "JWK \"crv\" does not match the requested algorithm",
+                ));
+            }
+            if algorithm_name == "ECDSA" {
+                let expected_alg = match curve {
+                    EllipticCurve::P256 => "ES256",
+                    EllipticCurve::P384 => "ES384",
+                    EllipticCurve::P521 => "ES512",
+                };
+                if object
+                    .get_optional::<_, String>("alg")?
+                    .is_some_and(|alg| alg != expected_alg)
+                {
+                    return Err(super::dom_error(
+                        ctx,
+                        "DataError",
+                        "JWK \"alg\" does not match the requested algorithm",
+                    ));
+                }
+            }
+            let x: String = object.get_optional("x")?.ok_or_else(invalid)?;
+            let y: String = object.get_optional("y")?.ok_or_else(invalid)?;
+            let mut x_bytes = bytes_from_b64_url_safe(x.as_bytes()).map_err(|_| invalid())?;
+            let mut y_bytes = bytes_from_b64_url_safe(y.as_bytes()).map_err(|_| invalid())?;
 
             // Pad to coordinate length if needed
             if x_bytes.len() < coord_len {
@@ -1532,7 +1607,7 @@ fn import_ec_key<'js>(
             }
 
             let d_bytes = if let Some(d) = object.get_optional::<_, String>("d")? {
-                let mut d_bytes = bytes_from_b64_url_safe(d.as_bytes()).or_throw(ctx)?;
+                let mut d_bytes = bytes_from_b64_url_safe(d.as_bytes()).map_err(|_| invalid())?;
                 if d_bytes.len() < coord_len {
                     let mut padded = vec![0u8; coord_len - d_bytes.len()];
                     padded.extend_from_slice(&d_bytes);
@@ -1549,7 +1624,9 @@ fn import_ec_key<'js>(
                 d: d_bytes.as_deref(),
             };
 
-            let result = CRYPTO_PROVIDER.import_ec_jwk(jwk, *curve).or_throw(ctx)?;
+            let result = CRYPTO_PROVIDER
+                .import_ec_jwk(jwk, *curve)
+                .map_err(|_| invalid())?;
             *data = result.key_data;
             *kind = if result.is_private {
                 KeyKind::Private
@@ -1561,26 +1638,34 @@ fn import_ec_key<'js>(
             let bytes = object_bytes.as_bytes(ctx)?;
             let result = CRYPTO_PROVIDER
                 .import_ec_public_key_sec1(bytes, *curve)
-                .or_throw(ctx)?;
+                .map_err(|_| invalid())?;
             *data = result.key_data;
             *kind = KeyKind::Public;
         },
         KeyFormatData::Spki(object_bytes) => {
             let spki = spki::SubjectPublicKeyInfoRef::try_from(object_bytes.as_bytes(ctx)?)
-                .or_throw(ctx)?;
-            validate_oid(spki.algorithm.oid)?;
+                .map_err(|_| invalid())?;
+            validate(&spki.algorithm)?;
             let result = CRYPTO_PROVIDER
-                .import_ec_public_key_spki(object_bytes.as_bytes(ctx)?)
-                .or_throw(ctx)?;
+                .import_ec_public_key_sec1(
+                    spki.subject_public_key.as_bytes().ok_or_else(invalid)?,
+                    *curve,
+                )
+                .map_err(|_| invalid())?;
             *data = result.key_data;
             *kind = KeyKind::Public;
         },
         KeyFormatData::Pkcs8(object_bytes) => {
-            let pkcs8 = PrivateKeyInfoRef::try_from(object_bytes.as_bytes(ctx)?).or_throw(ctx)?;
-            validate_oid(pkcs8.algorithm.oid)?;
+            let pkcs8 =
+                PrivateKeyInfoRef::try_from(object_bytes.as_bytes(ctx)?).map_err(|_| invalid())?;
+            validate(&pkcs8.algorithm)?;
             let result = CRYPTO_PROVIDER
                 .import_ec_private_key_pkcs8(object_bytes.as_bytes(ctx)?)
-                .or_throw(ctx)?;
+                .map_err(|_| invalid())?;
+            // Decode through the provider before retaining a private key.
+            CRYPTO_PROVIDER
+                .export_ec_public_key_sec1(&result.key_data, *curve, true)
+                .map_err(|_| invalid())?;
             *data = result.key_data;
             *kind = KeyKind::Private;
         },
@@ -1599,32 +1684,62 @@ fn import_okp_key<'js>(
 ) -> Result<()> {
     let validate_oid = |other_oid: const_oid::ObjectIdentifier| -> Result<()> {
         if other_oid != oid {
-            return algorithm_mismatch_error(ctx, algorithm_name);
+            return Err(super::dom_error(ctx, "DataError", "Invalid key type"));
         }
         Ok(())
     };
 
+    let expected_len = match algorithm_name {
+        "Ed448" => 57,
+        "X448" => 56,
+        _ => 32,
+    };
+    let invalid = || super::dom_error(ctx, "DataError", "Invalid keyData");
     match format {
         KeyFormatData::Jwk(object) => {
-            let crv: String = object.get_required("crv", "keyData")?;
-            if crv != algorithm_name {
-                return algorithm_mismatch_error(ctx, algorithm_name);
+            if object.get_optional::<_, String>("kty")?.as_deref() != Some("OKP") {
+                return Err(invalid());
             }
-            let x: String = object.get_required("x", "keyData")?;
-            let public_key = bytes_from_b64_url_safe(x.as_bytes()).or_throw(ctx)?;
+            let signature = algorithm_name.starts_with("Ed");
+            let expected_use = if signature { "sig" } else { "enc" };
+            if object
+                .get_optional::<_, String>("use")?
+                .is_some_and(|u| u != expected_use)
+            {
+                return Err(super::dom_error(
+                    ctx,
+                    "DataError",
+                    "Invalid JWK \"use\" Parameter",
+                ));
+            }
+            if object.get_optional::<_, String>("crv")?.as_deref() != Some(algorithm_name) {
+                return Err(super::dom_error(
+                    ctx,
+                    "DataError",
+                    "JWK \"crv\" Parameter and algorithm name mismatch",
+                ));
+            }
+            if signature
+                && object
+                    .get_optional::<_, String>("alg")?
+                    .is_some_and(|v| v != "EdDSA" && v != algorithm_name)
+            {
+                return Err(super::dom_error(
+                    ctx,
+                    "DataError",
+                    "JWK \"alg\" does not match the requested algorithm",
+                ));
+            }
+            let x: String = object.get_optional("x")?.ok_or_else(invalid)?;
+            let public_key = bytes_from_b64_url_safe(x.as_bytes()).map_err(|_| invalid())?;
+            if public_key.len() != expected_len {
+                return Err(invalid());
+            }
 
             if let Some(d) = object.get_optional::<_, String>("d")? {
                 let private_key = bytes_from_b64_url_safe(d.as_bytes()).or_throw(ctx)?;
 
-                let pk_info = PrivateKeyInfoRef::new(
-                    AlgorithmIdentifier {
-                        oid,
-                        parameters: None,
-                    },
-                    OctetStringRef::new(private_key.as_slice()).or_throw(ctx)?,
-                );
-
-                *data = pk_info.to_der().or_throw(ctx)?;
+                *data = encode_okp(ctx, oid, &private_key)?;
                 *kind = KeyKind::Private;
             } else {
                 *data = public_key;
@@ -1633,19 +1748,6 @@ fn import_okp_key<'js>(
         },
         KeyFormatData::Raw(object_bytes) => {
             let bytes = object_bytes.into_bytes(ctx)?;
-            let expected_len = if oid == const_oid::db::rfc8410::ID_ED_448 {
-                57
-            } else if oid == const_oid::db::rfc8410::ID_X_448 {
-                56
-            } else {
-                32
-            };
-            if bytes.len() != expected_len {
-                return Err(Exception::throw_type(
-                    ctx,
-                    &format!("{algorithm_name} keys must be {expected_len} bytes long"),
-                ));
-            }
             *data = bytes;
             *kind = KeyKind::Public;
         },
@@ -1663,18 +1765,45 @@ fn import_okp_key<'js>(
             *kind = KeyKind::Private;
         },
     };
+    if *kind == KeyKind::Public {
+        if data.len() != expected_len {
+            return Err(invalid());
+        }
+    } else {
+        let pkcs8 = PrivateKeyInfoRef::try_from(data.as_slice()).map_err(|_| invalid())?;
+        let seed = <&OctetStringRef>::from_der(pkcs8.private_key.as_bytes())
+            .map_err(|_| invalid())?
+            .as_bytes();
+        if seed.len() != expected_len {
+            return Err(invalid());
+        }
+        // Both providers operate on raw X25519 private keys.
+        if oid == const_oid::db::rfc8410::ID_X_25519 {
+            *data = seed.to_vec();
+        }
+    }
     Ok(())
 }
 
+#[cfg(feature = "_subtle-full")]
+pub(super) fn encode_okp(ctx: &Ctx<'_>, oid: ObjectIdentifier, seed: &[u8]) -> Result<Vec<u8>> {
+    let inner = OctetStringRef::new(seed)
+        .or_throw(ctx)?
+        .to_der()
+        .or_throw(ctx)?;
+    PrivateKeyInfoRef::new(
+        AlgorithmIdentifier {
+            oid,
+            parameters: None,
+        },
+        OctetStringRef::new(&inner).or_throw(ctx)?,
+    )
+    .to_der()
+    .or_throw(ctx)
+}
+
 pub fn extract_sha_hash<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<HashAlgorithm> {
-    let hash: Value = obj.get("hash")?;
-    if hash.is_undefined() {
-        return Err(lexe_utils::error::with_code(
-            ctx,
-            Exception::throw_type(ctx, "The 'algorithm.hash' option is required"),
-            "ERR_MISSING_OPTION",
-        ));
-    }
+    let hash: Value = super::required_option(obj, "hash")?;
     let hash = if let Some(string) = hash.as_string() {
         string.to_string()
     } else if let Some(obj) = hash.into_object() {
@@ -1685,7 +1814,7 @@ pub fn extract_sha_hash<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<HashAl
             "hash must be a string or an object",
         ));
     }?;
-    HashAlgorithm::try_from(hash.as_str()).or_throw(ctx)
+    super::digest::parse_hash(ctx, &hash)
 }
 
 fn create_hash_object<'js>(ctx: &Ctx<'js>, hash: &HashAlgorithm) -> Result<Object<'js>> {

@@ -119,12 +119,9 @@ fn export_pkcs8(ctx: &Ctx<'_>, key: &CryptoKey) -> Result<Vec<u8>> {
             )
             .or_throw(ctx),
         KeyAlgorithm::Ed448 | KeyAlgorithm::X448 => Ok(key.handle.to_vec()),
-        KeyAlgorithm::X25519 => CRYPTO_PROVIDER
-            .export_okp_private_key_pkcs8(
-                &key.handle,
-                const_oid::db::rfc8410::ID_X_25519.as_bytes(),
-            )
-            .or_throw(ctx),
+        KeyAlgorithm::X25519 => {
+            super::key_algorithm::encode_okp(ctx, const_oid::db::rfc8410::ID_X_25519, &key.handle)
+        },
         KeyAlgorithm::Rsa { .. } => CRYPTO_PROVIDER
             .export_rsa_private_key_pkcs8(&key.handle)
             .or_throw(ctx),
@@ -221,6 +218,7 @@ fn export_jwk<'js>(ctx: &Ctx<'js>, key: &CryptoKey) -> Result<Object<'js>> {
                 .or_throw(ctx)?;
             obj.set("kty", "OKP")?;
             obj.set("crv", "Ed25519")?;
+            obj.set("alg", "Ed25519")?;
             obj.set("x", bytes_to_b64_url_safe_string(&jwk.x))?;
             if let Some(d) = jwk.d {
                 obj.set("d", bytes_to_b64_url_safe_string(&d))?;
@@ -248,6 +246,7 @@ fn export_jwk<'js>(ctx: &Ctx<'js>, key: &CryptoKey) -> Result<Object<'js>> {
                 use der::Decode as _;
                 obj.set("kty", "OKP")?;
                 obj.set("crv", "Ed448")?;
+                obj.set("alg", "Ed448")?;
                 if key.kind == KeyKind::Private {
                     let pk_info =
                         pkcs8::PrivateKeyInfoRef::try_from(key.handle.as_ref()).or_throw(ctx)?;

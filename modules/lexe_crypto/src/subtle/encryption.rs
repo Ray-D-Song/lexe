@@ -69,6 +69,13 @@ pub fn encrypt_decrypt(
     operation: EncryptionOperation,
 ) -> Result<Vec<u8>> {
     let handle = key.handle.as_ref();
+    let operation_error = |_| {
+        super::dom_error(
+            ctx,
+            "OperationError",
+            "The operation failed for an operation-specific reason",
+        )
+    };
     let bytes = match algorithm {
         EncryptionAlgorithm::AesCbc { iv } => {
             validate_aes_length(ctx, key, handle, "AES-CBC")?;
@@ -76,10 +83,10 @@ pub fn encrypt_decrypt(
             match operation {
                 EncryptionOperation::Encrypt => CRYPTO_PROVIDER
                     .aes_encrypt(AesMode::Cbc, handle, iv, data, None)
-                    .or_throw(ctx)?,
+                    .map_err(operation_error)?,
                 EncryptionOperation::Decrypt => CRYPTO_PROVIDER
                     .aes_decrypt(AesMode::Cbc, handle, iv, data, None)
-                    .or_throw(ctx)?,
+                    .map_err(operation_error)?,
             }
         },
         EncryptionAlgorithm::AesCtr {
@@ -98,7 +105,7 @@ pub fn encrypt_decrypt(
                         data,
                         None,
                     )
-                    .or_throw(ctx)?,
+                    .map_err(operation_error)?,
                 EncryptionOperation::Decrypt => CRYPTO_PROVIDER
                     .aes_decrypt(
                         AesMode::Ctr {
@@ -109,7 +116,7 @@ pub fn encrypt_decrypt(
                         data,
                         None,
                     )
-                    .or_throw(ctx)?,
+                    .map_err(operation_error)?,
             }
         },
         EncryptionAlgorithm::AesGcm {
@@ -131,11 +138,15 @@ pub fn encrypt_decrypt(
                         data,
                         aad,
                     )
-                    .or_throw(ctx)?,
+                    .map_err(operation_error)?,
                 EncryptionOperation::Decrypt => {
                     let tag_len = (*tag_length as usize) / 8;
                     if data.len() < tag_len {
-                        return Err(Exception::throw_message(ctx, "Invalid ciphertext length"));
+                        return Err(super::dom_error(
+                            ctx,
+                            "OperationError",
+                            "The provided data is too small",
+                        ));
                     }
                     // Pass the full data (ciphertext + tag) to the decrypt function
                     CRYPTO_PROVIDER
@@ -148,7 +159,7 @@ pub fn encrypt_decrypt(
                             data,
                             aad,
                         )
-                        .or_throw(ctx)?
+                        .map_err(operation_error)?
                 },
             }
         },
@@ -182,7 +193,11 @@ pub fn encrypt_decrypt(
                     },
                     EncryptionOperation::Decrypt => {
                         if data.len() < tag_len {
-                            return Err(Exception::throw_message(ctx, "Invalid ciphertext length"));
+                            return Err(super::dom_error(
+                                ctx,
+                                "OperationError",
+                                "The provided data is too small",
+                            ));
                         }
                         let (ct, tag_slice) = data.split_at(data.len() - tag_len);
                         let mut buf = ct.to_vec();
@@ -210,6 +225,7 @@ pub fn encrypt_decrypt(
             }
         },
         EncryptionAlgorithm::AesKw => {
+            validate_aes_length(ctx, key, handle, "AES-KW")?;
             let padding = match mode {
                 EncryptionMode::Encryption => {
                     return Err(Exception::throw_message(
@@ -256,16 +272,22 @@ pub fn encrypt_decrypt(
         EncryptionAlgorithm::RsaOaep { label } => {
             let hash = match &key.algorithm {
                 KeyAlgorithm::Rsa { hash, .. } => hash,
-                _ => return algorithm_mismatch_error(ctx, "RSA-OAEP"),
+                _ => {
+                    return Err(super::dom_error(
+                        ctx,
+                        "InvalidAccessError",
+                        "The requested operation is not valid for the provided key",
+                    ))
+                },
             };
 
             match operation {
                 EncryptionOperation::Encrypt => CRYPTO_PROVIDER
                     .rsa_oaep_encrypt(handle, data, *hash, label.as_deref())
-                    .or_throw(ctx)?,
+                    .map_err(operation_error)?,
                 EncryptionOperation::Decrypt => CRYPTO_PROVIDER
                     .rsa_oaep_decrypt(handle, data, *hash, label.as_deref())
-                    .or_throw(ctx)?,
+                    .map_err(operation_error)?,
             }
         },
     };

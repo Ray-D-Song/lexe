@@ -3,11 +3,11 @@
 use std::rc::Rc;
 
 use lexe_utils::object::ObjectExt;
-use rquickjs::{Class, Ctx, Exception, FromJs, Result, Value};
+use rquickjs::{Class, Ctx, FromJs, Result, Value};
 
 use super::{
-    algorithm_mismatch_error,
-    key_algorithm::{Argon2Variant, KeyAlgorithm, KeyDerivation},
+    crypto_key::KeyKind,
+    key_algorithm::{Argon2Variant, EcAlgorithm, KeyAlgorithm, KeyDerivation},
     CryptoKey, EllipticCurve,
 };
 
@@ -30,44 +30,48 @@ impl<'js> FromJs<'js> for DeriveAlgorithm {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         let obj = value.into_object_or_throw(ctx, "algorithm")?;
 
-        let name: String = obj.get_required("name", "algorithm")?;
+        let name = super::canonical_name(obj.get_required("name", "algorithm")?);
 
         Ok(match name.as_str() {
-            "X25519" => {
-                let public_key: Class<CryptoKey> = obj.get_required("public", "algorithm")?;
-                let public_key = public_key.borrow();
-
-                if !matches!(public_key.algorithm, KeyAlgorithm::X25519) {
-                    return algorithm_mismatch_error(ctx, &name);
+            "X25519" | "X448" | "ECDH" => {
+                let value: Value = super::required_option(&obj, "public")?;
+                let class = Class::<CryptoKey>::from_value(&value).map_err(|_| {
+                    lexe_utils::error::invalid_arg(
+                        ctx,
+                        "algorithm.public",
+                        "CryptoKey",
+                        Some(&value),
+                    )
+                })?;
+                let key = class.borrow();
+                if key.kind != KeyKind::Public {
+                    return Err(super::dom_error(
+                        ctx,
+                        "InvalidAccessError",
+                        "algorithm.public must be a public key",
+                    ));
                 }
-
-                DeriveAlgorithm::X25519 {
-                    public_key: public_key.handle.clone(),
-                }
-            },
-            "X448" => {
-                let public_key: Class<CryptoKey> = obj.get_required("public", "algorithm")?;
-                let public_key = public_key.borrow();
-
-                if !matches!(public_key.algorithm, KeyAlgorithm::X448) {
-                    return algorithm_mismatch_error(ctx, &name);
-                }
-
-                DeriveAlgorithm::X448 {
-                    public_key: public_key.handle.clone(),
-                }
-            },
-            "ECDH" => {
-                let public_key: Class<CryptoKey> = obj.get_required("public", "algorithm")?;
-                let public_key = public_key.borrow();
-
-                if let KeyAlgorithm::Ec { curve, .. } = &public_key.algorithm {
-                    DeriveAlgorithm::Ecdh {
+                let public_key = key.handle.clone();
+                match (name.as_str(), &key.algorithm) {
+                    ("X25519", KeyAlgorithm::X25519) => Self::X25519 { public_key },
+                    ("X448", KeyAlgorithm::X448) => Self::X448 { public_key },
+                    (
+                        "ECDH",
+                        KeyAlgorithm::Ec {
+                            curve,
+                            algorithm: EcAlgorithm::Ecdh,
+                        },
+                    ) => Self::Ecdh {
                         curve: *curve,
-                        public_key: public_key.handle.clone(),
-                    }
-                } else {
-                    return algorithm_mismatch_error(ctx, &name);
+                        public_key,
+                    },
+                    _ => {
+                        return Err(super::dom_error(
+                            ctx,
+                            "InvalidAccessError",
+                            &format!("algorithm.public must be an {name} key"),
+                        ))
+                    },
                 }
             },
             "HKDF" => DeriveAlgorithm::Derive(KeyDerivation::for_hkdf_object(ctx, obj)?),
@@ -87,12 +91,7 @@ impl<'js> FromJs<'js> for DeriveAlgorithm {
                 obj,
                 Argon2Variant::Argon2id,
             )?),
-            _ => {
-                return Err(Exception::throw_message(
-                    ctx,
-                    "Algorithm 'name' must be X25519 | X448 | ECDH | HKDF | PBKDF2 | Argon2d | Argon2i | Argon2id",
-                ))
-            },
+            _ => return super::algorithm_not_supported_error(ctx),
         })
     }
 }
