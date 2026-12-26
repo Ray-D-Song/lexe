@@ -42,6 +42,7 @@ pub struct BasePrimordials<'js> {
     // Functions
     pub function_date_get_time: Function<'js>,
     pub function_array_from: Function<'js>,
+    pub function_own_keys: Function<'js>,
     pub function_array_buffer_is_view: Function<'js>,
     pub function_array_buffer_transfer: Function<'js>,
     pub function_get_own_property_descriptor: Function<'js>,
@@ -127,6 +128,7 @@ impl<'js> Primordial<'js> for BasePrimordials<'js> {
         let prototype_error: Object = constructor_error.get(PredefinedAtom::Prototype)?;
 
         let constructor_array: Object = globals.get(PredefinedAtom::Array)?;
+        let function_own_keys = globals.get::<_, Object>("Reflect")?.get("ownKeys")?;
         let function_array_from: Function = constructor_array.get(PredefinedAtom::From)?;
 
         let constructor_array_buffer: Object = globals.get(PredefinedAtom::ArrayBuffer)?;
@@ -223,6 +225,7 @@ impl<'js> Primordial<'js> for BasePrimordials<'js> {
             prototype_data_view,
             function_date_get_time,
             function_array_from,
+            function_own_keys,
             function_array_buffer_is_view,
             function_array_buffer_transfer,
             function_get_own_property_descriptor,
@@ -237,4 +240,28 @@ impl<'js> Primordial<'js> for BasePrimordials<'js> {
             typed_array_get_tag,
         })
     }
+}
+
+/// Web IDL record conversion visits keys (including symbols) in ownKeys
+/// order, then checks each descriptor immediately before reading its value.
+/// A bulk enumerable-keys query loses symbols and observable proxy ordering.
+pub fn for_each_record_key<'js>(
+    object: &Object<'js>,
+    mut visit: impl FnMut(rquickjs::Value<'js>) -> Result<()>,
+) -> Result<()> {
+    let primordials = BasePrimordials::get(object.ctx())?;
+    let own_keys = primordials.function_own_keys.clone();
+    let descriptor = primordials.function_get_own_property_descriptor.clone();
+    drop(primordials);
+    let keys: rquickjs::Array = own_keys.call((object.clone(),))?;
+    for key in keys.iter::<rquickjs::Value>() {
+        let key = key?;
+        let desc: Option<Object> = descriptor.call((object.clone(), key.clone()))?;
+        if let Some(desc) = desc {
+            if desc.get::<_, bool>("enumerable")? {
+                visit(key)?;
+            }
+        }
+    }
+    Ok(())
 }

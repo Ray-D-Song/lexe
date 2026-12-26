@@ -15,26 +15,6 @@ use super::{
     CodedError,
 };
 
-/// Naively checks for hostname delimiter, a colon ":", that's *probably* not
-/// part of an IPv6 address
-///
-/// # Arguments
-///
-/// * `hostname` - The hostname.
-///
-/// # Returns
-///
-/// Returns whether the hostname contains a colon that's not followed by a
-/// closing square bracket.
-fn has_colon_delimiter(hostname: &str) -> bool {
-    if let Some(last_colon_index) = hostname.rfind(':') {
-        // Check if there's any closing bracket after the last colon
-        !hostname[last_colon_index..].contains(']')
-    } else {
-        false
-    }
-}
-
 /// Represents a JavaScript
 /// [`URL`](https://developer.mozilla.org/en-US/docs/Web/API/URL/URL) as defined
 /// by the [WHATWG URL standard](https://url.spec.whatwg.org/) in the JavaScript
@@ -72,12 +52,12 @@ impl<'js> URL<'js> {
     // Properties
     //
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn hash(&self) -> String {
         quirks::hash(&self.url.borrow()).to_string()
     }
 
-    #[qjs(set, rename = "hash")]
+    #[qjs(set, configurable, enumerable, rename = "hash")]
     pub fn set_hash(&mut self, hash: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 
@@ -85,12 +65,12 @@ impl<'js> URL<'js> {
         hash.0
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn host(&self) -> String {
         quirks::host(&self.url.borrow()).to_string()
     }
 
-    #[qjs(set, rename = "host")]
+    #[qjs(set, configurable, enumerable, rename = "host")]
     pub fn set_host(&mut self, host: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 
@@ -98,30 +78,27 @@ impl<'js> URL<'js> {
         host.0
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn hostname(&self) -> String {
         quirks::hostname(&self.url.borrow()).to_string()
     }
 
-    #[qjs(set, rename = "hostname")]
+    #[qjs(set, configurable, enumerable, rename = "hostname")]
     pub fn set_hostname(&mut self, hostname: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 
-        // TODO: This should be fixed in Url
-        if !has_colon_delimiter(hostname.as_str()) {
-            let _ = quirks::set_hostname(&mut self.url.borrow_mut(), hostname.as_str());
-        }
+        let _ = quirks::set_hostname(&mut self.url.borrow_mut(), hostname.as_str());
         hostname.0
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn href(&self) -> String {
         quirks::href(&self.url.borrow()).to_string()
     }
 
-    #[qjs(set, rename = "href")]
+    #[qjs(set, configurable, enumerable, rename = "href")]
     pub fn set_href(&mut self, ctx: Ctx<'js>, href: UsvString) -> Result<String> {
-        self.search_params.borrow().changed();
+        self.search_params.borrow().query_replaced();
         if quirks::set_href(&mut self.url.borrow_mut(), href.as_str()).is_err() {
             return Err(throw_invalid_url(&ctx, href.as_str()));
         }
@@ -129,17 +106,17 @@ impl<'js> URL<'js> {
         Ok(href.0)
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn origin(&self) -> String {
         quirks::origin(&self.url.borrow()).to_string()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn password(&self) -> String {
         quirks::password(&self.url.borrow()).to_string()
     }
 
-    #[qjs(set, rename = "password")]
+    #[qjs(set, configurable, enumerable, rename = "password")]
     pub fn set_password(&mut self, password: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 
@@ -147,12 +124,12 @@ impl<'js> URL<'js> {
         password.0
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn pathname(&self) -> String {
         quirks::pathname(&self.url.borrow()).to_string()
     }
 
-    #[qjs(set, rename = "pathname")]
+    #[qjs(set, configurable, enumerable, rename = "pathname")]
     pub fn set_pathname(&mut self, pathname: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 
@@ -160,27 +137,29 @@ impl<'js> URL<'js> {
         pathname.0
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn port(&self) -> String {
         quirks::port(&self.url.borrow()).to_string()
     }
 
-    #[qjs(set, rename = "port")]
+    #[qjs(set, configurable, enumerable, rename = "port")]
     pub fn set_port(&mut self, port: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 
-        if !port.as_str().starts_with('-') {
+        if !port.as_str().starts_with('-')
+            && (port.is_empty() || !port.trim_matches(['\t', '\r', '\n']).is_empty())
+        {
             let _ = quirks::set_port(&mut self.url.borrow_mut(), port.as_str());
         }
         port.0
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn protocol(&self) -> String {
         quirks::protocol(&self.url.borrow()).to_string()
     }
 
-    #[qjs(set, rename = "protocol")]
+    #[qjs(set, configurable, enumerable, rename = "protocol")]
     pub fn set_protocol(&mut self, protocol: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 
@@ -188,36 +167,36 @@ impl<'js> URL<'js> {
         protocol.0
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn search(&self) -> String {
         quirks::search(&self.url.borrow()).to_string()
     }
 
-    #[qjs(set, rename = "search")]
+    #[qjs(set, configurable, enumerable, rename = "search")]
     pub fn set_search(&mut self, search: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 
-        self.search_params.borrow().changed();
+        self.search_params.borrow().query_replaced();
         quirks::set_search(&mut self.url.borrow_mut(), search.as_str());
         search.0
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn search_params(&self) -> &Value<'js> {
         self.search_params.as_value()
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
+    #[qjs(get, configurable, rename = PredefinedAtom::SymbolToStringTag)]
     pub fn to_string_tag(&self) -> &'static str {
         stringify!(URL)
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn username(&self) -> String {
         quirks::username(&self.url.borrow()).to_string()
     }
 
-    #[qjs(set, rename = "username")]
+    #[qjs(set, configurable, enumerable, rename = "username")]
     pub fn set_username(&mut self, username: UsvString) -> String {
         convert_trailing_space(&mut self.url.borrow_mut());
 

@@ -20,7 +20,8 @@ use percent_encoding::{percent_encode, utf8_percent_encode, AsciiSet, CONTROLS};
 const FRAGMENT: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'<').add(b'>').add(b'`');
 
 /// https://url.spec.whatwg.org/#path-percent-encode-set
-const PATH: &AsciiSet = &FRAGMENT.add(b'#').add(b'?').add(b'{').add(b'}');
+const SIMPLE_PATH: &AsciiSet = &FRAGMENT.add(b'#').add(b'?').add(b'{').add(b'}');
+const PATH: &AsciiSet = &SIMPLE_PATH.add(b'^');
 
 /// https://url.spec.whatwg.org/#userinfo-percent-encode-set
 pub(crate) const USERINFO: &AsciiSet = &PATH
@@ -492,7 +493,7 @@ impl Parser<'_> {
         let port = None;
         let remaining = if let Some(input) = input.split_prefix('/') {
             self.serialization.push('/');
-            self.parse_path(scheme_type, &mut false, path_start as usize, input)
+            self.parse_path(scheme_type, path_start as usize, input)
         } else {
             self.parse_cannot_be_a_base_path(input)
         };
@@ -529,26 +530,16 @@ impl Parser<'_> {
                 self.serialization.push_str("file://");
                 let scheme_end = "file".len() as u32;
                 let host_start = "file://".len() as u32;
-                let (path_start, mut host, remaining) =
-                    self.parse_file_host(input_after_next_char)?;
-                let mut host_end = to_u32(self.serialization.len())?;
-                let mut has_host = !matches!(host, HostInternal::None);
+                let (path_start, host, remaining) = self.parse_file_host(input_after_next_char)?;
+                let host_end = to_u32(self.serialization.len())?;
                 let remaining = if path_start {
-                    self.parse_path_start(SchemeType::File, &mut has_host, remaining)
+                    self.parse_path_start(SchemeType::File, remaining)
                 } else {
                     let path_start = self.serialization.len();
                     self.serialization.push('/');
-                    self.parse_path(SchemeType::File, &mut has_host, path_start, remaining)
+                    self.parse_path(SchemeType::File, path_start, remaining)
                 };
 
-                // For file URLs that have a host and whose path starts
-                // with the windows drive letter we just remove the host.
-                if !has_host {
-                    self.serialization
-                        .drain(host_start as usize..host_end as usize);
-                    host_end = host_start;
-                    host = HostInternal::None;
-                }
                 let (query_start, fragment_start) =
                     self.parse_query_and_fragment(scheme_type, scheme_end, remaining)?;
                 return Ok(Url {
@@ -569,16 +560,19 @@ impl Parser<'_> {
                 let host_start = "file://".len();
                 let mut host_end = host_start;
                 let mut host = HostInternal::None;
-                if !starts_with_windows_drive_letter_segment(&input_after_first_char) {
-                    if let Some(base_url) = base_file_url {
-                        let first_segment = base_url.path_segments().unwrap().next().unwrap();
-                        if is_normalized_windows_drive_letter(first_segment) {
-                            self.serialization.push('/');
-                            self.serialization.push_str(first_segment);
-                        } else if let Some(host_str) = base_url.host_str() {
-                            self.serialization.push_str(host_str);
-                            host_end = self.serialization.len();
-                            host = base_url.host;
+                // The host is inherited independently of the drive letter.
+                if let Some(base_url) = base_file_url {
+                    if let Some(host_str) = base_url.host_str() {
+                        self.serialization.push_str(host_str);
+                        host_end = self.serialization.len();
+                        host = base_url.host;
+                    }
+                    if !starts_with_windows_drive_letter_segment(&input_after_first_char) {
+                        if let Some(segment) = base_url.path_segments().and_then(|mut s| s.next()) {
+                            if is_normalized_windows_drive_letter(segment) {
+                                self.serialization.push('/');
+                                self.serialization.push_str(segment);
+                            }
                         }
                     }
                 }
@@ -593,8 +587,7 @@ impl Parser<'_> {
                     input_after_first_char
                 };
 
-                let remaining =
-                    self.parse_path(SchemeType::File, &mut false, host_end, parse_path_input);
+                let remaining = self.parse_path(SchemeType::File, host_end, parse_path_input);
 
                 let host_start = host_start as u32;
 
@@ -656,12 +649,8 @@ impl Parser<'_> {
                         };
                         self.serialization.push_str(before_query);
                         self.shorten_path(SchemeType::File, base_url.path_start as usize);
-                        let remaining = self.parse_path(
-                            SchemeType::File,
-                            &mut true,
-                            base_url.path_start as usize,
-                            input,
-                        );
+                        let remaining =
+                            self.parse_path(SchemeType::File, base_url.path_start as usize, input);
                         self.with_query_and_fragment(
                             SchemeType::File,
                             base_url.scheme_end,
@@ -674,26 +663,22 @@ impl Parser<'_> {
                             remaining,
                         )
                     } else {
-                        self.serialization.push_str("file:///");
-                        let scheme_end = "file".len() as u32;
-                        let path_start = "file://".len();
+                        self.serialization
+                            .push_str(base_url.slice(..base_url.path_start));
+                        self.serialization.push('/');
                         let remaining =
-                            self.parse_path(SchemeType::File, &mut false, path_start, input);
-                        let (query_start, fragment_start) =
-                            self.parse_query_and_fragment(SchemeType::File, scheme_end, remaining)?;
-                        let path_start = path_start as u32;
-                        Ok(Url {
-                            serialization: self.serialization,
-                            scheme_end,
-                            username_end: path_start,
-                            host_start: path_start,
-                            host_end: path_start,
-                            host: HostInternal::None,
-                            port: None,
-                            path_start,
-                            query_start,
-                            fragment_start,
-                        })
+                            self.parse_path(SchemeType::File, base_url.path_start as usize, input);
+                        self.with_query_and_fragment(
+                            SchemeType::File,
+                            base_url.scheme_end,
+                            base_url.username_end,
+                            base_url.host_start,
+                            base_url.host_end,
+                            base_url.host,
+                            base_url.port,
+                            base_url.path_start,
+                            remaining,
+                        )
                     }
                 }
             }
@@ -701,7 +686,7 @@ impl Parser<'_> {
             self.serialization.push_str("file:///");
             let scheme_end = "file".len() as u32;
             let path_start = "file://".len();
-            let remaining = self.parse_path(SchemeType::File, &mut false, path_start, input);
+            let remaining = self.parse_path(SchemeType::File, path_start, input);
             let (query_start, fragment_start) =
                 self.parse_query_and_fragment(SchemeType::File, scheme_end, remaining)?;
             let path_start = path_start as u32;
@@ -760,8 +745,9 @@ impl Parser<'_> {
                 })
             }
             Some('#') => self.fragment_only(base_url, input),
-            Some('/') | Some('\\') => {
-                let (slashes_count, remaining) = input.count_matching(|c| matches!(c, '/' | '\\'));
+            Some('/') | Some('\\') if first_char == Some('/') || scheme_type.is_special() => {
+                let is_slash = |c| c == '/' || (scheme_type.is_special() && c == '\\');
+                let (slashes_count, remaining) = input.count_matching(is_slash);
                 if slashes_count >= 2 {
                     self.log_violation_if(SyntaxViolation::ExpectedDoubleSlash, || {
                         input
@@ -774,20 +760,18 @@ impl Parser<'_> {
                     debug_assert!(base_url.byte_at(scheme_end) == b':');
                     self.serialization
                         .push_str(base_url.slice(..scheme_end + 1));
-                    if let Some(after_prefix) = input.split_prefix("//") {
-                        return self.after_double_slash(after_prefix, scheme_type, scheme_end);
+                    if !scheme_type.is_special() {
+                        if let Some(after_prefix) = input.split_prefix("//") {
+                            return self.after_double_slash(after_prefix, scheme_type, scheme_end);
+                        }
                     }
                     return self.after_double_slash(remaining, scheme_type, scheme_end);
                 }
                 let path_start = base_url.path_start;
                 self.serialization.push_str(base_url.slice(..path_start));
                 self.serialization.push('/');
-                let remaining = self.parse_path(
-                    scheme_type,
-                    &mut true,
-                    path_start as usize,
-                    input_after_first_char,
-                );
+                let remaining =
+                    self.parse_path(scheme_type, path_start as usize, input_after_first_char);
                 self.with_query_and_fragment(
                     scheme_type,
                     base_url.scheme_end,
@@ -816,15 +800,10 @@ impl Parser<'_> {
                     self.serialization.push('/');
                 }
                 let remaining = match input.split_first() {
-                    (Some('/'), remaining) => self.parse_path(
-                        scheme_type,
-                        &mut true,
-                        base_url.path_start as usize,
-                        remaining,
-                    ),
-                    _ => {
-                        self.parse_path(scheme_type, &mut true, base_url.path_start as usize, input)
+                    (Some('/'), remaining) => {
+                        self.parse_path(scheme_type, base_url.path_start as usize, remaining)
                     }
+                    _ => self.parse_path(scheme_type, base_url.path_start as usize, input),
                 };
                 self.with_query_and_fragment(
                     scheme_type,
@@ -862,7 +841,7 @@ impl Parser<'_> {
         }
         // path state
         let path_start = to_u32(self.serialization.len())?;
-        let remaining = self.parse_path_start(scheme_type, &mut true, remaining);
+        let remaining = self.parse_path_start(scheme_type, remaining);
         self.with_query_and_fragment(
             scheme_type,
             scheme_end,
@@ -1058,25 +1037,19 @@ impl Parser<'_> {
         &mut self,
         input: Input<'i>,
     ) -> ParseResult<(bool, HostInternal, Input<'i>)> {
-        let has_host;
-        let (_, host_str, remaining) = Parser::file_host(input)?;
+        let (path_start, host_str, remaining) = Parser::file_host(input)?;
         let host = if host_str.is_empty() {
-            has_host = false;
             HostInternal::None
         } else {
             match Host::parse_cow(host_str)? {
-                Host::Domain(ref d) if d == "localhost" => {
-                    has_host = false;
-                    HostInternal::None
-                }
+                Host::Domain(ref d) if d == "localhost" => HostInternal::None,
                 host => {
                     write!(&mut self.serialization, "{host}").unwrap();
-                    has_host = true;
                     host.into()
                 }
             }
         };
-        Ok((has_host, host, remaining))
+        Ok((path_start, host, remaining))
     }
 
     pub fn file_host(input: Input<'_>) -> ParseResult<(bool, Cow<'_, str>, Input<'_>)> {
@@ -1147,12 +1120,7 @@ impl Parser<'_> {
         Ok((opt_port, input))
     }
 
-    pub fn parse_path_start<'i>(
-        &mut self,
-        scheme_type: SchemeType,
-        has_host: &mut bool,
-        input: Input<'i>,
-    ) -> Input<'i> {
+    pub fn parse_path_start<'i>(&mut self, scheme_type: SchemeType, input: Input<'i>) -> Input<'i> {
         let path_start = self.serialization.len();
         let (maybe_c, remaining) = input.split_first();
         // If url is special, then:
@@ -1162,14 +1130,14 @@ impl Parser<'_> {
                 self.log_violation(SyntaxViolation::Backslash);
             }
             // A special URL always has a non-empty path.
-            if !self.serialization.ends_with('/') {
+            if scheme_type.is_file() || !self.serialization.ends_with('/') {
                 self.serialization.push('/');
                 // We have already made sure the forward slash is present.
                 if maybe_c == Some('/') || maybe_c == Some('\\') {
-                    return self.parse_path(scheme_type, has_host, path_start, remaining);
+                    return self.parse_path(scheme_type, path_start, remaining);
                 }
             }
-            return self.parse_path(scheme_type, has_host, path_start, input);
+            return self.parse_path(scheme_type, path_start, input);
         } else if maybe_c == Some('?') || maybe_c == Some('#') {
             // Otherwise, if state override is not given and c is U+003F (?),
             // set url’s query to the empty string and state to query state.
@@ -1183,24 +1151,38 @@ impl Parser<'_> {
             self.serialization.push('/');
         }
         // Otherwise, if c is not the EOF code point:
-        self.parse_path(scheme_type, has_host, path_start, input)
+        self.parse_path(scheme_type, path_start, input)
     }
 
     pub fn parse_path<'i>(
         &mut self,
         scheme_type: SchemeType,
-        has_host: &mut bool,
         path_start: usize,
         mut input: Input<'i>,
     ) -> Input<'i> {
         // it's much faster to call utf8_percent_encode in bulk
-        fn push_pending(
-            serialization: &mut String,
-            start_str: &str,
-            remaining_len: usize,
-            context: Context,
-            scheme_type: SchemeType,
-        ) {
+        // Node 24 preserves carets in an otherwise unescaped ASCII
+        // path. Its percent-encoding pass escapes them with the rest.
+        let raw = input.chars.as_str();
+        let encode_set = if raw.as_bytes().contains(&b'^') {
+            let path = if self.context == Context::UrlParser {
+                raw.split(['?', '#']).next().unwrap_or_default()
+            } else {
+                raw
+            };
+            if utf8_percent_encode(path, SIMPLE_PATH).next() == Some(path) {
+                SIMPLE_PATH
+            } else {
+                PATH
+            }
+        } else {
+            PATH
+        };
+        let push_pending = |serialization: &mut String,
+                            start_str: &str,
+                            remaining_len: usize,
+                            context: Context,
+                            scheme_type: SchemeType| {
             let text = &start_str[..start_str.len() - remaining_len];
             if text.is_empty() {
                 return;
@@ -1212,9 +1194,9 @@ impl Parser<'_> {
                     serialization.extend(utf8_percent_encode(text, PATH_SEGMENT));
                 }
             } else {
-                serialization.extend(utf8_percent_encode(text, PATH));
+                serialization.extend(utf8_percent_encode(text, encode_set));
             }
-        }
+        };
 
         // Relative path state
         loop {
@@ -1319,9 +1301,23 @@ impl Parser<'_> {
                 ".." | "%2e%2e" | "%2e%2E" | "%2E%2e" | "%2E%2E" | "%2e." | "%2E." | ".%2e"
                 | ".%2E" => {
                     debug_assert!(self.serialization.as_bytes()[segment_start - 1] == b'/');
+                    // In a non-special URL, a terminal .. at the root
+                    // can leave an empty path, even with an authority.
+                    if !scheme_type.is_special()
+                        && segment_start == path_start + 1
+                        && !ends_with_slash
+                        && self.context == Context::UrlParser
+                    {
+                        self.serialization.truncate(path_start);
+                        break;
+                    }
                     self.serialization.truncate(segment_start);
                     if self.serialization.ends_with('/')
-                        && Parser::last_slash_can_be_removed(&self.serialization, path_start)
+                        && Parser::last_slash_can_be_removed(
+                            &self.serialization,
+                            path_start,
+                            scheme_type,
+                        )
                     {
                         self.serialization.pop();
                     }
@@ -1355,12 +1351,6 @@ impl Parser<'_> {
                                 self.serialization.push('/');
                             }
                         }
-                        // If url’s host is neither the empty string nor null,
-                        // validation error, set url’s host to the empty string.
-                        if *has_host {
-                            self.log_violation(SyntaxViolation::FileWithHostAndWindowsDrive);
-                            *has_host = false; // FIXME account for this in callers
-                        }
                     }
                 }
             }
@@ -1368,26 +1358,20 @@ impl Parser<'_> {
                 break;
             }
         }
-        if scheme_type.is_file() {
-            // while url’s path’s size is greater than 1
-            // and url’s path[0] is the empty string,
-            // validation error, remove the first item from url’s path.
-            //FIXME: log violation
-            let path = self.serialization.split_off(path_start);
-            self.serialization.push('/');
-            self.serialization.push_str(path.trim_start_matches('/'));
-        }
-
         input
     }
 
-    fn last_slash_can_be_removed(serialization: &str, path_start: usize) -> bool {
+    fn last_slash_can_be_removed(
+        serialization: &str,
+        path_start: usize,
+        scheme_type: SchemeType,
+    ) -> bool {
         let url_before_segment = &serialization[..serialization.len() - 1];
         if let Some(segment_before_start) = url_before_segment.rfind('/') {
             // Do not remove the root slash
             segment_before_start >= path_start
                 // Or a windows drive letter slash
-                && !path_starts_with_windows_drive_letter(&serialization[segment_before_start..])
+                && !(scheme_type.is_file() && segment_before_start == path_start && path_starts_with_windows_drive_letter(&serialization[segment_before_start..]))
         } else {
             false
         }
@@ -1417,6 +1401,7 @@ impl Parser<'_> {
             let segment_start = path_start + slash_position + 1;
             // Don’t pop a Windows drive letter
             if !(scheme_type.is_file()
+                && segment_start == path_start + 1
                 && is_normalized_windows_drive_letter(&self.serialization[segment_start..]))
             {
                 self.serialization.truncate(segment_start);
@@ -1429,7 +1414,11 @@ impl Parser<'_> {
             let input_before_c = input.clone();
             match input.next_utf8() {
                 Some(('?', _)) | Some(('#', _)) if self.context == Context::UrlParser => {
-                    return input_before_c
+                    if self.serialization.ends_with(' ') {
+                        self.serialization.pop();
+                        self.serialization.push_str("%20");
+                    }
+                    return input_before_c;
                 }
                 Some((c, utf8_c)) => {
                     self.check_url_code_point(c, &input);
@@ -1478,7 +1467,10 @@ impl Parser<'_> {
         {
             // Anarchist URL with leading empty path segment
             // The base URL has a "/." between the host and the path
-            assert_eq!(self.serialization.as_bytes()[path_start_as_usize], b'/');
+            debug_assert!(
+                self.serialization.len() == path_start_as_usize
+                    || self.serialization.as_bytes()[path_start_as_usize] == b'/'
+            );
             if self
                 .serialization
                 .as_bytes()

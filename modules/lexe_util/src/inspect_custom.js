@@ -1,20 +1,5 @@
-// `util.inspect.custom` for the five built-ins that define one in Node 24.21:
-// Buffer, URL, URLSearchParams, TextDecoder, AbortSignal.
-//
-// Only those five have it — Error, Promise, Map, Set, Date, RegExp, the
-// TypedArray family and plain objects all report `undefined` in Node, which was
-// verified rather than assumed.
-//
-// Node's contract:
-//   - signature is `(depth, options, inspect)` with the receiver (`this`) set to
-//     the value being inspected; `fn.length` is 2 for all five (so they are
-//     declared with two parameters here — a zero-param function is detectable
-//     as `length === 0`),
-//   - `depth` and `options` are ignored by every one of them,
-//   - the return value is the complete rendering including the class prefix.
-//
-// Every format below is byte-for-byte from Node 24.21.
-
+// Custom inspect functions receive (depth, options, inspect) and render
+// their own class prefix. Keep their public length at two.
 (function (symbol) {
   "use strict";
 
@@ -23,7 +8,8 @@
 
   function urlToInspect(depth, options) {
     const url = this;
-    void depth;
+    const name = url.constructor.name || "URL";
+    if (depth < 0) return name + " {}";
     const lines = [
       "href: " + quote(url.href),
       "origin: " + quote(url.origin),
@@ -37,29 +23,78 @@
       "search: " + quote(url.search),
       // Node inspects the nested URLSearchParams with decremented depth, so a
       // `depth: 0` call renders it as `[Object]`.
-      "searchParams: " + inspect(
-        url.searchParams,
-        options && typeof options.depth === "number"
-          ? Object.assign({}, options, { depth: options.depth - 1 })
-          : options
-      ),
+      "searchParams: " +
+        inspect(
+          url.searchParams,
+          options && typeof options.depth === "number"
+            ? Object.assign({}, options, { depth: options.depth - 1 })
+            : options
+        ),
       "hash: " + quote(url.hash),
     ];
-    return "URL {\n  " + lines.join(",\n  ") + "\n}";
+    if (options?.showHidden) {
+      // Component offsets use the serialized URL, including the @ separating
+      // credentials from the host. Missing fields use the uint32 sentinel.
+      const href = url.href;
+      const protocolEnd = url.protocol.length;
+      const authority = href.startsWith("//", protocolEnd);
+      const usernameEnd =
+        protocolEnd + (authority ? 2 : 0) + url.username.length;
+      const hostStart =
+        usernameEnd + (url.password ? url.password.length + 1 : 0);
+      const hostEnd =
+        hostStart +
+        (url.username || url.password ? 1 : 0) +
+        url.hostname.length;
+      const pathStart = hostEnd + (url.port ? url.port.length + 1 : 0);
+      const hashStart = href.indexOf("#") >>> 0;
+      const search = href.indexOf("?");
+      const absent = 0xffffffff;
+      const context = {
+        href: quote(href),
+        protocol_end: protocolEnd,
+        username_end: usernameEnd,
+        host_start: hostStart,
+        host_end: hostEnd,
+        pathname_start: pathStart,
+        search_start: search < 0 || search > hashStart ? absent : search,
+        hash_start: hashStart,
+        port: url.port ? Number(url.port) : absent,
+        scheme_type:
+          {
+            "http:": 0,
+            "https:": 2,
+            "ws:": 3,
+            "ftp:": 4,
+            "wss:": 5,
+            "file:": 6,
+          }[url.protocol] ?? 1,
+      };
+      const details = Object.entries(context).map(
+        ([name, value]) => name + ": " + value
+      );
+      for (const key of ["hasPort", "hasSearch", "hasHash"])
+        details.push("[" + key + "]: [Getter]");
+      lines.push(
+        "Symbol(context): URLContext {\n    " +
+          details.join(",\n    ") +
+          "\n  }"
+      );
+    }
+    return name + " {\n  " + lines.join(",\n  ") + "\n}";
   }
 
   function urlSearchParamsToInspect(depth, options) {
-    const params = this;
-    void depth;
-    void options;
+    if (depth < 0) return "[Object]";
     const parts = [];
-    for (const [key, value] of params) {
+    for (const [key, value] of this) {
       parts.push(quote(key) + " => " + quote(value));
     }
-    // Node prints `URLSearchParams {}` with no inner space when empty.
-    return parts.length
-      ? "URLSearchParams { " + parts.join(", ") + " }"
-      : "URLSearchParams {}";
+    if (!parts.length) return "URLSearchParams {}";
+    const text = "URLSearchParams { " + parts.join(", ") + " }";
+    if (text.length > (options?.breakLength ?? Infinity))
+      return "URLSearchParams {\n  " + parts.join(",\n  ") + " }";
+    return text;
   }
 
   function textDecoderToInspect(depth, options) {
@@ -114,9 +149,17 @@
         ? Buffer.prototype.inspect
         : bufferToInspect
     );
-    install(URL.prototype, urlToInspect);
-    install(URLSearchParams.prototype, urlSearchParamsToInspect);
+    const size = Object.getOwnPropertyDescriptor(URLSearchParams.prototype, "size").get;
+    install(URL.prototype, {
+      [symbol](depth, options) { return urlToInspect.call(this, depth, options); },
+    }[symbol]);
+    install(URLSearchParams.prototype, {
+      [symbol](depth, options) {
+        size.call(this);
+        return urlSearchParamsToInspect.call(this, depth, options);
+      },
+    }[symbol]);
     install(TextDecoder.prototype, textDecoderToInspect);
     install(AbortSignal.prototype, abortSignalToInspect);
   };
-})
+});

@@ -1345,6 +1345,9 @@
     constructor(input = {}, baseURLOrOptions = undefined, options = undefined) {
       let baseURL;
       let opts;
+      if (options !== undefined && (options === null || typeof options !== "object")) {
+        throw makeCodedError("ERR_INVALID_ARG_TYPE", "options must be an object");
+      }
 
       if (arguments.length === 0 || input === undefined) {
         input = {};
@@ -1354,12 +1357,7 @@
         if (baseURLOrOptions !== undefined) {
           if (typeof baseURLOrOptions === "string") {
             baseURL = baseURLOrOptions;
-            if (options !== undefined) {
-              if (options === null || typeof options !== "object") {
-                throw makeCodedError("ERR_INVALID_ARG_TYPE", "options must be an object");
-              }
-              opts = options;
-            }
+            opts = options;
           } else if (baseURLOrOptions !== null && typeof baseURLOrOptions === "object" && !Array.isArray(baseURLOrOptions)) {
             if (arguments.length >= 3 && options !== undefined) {
               throw makeCodedError("ERR_INVALID_ARG_TYPE", "second argument must be a string or object");
@@ -1389,7 +1387,10 @@
         throw makeCodedError("ERR_INVALID_ARG_TYPE", "Input must be an object or a string");
       }
 
-      const ignoreCase = opts ? Boolean(opts.ignoreCase) : false;
+      const { ignoreCase = false } = opts ?? {};
+      if (typeof ignoreCase !== "boolean") {
+        throw makeCodedError("ERR_INVALID_ARG_TYPE", "options.ignoreCase must be a boolean");
+      }
       const processed = processURLPatternInit(input, "pattern", baseURL);
 
       const protocolComponent = compileComponent(
@@ -1537,21 +1538,25 @@
         throw makeCodedError("ERR_INVALID_ARG_TYPE", "URLPattern input needs to be a string or an object");
       }
       if (baseURL !== undefined && typeof baseURL !== "string") {
-        if (typeof baseURL === "symbol") {
-          throw new TypeError("Cannot convert a Symbol value to a string");
-        }
-        baseURL = String(baseURL);
+        throw makeCodedError("ERR_INVALID_ARG_TYPE", "baseURL must be a string");
       }
       return matchURLPattern(state, input, baseURL);
     }
 
     test(input = {}, baseURL = undefined) {
-      return this.exec(input, baseURL) !== null;
+      return exec.call(this, input, baseURL) !== null;
     }
   }
 
+  const { exec } = URLPattern.prototype;
+  const constructor = new Proxy(URLPattern, {
+    apply() {
+      throw makeCodedError("ERR_CONSTRUCT_CALL_REQUIRED", "Cannot call constructor without `new`");
+    },
+  });
+  Object.defineProperty(URLPattern.prototype, "constructor", { value: constructor });
   Object.defineProperty(globalObj, "URLPattern", {
-    value: URLPattern,
+    value: constructor,
     enumerable: false,
     configurable: true,
     writable: true,

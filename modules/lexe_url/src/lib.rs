@@ -475,6 +475,15 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     Class::<URLSearchParams>::define(&globals)?;
     Class::<URL>::define(&globals)?;
 
+    let bindings: Function = ctx.eval(include_str!("bindings.js"))?;
+    bindings.call::<_, ()>((
+        Func::from(|v: Value| Class::<URL>::from_value(&v).is_ok()),
+        Func::from(|v: Value| Class::<URLSearchParams>::from_value(&v).is_ok()),
+        Func::from(url_search_params::remaining),
+        Func::from(|v: Value| {
+            Class::<url_search_params::URLSearchParamsIter>::from_value(&v).is_ok()
+        }),
+    ))?;
     let install: Function = ctx.eval(include_str!("object_url.js"))?;
     install.call::<_, ()>((globals.get::<_, Value>(stringify!(URL))?,))?;
 

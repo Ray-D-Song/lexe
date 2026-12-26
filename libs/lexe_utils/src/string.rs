@@ -43,6 +43,12 @@ impl<'js> rquickjs::FromJs<'js> for UsvString {
 pub fn usv_string<'js>(ctx: &rquickjs::Ctx<'js>, value: &Value<'js>) -> Result<String> {
     use rquickjs::{qjs, FromJs};
 
+    if value.is_symbol() {
+        return Err(rquickjs::Exception::throw_type(
+            ctx,
+            "Cannot convert a Symbol value to a string",
+        ));
+    }
     let js = Coerced::<rquickjs::String>::from_js(ctx, value.clone())?.0;
     match js.to_string() {
         Ok(text) => Ok(text),

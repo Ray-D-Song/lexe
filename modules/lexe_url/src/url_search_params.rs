@@ -14,11 +14,11 @@ use rquickjs::{
     atom::PredefinedAtom,
     class::Trace,
     function::{Opt, This},
-    Array, Class, Ctx, Exception, FromJs, Function, IntoJs, Null, Object, Result, Symbol, Value,
+    Array, Class, Ctx, FromJs, Function, IntoJs, Null, Object, Result, Symbol, Value,
 };
 use url::Url;
 
-use super::convert_trailing_space;
+use super::{convert_trailing_space, throw_coded, CodedError};
 
 /// Represents `URLSearchParams` in the JavaScript context
 ///
@@ -41,6 +41,8 @@ pub struct URLSearchParams {
     pub url: Rc<RefCell<Url>>,
     #[qjs(skip_trace)]
     revision: Cell<usize>,
+    #[qjs(skip_trace)]
+    raw_query: Cell<bool>,
 }
 
 // URLSearchParams is designed to operate directly on the underlying Url to
@@ -73,12 +75,12 @@ impl<'js> URLSearchParams {
     // Properties
     //
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn size(&self) -> usize {
         self.url.borrow().query_pairs().count()
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
+    #[qjs(get, configurable, rename = PredefinedAtom::SymbolToStringTag)]
     pub fn to_string_tag(&self) -> &'static str {
         stringify!(URLSearchParams)
     }
@@ -88,13 +90,18 @@ impl<'js> URLSearchParams {
     //
 
     pub fn append(&self, key: UsvString, value: UsvString) {
+        // A URL may contain unescaped commas, %20, or omitted equals
+        // signs. The first edit reserializes *all* pairs using form rules.
+        // Subsequent appends can extend the canonical query in place.
+        let reserialize = self.raw_query.get();
         self.changed();
-        convert_trailing_space(&mut self.url.borrow_mut());
-
-        self.url
-            .borrow_mut()
-            .query_pairs_mut()
-            .append_pair(key.as_str(), value.as_str());
+        let mut url = self.url.borrow_mut();
+        convert_trailing_space(&mut url);
+        if reserialize {
+            let old = url.query_pairs().into_owned().collect::<Vec<_>>();
+            url.query_pairs_mut().clear().extend_pairs(old);
+        }
+        url.query_pairs_mut().append_pair(&key, &value);
     }
 
     pub fn delete(&self, ctx: Ctx<'js>, key: UsvString, value: Opt<Value<'js>>) -> Result<()> {
@@ -279,7 +286,13 @@ impl<'js> URLSearchParams {
 }
 
 impl<'js> URLSearchParams {
-    pub(super) fn changed(&self) {
+    pub(super) fn query_replaced(&self) {
+        self.changed();
+        self.raw_query.set(true);
+    }
+
+    fn changed(&self) {
+        self.raw_query.set(false);
         self.revision.set(self.revision.get().wrapping_add(1));
     }
 
@@ -305,14 +318,17 @@ impl<'js> URLSearchParams {
         Self {
             url: Rc::clone(url),
             revision: Cell::new(0),
+            raw_query: Cell::new(url.borrow().query().is_some()),
         }
     }
 
     pub fn from_array(ctx: &Ctx<'js>, array: Array<'js>) -> Result<Self> {
         let params = Self::empty();
         let invalid = || {
-            Exception::throw_type(
+            throw_coded(
                 ctx,
+                CodedError::Type,
+                "ERR_INVALID_TUPLE",
                 "Each query pair must be an iterable [name, value] tuple",
             )
         };
@@ -344,6 +360,14 @@ impl<'js> URLSearchParams {
     pub fn from_object(ctx: &Ctx<'js>, object: Object<'js>) -> Result<Self> {
         let iterator: Value = object.get(Symbol::iterator(ctx.clone()))?;
         if !iterator.is_undefined() && !iterator.is_null() {
+            if !iterator.is_function() {
+                return Err(throw_coded(
+                    ctx,
+                    CodedError::Type,
+                    "ERR_ARG_NOT_ITERABLE",
+                    "Query pairs must be iterable",
+                ));
+            }
             let entries = BasePrimordials::get(ctx)?
                 .function_array_from
                 .call((object,))?;
@@ -354,8 +378,7 @@ impl<'js> URLSearchParams {
         // Replace the value while preserving the first insertion position.
         let mut positions = HashMap::<String, usize>::new();
         let mut pairs = Vec::<(String, String)>::new();
-        for key in object.keys::<Value<'js>>() {
-            let key = key?;
+        lexe_utils::primordials::for_each_record_key(&object, |key| {
             let name = UsvString::from_js(ctx, key.clone())?.0;
             let value = object.get::<_, UsvString>(key)?.0;
             if let Some(index) = positions.get(&name) {
@@ -364,7 +387,8 @@ impl<'js> URLSearchParams {
                 positions.insert(name.clone(), pairs.len());
                 pairs.push((name, value));
             }
-        }
+            Ok(())
+        })?;
         let params = Self::empty();
         params
             .url
@@ -423,6 +447,31 @@ impl<'js> URLSearchParamsIter<'js> {
         self.index += 1;
         Some(pair)
     }
+}
+
+// util.inspect must not advance an iterator or retain a borrow across
+// callbacks. Take a snapshot of only the remaining live query pairs.
+pub(super) fn remaining<'js>(
+    ctx: Ctx<'js>,
+    iterator: Class<'js, URLSearchParamsIter<'js>>,
+) -> Result<Array<'js>> {
+    let iterator = iterator.borrow();
+    let params = iterator.params.borrow();
+    let result = Array::new(ctx)?;
+    for (index, (name, value)) in params
+        .url
+        .borrow()
+        .query_pairs()
+        .skip(iterator.index)
+        .enumerate()
+    {
+        match iterator.kind {
+            IterKind::Entries => result.set(index, vec![name.into_owned(), value.into_owned()])?,
+            IterKind::Keys => result.set(index, name.into_owned())?,
+            IterKind::Values => result.set(index, value.into_owned())?,
+        }
+    }
+    Ok(result)
 }
 
 #[rquickjs::methods]

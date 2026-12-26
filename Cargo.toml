@@ -99,4 +99,5 @@ strip = false
 opt-level = 3
 
 [patch.crates-io]
+url = { path = "vendor/url" }
 rquickjs-sys = { path = "vendor/rquickjs-sys" }

@@ -20,8 +20,8 @@ pub fn url_origin(url: &Url) -> Origin {
         "blob" => {
             let result = Url::parse(url.path());
             match result {
-                Ok(ref url) => url_origin(url),
-                Err(_) => Origin::new_opaque(),
+                Ok(ref url) if matches!(url.scheme(), "http" | "https") => url_origin(url),
+                _ => Origin::new_opaque(),
             }
         }
         "ftp" | "http" | "https" | "ws" | "wss" => Origin::Tuple(
@@ -44,7 +44,7 @@ pub fn url_origin(url: &Url) -> Origin {
 /// The origin is determined based on the scheme as follows:
 ///
 /// - If the scheme is "blob" the origin is the origin of the
-///   URL contained in the path component. If parsing fails,
+///   URL contained in the path component. If parsing fails or the nested URL is not HTTP(S),
 ///   it is an opaque origin.
 /// - If the scheme is "ftp", "http", "https", "ws", or "wss",
 ///   then the origin is a tuple of the scheme, host, and port.

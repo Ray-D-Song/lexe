@@ -745,76 +745,74 @@ fn format_raw_inner<'js>(
             let obj = unsafe { value.as_object().unwrap_unchecked() };
 
             let within_depth = options.max_depth.is_none_or(|max| (depth as i64) <= max);
-            if within_depth {
-                // `util.inspect.custom` in function form (Node's protocol) must run
-                // before the class prefix is written: Node's implementations return
-                // the complete rendering, prefix included.
-                if options.custom_inspect {
-                    if let Ok(inspector) =
-                        &obj.get::<_, Value>(options.custom_inspect_symbol.as_atom())
-                    {
-                        if let Some(f) = inspector.as_function() {
-                            let ctx = obj.ctx();
-                            let custom_options = Object::new(ctx.clone())?;
-                            let remaining_depth = options.max_depth.map(|max| max - depth as i64);
-                            if let Some(rem) = remaining_depth {
-                                custom_options.set("depth", rem)?;
-                            } else {
-                                custom_options.set("depth", Null)?;
-                            }
-                            custom_options.set("colors", options.color)?;
-                            custom_options.set("showHidden", options.show_hidden)?;
-                            if let Some(m) = options.max_array_length {
-                                custom_options.set("maxArrayLength", m)?;
-                            } else {
-                                custom_options.set("maxArrayLength", Null)?;
-                            }
-                            if let Some(m) = options.max_string_length {
-                                custom_options.set("maxStringLength", m)?;
-                            } else {
-                                custom_options.set("maxStringLength", Null)?;
-                            }
-                            if let Some(c) = options.compact {
-                                custom_options.set("compact", c)?;
-                            }
-                            custom_options.set("customInspect", options.custom_inspect)?;
-                            custom_options.set("showProxy", options.show_proxy)?;
-                            match options.getters {
-                                Some(GettersMode::All) => custom_options.set("getters", true)?,
-                                Some(GettersMode::Get) => custom_options.set("getters", "get")?,
-                                Some(GettersMode::Set) => custom_options.set("getters", "set")?,
-                                None => custom_options.set("getters", false)?,
-                            }
-                            custom_options.set("numericSeparator", options.numeric_separator)?;
-                            if let Some(bl) = options.break_length {
-                                custom_options.set("breakLength", bl)?;
-                            } else {
-                                custom_options.set("breakLength", f64::INFINITY)?;
-                            }
+            // Node passes the remaining depth (including negative values) to custom inspectors.
+            // `util.inspect.custom` in function form (Node's protocol) must run
+            // before the class prefix is written: Node's implementations return
+            // the complete rendering, prefix included.
+            if options.custom_inspect {
+                if let Ok(inspector) = &obj.get::<_, Value>(options.custom_inspect_symbol.as_atom())
+                {
+                    if let Some(f) = inspector.as_function() {
+                        let ctx = obj.ctx();
+                        let custom_options = Object::new(ctx.clone())?;
+                        let remaining_depth = options.max_depth.map(|max| max - depth as i64);
+                        if let Some(rem) = remaining_depth {
+                            custom_options.set("depth", rem)?;
+                        } else {
+                            custom_options.set("depth", Null)?;
+                        }
+                        custom_options.set("colors", options.color)?;
+                        custom_options.set("showHidden", options.show_hidden)?;
+                        if let Some(m) = options.max_array_length {
+                            custom_options.set("maxArrayLength", m)?;
+                        } else {
+                            custom_options.set("maxArrayLength", Null)?;
+                        }
+                        if let Some(m) = options.max_string_length {
+                            custom_options.set("maxStringLength", m)?;
+                        } else {
+                            custom_options.set("maxStringLength", Null)?;
+                        }
+                        if let Some(c) = options.compact {
+                            custom_options.set("compact", c)?;
+                        }
+                        custom_options.set("customInspect", options.custom_inspect)?;
+                        custom_options.set("showProxy", options.show_proxy)?;
+                        match options.getters {
+                            Some(GettersMode::All) => custom_options.set("getters", true)?,
+                            Some(GettersMode::Get) => custom_options.set("getters", "get")?,
+                            Some(GettersMode::Set) => custom_options.set("getters", "set")?,
+                            None => custom_options.set("getters", false)?,
+                        }
+                        custom_options.set("numericSeparator", options.numeric_separator)?;
+                        if let Some(bl) = options.break_length {
+                            custom_options.set("breakLength", bl)?;
+                        } else {
+                            custom_options.set("breakLength", f64::INFINITY)?;
+                        }
 
-                            let inspect_fn: Function = ctx
-                                .globals()
-                                .get::<_, Object>("__lexeInspectForCustom")
-                                .ok()
-                                .and_then(|o| o.get::<_, Function>("fn").ok())
-                                .unwrap_or_else(|| f.clone());
-                            // Node calls the custom inspect with `this` bound to the
-                            // value being inspected and `(depth, options, inspect)` as
-                            // arguments — the receiver is not an argument.
-                            let mut call = rquickjs::function::Args::new(ctx.clone(), 3);
-                            call.this(obj.clone().into_value())?;
-                            if let Some(rem) = remaining_depth {
-                                call.push_arg(rem)?;
-                            } else {
-                                call.push_arg(Null)?;
-                            }
-                            call.push_arg(custom_options)?;
-                            call.push_arg(inspect_fn)?;
-                            if let Ok(inspected) = f.call_arg::<Value>(call) {
-                                if let Some(text) = inspected.as_string() {
-                                    result.push_str(&text.to_string()?);
-                                    return Ok(());
-                                }
+                        let inspect_fn: Function = ctx
+                            .globals()
+                            .get::<_, Object>("__lexeInspectForCustom")
+                            .ok()
+                            .and_then(|o| o.get::<_, Function>("fn").ok())
+                            .unwrap_or_else(|| f.clone());
+                        // Node calls the custom inspect with `this` bound to the
+                        // value being inspected and `(depth, options, inspect)` as
+                        // arguments — the receiver is not an argument.
+                        let mut call = rquickjs::function::Args::new(ctx.clone(), 3);
+                        call.this(obj.clone().into_value())?;
+                        if let Some(rem) = remaining_depth {
+                            call.push_arg(rem)?;
+                        } else {
+                            call.push_arg(Null)?;
+                        }
+                        call.push_arg(custom_options)?;
+                        call.push_arg(inspect_fn)?;
+                        if let Ok(inspected) = f.call_arg::<Value>(call) {
+                            if let Some(text) = inspected.as_string() {
+                                result.push_str(&text.to_string()?);
+                                return Ok(());
                             }
                         }
                     }

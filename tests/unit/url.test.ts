@@ -524,3 +524,41 @@ it("keeps URLSearchParams iterators live across edits and coerces unpaired surro
   expect(seen).toEqual(["a1", "a1", "c4"]);
   expect(new URLSearchParams("a=b#c").get("a")).toBe("b#c");
 });
+
+describe("URL path and authority transitions", () => {
+  it("preserves hosts and empty file path segments across drive normalization", () => {
+    const base = "file://server/D:/dir/file";
+    expect(new URL("C|/local", base).href).toBe("file://server/C:/local");
+    expect(new URL("/", base).href).toBe("file://server/D:/");
+    expect(new URL("file:///w|/m").href).toBe("file:///w:/m");
+    expect(new URL("file://server///a/../b").href).toBe("file://server///b");
+    expect(new URL("///example.org/../ok", "https://a/").href).toBe("https://example.org/ok");
+  });
+
+  it("keeps a hostless leading // out of the authority until a host is set", () => {
+    const u = new URL("acme:/p?q#hash");
+    u.pathname = "//path";
+    expect(u.href).toBe("acme:/.//path?q#hash");
+    expect(u.pathname).toBe("//path");
+    u.hostname = "host";
+    expect(u.href).toBe("acme://host//path?q#hash");
+    expect(new URL("blob:blob:https://example.org/").origin).toBe("null");
+    expect(new URL("blob:https://example.org/id").origin).toBe("https://example.org");
+  });
+
+  it("reserializes existing query pairs and keeps the same live iterator", () => {
+    const u = new URL("https://example.org/?a=b,c&n&d=%20");
+    const p = u.searchParams;
+    const iter = p.entries();
+    expect(iter.next().value).toEqual(["a", "b,c"]);
+    p.append("x", "y");
+    expect(u.search).toBe("?a=b%2Cc&n=&d=+&x=y");
+    expect(iter.next().value).toEqual(["n", ""]);
+    u.search = "?z=,";
+    p.append("t", "3");
+    expect(u.search).toBe("?z=%2C&t=3");
+    expect(p.entries).toBe(p[Symbol.iterator]);
+    expect(() => p.append.call({}, "name", "value")).toThrow(/URLSearchParams/);
+    expect(() => new URLSearchParams({ [Symbol()]: "value" } as any)).toThrow(TypeError);
+  });
+});

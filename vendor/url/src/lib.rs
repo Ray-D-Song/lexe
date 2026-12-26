@@ -1769,6 +1769,12 @@ impl Url {
         let old_after_path_pos = to_u32(self.serialization.len()).unwrap();
         let cannot_be_a_base = self.cannot_be_a_base();
         let scheme_type = SchemeType::from(self.scheme());
+        // A hostless hierarchical path beginning with // is serialized
+        // with an extra /. between the scheme and the path.
+        let hostless = !cannot_be_a_base && !self.has_authority();
+        if hostless {
+            self.path_start = self.scheme_end + 1;
+        }
         self.serialization.truncate(self.path_start as usize);
         self.mutate(|parser| {
             if cannot_be_a_base {
@@ -1778,14 +1784,14 @@ impl Url {
                 }
                 parser.parse_cannot_be_a_base_path(parser::Input::new_no_trim(path));
             } else {
-                let mut has_host = true; // FIXME
-                parser.parse_path_start(
-                    scheme_type,
-                    &mut has_host,
-                    parser::Input::new_no_trim(path),
-                );
+                parser.parse_path_start(scheme_type, parser::Input::new_no_trim(path));
             }
         });
+        if hostless && self.serialization[self.path_start as usize..].starts_with("//") {
+            self.serialization
+                .insert_str(self.path_start as usize, "/.");
+            self.path_start += 2;
+        }
         self.restore_after_path(old_after_path_pos, &after_path);
     }
 
@@ -2084,7 +2090,7 @@ impl Url {
 
     /// opt_new_port: None means leave unchanged, Some(None) means remove any port number.
     fn set_host_internal(&mut self, host: Host<Cow<'_, str>>, opt_new_port: Option<Option<u16>>) {
-        let old_suffix_pos = if opt_new_port.is_some() {
+        let old_suffix_pos = if opt_new_port.is_some() || !self.has_authority() {
             self.path_start
         } else {
             self.host_end
