@@ -2215,6 +2215,11 @@ void JS_SetWorkerId(JSRuntime *rt, uint64_t id)
     rt->worker_id = id;
 }
 
+void *JS_GetSharedArrayBufferOpaque(JSRuntime *rt)
+{
+    return rt->sab_funcs.sab_opaque;
+}
+
 void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
                                       const JSSharedArrayBufferFunctions *sf)
 {

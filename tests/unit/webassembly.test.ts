@@ -684,9 +684,32 @@ describe("WebAssembly.Module structuredClone", () => {
 describe("wasmz proposal support", () => {
   it("supports shared WebAssembly.Memory with maximum specified", () => {
     const shared = new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true });
-    expect(shared.buffer.byteLength).toBe(65536);
+    const first = shared.buffer;
+    expect(first).toBeInstanceOf(SharedArrayBuffer);
+    expect(shared.buffer).toBe(first);
+    const clone = structuredClone(first);
+    const old = new Int32Array(first);
+    Atomics.store(old, 0, 42);
+    expect(Atomics.load(new Int32Array(clone), 0)).toBe(42);
     expect(shared.grow(1)).toBe(1);
+    expect(first.byteLength).toBe(65536);
+    expect(structuredClone(first).byteLength).toBe(65536);
     expect(shared.buffer.byteLength).toBe(2 * 65536);
+    Atomics.add(new Int32Array(shared.buffer), 0, 1);
+    expect(Atomics.load(old, 0)).toBe(43);
+    expect(Atomics.load(new Int32Array(clone), 0)).toBe(43);
+  });
+
+  it("preserves writes across buffer reads and grows empty shared memories", () => {
+    const plain = new WebAssembly.Memory({ initial: 1 });
+    new Uint8Array(plain.buffer)[0] = 123;
+    expect(new Uint8Array(plain.buffer)[0]).toBe(123);
+    const memory = new WebAssembly.Memory({ initial: 0, maximum: 1, shared: true });
+    const empty = memory.buffer;
+    expect(empty).toBeInstanceOf(SharedArrayBuffer);
+    memory.grow(1);
+    expect(empty.byteLength).toBe(0);
+    expect(memory.buffer.byteLength).toBe(65536);
   });
 
   it("compiles and instantiates shared-memory, memory64, gc-types, tag, and function-references fixtures", () => {

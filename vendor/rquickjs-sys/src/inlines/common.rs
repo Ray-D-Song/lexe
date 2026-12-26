@@ -172,6 +172,7 @@ extern "C" {
     pub fn JS_WakeWorker(id: u64);
     pub fn JS_NewDOMException(ctx: *mut JSContext, message: JSValueConst, name: JSValueConst) -> JSValue;
     pub fn JS_GetDOMExceptionInfo(val: JSValueConst, message: *mut JSValue, name: *mut JSValue) -> bool;
+    pub fn JS_GetSharedArrayBufferOpaque(rt: *mut JSRuntime) -> *mut core::ffi::c_void;
     pub fn JS_AtomicsWaitAsync(
         ctx: *mut JSContext,
         argv: *mut JSValueConst,

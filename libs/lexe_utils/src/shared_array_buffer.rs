@@ -4,7 +4,6 @@
 // Process-wide SharedArrayBuffer backing store for QuickJS worker isolates.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rquickjs::qjs::{self, JSSharedArrayBufferFunctions};
@@ -14,68 +13,108 @@ use crate::clone_wire::{register_native_codec, NativeCloneCodec};
 
 type SabPtr = *mut std::ffi::c_void;
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
 struct Block {
-    data: Vec<u8>,
-    refs: AtomicUsize,
+    ptr: usize,
+    len: usize,
+    refs: usize,
+    _owner: Box<dyn Send>,
 }
 
-static BLOCKS: OnceLock<Mutex<HashMap<u64, Block>>> = OnceLock::new();
-static PTR_INDEX: OnceLock<Mutex<HashMap<usize, u64>>> = OnceLock::new();
-
-fn blocks() -> &'static Mutex<HashMap<u64, Block>> {
-    BLOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct Registry {
+    next_id: u64,
+    blocks: HashMap<u64, Block>,
+    by_ptr: HashMap<usize, u64>,
 }
 
-fn ptr_index() -> &'static Mutex<HashMap<usize, u64>> {
-    PTR_INDEX.get_or_init(|| Mutex::new(HashMap::new()))
+static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+
+fn registry() -> &'static Mutex<Registry> {
+    REGISTRY.get_or_init(Default::default)
 }
 
-unsafe extern "C" fn sab_alloc(_opaque: *mut std::ffi::c_void, size: u64) -> SabPtr {
+fn registry_ptr() -> SabPtr {
+    std::ptr::from_ref(registry()).cast_mut().cast()
+}
+
+// A growing Wasm memory can have multiple fixed-length wrappers pointing
+// at the same base. Keep the allocation alive until the last wrapper and
+// every pending structured clone has released its own reference.
+fn register(ptr: usize, len: usize, owner: Box<dyn Send>) {
+    let mut registry = registry().lock().unwrap();
+    if let Some(&id) = registry.by_ptr.get(&ptr) {
+        let block = registry.blocks.get_mut(&id).unwrap();
+        block.refs += 1;
+        block.len = block.len.max(len);
+    } else {
+        registry.next_id += 1;
+        let id = registry.next_id;
+        registry.by_ptr.insert(ptr, id);
+        registry.blocks.insert(
+            id,
+            Block {
+                ptr,
+                len,
+                refs: 1,
+                _owner: owner,
+            },
+        );
+    }
+}
+
+unsafe extern "C" fn sab_alloc(_opaque: SabPtr, size: u64) -> SabPtr {
     let len = size as usize;
-    let mut data = vec![0; len];
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let mut data = vec![0u8; len.max(1)];
     let ptr = data.as_mut_ptr() as SabPtr;
-    let key = ptr as usize;
-    blocks().lock().unwrap().insert(
-        id,
-        Block {
-            data,
-            refs: AtomicUsize::new(1),
-        },
-    );
-    ptr_index().lock().unwrap().insert(key, id);
+    register(ptr as usize, len, Box::new(data));
     ptr
 }
 
-unsafe extern "C" fn sab_free(_opaque: *mut std::ffi::c_void, ptr: SabPtr) {
-    if ptr.is_null() {
-        return;
-    }
-    let key = ptr as usize;
-    let mut index = ptr_index().lock().unwrap();
-    if let Some(&id) = index.get(&key) {
-        let mut blocks = blocks().lock().unwrap();
-        if let Some(block) = blocks.get(&id) {
-            if block.refs.fetch_sub(1, Ordering::Relaxed) == 1 {
-                index.remove(&key);
-                blocks.remove(&id);
-            }
+unsafe extern "C" fn sab_free(_opaque: SabPtr, ptr: SabPtr) {
+    let ptr = ptr as usize;
+    let mut registry = registry().lock().unwrap();
+    if let Some(&id) = registry.by_ptr.get(&ptr) {
+        let block = registry.blocks.get_mut(&id).unwrap();
+        block.refs -= 1;
+        if block.refs == 0 {
+            registry.by_ptr.remove(&ptr);
+            let block = registry.blocks.remove(&id);
+            drop(registry);
+            drop(block);
         }
     }
 }
 
-unsafe extern "C" fn sab_dup(_opaque: *mut std::ffi::c_void, ptr: SabPtr) {
-    if ptr.is_null() {
-        return;
+unsafe extern "C" fn sab_dup(_opaque: SabPtr, ptr: SabPtr) {
+    let mut registry = registry().lock().unwrap();
+    if let Some(&id) = registry.by_ptr.get(&(ptr as usize)) {
+        registry.blocks.get_mut(&id).unwrap().refs += 1;
     }
-    let key = ptr as usize;
-    if let Some(id) = ptr_index().lock().unwrap().get(&key) {
-        if let Some(block) = blocks().lock().unwrap().get(id) {
-            block.refs.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Expose shared native storage as a fixed-length SharedArrayBuffer.
+///
+/// # Safety
+/// The region must support concurrent shared-memory access and remain valid
+/// at the same address for the lifetime of the owner, even across growth.
+/// Repeated registrations of one pointer must keep the same allocation
+/// alive, including any additional bytes made accessible by growth.
+pub unsafe fn shared_buffer_from_owner<'js>(
+    ctx: &Ctx<'js>,
+    ptr: *mut u8,
+    len: usize,
+    owner: impl Send + 'static,
+) -> Result<Value<'js>> {
+    let ptr = if len == 0 {
+        sab_alloc(registry_ptr(), 1) as usize
+    } else {
+        if ptr.is_null() {
+            return Err(Exception::throw_type(ctx, "Invalid shared memory"));
         }
-    }
+        register(ptr as usize, len, Box::new(owner));
+        ptr as usize
+    };
+    WireSabHandle { ptr, len }.rebuild(ctx)
 }
 
 /// Install process-wide SAB hooks on a QuickJS runtime (call once per `JSRuntime`).
@@ -88,7 +127,7 @@ pub unsafe fn install_on_runtime(rt: *mut qjs::JSRuntime) {
         sab_alloc: Some(sab_alloc),
         sab_free: Some(sab_free),
         sab_dup: Some(sab_dup),
-        sab_opaque: std::ptr::null_mut(),
+        sab_opaque: registry_ptr(),
     };
     qjs::JS_SetSharedArrayBufferFunctions(rt, &funcs);
     // The payload must keep the backing store alive between sender teardown
@@ -121,19 +160,16 @@ pub unsafe fn install_on_runtime(rt: *mut qjs::JSRuntime) {
 
 /// Lookup stable id for a SAB data pointer (for structured-clone wire).
 pub fn id_for_data_ptr(ptr: *const u8) -> Option<u64> {
-    ptr_index().lock().unwrap().get(&(ptr as usize)).copied()
-}
-
-/// Dup backing block and return data pointer for decode into another isolate.
-pub fn dup_block(id: u64) -> Option<*mut u8> {
-    let blocks = blocks().lock().unwrap();
-    let block = blocks.get(&id)?;
-    block.refs.fetch_add(1, Ordering::Relaxed);
-    Some(block.data.as_ptr() as *mut u8)
+    registry()
+        .lock()
+        .unwrap()
+        .by_ptr
+        .get(&(ptr as usize))
+        .copied()
 }
 
 pub fn block_len(id: u64) -> Option<usize> {
-    blocks().lock().unwrap().get(&id).map(|b| b.data.len())
+    registry().lock().unwrap().blocks.get(&id).map(|b| b.len)
 }
 
 pub(crate) struct WireSabHandle {
@@ -143,15 +179,24 @@ pub(crate) struct WireSabHandle {
 
 impl WireSabHandle {
     fn new(id: u64) -> Option<Self> {
-        let len = block_len(id)?;
-        let ptr = dup_block(id)?;
+        let mut registry = registry().lock().unwrap();
+        let block = registry.blocks.get_mut(&id)?;
+        block.refs += 1;
         Some(Self {
-            ptr: ptr as usize,
-            len,
+            ptr: block.ptr,
+            len: block.len,
         })
     }
 
     fn rebuild<'js>(&self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        // Do not lend a pointer to an isolate without our ownership hooks.
+        let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+        if unsafe { qjs::JS_GetSharedArrayBufferOpaque(rt) } != registry_ptr() {
+            return Err(Exception::throw_type(
+                ctx,
+                "Shared memory hooks are not installed",
+            ));
+        }
         // JS_NewArrayBuffer calls sab_dup for a shared backing pointer and
         // sab_free when the JS wrapper dies. A separate free callback is
         // ignored by QuickJS when the shared hooks are installed.

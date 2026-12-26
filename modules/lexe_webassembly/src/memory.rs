@@ -5,6 +5,8 @@
 //! QuickJS `ArrayBuffer` mirror that automatically detaches whenever
 //! `grow_seq` or byte length changes (including `grow(0)` and Wasm-internal
 //! `memory.grow`).
+//! Shared memories instead expose fixed-length views over the same native
+//! allocation. Older views stay live after growth.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -17,6 +19,14 @@ use rquickjs::{
 use crate::host_state::{HostState, WrapKind};
 
 const MAX_WASM32_PAGES: u64 = 1 << 16;
+
+// Only constructed for a shared memory. wasmz reserves its full range,
+// atomically counts cloned handles, and uses the thread-safe C allocator.
+// The registry can drop this handle on the thread releasing the last view.
+struct SharedMemoryOwner {
+    _handle: wasmz::Memory,
+}
+unsafe impl Send for SharedMemoryOwner {}
 
 pub struct MemoryMirrorEntry {
     buffer: Persistent<Value<'static>>,
@@ -188,16 +198,12 @@ pub fn materialize<'js>(
         .borrow()
         .get(&bits)
         .map(|entry| (entry.byte_len, entry.grow_seq));
-    if let Some((byte_len, grow_seq)) = existing {
-        if byte_len == current_len && grow_seq == current_seq {
-            copy_wasm_to_existing_mirror(ctx, host, bits, memory)?;
-        } else {
-            recreate_mirror(ctx, host, bits, memory, current_len, current_seq)?;
-        }
-    } else {
+    if existing != Some((current_len, current_seq)) {
         recreate_mirror(ctx, host, bits, memory, current_len, current_seq)?;
     }
 
+    // Reading .buffer is not a Wasm call boundary. Copying from Wasm here
+    // would overwrite writes since the last synchronization.
     let persistent = host
         .memory_mirrors
         .borrow()
@@ -205,7 +211,11 @@ pub fn materialize<'js>(
         .expect("mirror was just created")
         .buffer
         .clone();
-    persistent.restore(ctx)
+    let buffer = persistent.restore(ctx)?;
+    if ArrayBuffer::from_value(buffer.clone()).is_none() {
+        return Err(host.throw_runtime_error(ctx, "Memory mirror was not an ArrayBuffer"));
+    }
+    Ok(buffer)
 }
 
 fn copy_wasm_to_existing_mirror(
@@ -214,6 +224,9 @@ fn copy_wasm_to_existing_mirror(
     bits: u64,
     memory: &wasmz::Memory,
 ) -> Result<()> {
+    if memory.is_shared() {
+        return Ok(());
+    }
     let persistent = host
         .memory_mirrors
         .borrow()
@@ -239,20 +252,35 @@ fn recreate_mirror(
     new_len: usize,
     new_seq: u64,
 ) -> Result<()> {
-    if let Some(entry) = host.memory_mirrors.borrow_mut().remove(&bits) {
-        if let Ok(value) = entry.buffer.restore(ctx) {
-            if let Some(mut old) = ArrayBuffer::from_value(value) {
-                old.detach();
+    let value = if memory.is_shared() {
+        // SharedMemoryInner grows in place. A cloned handle pins the storage
+        // independently of the lifetime of this realm and Memory wrapper.
+        unsafe {
+            lexe_utils::shared_array_buffer::shared_buffer_from_owner(
+                ctx,
+                memory.data_ptr(),
+                new_len,
+                SharedMemoryOwner {
+                    _handle: memory.clone(),
+                },
+            )?
+        }
+    } else {
+        if let Some(entry) = host.memory_mirrors.borrow_mut().remove(&bits) {
+            if let Ok(value) = entry.buffer.restore(ctx) {
+                if let Some(mut old) = ArrayBuffer::from_value(value) {
+                    old.detach();
+                }
             }
         }
-    }
-    let bytes = unsafe { memory.as_slice() };
-    debug_assert_eq!(bytes.len(), new_len);
-    let buffer = ArrayBuffer::new_copy(ctx.clone(), bytes)?;
-    unsafe {
-        rquickjs::qjs::JS_SetNonDetachableArrayBuffer(buffer.as_value().as_raw(), true);
-    }
-    let value: Value = buffer.into_value();
+        let bytes = unsafe { memory.as_slice() };
+        debug_assert_eq!(bytes.len(), new_len);
+        let buffer = ArrayBuffer::new_copy(ctx.clone(), bytes)?;
+        unsafe {
+            rquickjs::qjs::JS_SetNonDetachableArrayBuffer(buffer.as_value().as_raw(), true);
+        }
+        buffer.into_value()
+    };
     host.memory_mirrors.borrow_mut().insert(
         bits,
         MemoryMirrorEntry {
@@ -290,6 +318,9 @@ fn copy_js_to_wasm_one(
     bits: u64,
     memory: &mut wasmz::Memory,
 ) -> Result<()> {
+    if memory.is_shared() {
+        return Ok(());
+    }
     let persistent = host
         .memory_mirrors
         .borrow()
