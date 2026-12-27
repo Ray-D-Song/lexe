@@ -4,6 +4,16 @@ All notable changes to Lexe are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.20] - 2026-12-27
+
+- Improve internationalization, Unicode regular expressions, asynchronous atomics and shared WebAssembly memory in QuickJS.
+- Preserve file paths and descriptor positions, validate writes before modifying files, and keep readers in sync with growing files.
+- Fix HTTP/1 connection reuse, HTTP/2 flow control and shutdown, TLS certificate chains, server name selection and ALPN.
+- Preserve async context across timers, network operations and workers. Keep standard output usable when a child pipe closes.
+- Improve CommonJS and ES module resolution, loader hooks, TypeScript execution and the Node.js CLI. Support reading expressions from stdin with `-p`.
+- Align Fetch cancellation, Web Streams, Buffer views and WebCrypto key handling with Node.js.
+- Expand the Node.js 24.3.0 compatibility audit and regression suite. The Linux arm64 comparison retained all 84,226 previous passes and resolved 3,134 of 3,184 P1 cases.
+
 ## [0.1.19] - 2026-12-25
 
 - Apply BlockList rules to resolved TCP and UDP addresses before connecting, sending or delivering incoming data. Respect server connection limits when several clients arrive together.
