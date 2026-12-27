@@ -579,14 +579,20 @@ impl<'js> TlsSocket<'js> {
         ReadableStream::read(this, ctx, size)
     }
 
-    #[cfg(unix)]
     #[qjs(get)]
     pub fn fd(&self) -> i32 {
-        use std::os::fd::AsRawFd;
-        self.tcp_control
-            .as_ref()
-            .map(|s| s.as_raw_fd())
-            .unwrap_or(-1)
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            self.tcp_control
+                .as_ref()
+                .map(|s| s.as_raw_fd())
+                .unwrap_or(-1)
+        }
+        #[cfg(not(unix))]
+        {
+            -1
+        }
     }
 
     pub fn verify_error(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {

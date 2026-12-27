@@ -323,11 +323,17 @@ fn wire_abort_signal<'js>(
 
 #[rquickjs::methods(rename_all = "camelCase")]
 impl<'js> Socket<'js> {
-    #[cfg(unix)]
     #[qjs(get)]
     pub fn fd(&self) -> i32 {
-        use std::os::fd::AsRawFd;
-        self.socket.as_ref().map_or(-1, |s| s.as_raw_fd())
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            self.socket.as_ref().map_or(-1, |s| s.as_raw_fd())
+        }
+        #[cfg(not(unix))]
+        {
+            -1
+        }
     }
 
     pub fn cluster_options(&self, ctx: Ctx<'js>) -> Result<Object<'js>> {

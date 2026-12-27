@@ -49,6 +49,32 @@ generate_signal_from_str_fn!(
 #[cfg(not(unix))]
 static WINDOWS_SIGTERM: i32 = -1;
 
+#[cfg(not(unix))]
+pub fn signal_from_str(signal: &str) -> Option<i32> {
+    match signal {
+        "SIGHUP" => Some(1),
+        "SIGINT" => Some(2),
+        "SIGQUIT" => Some(3),
+        "SIGILL" => Some(4),
+        "SIGABRT" => Some(6),
+        "SIGFPE" => Some(8),
+        "SIGKILL" => Some(9),
+        "SIGUSR1" => Some(10),
+        "SIGSEGV" => Some(11),
+        "SIGUSR2" => Some(12),
+        "SIGPIPE" => Some(13),
+        "SIGALRM" => Some(14),
+        "SIGTERM" => Some(15),
+        "SIGCHLD" => Some(17),
+        "SIGCONT" => Some(18),
+        "SIGTSTP" => Some(20),
+        "SIGBREAK" => Some(21),
+        "SIGXFSZ" => Some(25),
+        "SIGWINCH" => Some(28),
+        _ => None,
+    }
+}
+
 pub fn parse_signal(signal: Option<Value<'_>>) -> Result<i32> {
     let Some(val) = signal else {
         #[cfg(unix)]

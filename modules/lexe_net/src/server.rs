@@ -266,37 +266,44 @@ impl<'js> Server<'js> {
         this.0
     }
 
-    #[cfg(unix)]
     #[qjs(rename = "_acceptCluster")]
     pub fn accept_cluster(this: This<Class<'js, Self>>, ctx: Ctx<'js>, fd: i32) -> Result<bool> {
-        let (notify, options) = {
-            let server = this.borrow();
-            if !server.listening.load(Ordering::Relaxed) {
-                return Ok(false);
-            }
-            if server
-                .max_connections
-                .as_number()
-                .is_some_and(|max| server.sockets.len() as f64 >= max)
-            {
-                drop(server);
-                if !this
-                    .get_optional::<_, bool>("dropMaxConnection")?
-                    .unwrap_or(false)
-                {
+        #[cfg(unix)]
+        {
+            let (notify, options) = {
+                let server = this.borrow();
+                if !server.listening.load(Ordering::Relaxed) {
                     return Ok(false);
                 }
-                let stream = NetStream::from_cluster(fd).or_throw(&ctx)?;
-                let info = stream.drop_info(&ctx)?;
-                drop(stream);
-                Self::emit_str(this.0, &ctx, "drop", vec![info.into_value()], false)?;
-                return Ok(true);
-            }
-            (server.close_notify.clone(), server.options)
-        };
-        let stream = NetStream::from_cluster(fd).or_throw(&ctx)?;
-        Self::handle_socket_connection(this.0, ctx, Ok(stream), notify, options, None)?;
-        Ok(true)
+                if server
+                    .max_connections
+                    .as_number()
+                    .is_some_and(|max| server.sockets.len() as f64 >= max)
+                {
+                    drop(server);
+                    if !this
+                        .get_optional::<_, bool>("dropMaxConnection")?
+                        .unwrap_or(false)
+                    {
+                        return Ok(false);
+                    }
+                    let stream = NetStream::from_cluster(fd).or_throw(&ctx)?;
+                    let info = stream.drop_info(&ctx)?;
+                    drop(stream);
+                    Self::emit_str(this.0, &ctx, "drop", vec![info.into_value()], false)?;
+                    return Ok(true);
+                }
+                (server.close_notify.clone(), server.options)
+            };
+            let stream = NetStream::from_cluster(fd).or_throw(&ctx)?;
+            Self::handle_socket_connection(this.0, ctx, Ok(stream), notify, options, None)?;
+            Ok(true)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (this, ctx, fd);
+            Ok(false)
+        }
     }
 
     #[allow(unused_assignments)]

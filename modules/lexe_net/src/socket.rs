@@ -208,15 +208,21 @@ impl<'js> WritableStream<'js> for Socket<'js> {
 
 #[rquickjs::methods(rename_all = "camelCase")]
 impl<'js> Socket<'js> {
-    #[cfg(unix)]
     #[qjs(get)]
     pub fn fd(&self) -> i32 {
-        use std::os::fd::AsRawFd;
-        self.tcp_control
-            .as_ref()
-            .map(|s| s.as_raw_fd())
-            .or_else(|| self.unix_control.as_ref().map(AsRawFd::as_raw_fd))
-            .unwrap_or(-1)
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            self.tcp_control
+                .as_ref()
+                .map(|s| s.as_raw_fd())
+                .or_else(|| self.unix_control.as_ref().map(AsRawFd::as_raw_fd))
+                .unwrap_or(-1)
+        }
+        #[cfg(not(unix))]
+        {
+            -1
+        }
     }
 
     /// A sendHandle transfer gives the receiver a duplicate. Do not
@@ -225,35 +231,43 @@ impl<'js> Socket<'js> {
         Self::destroy_inner(this, Opt(None), false);
     }
 
-    #[cfg(unix)]
     pub fn adopt_fd(this: This<Class<'js, Self>>, ctx: Ctx<'js>, fd: i32) -> Result<bool> {
-        let stream = socket2::Socket::from(lexe_utils::io::duplicate_fd(fd).or_throw(&ctx)?);
-        if stream.r#type().ok() != Some(socket2::Type::STREAM) {
-            return Ok(false);
+        #[cfg(unix)]
+        {
+            let stream = socket2::Socket::from(lexe_utils::io::duplicate_fd(fd).or_throw(&ctx)?);
+            if stream.r#type().ok() != Some(socket2::Type::STREAM) {
+                return Ok(false);
+            }
+            let Ok(addr) = stream.peer_addr() else {
+                return Ok(false);
+            };
+            let half_open = this.borrow().allow_half_open;
+            stream.set_nonblocking(true).or_throw(&ctx)?;
+            let (read, write) = if addr.as_socket().is_some() {
+                let stream = TcpStream::from_std(stream.into()).or_throw(&ctx)?;
+                Self::set_addresses(&this, &ctx, &stream)?;
+                Self::process_tcp_stream(&this, &ctx, stream, half_open)?
+            } else if addr.is_unix() {
+                let stream = UnixStream::from_std(stream.into()).or_throw(&ctx)?;
+                Self::mark_connected(&this);
+                Self::process_unix_stream(&this, &ctx, stream, half_open)?
+            } else {
+                return Ok(false);
+            };
+            let socket = this.0;
+            ctx.clone().spawn_exit(async move {
+                let had_error =
+                    join_socket_io(&ctx, &socket, read, write, Self::is_detached).await?;
+                socket.borrow_mut().release_control(false);
+                Self::emit_close(socket, &ctx, had_error)
+            })?;
+            Ok(true)
         }
-        let Ok(addr) = stream.peer_addr() else {
-            return Ok(false);
-        };
-        let half_open = this.borrow().allow_half_open;
-        stream.set_nonblocking(true).or_throw(&ctx)?;
-        let (read, write) = if addr.as_socket().is_some() {
-            let stream = TcpStream::from_std(stream.into()).or_throw(&ctx)?;
-            Self::set_addresses(&this, &ctx, &stream)?;
-            Self::process_tcp_stream(&this, &ctx, stream, half_open)?
-        } else if addr.is_unix() {
-            let stream = UnixStream::from_std(stream.into()).or_throw(&ctx)?;
-            Self::mark_connected(&this);
-            Self::process_unix_stream(&this, &ctx, stream, half_open)?
-        } else {
-            return Ok(false);
-        };
-        let socket = this.0;
-        ctx.clone().spawn_exit(async move {
-            let had_error = join_socket_io(&ctx, &socket, read, write, Self::is_detached).await?;
-            socket.borrow_mut().release_control(false);
-            Self::emit_close(socket, &ctx, had_error)
-        })?;
-        Ok(true)
+        #[cfg(not(unix))]
+        {
+            let _ = (this, ctx, fd);
+            Ok(false)
+        }
     }
 
     pub fn handle_factory(ctx: Ctx<'js>, opts: Opt<Object<'js>>) -> Result<Class<'js, Self>> {
