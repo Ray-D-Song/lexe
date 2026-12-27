@@ -100,7 +100,9 @@
       const argv = globalThis.process && Array.isArray(globalThis.process.argv)
         ? globalThis.process.argv
         : [];
-      args = argv.slice(2);
+      const inline = globalThis.process?.execArgv?.some(flag =>
+        /^(?:-e|-p|-pe|-ep|--eval|--print)(?:=|$)/.test(flag));
+      args = argv.slice(inline ? 1 : 2);
     }
 
     const strict = cfg.strict === undefined ? true : cfg.strict;
@@ -133,6 +135,7 @@
       const optCfg = rawOptions[longName];
       validateOptionType(longName, optCfg);
       optionDefs[longName] = optCfg;
+      if (longName.length === 1 && !(longName in shortMap)) shortMap[longName] = longName;
       if (optCfg.short !== undefined) {
         shortMap[optCfg.short] = longName;
       }
@@ -145,12 +148,12 @@
     function storeOption(name, rawName, value, inlineValue, index, isBoolean) {
       const def = optionDefs[name];
       const multiple = def ? !!def.multiple : false;
-      if (multiple) {
+      if (name !== "__proto__" && multiple) {
         if (!Array.isArray(values[name])) {
           values[name] = [];
         }
         values[name].push(value);
-      } else {
+      } else if (name !== "__proto__") {
         values[name] = value;
       }
       if (tokens) {
@@ -188,7 +191,7 @@
       const next = args[index + 1];
       if (strict && looksLikeOption(next)) {
         const hint = shortChar
-          ? `To specify an option argument starting with a dash use '--${shortChar}=-XYZ' or '-${shortChar}-XYZ'.`
+          ? `To specify an option argument starting with a dash use '--${optName}=-XYZ' or '-${shortChar}-XYZ'.`
           : `To specify an option argument starting with a dash use '--${optName}=-XYZ'.`;
         throw makeCodeError(
           "ERR_PARSE_ARGS_INVALID_OPTION_VALUE",
@@ -261,7 +264,7 @@
         }
 
         const optType = def ? def.type : hasInline ? "string" : "boolean";
-        if (optType === "boolean") {
+        if (optType === "boolean" || (!strict && i+1===args.length && !hasInline)) {
           if (hasInline) {
             const label = negated ? `--${resolvedName}` : rawName;
             throw makeCodeError(
@@ -297,7 +300,7 @@
         const def = hasKnown ? optionDefs[resolvedName] : undefined;
         const optType = def ? def.type : "boolean";
 
-        if (optType === "boolean") {
+        if (optType === "boolean" || (!strict && i+1===args.length && k+1===arg.length)) {
           storeOption(resolvedName, rawName, true, undefined, i, true);
         } else {
           if (k + 1 < arg.length) {
@@ -317,7 +320,7 @@
       const longName = optionKeys[i];
       const def = optionDefs[longName];
       if (
-        Object.prototype.hasOwnProperty.call(def, "default") &&
+        longName !== "__proto__" && Object.prototype.hasOwnProperty.call(def, "default") &&
         def.default !== undefined &&
         !Object.prototype.hasOwnProperty.call(values, longName)
       ) {

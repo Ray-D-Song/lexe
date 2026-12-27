@@ -1,27 +1,19 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::{
-    cell::{Cell, RefCell},
-    collections::HashMap,
-    rc::Rc,
-};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use lexe_json::escape::escape_json_string;
 use lexe_utils::{any_of::AnyOf2, bytes::ObjectBytes, object::ObjectExt, result::ResultExt};
 use rquickjs::{
     loader::{ImportAttributes, Loader},
-    module::ModuleDef,
-    prelude::{Func, Opt},
-    Ctx, Error, Exception, Module, Object, Result, Value,
+    module::{Declarations, Exports, ModuleDef},
+    Ctx, Error, Exception, Function, Module, Object, Result,
 };
 use tracing::trace;
 
 use super::{
-    compile_cache::declare_esm_with_cache,
-    facade::get_or_create_module_record,
-    resolver::file_url_to_path_and_query,
-    ts_strip::{strip_ts, StripOptions},
-    Hook, ModuleHookState,
+    compile_cache::declare_esm_with_cache, resolver::file_url_to_path_and_query,
+    ts_strip::strip_file, Hook, ModuleHookState,
 };
 use crate::package::resolver::detect_file_format;
 
@@ -33,9 +25,32 @@ pub struct ModuleLoader {
     modules: HashMap<String, LoadFn>,
 }
 
+// A native module can use require() in its embedded JS initializers.
+// Keep those loads private, including when the builtin was imported by ESM.
+struct Builtin<D>(std::marker::PhantomData<D>);
+
+impl<D: ModuleDef> ModuleDef for Builtin<D> {
+    fn declare<'js>(exports: &Declarations<'js>) -> Result<()> {
+        D::declare(exports)
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+        let Some(state) = ctx.userdata::<RefCell<ModuleHookState>>() else {
+            return D::evaluate(ctx, exports);
+        };
+        let outer = std::mem::replace(&mut state.borrow_mut().initializing_builtin, true);
+        drop(state);
+        let result = D::evaluate(ctx, exports);
+        if let Some(state) = ctx.userdata::<RefCell<ModuleHookState>>() {
+            state.borrow_mut().initializing_builtin = outer;
+        }
+        result
+    }
+}
+
 impl ModuleLoader {
     fn load_func<'js, D: ModuleDef>(ctx: Ctx<'js>, name: Vec<u8>) -> Result<Module<'js>> {
-        Module::declare_def::<D, _>(ctx, name)
+        Module::declare_def::<Builtin<D>, _>(ctx, name)
     }
 
     pub fn add_module<N: Into<String>, M: ModuleDef>(&mut self, name: N, _module: M) -> &mut Self {
@@ -50,6 +65,29 @@ impl ModuleLoader {
     }
 }
 
+#[cfg(all(feature = "webassembly", feature = "process"))]
+pub(crate) fn install_source_imports(ctx: &Ctx<'_>) -> Result<()> {
+    fn load_source<'js>(ctx: Ctx<'js>, name: String) -> Result<rquickjs::Value<'js>> {
+        let url = super::resolver::path_or_url_to_file_url(&name);
+        let path = file_url_to_path_and_query(&url).map(|(p, _)| p);
+        match path {
+            Some(path) if path.ends_with(".wasm") => {
+                crate::webassembly::esm::source(&ctx, &url, &path)
+            },
+            _ => Err(Exception::throw_syntax(
+                &ctx,
+                &format!("Source phase import object is not defined for module {url}"),
+            )),
+        }
+    }
+    crate::webassembly::esm::install_source_prototype(ctx)?;
+    let loader = Function::new(ctx.clone(), load_source)?;
+    unsafe {
+        rquickjs::qjs::JS_SetModuleSourceLoader(ctx.as_raw().as_ptr(), loader.as_value().as_raw())
+    };
+    Ok(())
+}
+
 impl Loader for ModuleLoader {
     fn load<'js>(
         &mut self,
@@ -57,7 +95,12 @@ impl Loader for ModuleLoader {
         name: &str,
         attr: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js>> {
+        #[cfg(feature = "vm")]
+        if crate::vm::shadow::is_shadow(ctx) {
+            return super::shadow::load(ctx, name);
+        }
         trace!("Try load '{}'", name);
+        super::file_loaded(name);
         let (short_circuit, next_load, format, source) =
             module_hook_load(ctx, name, attr.as_ref())?;
 
@@ -79,8 +122,7 @@ impl Loader for ModuleLoader {
                     let s = std::str::from_utf8(&raw_bytes).map_err(|_| {
                         Exception::throw_type(ctx, "Invalid UTF-8 in TypeScript hook source")
                     })?;
-                    let stripped =
-                        strip_ts(s, &StripOptions::default()).map_err(|e| e.throw(ctx))?;
+                    let stripped = strip_file(ctx, name, s)?;
                     declare_esm_with_cache(ctx, name, stripped.as_bytes())?
                 },
                 Some("commonjs" | "commonjs-typescript") => {
@@ -88,39 +130,22 @@ impl Loader for ModuleLoader {
                         Exception::throw_type(ctx, "Invalid UTF-8 in CommonJS hook source")
                     })?;
                     let code = if format.as_deref() == Some("commonjs-typescript") {
-                        strip_ts(s, &StripOptions::default()).map_err(|e| e.throw(ctx))?
+                        strip_file(ctx, name, s)?
                     } else {
                         s.to_string()
                     };
                     let fs_path = file_url_to_path_and_query(name)
                         .map(|(p, _)| p)
                         .unwrap_or_else(|| name.to_string());
-                    let record = get_or_create_module_record(ctx, &fs_path, None)?;
-                    super::extensions::module_compile(
+                    crate::package::cjs::declare_hook(ctx, name, fs_path, code)?
+                },
+                Some(other) if !matches!(other, "module" | "javascript") => {
+                    let err = Exception::from_message(
                         ctx.clone(),
-                        rquickjs::function::This(record.clone()),
-                        code,
-                        fs_path.clone(),
+                        &format!("Unknown module format: {other} for URL {name}"),
                     )?;
-                    record.set("loaded", true)?;
-                    let exports: Value = record.get("exports")?;
-                    let mut wrapper = String::with_capacity(fs_path.len() + 256);
-                    wrapper.push_str("const value = require(");
-                    wrapper.push('"');
-                    escape_json_string(&mut wrapper, fs_path.as_bytes());
-                    wrapper.push_str("\");export default value?.default ?? value;");
-                    if let Some(obj) = exports.as_object() {
-                        let keys: Vec<String> = obj.keys().collect::<Result<Vec<_>>>()?;
-                        let named: Vec<_> = keys.into_iter().filter(|k| k != "default").collect();
-                        if !named.is_empty() {
-                            wrapper.push_str("const{");
-                            wrapper.push_str(&named.join(","));
-                            wrapper.push_str("}=value;export{");
-                            wrapper.push_str(&named.join(","));
-                            wrapper.push_str("};");
-                        }
-                    }
-                    Module::declare(ctx.clone(), name, wrapper)?
+                    lexe_utils::error::set_code(err.as_object(), "ERR_UNKNOWN_MODULE_FORMAT")?;
+                    return Err(ctx.throw(err.into_value()));
                 },
                 _ => declare_esm_with_cache(ctx, name, &raw_bytes)?,
             };
@@ -141,8 +166,63 @@ impl Loader for ModuleLoader {
         }
 
         trace!("+- Loading module: {}\n", name);
-        (load)(ctx.clone(), Vec::from(name))
+        let module = (load)(ctx.clone(), Vec::from(name))?;
+        #[cfg(feature = "process")]
+        lexe_process::record_builtin_load(ctx, name);
+        Ok(module)
     }
+}
+
+pub fn infer_format(name: &str, builtin: bool) -> Option<String> {
+    let format = if builtin {
+        Some("builtin")
+    } else if name.starts_with("data:application/json") {
+        Some("json")
+    } else if name.starts_with("data:text/javascript")
+        || name.starts_with("data:application/javascript")
+    {
+        Some("module")
+    } else {
+        let path = file_url_to_path_and_query(name)
+            .map(|(p, _)| p)
+            .unwrap_or_else(|| name.to_owned());
+        match crate::package::resolver::file_extname(&path) {
+            ".mjs" => Some("module"),
+            ".cjs" => Some("commonjs"),
+            ".mts" => Some("module-typescript"),
+            ".cts" => Some("commonjs-typescript"),
+            ".json" => Some("json"),
+            ".js" | ".ts" | "" => detect_file_format(&path).ok().and_then(|f| {
+                if !f.is_cjs() {
+                    Some("module")
+                } else if f.allow_esm_loader_fallback() {
+                    None
+                } else {
+                    Some("commonjs")
+                }
+            }),
+            _ => None,
+        }
+    };
+    format.map(str::to_owned)
+}
+
+/// A loader may supply the source for an ambiguous file. A null format
+/// defers detection until load, while unknown extensions have no hint.
+pub fn set_resolve_format(result: &Object<'_>, url: &str, require: bool) -> Result<()> {
+    if let Some(format) = infer_format(url, url.starts_with("node:")) {
+        result.set("format", format)?;
+    } else if !require {
+        if let Some((path, _)) = file_url_to_path_and_query(url) {
+            if matches!(
+                crate::package::resolver::file_extname(&path),
+                "" | ".js" | ".ts"
+            ) {
+                result.set("format", rquickjs::Value::new_null(result.ctx().clone()))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn module_hook_load<'js>(
@@ -153,27 +233,46 @@ pub fn module_hook_load<'js>(
     let bind_state = ctx.userdata::<RefCell<ModuleHookState>>().or_throw(ctx)?;
     let hooks = Rc::new(bind_state.borrow().hooks.clone());
 
-    if hooks.is_empty() {
+    if hooks.is_empty() || super::hooks::loading_builtin(ctx, name) {
         return Ok((false, false, None, AnyOf2::A("".into())));
     }
 
-    let result = call_load_hooks_with_attrs(ctx, &hooks, name, attr)?;
-
-    let short_circuit = result
-        .get_optional::<_, bool>("shortCircuit")?
-        .unwrap_or(false);
-
-    let next_load = result
-        .get_optional::<_, bool>("__nextLoad")?
-        .unwrap_or(false);
-
+    let builtin = ctx
+        .userdata::<super::ModuleNames>()
+        .is_some_and(|names| names.is_builtin(name) || names.enabled_node_only().contains(name));
+    let url = if builtin && !name.starts_with("node:") {
+        format!("node:{name}")
+    } else {
+        name.to_string()
+    };
+    let format = ctx
+        .userdata::<RefCell<super::ModuleCache>>()
+        .and_then(|cache| cache.borrow_mut().hook_formats.remove(name));
+    // Only user imports pass through the resolve hook chain. Static imports
+    // inside the runtime must not appear as extra calls to application loaders.
+    if builtin && format.is_none() {
+        return Ok((false, false, None, AnyOf2::A("".into())));
+    }
+    let format = format.or_else(|| infer_format(name, builtin));
+    let result = load_hooks(ctx, &hooks, &url, attr, false, format)?;
     let format = result.get_optional::<_, String>("format")?;
+    let short = format.as_deref() != Some("builtin")
+        && result
+            .get::<_, Option<rquickjs::Value>>("source")?
+            .is_some();
+    let source = if short {
+        result.get::<_, Source>("source")?
+    } else {
+        AnyOf2::A(String::new())
+    };
+    Ok((short, !short, format, source))
+}
 
-    let source = result
-        .get_optional::<_, Source>("source")?
-        .unwrap_or(AnyOf2::A("".into()));
-
-    Ok((short_circuit, next_load, format, source))
+pub(super) fn source_text<'js>(ctx: &Ctx<'js>, result: &Object<'js>) -> Result<String> {
+    match result.get::<_, Source>("source")? {
+        AnyOf2::A(s) => Ok(s),
+        AnyOf2::B(buf) => Ok(String::from_utf8_lossy(buf.as_bytes(ctx)?).into_owned()),
+    }
 }
 
 fn decode_data_url_source(url: &str) -> Option<String> {
@@ -252,16 +351,74 @@ fn call_load_hooks<'js>(
     hooks: &Rc<Vec<Hook<'js>>>,
     url: &str,
 ) -> Result<Object<'js>> {
-    call_load_hooks_from(ctx, hooks, 0, url, None)
+    load_hooks(ctx, hooks, url, None, false, None)
 }
 
-fn call_load_hooks_with_attrs<'js>(
+pub(super) fn load_hooks<'js>(
     ctx: &Ctx<'js>,
-    hooks: &Rc<Vec<Hook<'js>>>,
+    hooks: &[Hook<'js>],
     url: &str,
     attr: Option<&ImportAttributes<'js>>,
+    require: bool,
+    format: Option<String>,
 ) -> Result<Object<'js>> {
-    call_load_hooks_from(ctx, hooks, 0, url, attr)
+    let context = super::hooks::context(ctx, require)?;
+    context.set("format", format.clone())?;
+    if let Some(attr) = attr {
+        let attrs: Object = context.get("importAttributes")?;
+        if let Some(ty) = attr.get_type()? {
+            attrs.set("type", ty)?;
+        }
+    }
+    let fallback = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, url: String, context: Object<'js>| -> Result<Object<'js>> {
+            let result = default_next_load(&ctx, &url)?;
+            if let Some(format) = context.get::<_, Option<String>>("format")? {
+                result.set("format", format)?;
+            }
+            Ok(result)
+        },
+    )?;
+    super::hooks::run(ctx, hooks, "load", url, context, fallback)
+}
+
+pub fn worker_default_load<'js>(
+    ctx: Ctx<'js>,
+    url: String,
+    format: rquickjs::function::Opt<Option<String>>,
+) -> Result<Object<'js>> {
+    let format = format.0.flatten().filter(|f| !f.is_empty());
+    if format.is_none() {
+        if let Some((path, _)) = file_url_to_path_and_query(&url) {
+            let ext = crate::package::resolver::file_extname(&path);
+            if !matches!(
+                ext,
+                "" | ".js"
+                    | ".cjs"
+                    | ".mjs"
+                    | ".ts"
+                    | ".cts"
+                    | ".mts"
+                    | ".json"
+                    | ".wasm"
+                    | ".node"
+            ) && std::path::Path::new(&path).is_file()
+            {
+                let err = Exception::from_message(
+                    ctx.clone(),
+                    &format!("Unknown file extension \"{ext}\" for {path}"),
+                )?;
+                lexe_utils::error::set_code(err.as_object(), "ERR_UNKNOWN_FILE_EXTENSION")?;
+                return Err(ctx.throw(err.into_value()));
+            }
+        }
+    }
+    let value = default_next_load(&ctx, &url)?;
+    if let Some(format) = format {
+        value.set("format", format)?;
+    }
+    Ok(value)
 }
 
 fn default_next_load<'js>(ctx: &Ctx<'js>, url: &str) -> Result<Object<'js>> {
@@ -271,14 +428,37 @@ fn default_next_load<'js>(ctx: &Ctx<'js>, url: &str) -> Result<Object<'js>> {
 
     if url.starts_with("data:") {
         if let Some(src) = decode_data_url_source(url) {
-            obj.set("format", "module")?;
+            obj.set(
+                "format",
+                if url.starts_with("data:application/json") {
+                    "json"
+                } else {
+                    "module"
+                },
+            )?;
             obj.set("source", src)?;
             obj.set("shortCircuit", true)?;
             return Ok(obj);
         }
     }
 
+    if url.starts_with("node:")
+        || ctx
+            .userdata::<super::ModuleNames>()
+            .is_some_and(|names| names.is_builtin(url))
+    {
+        obj.set("format", "builtin")?;
+        obj.set("source", rquickjs::Null)?;
+        return Ok(obj);
+    }
     if let Some((fs_path, _)) = file_url_to_path_and_query(url) {
+        lexe_utils::permissions::ensure_fs_read(ctx, &fs_path)?;
+        if !std::path::Path::new(&fs_path).is_file() {
+            let error =
+                Exception::from_message(ctx.clone(), &format!("Cannot find module '{fs_path}'"))?;
+            lexe_utils::error::set_code(error.as_object(), "ERR_MODULE_NOT_FOUND")?;
+            return Err(ctx.throw(error.into_value()));
+        }
         if let Ok(source) = std::fs::read_to_string(&fs_path) {
             let format = if fs_path.ends_with(".json") {
                 "json"
@@ -296,9 +476,13 @@ fn default_next_load<'js>(ctx: &Ctx<'js>, url: &str) -> Result<Object<'js>> {
                     "module-typescript"
                 }
             } else {
-                let is_cjs = detect_file_format(&fs_path)
-                    .map(|f| f.is_cjs())
-                    .unwrap_or(false);
+                let fmt = detect_file_format(&fs_path).map_err(|e| e.throw(ctx))?;
+                let is_cjs = fmt.is_cjs()
+                    && (!fmt.allow_esm_loader_fallback()
+                        || super::extensions::can_parse_commonjs(ctx, &fs_path, &source)?);
+                if !is_cjs && fmt.is_cjs() {
+                    super::extensions::warn_typeless(ctx, &fs_path)?;
+                }
                 if is_cjs {
                     "commonjs"
                 } else {
@@ -315,51 +499,6 @@ fn default_next_load<'js>(ctx: &Ctx<'js>, url: &str) -> Result<Object<'js>> {
     obj.set("format", "builtin")?;
     obj.set("shortCircuit", false)?;
     Ok(obj)
-}
-
-fn call_load_hooks_from<'js>(
-    ctx: &Ctx<'js>,
-    hooks: &Rc<Vec<Hook<'js>>>,
-    start_index: usize,
-    url: &str,
-    attr: Option<&ImportAttributes<'js>>,
-) -> Result<Object<'js>> {
-    for index in start_index..hooks.len() {
-        let Some(load_fn) = &hooks[index].load else {
-            continue;
-        };
-
-        let called_next = Rc::new(Cell::new(false));
-        let called_next_ref = Rc::clone(&called_next);
-
-        let context = Object::new(ctx.clone())?;
-        let attrs_obj = Object::new(ctx.clone())?;
-        if let Some(attr) = attr {
-            if let Ok(Some(t)) = attr.get_type() {
-                attrs_obj.set("type", t)?;
-            }
-        }
-        context.set("importAttributes", attrs_obj)?;
-
-        let hooks_clone = Rc::clone(hooks);
-
-        let next_func = Func::new(
-            move |ctx: Ctx<'js>,
-                  new_url: String,
-                  _opt_ctx: Opt<Value<'js>>|
-                  -> Result<Object<'js>> {
-                called_next_ref.set(true);
-                call_load_hooks_from(&ctx, &hooks_clone, index + 1, &new_url, None)
-            },
-        );
-
-        let result = load_fn.call::<_, Object>((url, context, next_func))?;
-        result.set("__nextLoad", called_next.get())?;
-
-        return Ok(result);
-    }
-
-    default_next_load(ctx, url)
 }
 
 #[cfg(test)]

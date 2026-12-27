@@ -22,31 +22,53 @@ static OS_INFO: Lazy<(String, String, String)> = Lazy::new(uname);
 pub static EOL: &str = "\n";
 pub static DEV_NULL: &str = "/dev/null";
 
-pub fn get_priority(who: Opt<u32>) -> i32 {
-    let who = who.0.unwrap_or(0);
+fn priority_error(ctx: &Ctx<'_>, syscall: &str, errno: i32) -> Result<rquickjs::Error> {
+    let code = match errno {
+        libc::EACCES => "EACCES",
+        libc::EPERM => "EPERM",
+        libc::ESRCH => "ESRCH",
+        _ => "EINVAL",
+    };
+    let reason = std::io::Error::from_raw_os_error(errno).to_string();
+    let reason = reason
+        .split(" (os error")
+        .next()
+        .unwrap_or(&reason)
+        .to_lowercase();
+    let error = Exception::from_message(
+        ctx.clone(),
+        &format!("A system error occurred: {syscall} returned {code} ({reason})"),
+    )?;
+    let info = Object::new(ctx.clone())?;
+    info.set("errno", -errno)?;
+    info.set("code", code)?;
+    info.set("message", reason)?;
+    info.set("syscall", syscall)?;
+    let obj = error.as_object();
+    obj.set("name", "SystemError")?;
+    obj.set("code", "ERR_SYSTEM_ERROR")?;
+    obj.set("info", info)?;
+    obj.set("errno", -errno)?;
+    obj.set("syscall", syscall)?;
+    Ok(ctx.throw(error.into_value()))
+}
 
-    unsafe { getpriority(PRIO_PROCESS, who) }
+pub fn get_priority(ctx: Ctx<'_>, who: Opt<Value>) -> Result<i32> {
+    let pid = crate::pid_arg(&ctx, who.0.as_ref())?;
+    // -1 is also a legitimate nice value. Only errno disambiguates it.
+    errno::set_errno(errno::Errno(0));
+    let priority = unsafe { getpriority(PRIO_PROCESS, pid) };
+    let errno = errno::errno().0;
+    if priority == -1 && errno != 0 {
+        return Err(priority_error(&ctx, "uv_os_getpriority", errno)?);
+    }
+    Ok(priority)
 }
 
 pub fn set_priority(ctx: Ctx<'_>, args: Rest<Value>) -> Result<()> {
-    let mut args_iter = args.0.into_iter().rev();
-    let prio: i32 = args_iter
-        .next()
-        .and_then(|v| v.as_number())
-        .ok_or_else(|| {
-            Exception::throw_type(&ctx, "The `priority` argument must be of type number.")
-        })? as i32;
-    let who: u32 = args_iter.next().and_then(|v| v.as_number()).unwrap_or(0f64) as u32;
-
-    if !(-20..=19).contains(&prio) {
-        return Err(Exception::throw_range(
-            &ctx,
-            "The value of `priority` is out of range. It must be >= -20 && <= 19.",
-        ));
-    }
-
-    unsafe {
-        setpriority(PRIO_PROCESS, who, prio);
+    let (pid, priority) = crate::priority_args(&ctx, &args.0)?;
+    if unsafe { setpriority(PRIO_PROCESS, pid, priority) } == -1 {
+        return Err(priority_error(&ctx, "uv_os_setpriority", errno::errno().0)?);
     }
     Ok(())
 }

@@ -1,45 +1,81 @@
-// This closure belongs to one runtime. A checkpoint runs only after both
-// the microtask and nextTick queues have drained, before the next timer.
-(function (enqueue) {
+// One tracker per VM. Run rejection checks after ticks and microtasks and
+// before the next timer. A settlement attempt never invokes user listeners
+// synchronously inside the Promise resolver.
+(function (enqueue, isUnsettledImport, inContext) {
   const arrayFrom = Array.from;
   const pending = new Map();
   const reported = new WeakSet();
+  const proc = globalThis.process;
   const fatal = Symbol.for("lexe.fatalException");
+  const domainError = Symbol.for("lexe.domain.error");
+  const mode = proc?.execArgv?.findLast(arg => arg.startsWith("--unhandled-rejections="))?.split("=")[1] ?? "throw";
   let scheduled = false;
   let evaluating = 0;
+  let warnedMultiple = false;
+  let rejectionId = 0;
+
   function fail(error, origin) {
-    if (globalThis.process?.[fatal]) return process[fatal](error, origin);
+    if (proc?.[fatal]) return proc[fatal](error, origin);
     console.error(error);
-    if (globalThis.process) process.exitCode = 1;
+    if (proc) proc.exitCode = 1;
+  }
+  function asError(reason) {
+    if (Error.isError(reason)) return reason;
+    let text;
+    try { text = String(reason); } catch { text = "<unprintable>"; }
+    const error = new Error("This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"" + text + "\".");
+    Object.defineProperty(error, "name", {value:"UnhandledPromiseRejection", configurable:true, writable:true});
+    error.code = "ERR_UNHANDLED_REJECTION";
+    return error;
   }
   function flush() {
     scheduled = false;
-    // Do not iterate or destructure arrays through user-editable iterators.
     const batch = arrayFrom(pending);
     for (let i = 0; i < batch.length; i++) {
       const promise = batch[i][0];
-      const reason = batch[i][1];
+      const { reason, domain } = batch[i][1];
       if (!pending.delete(promise)) continue;
       reported.add(promise);
-      try {
-        if (globalThis.process?.emit("unhandledRejection", reason, promise)) continue;
-      } catch (error) {
-        fail(error, "uncaughtException");
-        return;
-      }
-      fail(reason, "unhandledRejection");
+      inContext(promise, () => {
+        const id = ++rejectionId;
+        if (mode === "strict") fail(asError(reason), "unhandledRejection");
+        let handled;
+        try {
+          handled = domain ? domain.emit("error", reason) : proc?.emit("unhandledRejection", reason, promise);
+        } catch (error) {
+          fail(error, "uncaughtException");
+          return;
+        }
+        if (!handled && mode === "throw") {
+          fail(asError(reason), "unhandledRejection");
+        } else if (mode === "warn" || (!handled && (mode === "warn-with-error-code" || mode === "strict"))) {
+          if (mode === "warn-with-error-code" && proc) proc.exitCode = 1;
+          let message;
+          try { message = reason?.stack || String(reason); } catch { message = "<unprintable>"; }
+          proc?.emitWarning(message, "UnhandledPromiseRejectionWarning");
+          proc?.emitWarning("Unhandled promise rejection. (rejection id: " + id + ")", "UnhandledPromiseRejectionWarning");
+        }
+      });
     }
   }
   return {
+    multiple(promise, value, reject) {
+      if (!proc?.listenerCount("multipleResolves")) return;
+      proc.nextTick(() => {
+        if (proc.emit("multipleResolves", reject ? "reject" : "resolve", promise, value) && !warnedMultiple) {
+          warnedMultiple = true;
+          proc.emitWarning("The multipleResolves event has been deprecated.", "DeprecationWarning", "DEP0160");
+        }
+      });
+    },
     track(promise, reason, handled) {
       if (handled) {
         pending.delete(promise);
-        if (reported.delete(promise)) {
-          enqueue(() => globalThis.process?.emit("rejectionHandled", promise));
-        }
+        if (reported.delete(promise)) enqueue(() => proc?.emit("rejectionHandled", promise));
         return;
       }
-      pending.set(promise, reason);
+      // The rejecting callback has returned by the time the checkpoint runs.
+      pending.set(promise, { reason, domain: proc?.[domainError] && proc.domain });
       if (!scheduled) {
         scheduled = true;
         enqueue(flush);
@@ -50,8 +86,12 @@
       promise.then(
         () => { evaluating--; },
         error => {
+          if (isUnsettledImport(error)) return;
           evaluating--;
-          fail(error, "unhandledRejection");
+          // The host uses an async wrapper even for synchronous CommonJS
+          // entries. Their uncaught exceptions retain the synchronous origin.
+          const moduleEntry = proc?.argv?.[1]?.endsWith(".mjs") || proc?.execArgv?.includes("--input-type=module");
+          fail(error, moduleEntry ? "unhandledRejection" : "uncaughtException");
         }
       );
     },

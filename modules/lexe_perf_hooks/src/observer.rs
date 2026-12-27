@@ -603,7 +603,8 @@ pub const PERF_OBSERVER_JS: &str = r#"(function () {
 
   // --- event loop utilization ----------------------------------------------
   const eventLoopUtilization = (utilization, previous) => {
-    const current = utilization || native.eventLoopStats();
+    const current = previous && utilization ? utilization : native.eventLoopStats();
+    previous ??= utilization;
     if (!previous) {
       const total = current.active + current.idle;
       return {
@@ -640,9 +641,8 @@ pub const PERF_OBSERVER_JS: &str = r#"(function () {
     const displayName = (options && options.name) || fn.name || "";
     const wrapped = function (...args) {
       const start = hostNow();
-      try {
-        return fn.apply(this, args);
-      } finally {
+      const result = new.target ? Reflect.construct(fn, args) : Reflect.apply(fn, this, args);
+      const complete = () => {
         const duration = Math.max(0, hostNow() - start);
         if (histogram !== null) {
           histogram.record(Math.max(1, Math.round(duration * 1e6)));
@@ -652,8 +652,12 @@ pub const PERF_OBSERVER_JS: &str = r#"(function () {
           entry[i] = args[i];
         }
         notify(entry);
-      }
+      };
+      if (result != null && typeof result.finally === "function") return result.finally(complete);
+      complete();
+      return result;
     };
+    Object.defineProperty(wrapped, "length", { value: fn.length, configurable: true });
     Object.defineProperty(wrapped, "name", {
       value: "timerified " + (fn.name || ""),
       configurable: true,

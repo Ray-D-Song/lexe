@@ -1,3 +1,5 @@
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
 const assert = require("assert");
 
 import merge1 from "elem-lodash.merge";

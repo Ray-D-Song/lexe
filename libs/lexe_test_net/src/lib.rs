@@ -3,8 +3,8 @@
 use std::panic::{resume_unwind, AssertUnwindSafe};
 
 use futures_util::FutureExt;
+pub use lexe_core::modules::module_builder::ModuleBuilder;
 use lexe_core::{
-    modules::module_builder::ModuleBuilder,
     vm::{Vm, VmOptions},
     CatchResultExt, Ctx,
 };

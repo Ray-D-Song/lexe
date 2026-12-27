@@ -9,8 +9,9 @@
 
 use crate::fd_sync::{fill_views, read_chunks, read_target, throw_einval, write_chunks, FdRef};
 use crate::read::{prepare_read, ReadApi};
+use lexe_async_hooks::NativeRequest;
 use lexe_context::CtxExtension;
-use rquickjs::{prelude::Rest, Ctx, Exception, Function, Result, Value};
+use rquickjs::{prelude::Rest, Ctx, Exception, Function, Object, Result, Value};
 
 use crate::errors::{defer_fs_callback, defer_fs_callback_2};
 use crate::fd_sync::{
@@ -73,7 +74,25 @@ fn take_callback<'js>(ctx: &Ctx<'js>, args: &mut Vec<Value<'js>>) -> Result<Func
 }
 
 /// `fs.read(fd, ...[, options], cb)` supporting all Node overloads.
-pub fn read_callback<'js>(ctx: Ctx<'js>, fd: Value<'js>, mut args: Rest<Value<'js>>) -> Result<()> {
+pub fn read_callback<'js>(ctx: Ctx<'js>, fd: Value<'js>, args: Rest<Value<'js>>) -> Result<()> {
+    submit_read(ctx, fd, args, None)
+}
+
+pub fn read_stream_callback<'js>(
+    ctx: Ctx<'js>,
+    state: Object<'js>,
+    fd: Value<'js>,
+    args: Rest<Value<'js>>,
+) -> Result<()> {
+    submit_read(ctx, fd, args, Some(state))
+}
+
+fn submit_read<'js>(
+    ctx: Ctx<'js>,
+    fd: Value<'js>,
+    mut args: Rest<Value<'js>>,
+    stream: Option<Object<'js>>,
+) -> Result<()> {
     let fd = crate::validate::fd(&ctx, &fd)?;
     let callback = take_callback(&ctx, &mut args.0)?;
     let first = args.0.first();
@@ -91,6 +110,15 @@ pub fn read_callback<'js>(ctx: Ctx<'js>, fd: Value<'js>, mut args: Rest<Value<'j
     }
     read_target(&ctx, &mut request.buffer, request.offset, length)?;
     let fd = FdRef::new(fd, "read");
+    let handle = Object::new(ctx.clone())?;
+    if let Some(stream) = stream {
+        if let Some(first) = stream.get::<_, Option<Object>>("handle")? {
+            handle.set("handle", first)?;
+        } else {
+            stream.set("handle", handle.clone())?;
+        }
+    }
+    let resource = NativeRequest::with_handle(&ctx, "FSREQCALLBACK", handle)?;
     ctx.clone().spawn_exit_simple(async move {
         let result = fd
             .blocking(&ctx, "read", move |file| {
@@ -103,7 +131,16 @@ pub fn read_callback<'js>(ctx: Ctx<'js>, fd: Value<'js>, mut args: Rest<Value<'j
                     .copy_from_slice(bytes);
                 Ok((Value::new_int(ctx.clone(), bytes.len() as i32), original))
             });
-        report_2(&ctx, callback, result)
+        let result = result.map_err(|_| ctx.catch());
+        let _scope = resource.enter()?;
+        let completion = match result {
+            Ok((length, buffer)) => callback.call::<_, ()>((rquickjs::Null, length, buffer)),
+            Err(error) => callback.call::<_, ()>((error,)),
+        };
+        if let Err(err) = completion {
+            lexe_context::report_callback_error(&ctx, rquickjs::CaughtError::from_error(&ctx, err));
+        }
+        Ok(())
     });
     Ok(())
 }

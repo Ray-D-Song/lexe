@@ -21,6 +21,7 @@ pub use self::file_reader::*;
 
 mod array_buffer_view;
 mod blob;
+mod blob_data;
 mod buffer;
 mod codec;
 mod extras;
@@ -43,7 +44,11 @@ const EXTRA_EXPORTS: [&str; 10] = [
 ];
 
 /// Largest `ArrayBuffer` QuickJS allows (`INT32_MAX`), which bounds every Buffer.
-const MAX_LENGTH: u32 = i32::MAX as u32;
+const MAX_LENGTH: u64 = if cfg!(target_pointer_width = "64") {
+    (1u64 << 53) - 1
+} else {
+    i32::MAX as u64
+};
 // Node's Buffer and StringDecoder limit is measured in UTF-16 code units.
 const MAX_STRING_LENGTH: u32 = if cfg!(target_pointer_width = "32") {
     (1 << 28) - 16
@@ -71,7 +76,7 @@ impl ModuleDef for BufferModule {
         let buf: Constructor = globals.get(stringify!(Buffer))?;
 
         let constants = Object::new(ctx.clone())?;
-        constants.set("MAX_LENGTH", MAX_LENGTH)?; // For QuickJS
+        constants.set("MAX_LENGTH", MAX_LENGTH)?;
         constants.set("MAX_STRING_LENGTH", MAX_STRING_LENGTH)?;
 
         let atob: Function = ctx.globals().get("atob")?;
@@ -109,14 +114,16 @@ impl From<BufferModule> for ModuleInfo<BufferModule> {
 }
 
 fn extract_blob_handle(
-    _ctx: &Ctx<'_>,
+    ctx: &Ctx<'_>,
     value: &Value<'_>,
     _for_wire: bool,
 ) -> Result<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>> {
     if let Ok(cls) = Class::<File>::from_value(value) {
+        cls.try_borrow()?.get_blob().ensure_cloneable(ctx)?;
         return Ok(Some(std::sync::Arc::new(cls.borrow().clone())));
     }
     if let Ok(cls) = Class::<Blob>::from_value(value) {
+        cls.try_borrow()?.ensure_cloneable(ctx)?;
         return Ok(Some(std::sync::Arc::new(cls.borrow().clone())));
     }
     Ok(None)
@@ -146,24 +153,17 @@ pub fn init<'js>(ctx: &Ctx<'js>) -> Result<()> {
     let globals = ctx.globals();
     BasePrimordials::init(ctx)?;
 
-    // `class Buffer extends Uint8Array {}` introduces a *global lexical*
-    // binding, so evaluating it a second time throws
-    // "redeclaration of 'Buffer'". init() can run more than once (e.g. the
-    // http module also calls it from its module evaluation, in addition to the
-    // startup global attachment), so make the setup idempotent.
-    if ctx.eval::<bool, &str>(concat!("typeof ", stringify!(Buffer), " !== \"undefined\""))? {
+    // The HTTP module may initialize us again. Keep the original class
+    // and slab across all imports in this context.
+    if ctx.userdata::<BufferPrimordials>().is_some() {
         return Ok(());
     }
+    let fast = ctx.eval::<Object<'js>, _>("(class FastBuffer extends Uint8Array {})")?;
+    set_prototype(ctx, fast)?;
 
-    // Buffer
-    let buffer = ctx.eval::<Object<'js>, &str>(concat!(
-        "class ",
-        stringify!(Buffer),
-        " extends Uint8Array {}\n",
-        stringify!(Buffer),
-    ))?;
-    set_prototype(ctx, buffer)?;
-
+    // Slabs must be marked non-transferable even in embedders that
+    // register Buffer without loading worker_threads.
+    lexe_utils::clone::init_clone_marks(ctx)?;
     BufferPrimordials::init(ctx)?;
 
     lexe_events::init(ctx)?;
@@ -179,7 +179,36 @@ pub fn init<'js>(ctx: &Ctx<'js>) -> Result<()> {
         globals.get::<_, Option<Object>>("Blob")?,
     ) {
         if let Some(file_proto) = Class::<File>::prototype(ctx)? {
-            let _ = file_proto.set_prototype(Some(&blob_proto));
+            file_proto.set_prototype(Some(&blob_proto))?;
+            let install: Function = ctx.eval(r#"((proto, isFile) => {
+              const blob = Object.getPrototypeOf(proto);
+              for (const prop of ["text", "stream", "slice", "arrayBuffer", "bytes"]) {
+                // These methods are defined by Blob. Borrowing them via a
+                // File must work on either native representation.
+                const fileMethod = proto[prop];
+                const blobMethod = blob[prop];
+                const method = { [prop](...args) {
+                  return Reflect.apply(isFile(this) ? fileMethod : blobMethod, this, args);
+                } }[prop];
+                Object.defineProperty(blob, prop, { value: method, configurable: true, writable: true });
+                delete proto[prop];
+              }
+              for (const prop of ["lastModified", "name"]) {
+                const getter = Object.getOwnPropertyDescriptor(proto, prop).get;
+                Object.defineProperty(getter, "name", { value: "get " + prop, configurable: true });
+              }
+              Object.defineProperty(proto, Symbol.toStringTag, { value: "File", configurable: true });
+              Object.defineProperty(proto, Symbol.for("nodejs.util.inspect.custom"), {
+                configurable: true, writable: true,
+                value(depth, options, inspect) {
+                  if (depth < 0) return "[File]";
+                  const { size, type, name, lastModified } = this;
+                  return "File " + inspect({ size, type, name, lastModified }, options);
+                },
+              });
+            })"#)?;
+            let is_file = Func::from(|value: Value<'_>| Class::<File>::from_value(&value).is_ok());
+            install.call::<_, ()>((file_proto, is_file))?;
         }
         if let Some(file_ctor) = globals.get::<_, Option<Object>>("File")? {
             let _ = file_ctor.set_prototype(Some(&blob_ctor));

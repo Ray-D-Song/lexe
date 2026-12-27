@@ -10,13 +10,28 @@ use crate::version::TlsVersion;
 
 type SecureResult<T> = std::result::Result<T, String>;
 
+#[derive(Clone, Debug)]
+pub struct Identity {
+    pub key: Vec<u8>,
+    pub cert_chain: Vec<Vec<u8>>,
+}
+
 /// Normalized TLS configuration held by a SecureContext.
 #[derive(Debug, Clone)]
 pub struct SecureContext {
     pub ca: Option<Vec<Vec<u8>>>,
+    pub additional_ca: Vec<Vec<u8>>,
+    pub crls: Vec<Vec<u8>>,
     pub allow_partial_trust_chain: bool,
     pub cert_chain: Vec<Vec<u8>>,
     pub key: Option<Vec<u8>>,
+    pub additional_identities: Vec<Identity>,
+    pub ciphers: Option<String>,
+    pub sigalgs: Option<String>,
+    pub honor_cipher_order: bool,
+    pub no_ticket: bool,
+    pub request_ocsp: bool,
+    pub stapled_ocsp: Option<Vec<u8>>,
     pub passphrase: Option<String>,
     pub min_version: TlsVersion,
     pub max_version: TlsVersion,
@@ -29,33 +44,100 @@ impl<'js> Trace<'js> for SecureContext {
 
 impl SecureContext {
     pub fn from_options(options: &crate::options::TlsOptions) -> SecureResult<Self> {
-        let cert_chain = options.cert.clone();
-
-        let key = match &options.key {
-            Some(raw_key) => Some(crate::pem::decrypt_private_key_pem_if_needed(
-                raw_key,
-                options.passphrase.as_deref(),
-            )?),
-            None => None,
-        };
-
-        if cert_chain.is_empty() != key.is_none() {
-            return Err("cert and key must both be provided or both omitted".to_string());
+        let mut cert_chain = options.cert.clone();
+        cert_chain.retain(|cert| crate::pem::is_cert_pem(cert));
+        if !options.cert.is_empty() && cert_chain.is_empty() {
+            return Err("failed to parse certificate: no start line".to_string());
+        }
+        for cert in &cert_chain {
+            crate::certificate::parse_cert_pem(cert)?;
         }
 
-        if !cert_chain.is_empty() {
-            validate_cert_key_match(&cert_chain, key.as_deref(), options.passphrase.as_deref())?;
+        let mut key = options.key.clone();
+        let mut additional_identities = Vec::new();
+        // Match by public key, never by the order of a key or certificate
+        // array. Each identity must carry only its own issuer chain.
+        if let Some(primary) = &options.key {
+            if !cert_chain.is_empty() {
+                let mut identities = Vec::new();
+                for raw_key in std::iter::once(primary).chain(&options.additional_keys) {
+                    let raw = crate::pem::decrypt_private_key_pem_if_needed(
+                        raw_key,
+                        options.passphrase.as_deref(),
+                    )?;
+                    let mut matching = None;
+                    for leaf in &cert_chain {
+                        match validate_cert_key_match(std::slice::from_ref(leaf), Some(&raw), None)
+                        {
+                            Ok(()) => {
+                                matching = Some(leaf);
+                                break;
+                            },
+                            Err(e) if e == "key values mismatch" => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    let leaf = matching.ok_or_else(|| "key values mismatch".to_string())?;
+                    let mut chain = vec![leaf.clone()];
+                    crate::certificate::append_issuers(&mut chain, &cert_chain, true);
+                    if let Some(ca) = &options.ca {
+                        crate::certificate::append_issuers(&mut chain, ca, true);
+                    }
+                    crate::certificate::append_issuers(&mut chain, &options.additional_ca, true);
+                    identities.push(Identity {
+                        key: raw,
+                        cert_chain: chain,
+                    });
+                }
+                let first = identities.remove(0);
+                key = Some(first.key);
+                cert_chain = first.cert_chain;
+                additional_identities = identities;
+            }
         }
-
+        #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
+        crate::backend::signature_schemes(options.sigalgs.as_deref())?;
+        #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
+        if let Some(ciphers) = &options.ciphers {
+            crate::backend::provider_for_ciphers(
+                ciphers,
+                options.min_version,
+                options.max_version,
+            )?;
+        }
         Ok(Self {
             ca: options.ca.clone(),
+            additional_ca: options.additional_ca.clone(),
+            crls: options.crls.clone(),
             allow_partial_trust_chain: options.allow_partial_trust_chain,
             cert_chain,
             key,
+            additional_identities,
+            ciphers: options.ciphers.clone(),
+            sigalgs: options.sigalgs.clone(),
+            honor_cipher_order: options.honor_cipher_order,
+            no_ticket: options.no_ticket,
+            request_ocsp: options.request_ocsp,
+            stapled_ocsp: None,
             passphrase: options.passphrase.clone(),
             min_version: options.min_version,
             max_version: options.max_version,
             alpn_protocols: options.alpn_protocols.clone(),
+        })
+    }
+
+    pub(crate) fn from_js_options(
+        ctx: &Ctx<'_>,
+        options: &crate::options::TlsOptions,
+    ) -> Result<Self> {
+        Self::from_options(options).map_err(|err| match err.as_str() {
+            "no cipher match" => {
+                crate::error::throw_tls_error(ctx, "ERR_SSL_NO_CIPHER_MATCH", &err, &[])
+            },
+            "ee key too small" => {
+                crate::error::throw_tls_error(ctx, "ERR_SSL_EE_KEY_TOO_SMALL", &err, &[])
+            },
+            _ => Exception::throw_message(ctx, &err),
         })
     }
 
@@ -64,7 +146,7 @@ impl SecureContext {
             return Ok(class.borrow().inner.clone());
         }
         let options = parse_tls_options(ctx, value)?;
-        Self::from_options(&options).map_err(|e| Exception::throw_message(ctx, &e))
+        Self::from_js_options(ctx, &options)
     }
 }
 
@@ -83,6 +165,54 @@ impl<'js> Trace<'js> for JsSecureContext {
 
 #[rquickjs::methods]
 impl<'js> JsSecureContext {
+    #[qjs(get)]
+    pub fn context(
+        this: rquickjs::function::This<rquickjs::Class<'js, Self>>,
+    ) -> rquickjs::Class<'js, Self> {
+        this.0
+    }
+
+    // A branded, opaque credential. Never expose a native pointer to JS.
+    #[qjs(get, rename = "_external")]
+    pub fn external(
+        this: rquickjs::function::This<rquickjs::Class<'js, Self>>,
+    ) -> rquickjs::Class<'js, Self> {
+        this.0
+    }
+
+    #[qjs(rename = "setOptions")]
+    pub fn set_options(
+        this: rquickjs::function::This<Value<'js>>,
+        ctx: Ctx<'js>,
+        mask: rquickjs::function::Opt<u32>,
+    ) -> Result<()> {
+        let handle = rquickjs::Class::<Self>::from_value(&this.0)
+            .map_err(|_| Exception::throw_type(&ctx, "Illegal invocation"))?;
+        let inner = &mut handle.borrow_mut().inner;
+        crate::options::apply_options(
+            &ctx,
+            mask.0.unwrap_or_default(),
+            &mut inner.min_version,
+            &mut inner.max_version,
+            &mut inner.honor_cipher_order,
+            &mut inner.no_ticket,
+        )
+    }
+
+    #[qjs(rename = "addCACert")]
+    pub fn add_ca_cert(&mut self, ctx: Ctx<'js>, value: Value<'js>) -> Result<()> {
+        let roots = crate::options::parse_pem_value(&ctx, value)?;
+        for cert in roots.iter().filter(|c| crate::pem::is_cert_pem(c)) {
+            crate::certificate::parse_cert_pem(cert)
+                .map_err(|e| Exception::throw_message(&ctx, &e))?;
+        }
+        #[cfg(feature = "tls-openssl")]
+        self.inner.ca.get_or_insert_with(Vec::new).extend(roots);
+        #[cfg(not(feature = "tls-openssl"))]
+        self.inner.additional_ca.extend(roots);
+        Ok(())
+    }
+
     #[qjs(constructor)]
     pub fn ctor(ctx: Ctx<'js>, options: Value<'js>) -> Result<rquickjs::Class<'js, Self>> {
         let inner = create_secure_context(&ctx, options)?;
@@ -92,7 +222,7 @@ impl<'js> JsSecureContext {
 
 pub fn create_secure_context<'js>(ctx: &Ctx<'js>, options: Value<'js>) -> Result<SecureContext> {
     let options = parse_tls_options(ctx, options)?;
-    SecureContext::from_options(&options).map_err(|e| Exception::throw_message(ctx, &e))
+    SecureContext::from_js_options(ctx, &options)
 }
 
 pub fn create_js_secure_context<'js>(
@@ -135,13 +265,20 @@ fn validate_cert_key_match(
         let key_der = PrivateKeyDer::from_pem_slice(key_pem)
             .map_err(|e| format!("failed to parse private key: {e}"))?;
 
+        let (_, cert) = X509Certificate::from_der(leaf).map_err(|e| e.to_string())?;
         let provider = crate::rustls_config::crypto_provider();
         let signing_key = provider
             .key_provider
-            .load_private_key(key_der.clone_key())
-            .map_err(|e| format!("failed to load private key: {e}"))?;
-
-        let (_, cert) = X509Certificate::from_der(leaf).map_err(|e| e.to_string())?;
+            .load_private_key(key_der)
+            .map_err(|e| {
+                // Translate the provider's refusal without retrying under a
+                // weaker policy. Other certificates keep their original error.
+                if matches!(cert.public_key().parsed(), Ok(x509_parser::public_key::PublicKey::RSA(key)) if (1..2048).contains(&key.key_size())) {
+                    "ee key too small".to_string()
+                } else {
+                    format!("failed to load private key: {e}")
+                }
+            })?;
         let cert_spki = cert.public_key().raw;
 
         let key_pub = signing_key

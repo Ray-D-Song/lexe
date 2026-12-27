@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
@@ -720,4 +721,29 @@ describe("wasmz proposal support", () => {
       expect(inst).toBeInstanceOf(WebAssembly.Instance);
     }
   });
+});
+
+it("keeps Wasm sources separate from evaluation and reuses them by URL", () => {
+  const result = spawnSync(process.execPath, [
+    "--no-warnings", "--experimental-wasm-modules", "--input-type=module", "-e",
+    `
+      import source from "node:path";
+      import source compiled from "./fixtures/wasm/add.wasm";
+      import { add, answer } from "./fixtures/wasm/add.wasm";
+      import source trap from "./fixtures/wasm/start-trap.wasm";
+      assert.equal(typeof source.join, "function");
+      assert.equal(typeof require, "undefined");
+      assert.equal(add(10, 32), answer);
+      assert.equal(answer, 42);
+      assert(compiled instanceof WebAssembly.Module);
+      assert.strictEqual(compiled, await import.source("./fixtures/wasm/add.wasm"));
+      assert.strictEqual(trap, await import.source("./fixtures/wasm/start-trap.wasm"));
+      await assert.rejects(import("./fixtures/wasm/start-trap.wasm"), WebAssembly.RuntimeError);
+      await assert.rejects(import.source("node:fs"), SyntaxError);
+      console.log("done");
+    `,
+  ], { encoding: "utf8" });
+  expect(result.stderr).toBe("");
+  expect(result.status).toBe(0);
+  expect(result.stdout.trim()).toBe("done");
 });

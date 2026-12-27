@@ -26,6 +26,8 @@ pub enum StdioSpec {
     Ignore,
     Inherit,
     Fd(i32),
+    #[cfg(unix)]
+    Stream(std::sync::Arc<crate::pipe_fd::Lease>),
     Ipc,
 }
 
@@ -56,7 +58,7 @@ pub fn throw_coded<'js>(ctx: &Ctx<'js>, is_type: bool, code: &str, msg: &str) ->
     if is_type {
         if let Ok(ctor) = ctx.globals().get::<_, rquickjs::Constructor>("TypeError") {
             if let Ok(obj) = ctor.construct::<_, Object>((msg,)) {
-                let _ = obj.set("code", code);
+                let _ = lexe_utils::error::set_code(&obj, code);
                 return ctx.throw(obj.into_value());
             }
         }
@@ -66,14 +68,6 @@ pub fn throw_coded<'js>(ctx: &Ctx<'js>, is_type: bool, code: &str, msg: &str) ->
         return ctx.throw(ex.into());
     }
     Exception::throw_message(ctx, msg)
-}
-
-pub fn make_abort_error<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
-    let ex = Exception::from_message(ctx.clone(), "The operation was aborted")?;
-    let obj = ex.as_object();
-    obj.set("name", "AbortError")?;
-    obj.set("code", "ABORT_ERR")?;
-    Ok(ex.into())
 }
 
 pub fn make_errno_error<'js>(
@@ -97,6 +91,15 @@ pub fn make_errno_error<'js>(
 
 pub fn io_error_to_errno(err: &std::io::Error) -> (&'static str, i32) {
     let raw = err.raw_os_error().map(|e| -e.abs()).unwrap_or(-1);
+    #[cfg(unix)]
+    match err.raw_os_error() {
+        Some(libc::EPERM) => return ("EPERM", raw),
+        Some(libc::EAGAIN) => return ("EAGAIN", raw),
+        Some(libc::EMFILE) => return ("EMFILE", raw),
+        Some(libc::ENFILE) => return ("ENFILE", raw),
+        Some(libc::E2BIG) => return ("E2BIG", raw),
+        _ => {},
+    }
     let code = match err.kind() {
         std::io::ErrorKind::NotFound => "ENOENT",
         std::io::ErrorKind::PermissionDenied => "EACCES",
@@ -105,7 +108,7 @@ pub fn io_error_to_errno(err: &std::io::Error) -> (&'static str, i32) {
             #[cfg(unix)]
             Some(libc::ENOENT) => "ENOENT",
             #[cfg(unix)]
-            Some(libc::EACCES) | Some(libc::EPERM) => "EACCES",
+            Some(libc::EACCES) => "EACCES",
             #[cfg(unix)]
             Some(libc::ENOEXEC) => "ENOEXEC",
             #[cfg(unix)]
@@ -151,13 +154,10 @@ pub fn prepare_shell_args(
     if let Some(command_args) = command_args {
         let total_length = command_args.iter().map(|s| s.len() + 1).sum();
         string_args.reserve(total_length);
-        string_args.push(' ');
         for arg in command_args.iter() {
-            string_args.push_str(arg);
             string_args.push(' ');
+            string_args.push_str(arg);
         }
-    } else {
-        string_args.push(' ');
     }
 
     #[cfg(windows)]
@@ -216,6 +216,14 @@ pub fn parse_cmd_args_and_opts<'js>(
             for item in arr.iter::<Value>() {
                 let item = item?;
                 let coerced: Coerced<String> = item.get()?;
+                if coerced.0.contains('\0') {
+                    return Err(throw_coded(
+                        ctx,
+                        true,
+                        "ERR_INVALID_ARG_VALUE",
+                        "The argument 'args' must be an array of strings without null bytes",
+                    ));
+                }
                 vec.push(coerced.0);
             }
             command_args = Some(vec);
@@ -282,7 +290,14 @@ fn child_env<'js>(ctx: &Ctx<'js>, opts: Option<&Object<'js>>) -> Result<HashMap<
             const result = { __proto__: null };
             for (const key in env) {
                 const value = env[key];
-                if (value !== undefined) result[key] = String(value);
+                if (value === undefined) continue;
+                const text = String(value);
+                if (key.includes("\0") || text.includes("\0")) {
+                    const err=new TypeError("Environment keys and values must not contain null bytes");
+                    err.code="ERR_INVALID_ARG_VALUE";
+                    throw err;
+                }
+                result[key] = text;
             }
             return result;
         }"#,
@@ -325,7 +340,7 @@ pub fn parse_options_object<'js>(
         kill_signal_val: None,
         max_buffer: 1024 * 1024,
         encoding: None,
-        serialization: SerializationMode::Advanced,
+        serialization: SerializationMode::Json,
         signal: None,
         stdio: default_stdio,
         stdio_explicit: false,
@@ -464,7 +479,8 @@ pub fn parse_options_object<'js>(
     }
 
     if asynchronous {
-        out.serialization = parse_serialization_value(ctx, opts.get_optional("serialization")?)?;
+        out.serialization =
+            parse_serialization_value(ctx, Some(opts.get::<_, Value>("serialization")?))?;
     }
 
     if let Some(sig_val) = opts.get_optional::<_, Value>("signal")? {
@@ -541,15 +557,15 @@ pub fn parse_options_object<'js>(
     Ok(out)
 }
 
-pub fn parse_serialization_value(
-    ctx: &Ctx<'_>,
-    val: Option<Value<'_>>,
+pub fn parse_serialization_value<'js>(
+    ctx: &Ctx<'js>,
+    val: Option<Value<'js>>,
 ) -> Result<SerializationMode> {
     let Some(v) = val else {
-        return Ok(SerializationMode::Advanced);
+        return Ok(SerializationMode::Json);
     };
     if v.is_undefined() {
-        return Ok(SerializationMode::Advanced);
+        return Ok(SerializationMode::Json);
     }
     let s = v.as_string().and_then(|s| s.to_string().ok());
     match s.as_deref() {
@@ -559,7 +575,7 @@ pub fn parse_serialization_value(
             ctx,
             true,
             "ERR_INVALID_ARG_VALUE",
-            "The property 'options.serialization' must be one of: undefined, 'json', 'advanced'",
+            &format!("The property 'options.serialization' must be one of: undefined, 'json', 'advanced'. Received {}",ctx.eval::<Function,_>("value => require('util').inspect(value)")?.call::<_,String>((v,))?),
         )),
     }
 }
@@ -578,7 +594,7 @@ fn parse_stdio_entry<'js>(ctx: &Ctx<'js>, item: Value<'js>) -> Result<StdioSpec>
             _ => Err(throw_coded(
                 ctx,
                 true,
-                "ERR_INVALID_OPT_VALUE",
+                "ERR_INVALID_ARG_VALUE",
                 &format!(
                     "The value \"{name}\" is invalid for option \"stdio\". Expected pipe, ignore, inherit, overlapped, or ipc"
                 ),
@@ -597,6 +613,18 @@ fn parse_stdio_entry<'js>(ctx: &Ctx<'js>, item: Value<'js>) -> Result<StdioSpec>
         return Ok(StdioSpec::Fd(n as i32));
     }
     if let Some(obj) = item.as_object() {
+        #[cfg(unix)]
+        if let Some(handle) = obj.get_optional::<_, Object>("_handle")? {
+            if let Some(pipe) = handle.as_class::<crate::pipe_fd::PipeHandle>() {
+                let lease = pipe.borrow().inherit().or_throw(ctx)?;
+                return Ok(StdioSpec::Stream(lease));
+            }
+            if let Some(fd) = handle.get_optional::<_, i32>("fd")? {
+                if fd >= 0 {
+                    return Ok(StdioSpec::Fd(fd));
+                }
+            }
+        }
         if let Ok(fd_val) = obj.get::<_, Value>("fd") {
             if let Some(n) = fd_val.as_number() {
                 if n.is_finite() && n >= 0.0 && n.fract() == 0.0 {
@@ -624,7 +652,7 @@ fn parse_stdio<'js>(ctx: &Ctx<'js>, stdio: Value<'js>) -> Result<Vec<StdioSpec>>
                 return Err(throw_coded(
                     ctx,
                     true,
-                    "ERR_INVALID_OPT_VALUE",
+                    "ERR_INVALID_ARG_VALUE",
                     &format!("Invalid stdio option \"{name}\""),
                 ));
             },
@@ -728,7 +756,7 @@ pub fn build_command(
         }
     }
 
-    if let Some(cwd) = &opts.cwd {
+    if let Some(cwd) = opts.cwd.as_ref().filter(|p| !p.is_empty()) {
         command.current_dir(cwd);
     }
 
@@ -785,21 +813,21 @@ pub fn build_sync_output_array<'js>(
 
 #[cfg(unix)]
 pub fn dup_fd_stdio(ctx: &Ctx<'_>, fd: i32) -> Result<std::process::Stdio> {
-    use std::os::fd::FromRawFd;
-    let duped = unsafe { libc::dup(fd) };
-    if duped < 0 {
-        let err = std::io::Error::last_os_error();
-        let (code, errno) = io_error_to_errno(&err);
-        return Err(ctx.throw(make_errno_error(
-            ctx,
-            code,
-            errno,
-            "dup",
-            None,
-            &format!("{code}: bad file descriptor fd={fd}"),
-        )?));
-    }
-    Ok(unsafe { std::process::Stdio::from_raw_fd(duped) })
+    let duped = match lexe_utils::io::duplicate_fd(fd) {
+        Ok(fd) => fd,
+        Err(err) => {
+            let (code, errno) = io_error_to_errno(&err);
+            return Err(ctx.throw(make_errno_error(
+                ctx,
+                code,
+                errno,
+                "dup",
+                None,
+                &format!("{code}: bad file descriptor fd={fd}"),
+            )?));
+        },
+    };
+    Ok(std::process::Stdio::from(duped))
 }
 
 #[cfg(windows)]
@@ -827,16 +855,16 @@ pub fn attach_abort_error_helper<'js>(
     let hook: Function = ctx.eval(
         r#"(function (signal, child, killSig) {
   const onAbort = () => {
-    try { child.kill(killSig); } catch {}
+    if (!child.kill(killSig)) return;
     const err = new Error("The operation was aborted");
     err.name = "AbortError";
     err.code = "ABORT_ERR";
+    err.cause = signal.reason;
     child.emit("error", err);
   };
-  signal.addEventListener("abort", onAbort, { once: true });
-  child.once("close", () => {
-    try { signal.removeEventListener("abort", onAbort); } catch {}
-  });
+  if (signal.aborted) process.nextTick(onAbort);
+  else signal.addEventListener("abort", onAbort, { once: true });
+  child.once("exit", () => signal.removeEventListener("abort", onAbort));
 })"#,
     )?;
     let ks = kill_sig_val.unwrap_or_else(|| rquickjs::Undefined.into_value(ctx.clone()));

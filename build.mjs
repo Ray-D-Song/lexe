@@ -1,4 +1,5 @@
 import * as esbuild from "esbuild";
+import { applyPatch, parsePatch } from "diff";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -12,6 +13,7 @@ const MINIFY_JS = process.env.JS_MINIFY !== "0";
 const ENTRYPOINTS = [
   "_http_agent",
   "cluster",
+  "domain",
   "stream",
   "stream/consumers",
   "stream/promises",
@@ -21,6 +23,7 @@ const ENTRYPOINTS = [
   "worker_threads",
   "http2",
   "test",
+  "test/reporters",
   "@lexe/test/index",
   "@lexe/test/worker",
 ];
@@ -70,6 +73,8 @@ const ES_BUILD_OPTIONS = {
     "node:child_process",
     "cluster",
     "node:cluster",
+    "domain",
+    "node:domain",
     "console",
     "node:console",
     "crypto",
@@ -122,6 +127,7 @@ const ES_BUILD_OPTIONS = {
     "node:http2",
     "test",
     "node:test",
+    "node:test/reporters",
     "querystring",
     "node:querystring",
     "diagnostics_channel",
@@ -173,6 +179,28 @@ const requireProcessPlugin = {
   },
 };
 
+// readable-stream 4 targets an older Node API. Keep the changes to its
+// private stream state machines reviewable, without editing node_modules.
+const streamPatch = {
+  name: "node-stream-compat",
+  async setup(build) {
+    const file = new URL("./patches/readable-stream.patch", import.meta.url);
+    const changes = parsePatch(await fs.readFile(file, "utf8"));
+    const pending = new Map(changes.map(change => [change.newFileName, change]));
+    build.onLoad({ filter: /[\\/]readable-stream[\\/]lib[\\/]/ }, async ({ path: source }) => {
+      const key = source.split(path.sep).join("/").split("/readable-stream/").pop();
+      if (!pending.has(key)) return;
+      const contents = applyPatch(await fs.readFile(source, "utf8"), pending.get(key));
+      if (contents === false) throw new Error(`Cannot apply stream compatibility patch to ${key}`);
+      pending.delete(key);
+      return { contents, loader: "js" };
+    });
+    build.onEnd(() => {
+      if (pending.size) throw new Error(`Stream patches were not applied to ${[...pending.keys()].join(", ")}`);
+    });
+  },
+};
+
 async function createOutputDirectories() {
   await fs.rm(OUT_DIR, { recursive: true, force: true });
   await fs.mkdir(OUT_DIR, { recursive: true });
@@ -194,7 +222,7 @@ async function buildLibrary() {
   await esbuild.build({
     ...defaultLibEsBuildOption,
     entryPoints,
-    plugins: [requireProcessPlugin],
+    plugins: [requireProcessPlugin, streamPatch],
   });
 
   const testEntryPoints = TEST_FILES.reduce((acc, entry) => {
@@ -207,6 +235,9 @@ async function buildLibrary() {
   await esbuild.build({
     ...defaultLibEsBuildOption,
     entryPoints: testEntryPoints,
+    // Tests are bundled as ESM. esbuild leaves external and computed
+    // CommonJS calls to be resolved relative to the output module.
+    banner: { js: 'import { createRequire as __testCreateRequire } from "node:module"; var require = __testCreateRequire(import.meta.url);' },
   });
 }
 

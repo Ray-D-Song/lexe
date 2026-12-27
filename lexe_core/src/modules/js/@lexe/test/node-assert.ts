@@ -10,11 +10,29 @@ let defaultSerializers: Serializer[] = [
 ];
 let snapshotPath = (file: string) => file + ".snapshot";
 
+function invalid(name: string, expected: string, value: unknown): never {
+  const label = name.includes(".") ? "property" : "argument";
+  const received = value == null ? String(value) : `type ${typeof value} (${require("node:util").inspect(value)})`;
+  throw Object.assign(new TypeError(`The "${name}" ${label} must be ${expected}. Received ${received}`), {
+    code: "ERR_INVALID_ARG_TYPE",
+  });
+}
+
+function validateOptions(options?: Options) {
+  if (options === undefined) return;
+  if (!options || typeof options !== "object" || Array.isArray(options)) invalid("options", "of type object", options);
+  const { serializers } = options;
+  if (serializers === undefined) return;
+  if (!Array.isArray(serializers)) invalid("options.serializers", "an instance of Array", serializers);
+  for (let i = 0; i < serializers.length; i++) {
+    if (typeof serializers[i] !== "function") invalid(`options.serializers[${i}]`, "of type function", serializers[i]);
+  }
+}
+
 export const assert = {
   register(name: string, fn: Function) {
-    if (typeof name !== "string" || typeof fn !== "function") {
-      throw new TypeError("Expected an assertion name and function");
-    }
+    if (typeof name !== "string") invalid("name", "of type string", name);
+    if (typeof fn !== "function") invalid("fn", "of type function", fn);
     registered.set(name, fn);
   },
 };
@@ -51,6 +69,7 @@ export function assertions(context: TestContext, count: () => void) {
   // Compare the serialized entries directly. Reading a .snapshot file should
   // never execute it as JavaScript.
   function checkSnapshot(actual: unknown, options?: Options) {
+    validateOptions(options);
     const path = snapshotPath(context.filePath);
     const source = require("node:fs").readFileSync(path, "utf8");
     const escape = (s: string) => s.replace(/`|\$\{/g, "\\$&");
@@ -68,10 +87,23 @@ export function assertions(context: TestContext, count: () => void) {
   }
 
   function fileSnapshot(actual: unknown, path: string, options?: Options) {
-    nodeAssert.strictEqual(
-      serialize(actual, options),
-      require("node:fs").readFileSync(path, "utf8")
-    );
+    if (typeof path !== "string") invalid("path", "of type string", path);
+    validateOptions(options);
+    const value = serialize(actual, options);
+    const fs = require("node:fs");
+    if (process.execArgv.includes("--test-update-snapshots")) {
+      fs.mkdirSync(require("node:path").dirname(path), { recursive: true });
+      fs.writeFileSync(path, value);
+      return;
+    }
+    try {
+      nodeAssert.strictEqual(value, fs.readFileSync(path, "utf8"));
+    } catch (error: any) {
+      if (error?.code !== "ENOENT") throw error;
+      throw Object.assign(new Error(`Cannot read snapshot ${path}. Missing snapshots can be generated with --test-update-snapshots.`, { cause: error }), {
+        code: "ERR_INVALID_STATE",
+      });
+    }
   }
 
   const strict = nodeAssert.strict;

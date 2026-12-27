@@ -7,7 +7,7 @@
 //! (mirroring `lexe_worker_threads::set_worker_isolate_runner`) so `lexe_modules`
 //! has no circular dependency on `lexe_core` / `Vm`, while supporting full
 //! `initialize(data)`, `transferList` (`MessagePort` via `clone_wire`), async
-//! `resolve`/`load`, and bidirectional `nextResolve`/`nextLoad` chaining.
+//! `resolve`/`load`, and a single asynchronous chain in the worker realm.
 
 use std::{
     cell::RefCell,
@@ -16,88 +16,54 @@ use std::{
     thread::JoinHandle,
 };
 
-use lexe_utils::clone_wire::{serialize, CloneWirePayload};
+use lexe_utils::clone_wire::{deserialize, serialize, CloneWirePayload};
 use rquickjs::{
     function::{Constructor, Opt, Rest},
-    Array, ArrayBuffer, Ctx, Exception, Function, Object, Result, Value,
+    Ctx, Exception, Function, Object, Result, Value,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use url::Url;
 
 use super::{Hook, ModuleHookState};
 
-#[derive(Debug, Clone)]
-pub enum HookSourceData {
-    String(String),
-    Bytes(Vec<u8>),
+#[derive(rquickjs::JsLifetime)]
+pub struct InternalLoader;
+
+/// An import initiated by a loader sees the previously registered loaders,
+/// not the loader that issued it. Dispatch within the same isolate to retain
+/// hook state and avoid a synchronous round trip to the waiting main thread.
+pub(super) fn resolve_nested(ctx: &Ctx<'_>, base: &str, name: &str) -> Result<Option<String>> {
+    let Ok(dispatch) = ctx.globals().get::<_, Function>("__lexeDispatchLoader") else {
+        return Ok(None);
+    };
+    let nested: Function = dispatch.get("resolveNested")?;
+    let parent = super::resolver::path_or_url_to_file_url(base);
+    let context = super::hooks::context(ctx, false)?;
+    context.set("parentURL", parent)?;
+    let response: Value = nested.call((name, context))?;
+    let Some(promise) = response.as_promise() else {
+        return Ok(None);
+    };
+    let result: Object = promise.finish()?;
+    result.get("url")
 }
 
-#[derive(Debug, Clone)]
-pub struct HookResolveOutput {
-    pub url: Option<String>,
-    pub format: Option<String>,
-    pub short_circuit: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct HookLoadOutput {
-    pub format: Option<String>,
-    pub short_circuit: bool,
-    pub source: Option<HookSourceData>,
-}
-
-#[derive(Debug)]
-pub enum NextReply {
-    Resolve(std::result::Result<HookResolveOutput, String>),
-    Load(std::result::Result<HookLoadOutput, String>),
-}
-
-#[derive(Debug)]
-pub enum WorkerRpcMsg {
-    CallNextResolve {
-        specifier: String,
-        parent_url: Option<String>,
-        conditions: Option<Vec<String>>,
-        import_attributes: Option<Vec<(String, String)>>,
-        reply: std_mpsc::SyncSender<NextReply>,
+pub enum HookResponse {
+    Complete {
+        success: bool,
+        value: CloneWirePayload,
+        code: Option<String>,
     },
-    CallNextLoad {
-        url: String,
-        format: Option<String>,
-        import_attributes: Option<Vec<(String, String)>>,
-        reply: std_mpsc::SyncSender<NextReply>,
-    },
-    ResolveDone(std::result::Result<HookResolveOutput, String>),
-    LoadDone(std::result::Result<HookLoadOutput, String>),
-}
-
-#[derive(Debug, Clone)]
-pub struct RegisterOutcome {
-    pub hook_id: u64,
-    pub has_resolve: bool,
-    pub has_load: bool,
+    Unsettled,
+    Error(String),
 }
 
 pub enum HooksRequest {
-    Register {
-        hook_url: String,
-        data_wire: CloneWirePayload,
-        reply: std_mpsc::SyncSender<std::result::Result<RegisterOutcome, String>>,
-    },
-    Resolve {
-        hook_id: u64,
-        specifier: String,
-        parent_url: String,
-        conditions: Vec<String>,
-        import_attributes: Vec<(String, String)>,
-        rpc_tx: std_mpsc::SyncSender<WorkerRpcMsg>,
-    },
-    Load {
-        hook_id: u64,
-        url: String,
-        format: Option<String>,
-        import_attributes: Vec<(String, String)>,
-        rpc_tx: std_mpsc::SyncSender<WorkerRpcMsg>,
+    Invoke {
+        kind: &'static str,
+        input: String,
+        data: CloneWirePayload,
+        reply: std_mpsc::SyncSender<HookResponse>,
     },
     Shutdown,
 }
@@ -138,6 +104,8 @@ impl HooksWorkerClient {
         let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
         let handle = std::thread::Builder::new()
             .name("lexe-module-hooks".to_string())
+            // The JS stack limit excludes native frames and error handling.
+            .stack_size(6 * 1024 * 1024)
             .spawn(move || {
                 runner(ModuleHooksWorkerStart {
                     from_main: rx,
@@ -176,6 +144,9 @@ fn ensure_worker_client(ctx: &Ctx<'_>) -> Result<HooksWorkerClient> {
         .ok_or_else(|| Exception::throw_reference(ctx, "ModuleHookState missing"))?;
     if let Some(client) = binding.borrow().worker.clone() {
         return Ok(client);
+    }
+    if !lexe_utils::permissions::has("worker", None) {
+        return Err(lexe_utils::permissions::deny_error(ctx, "worker", None));
     }
     let client = HooksWorkerClient::start().map_err(|e| Exception::throw_message(ctx, &e))?;
     binding.borrow_mut().worker = Some(client.clone());
@@ -300,6 +271,41 @@ fn resolve_specifier_against_parent(
     Ok(super::resolver::path_or_url_to_file_url(&resolved))
 }
 
+/// CLI loader arguments resolve relative to the startup directory.
+pub fn register_cli(ctx: &Ctx<'_>, loaders: &[String]) -> Result<()> {
+    use rquickjs::IntoJs;
+    let parent = super::resolver::path_or_url_to_file_url("");
+    for specifier in loaders {
+        let args = Rest(vec![
+            specifier.as_str().into_js(ctx)?,
+            parent.as_str().into_js(ctx)?,
+        ]);
+        if let Err(err) = register(ctx.clone(), args) {
+            if !err.is_exception() {
+                return Err(err);
+            }
+            let value = ctx.catch();
+            // Only the CLI renders remote errors through a local Error.
+            // Programmatic register() must retain the original exception type.
+            if let Some(remote) = value.as_exception() {
+                let name = remote.get::<_, String>("name")?;
+                if name != "Error" && !remote.contains_key("code")? {
+                    let ctor: Constructor = ctx.globals().get("Error")?;
+                    let local: Object = ctor.construct((remote.get::<_, String>("message")?,))?;
+                    local.set("name", name)?;
+                    local.set("stack", remote.get::<_, Value>("stack")?)?;
+                    if remote.contains_key("cause")? {
+                        local.set("cause", remote.get::<_, Value>("cause")?)?;
+                    }
+                    return Err(ctx.throw(local.into_value()));
+                }
+            }
+            return Err(ctx.throw(value));
+        }
+    }
+    Ok(())
+}
+
 /// JS `module.register(specifier[, parentURL][, options])`.
 pub fn register<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
     let spec_val = args
@@ -376,7 +382,16 @@ pub fn register<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
     }
 
     let parent_url = parent_url_opt.unwrap_or_else(|| "data:".to_string());
-    let hook_url = resolve_specifier_against_parent(&ctx, &specifier, &parent_url)?;
+    // Existing resolve hooks participate in registration, including for
+    // bare names whose parent is supplied by the caller.
+    let hook_url = if ctx
+        .userdata::<RefCell<ModuleHookState>>()
+        .is_some_and(|s| s.borrow().hooks.iter().any(|h| h.resolve.is_some()))
+    {
+        super::resolver::module_hook_resolve(&ctx, &specifier, &parent_url)?.2
+    } else {
+        resolve_specifier_against_parent(&ctx, &specifier, &parent_url)?
+    };
 
     let (data_val, transfer_val) = if let Some(ref opts) = options_val {
         let data = opts
@@ -396,308 +411,96 @@ pub fn register<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
         serialize(&ctx, data_val, Opt(None))?
     };
 
+    if ctx.userdata::<InternalLoader>().is_some() {
+        // --require runs inside the worker as well. A registration from a
+        // preload belongs to this registry and must not start another worker.
+        let dispatch: Function = ctx.globals().get("__lexeDispatchLoader")?;
+        let run: Function = dispatch.get("run")?;
+        let promise: rquickjs::Promise =
+            run.call(("register", hook_url, deserialize(&ctx, &data_wire)?))?;
+        promise.finish::<()>()?;
+        return Ok(());
+    }
     let client = ensure_worker_client(&ctx)?;
-    let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
-    client
-        .tx
-        .send(HooksRequest::Register {
-            hook_url,
-            data_wire,
-            reply: reply_tx,
-        })
-        .map_err(|_| Exception::throw_message(&ctx, "Module hooks worker channel closed"))?;
-
-    let outcome = reply_rx
-        .recv()
-        .map_err(|_| {
-            Exception::throw_message(&ctx, "Module hooks worker terminated during register")
-        })?
-        .map_err(|e| Exception::throw_message(&ctx, &e))?;
-
-    let hook_id = outcome.hook_id;
-    let resolve = if outcome.has_resolve {
-        let c = client.clone();
-        Some(Function::new(
+    let capabilities = invoke(&ctx, &client, "register", hook_url, data_wire)?;
+    let bridge = |kind: &'static str| -> Result<Option<Function<'js>>> {
+        if !capabilities.get::<_, bool>(kind)? {
+            return Ok(None);
+        }
+        let client = client.clone();
+        Ok(Some(Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>,
-                  spec: String,
-                  context: Object<'js>,
-                  next_resolve: Function<'js>|
-                  -> Result<Object<'js>> {
-                invoke_worker_resolve(&ctx, &c, hook_id, spec, context, next_resolve)
+            move |ctx: Ctx<'js>, input: String, context: Object<'js>| {
+                let data = serialize(&ctx, context.into_value(), Opt(None))?;
+                invoke(&ctx, &client, kind, input, data)
             },
-        )?)
-    } else {
-        None
+        )?))
     };
-
-    let load = if outcome.has_load {
-        let c = client.clone();
-        Some(Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>,
-                  url: String,
-                  context: Object<'js>,
-                  next_load: Function<'js>|
-                  -> Result<Object<'js>> {
-                invoke_worker_load(&ctx, &c, hook_id, url, context, next_load)
-            },
-        )?)
-    } else {
-        None
+    let hook = Hook {
+        resolve: bridge("resolve")?,
+        load: bridge("load")?,
     };
-
     let binding = ctx
         .userdata::<RefCell<ModuleHookState>>()
         .ok_or_else(|| Exception::throw_reference(&ctx, "ModuleHookState missing"))?;
     let mut state = binding.borrow_mut();
-    let hooks_len = state.hooks.len();
-    if state.hook_ids.len() != hooks_len {
-        state.hook_ids.resize(hooks_len, 0);
+    if hook.load.is_some() && state.imported_cjs.is_none() {
+        state.imported_cjs = Some(rquickjs::Symbol::new(ctx.clone())?);
     }
-    state.hook_ids.insert(0, 0);
-    state.hooks.insert(0, Hook { resolve, load });
-
+    // Sync hooks wrap the entire asynchronous chain irrespective of the
+    // order in which the two kinds of hooks were registered.
+    if let Some(i) = state.hook_ids.iter().position(|id| *id == 0) {
+        state.hooks[i] = hook;
+    } else {
+        state.hooks.push(hook);
+        state.hook_ids.push(0);
+    }
     Ok(())
 }
 
-fn read_string_vec(arr_val: Value<'_>) -> Vec<String> {
-    let Some(arr) = arr_val.as_array() else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(arr.len());
-    for v in arr.iter::<Value>().flatten() {
-        if let Some(s) = v.as_string().and_then(|s| s.to_string().ok()) {
-            out.push(s);
-        }
-    }
-    out
-}
-
-fn read_attrs_vec(val: Value<'_>) -> Vec<(String, String)> {
-    let Some(obj) = val.as_object() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (k, v) in obj.props::<String, String>().flatten() {
-        out.push((k, v));
-    }
-    out
-}
-
-fn format_caught_error(ctx: &Ctx<'_>, err: rquickjs::Error) -> String {
-    if ctx.has_exception() {
-        let exc = ctx.catch();
-        if let Some(obj) = exc.as_object() {
-            if let Ok(msg) = obj.get::<_, String>("message") {
-                return msg;
+fn invoke<'js>(
+    ctx: &Ctx<'js>,
+    client: &HooksWorkerClient,
+    kind: &'static str,
+    input: String,
+    data: CloneWirePayload,
+) -> Result<Object<'js>> {
+    let (reply, receive) = std_mpsc::sync_channel(1);
+    client
+        .tx
+        .send(HooksRequest::Invoke {
+            kind,
+            input,
+            data,
+            reply,
+        })
+        .map_err(|_| Exception::throw_message(ctx, "Module hooks worker channel closed"))?;
+    match receive
+        .recv()
+        .map_err(|_| Exception::throw_message(ctx, "Module hooks worker terminated"))?
+    {
+        HookResponse::Complete {
+            success,
+            value,
+            code,
+        } => {
+            let value = deserialize(ctx, &value)?;
+            if !success {
+                if let (Some(error), Some(code)) = (value.as_object(), code) {
+                    lexe_utils::error::set_code(error, &code)?;
+                }
+                return Err(ctx.throw(value));
             }
-        }
-        return format!("{exc:?}");
+            value
+                .into_object()
+                .ok_or_else(|| Exception::throw_type(ctx, "Expected a loader result object"))
+        },
+        HookResponse::Error(message) => Err(Exception::throw_message(ctx, &message)),
+        HookResponse::Unsettled => {
+            unsafe {
+                rquickjs::qjs::JS_ThrowUnsettledImport(ctx.as_raw().as_ptr());
+            }
+            Err(rquickjs::Error::Exception)
+        },
     }
-    err.to_string()
-}
-
-fn parse_resolve_obj(obj: &Object<'_>) -> Result<HookResolveOutput> {
-    let url = obj.get::<_, Option<String>>("url")?;
-    let format = obj.get::<_, Option<String>>("format")?;
-    let short_circuit = obj.get::<_, Option<bool>>("shortCircuit")?.unwrap_or(false);
-    Ok(HookResolveOutput {
-        url,
-        format,
-        short_circuit,
-    })
-}
-
-fn build_resolve_obj<'js>(ctx: &Ctx<'js>, out: HookResolveOutput) -> Result<Object<'js>> {
-    let obj = Object::new(ctx.clone())?;
-    if let Some(url) = out.url {
-        obj.set("url", url)?;
-    }
-    if let Some(fmt) = out.format {
-        obj.set("format", fmt)?;
-    }
-    obj.set("shortCircuit", out.short_circuit)?;
-    Ok(obj)
-}
-
-fn parse_load_obj<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<HookLoadOutput> {
-    let format = obj.get::<_, Option<String>>("format")?;
-    let short_circuit = obj.get::<_, Option<bool>>("shortCircuit")?.unwrap_or(false);
-    let source = if let Ok(src_val) = obj.get::<_, Value>("source") {
-        if src_val.is_undefined() || src_val.is_null() {
-            None
-        } else if let Some(s) = src_val.as_string() {
-            Some(HookSourceData::String(s.to_string()?))
-        } else {
-            let bytes = lexe_utils::bytes::ObjectBytes::from(ctx, &src_val)?;
-            Some(HookSourceData::Bytes(bytes.as_bytes(ctx)?.to_vec()))
-        }
-    } else {
-        None
-    };
-    Ok(HookLoadOutput {
-        format,
-        short_circuit,
-        source,
-    })
-}
-
-fn build_load_obj<'js>(ctx: &Ctx<'js>, out: HookLoadOutput) -> Result<Object<'js>> {
-    let obj = Object::new(ctx.clone())?;
-    if let Some(fmt) = out.format {
-        obj.set("format", fmt)?;
-    }
-    obj.set("shortCircuit", out.short_circuit)?;
-    if let Some(src) = out.source {
-        match src {
-            HookSourceData::String(s) => obj.set("source", s)?,
-            HookSourceData::Bytes(b) => {
-                let ab = ArrayBuffer::new_copy(ctx.clone(), &b)?;
-                obj.set("source", ab)?;
-            },
-        }
-    }
-    Ok(obj)
-}
-
-fn invoke_worker_resolve<'js>(
-    ctx: &Ctx<'js>,
-    client: &HooksWorkerClient,
-    hook_id: u64,
-    specifier: String,
-    context: Object<'js>,
-    next_resolve: Function<'js>,
-) -> Result<Object<'js>> {
-    let parent_url = context
-        .get::<_, Option<String>>("parentURL")?
-        .unwrap_or_default();
-    let conditions = context
-        .get::<_, Value>("conditions")
-        .map(read_string_vec)
-        .unwrap_or_default();
-    let import_attributes = context
-        .get::<_, Value>("importAttributes")
-        .map(read_attrs_vec)
-        .unwrap_or_default();
-
-    let (rpc_tx, rpc_rx) = std_mpsc::sync_channel(16);
-    client
-        .tx
-        .send(HooksRequest::Resolve {
-            hook_id,
-            specifier,
-            parent_url,
-            conditions,
-            import_attributes,
-            rpc_tx,
-        })
-        .map_err(|_| Exception::throw_message(ctx, "Module hooks worker closed"))?;
-
-    while let Ok(msg) = rpc_rx.recv() {
-        match msg {
-            WorkerRpcMsg::CallNextResolve {
-                specifier,
-                parent_url,
-                conditions,
-                import_attributes,
-                reply,
-            } => {
-                let next_ctx = Object::new(ctx.clone())?;
-                if let Some(pu) = parent_url {
-                    next_ctx.set("parentURL", pu)?;
-                }
-                if let Some(conds) = conditions {
-                    let arr = Array::new(ctx.clone())?;
-                    for (i, c) in conds.iter().enumerate() {
-                        arr.set(i, c.as_str())?;
-                    }
-                    next_ctx.set("conditions", arr)?;
-                }
-                if let Some(attrs) = import_attributes {
-                    let aobj = Object::new(ctx.clone())?;
-                    for (k, v) in attrs {
-                        aobj.set(k, v)?;
-                    }
-                    next_ctx.set("importAttributes", aobj)?;
-                }
-                let res = match next_resolve.call::<_, Object>((specifier, next_ctx)) {
-                    Ok(obj) => parse_resolve_obj(&obj).map_err(|e| format_caught_error(ctx, e)),
-                    Err(e) => Err(format_caught_error(ctx, e)),
-                };
-                let _ = reply.send(NextReply::Resolve(res));
-            },
-            WorkerRpcMsg::ResolveDone(Ok(out)) => return build_resolve_obj(ctx, out),
-            WorkerRpcMsg::ResolveDone(Err(msg)) => return Err(Exception::throw_message(ctx, &msg)),
-            _ => {},
-        }
-    }
-
-    Err(Exception::throw_message(
-        ctx,
-        "Module hooks worker exited during resolve",
-    ))
-}
-
-fn invoke_worker_load<'js>(
-    ctx: &Ctx<'js>,
-    client: &HooksWorkerClient,
-    hook_id: u64,
-    url: String,
-    context: Object<'js>,
-    next_load: Function<'js>,
-) -> Result<Object<'js>> {
-    let format = context.get::<_, Option<String>>("format")?;
-    let import_attributes = context
-        .get::<_, Value>("importAttributes")
-        .map(read_attrs_vec)
-        .unwrap_or_default();
-
-    let (rpc_tx, rpc_rx) = std_mpsc::sync_channel(16);
-    client
-        .tx
-        .send(HooksRequest::Load {
-            hook_id,
-            url,
-            format,
-            import_attributes,
-            rpc_tx,
-        })
-        .map_err(|_| Exception::throw_message(ctx, "Module hooks worker closed"))?;
-
-    while let Ok(msg) = rpc_rx.recv() {
-        match msg {
-            WorkerRpcMsg::CallNextLoad {
-                url,
-                format,
-                import_attributes,
-                reply,
-            } => {
-                let next_ctx = Object::new(ctx.clone())?;
-                if let Some(fmt) = format {
-                    next_ctx.set("format", fmt)?;
-                }
-                if let Some(attrs) = import_attributes {
-                    let aobj = Object::new(ctx.clone())?;
-                    for (k, v) in attrs {
-                        aobj.set(k, v)?;
-                    }
-                    next_ctx.set("importAttributes", aobj)?;
-                }
-                let res = match next_load.call::<_, Object>((url, next_ctx)) {
-                    Ok(obj) => parse_load_obj(ctx, &obj).map_err(|e| format_caught_error(ctx, e)),
-                    Err(e) => Err(format_caught_error(ctx, e)),
-                };
-                let _ = reply.send(NextReply::Load(res));
-            },
-            WorkerRpcMsg::LoadDone(Ok(out)) => return build_load_obj(ctx, out),
-            WorkerRpcMsg::LoadDone(Err(msg)) => return Err(Exception::throw_message(ctx, &msg)),
-            _ => {},
-        }
-    }
-
-    Err(Exception::throw_message(
-        ctx,
-        "Module hooks worker exited during load",
-    ))
 }

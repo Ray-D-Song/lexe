@@ -39,6 +39,7 @@ pub(super) mod sink;
 #[rquickjs::class]
 #[derive(JsLifetime)]
 pub struct WritableStream<'js> {
+    pub(crate) completion: Option<crate::utils::promise::ResolveablePromise<'js>>,
     pub(super) backpressure: bool,
     close_request: Option<ResolveablePromise<'js>>,
     pub(crate) controller: Option<WritableStreamDefaultControllerClass<'js>>,
@@ -59,6 +60,7 @@ impl<'js> Trace<'js> for WritableStream<'js> {
         self.in_flight_write_request.trace(tracer);
         self.in_flight_close_request.trace(tracer);
         self.pending_abort_request.trace(tracer);
+        self.completion.trace(tracer);
         self.state.trace(tracer);
         self.writer.trace(tracer);
         self.write_requests.trace(tracer);
@@ -98,6 +100,7 @@ impl<'js> WritableStream<'js> {
             ctx.clone(),
             Self {
                 // Set stream.[[state]] to "writable".
+                completion: None,
                 state: WritableStreamState::Writable,
                 // Set stream.[[storedError]], stream.[[writer]], stream.[[controller]], stream.[[inFlightWriteRequest]], stream.[[closeRequest]], stream.[[inFlightCloseRequest]], and stream.[[pendingAbortRequest]] to undefined.
                 writer: None,
@@ -211,6 +214,7 @@ impl<'js> WritableStream<'js> {
         let stream_class = Class::instance(
             ctx.clone(),
             Self {
+                completion: None,
                 state: WritableStreamState::Writable,
                 writer: None,
                 controller: None,
@@ -438,6 +442,9 @@ impl<'js> WritableStream<'js> {
     ) -> Result<WritableStreamObjects<'js, W>> {
         // Set stream.[[state]] to "errored".
         objects.stream.state = WritableStreamState::Errored(stored_error.clone());
+        if let Some(observer) = &objects.stream.completion {
+            observer.reject(stored_error.clone())?;
+        }
 
         // Perform ! stream.[[controller]].[[ErrorSteps]]().
         objects.controller.error_steps();
@@ -686,6 +693,9 @@ impl<'js> WritableStream<'js> {
 
         // Set stream.[[state]] to "closed".
         objects.stream.state = WritableStreamState::Closed;
+        if let Some(observer) = &objects.stream.completion {
+            observer.resolve_undefined()?;
+        }
 
         // If writer is not undefined, resolve writer.[[closedPromise]] with undefined.
         objects.with_writer(

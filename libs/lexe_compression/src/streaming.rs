@@ -262,14 +262,18 @@ impl StreamingEncoder {
             StreamingEncoderInner::Zlib(enc) => enc.compress_chunk(input),
             #[cfg(any(feature = "zstd-c", feature = "zstd-rust"))]
             StreamingEncoderInner::Zstd(enc) => {
-                enc.write_all(input)?;
-                enc.flush()?;
+                if !input.is_empty() {
+                    enc.write_all(input)?;
+                    enc.flush()?;
+                }
                 Ok(std::mem::take(enc.get_mut()))
             },
             #[cfg(any(feature = "brotli-c", feature = "brotli-rust"))]
             StreamingEncoderInner::Brotli(enc) => {
-                enc.write_all(input)?;
-                enc.flush()?;
+                if !input.is_empty() {
+                    enc.write_all(input)?;
+                    enc.flush()?;
+                }
                 Ok(std::mem::take(enc.get_mut()))
             },
         }
@@ -431,6 +435,7 @@ mod tests {
             mem_level: 5,
             strategy: 0,
             dictionary: Some(dict.clone()),
+            ..Default::default()
         };
         let mut enc = StreamingEncoder::new_with_options("deflate", opts.clone()).unwrap();
         let mut compressed = enc.compress_chunk(b"the quick ").unwrap();

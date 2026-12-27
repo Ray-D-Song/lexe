@@ -170,7 +170,7 @@ it("convertProcessSignalToExitCode rejects an unknown signal", () => {
 
 // --- misc helpers -------------------------------------------------------
 
-it("diff reports per-line insertions and deletions", () => {
+it("diff reports per-character insertions and deletions", () => {
   expect(util.diff("a\nb\nc", "a\nx\nc")).toEqual([
     [0, "a"],
     [0, "\n"],
@@ -179,6 +179,11 @@ it("diff reports per-line insertions and deletions", () => {
     [0, "\n"],
     [0, "c"],
   ]);
+});
+
+it("diff compares array elements atomically and rejects invalid elements", () => {
+  expect(util.diff(["A", "apple"], ["A", "B"])).toEqual([[0, "A"], [1, "apple"], [-1, "B"]]);
+  expect(() => util.diff(["A"], [2] as any)).toThrow();
 });
 
 it("getCallSites returns call-site records", () => {

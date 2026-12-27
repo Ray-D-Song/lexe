@@ -4,6 +4,7 @@
 //! Node-compatible `generateKey`, `generateKeySync`, `generateKeyPair`, `generateKeyPairSync`.
 
 use elliptic_curve::{pkcs8::EncodePrivateKey as _, Generate};
+use k256::SecretKey as K256Secret;
 use lexe_context::CtxExtension;
 use lexe_utils::{error::ErrorExtensions, object::ObjectExt, result::ResultExt};
 use p256::SecretKey as P256Secret;
@@ -16,10 +17,10 @@ use rquickjs::{
 use rsa::{pkcs1::EncodeRsaPrivateKey, BoxedUint, RsaPrivateKey};
 
 use crate::{
+    key_object::KeyCurve,
     key_object::{
         parse_ec_curve_name, throw_code_error, value_to_bytes_with_encoding, KeyMaterial, KeyObject,
     },
-    subtle::EllipticCurve,
 };
 
 enum SymmetricKeyType {
@@ -61,7 +62,7 @@ fn parse_symmetric_keygen_args<'js>(
                     "The value of \"options.length\" is out of range. It must be >= 8 && <= 2147483647",
                 );
             }
-            let len_bytes = (bits as usize).div_ceil(8);
+            let len_bytes = (bits as usize) / 8;
             Ok(SymmetricKeyType::Hmac(len_bytes))
         },
         "aes" => match bits as u64 {
@@ -91,7 +92,7 @@ pub fn generate_key_sync<'js>(
     };
     let mut bytes = vec![0u8; byte_len];
     rand::rng().fill(bytes.as_mut_slice());
-    Class::instance(ctx, KeyObject::from_material(KeyMaterial::Secret(bytes)))
+    crate::key_object::secret_instance(ctx, bytes)
 }
 
 pub fn generate_key<'js>(
@@ -104,14 +105,20 @@ pub fn generate_key<'js>(
     let byte_len = match spec {
         SymmetricKeyType::Hmac(n) | SymmetricKeyType::Aes(n) => n,
     };
+    let request = lexe_async_hooks::NativeRequest::new(&ctx, "KEYGENREQUEST")?;
     ctx.clone().spawn_exit(async move {
-        let mut bytes = vec![0u8; byte_len];
-        rand::rng().fill(bytes.as_mut_slice());
-        let ko = Class::instance(
-            ctx.clone(),
-            KeyObject::from_material(KeyMaterial::Secret(bytes)),
-        )?;
-        let _: () = callback.call((Null.into_js(&ctx), ko))?;
+        let bytes = tokio::task::spawn_blocking(move || {
+            let mut bytes = vec![0u8; byte_len];
+            rand::rng().fill(bytes.as_mut_slice());
+            bytes
+        })
+        .await
+        .or_throw(&ctx)?;
+        let _scope = request.enter()?;
+        match crate::key_object::secret_instance(ctx.clone(), bytes) {
+            Ok(ko) => callback.call::<_, ()>((Null, ko))?,
+            Err(err) => callback.call::<_, ()>((err.into_value(&ctx)?,))?,
+        }
         Ok::<_, rquickjs::Error>(())
     })?;
     Ok(())
@@ -126,12 +133,14 @@ struct KeyEncodingSpec {
 }
 
 enum KeyPairSpec {
+    Dh(crate::dh::key::Spec),
+    Dsa(dsa::KeySize),
     Rsa {
         modulus_length: usize,
         public_exponent: u64,
-        is_pss: bool,
+        kind: crate::key_object::RsaKind,
     },
-    Ec(EllipticCurve),
+    Ec(KeyCurve),
     Ed25519,
     Ed448,
     X25519,
@@ -199,6 +208,43 @@ fn parse_keypair_args<'js>(
     let priv_enc = parse_encoding_spec(ctx, opts_obj.as_ref(), "privateKeyEncoding")?;
 
     let spec = match key_type {
+        "dsa" => {
+            if [&pub_enc, &priv_enc]
+                .iter()
+                .any(|spec| spec.as_ref().and_then(|s| s.format.as_deref()) == Some("jwk"))
+            {
+                return throw_code_error(
+                    ctx,
+                    "Error",
+                    "ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE",
+                    "Unsupported JWK Key Type.",
+                );
+            }
+            let obj = opts_obj.as_ref().ok_or_else(|| {
+                Exception::throw_type(ctx, "DSA key generation requires options.modulusLength")
+            })?;
+            let length: u32 = obj.get("modulusLength")?;
+            let divisor = obj.get_optional::<_, u32>("divisorLength")?.unwrap_or(256);
+            KeyPairSpec::Dsa(match (length, divisor) {
+                (2048, 224) => dsa::KeySize::DSA_2048_224,
+                (2048, 256) => dsa::KeySize::DSA_2048_256,
+                (3072, 256) => dsa::KeySize::DSA_3072_256,
+                _ => {
+                    return throw_code_error(
+                        ctx,
+                        "RangeError",
+                        "ERR_OUT_OF_RANGE",
+                        "Unsupported DSA key size",
+                    )
+                },
+            })
+        },
+        "dh" => {
+            let obj = opts_obj
+                .as_ref()
+                .ok_or_else(|| Exception::throw_type(ctx, "DH key generation requires options"))?;
+            KeyPairSpec::Dh(crate::dh::key::Spec::parse(ctx, obj)?)
+        },
         "rsa" | "rsa-pss" => {
             let obj = opts_obj.as_ref().ok_or_else(|| {
                 Exception::throw_type(
@@ -233,7 +279,16 @@ fn parse_keypair_args<'js>(
             KeyPairSpec::Rsa {
                 modulus_length: mod_len as usize,
                 public_exponent: pub_exp,
-                is_pss: key_type == "rsa-pss",
+                kind: if key_type == "rsa-pss" {
+                    crate::key_object::RsaKind::generate(
+                        obj.get_optional("hashAlgorithm")?,
+                        obj.get_optional("mgf1HashAlgorithm")?,
+                        obj.get_optional("saltLength")?,
+                    )
+                    .or_throw(ctx)?
+                } else {
+                    crate::key_object::RsaKind::Rsa
+                },
             }
         },
         "ec" => {
@@ -267,10 +322,18 @@ fn generate_keypair_materials(
 ) -> std::result::Result<(KeyMaterial, KeyMaterial), String> {
     let mut rng = rand::rng();
     let priv_mat = match spec {
+        KeyPairSpec::Dh(spec) => KeyMaterial::DhPrivate(spec.generate()?),
+        KeyPairSpec::Dsa(size) => {
+            let params = dsa::Components::try_generate_from_rng_with_key_size(&mut rng, *size)
+                .unwrap_or_else(|never| match never {});
+            let key = dsa::SigningKey::try_generate_from_rng_with_components(&mut rng, params)
+                .unwrap_or_else(|never| match never {});
+            KeyMaterial::DsaPrivate(Box::new(key))
+        },
         KeyPairSpec::Rsa {
             modulus_length,
             public_exponent,
-            is_pss,
+            kind,
         } => {
             let exp = BoxedUint::from(*public_exponent);
             let priv_key = RsaPrivateKey::new_with_exp(&mut rng, *modulus_length, exp)
@@ -282,22 +345,27 @@ fn generate_keypair_materials(
                 .to_vec();
             KeyMaterial::RsaPrivate {
                 pkcs1_der,
-                is_pss: *is_pss,
+                kind: *kind,
             }
         },
         KeyPairSpec::Ec(curve) => {
             let pkcs8_der = match curve {
-                EllipticCurve::P256 => P256Secret::generate_from_rng(&mut rng)
+                KeyCurve::P256 => P256Secret::generate_from_rng(&mut rng)
                     .to_pkcs8_der()
                     .map_err(|e| format!("Failed to encode P-256 key: {e}"))?
                     .as_bytes()
                     .to_vec(),
-                EllipticCurve::P384 => P384Secret::generate_from_rng(&mut rng)
+                KeyCurve::K256 => K256Secret::generate_from_rng(&mut rng)
+                    .to_pkcs8_der()
+                    .map_err(|e| format!("Failed to encode secp256k1 key: {e}"))?
+                    .as_bytes()
+                    .to_vec(),
+                KeyCurve::P384 => P384Secret::generate_from_rng(&mut rng)
                     .to_pkcs8_der()
                     .map_err(|e| format!("Failed to encode P-384 key: {e}"))?
                     .as_bytes()
                     .to_vec(),
-                EllipticCurve::P521 => P521Secret::generate_from_rng(&mut rng)
+                KeyCurve::P521 => P521Secret::generate_from_rng(&mut rng)
                     .to_pkcs8_der()
                     .map_err(|e| format!("Failed to encode P-521 key: {e}"))?
                     .as_bytes()
@@ -379,21 +447,21 @@ pub fn generate_key_pair<'js>(
         (None, cb)
     };
     let (spec, pub_enc, priv_enc) = parse_keypair_args(&ctx, &key_type, options)?;
+    let request = lexe_async_hooks::NativeRequest::new(&ctx, "KEYPAIRGENREQUEST")?;
     ctx.clone().spawn_exit(async move {
         let res = tokio::task::spawn_blocking(move || generate_keypair_materials(&spec))
             .await
             .map_err(|e| format!("Key generation panicked: {e}"))
             .and_then(|r| r);
-        match res {
-            Ok((pub_mat, priv_mat)) => {
-                let pub_val = format_keypair_value(&ctx, pub_mat, pub_enc.as_ref())?;
-                let priv_val = format_keypair_value(&ctx, priv_mat, priv_enc.as_ref())?;
-                let _: () = callback.call((Null.into_js(&ctx), pub_val, priv_val))?;
-            },
-            Err(msg) => {
-                let err = Exception::throw_message(&ctx, &msg).into_value(&ctx)?;
-                let _: () = callback.call((err,))?;
-            },
+        let _scope = request.enter()?;
+        let pair = res.or_throw(&ctx).and_then(|(pub_mat, priv_mat)| {
+            let public = format_keypair_value(&ctx, pub_mat, pub_enc.as_ref())?;
+            let private = format_keypair_value(&ctx, priv_mat, priv_enc.as_ref())?;
+            Ok((public, private))
+        });
+        match pair {
+            Ok((public, private)) => callback.call::<_, ()>((Null, public, private))?,
+            Err(err) => callback.call::<_, ()>((err.into_value(&ctx)?,))?,
         }
         Ok::<_, rquickjs::Error>(())
     })?;

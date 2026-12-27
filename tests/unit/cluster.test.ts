@@ -41,14 +41,16 @@ describe("node:cluster parity", () => {
     expect(Module.builtinModules).toContain("cluster");
   });
 
-  it("updates cluster.settings and emits setup in setupPrimary()", () => {
+  it("updates cluster.settings and emits setup on the next tick after setupPrimary()", async () => {
     const tmpExec = path.join(os.tmpdir(), "lexe-cluster-dummy.mjs");
     let seenSetup: Record<string, unknown> | null = null;
     cluster.once("setup", (s: Record<string, unknown>) => {
       seenSetup = s;
     });
     setupPrimary({ exec: tmpExec, silent: true, args: ["--flag"] });
-    expect(seenSetup).not.toBeNull();
+    expect(seenSetup).toBeNull();
+    await new Promise<void>(resolve => process.nextTick(resolve));
+    expect(seenSetup).toEqual(settings);
     expect(settings.exec).toBe(path.resolve(tmpExec));
     expect(settings.silent).toBe(true);
     expect(settings.args).toEqual(["--flag"]);
@@ -60,30 +62,21 @@ describe("node:cluster parity", () => {
         os.tmpdir(),
         `lexe-cluster-worker-${Date.now()}-${Math.random()}.mjs`
       );
-      const freePort = await new Promise<number>((resolve, reject) => {
-        const probe = net.createServer();
-        probe.listen(0, "127.0.0.1", () => {
-          const addr = probe.address() as { port: number };
-          probe.close((err) => (err ? reject(err) : resolve(addr.port)));
-        });
-      });
-
       fs.writeFileSync(
         workerFile,
         `
 import cluster from "node:cluster";
 import net from "node:net";
 
-if (!cluster.isWorker || !cluster.worker) {
+if (!cluster.isWorker || !cluster.worker || "NODE_UNIQUE_ID" in process.env) {
   throw new Error("expected worker context");
 }
 
-const port = Number(process.env.TEST_CLUSTER_PORT);
 const server = net.createServer((sock) => {
   sock.end("worker:" + cluster.worker.id);
 });
 
-server.listen(port, "127.0.0.1", () => {
+server.listen(0, "127.0.0.1", () => {
   process.send({ type: "ready", id: cluster.worker.id, pid: process.pid });
 });
 
@@ -101,12 +94,14 @@ process.on("message", (msg) => {
       try {
         setupPrimary({ exec: workerFile, silent: false });
 
+        const ports: number[] = [];
         const onlineIds: number[] = [];
         const readyPromises: Promise<number>[] = [];
-        const exitIds: Array<{ id: number; code: number | null }> = [];
+        const exits: Promise<number | null>[] = [];
 
         const spawnWorker = () => {
-          const w = fork({ TEST_CLUSTER_PORT: String(freePort) });
+          const w = fork();
+          w.once("listening", address => ports.push(address.port));
           readyPromises.push(
             new Promise((resolve, reject) => {
               w.once("online", () => onlineIds.push(w.id));
@@ -118,9 +113,7 @@ process.on("message", (msg) => {
               w.once("error", reject);
             })
           );
-          w.once("exit", (code) => {
-            exitIds.push({ id: w.id, code });
-          });
+          exits.push(new Promise(resolve => w.once("exit", resolve)));
           return w;
         };
 
@@ -128,31 +121,29 @@ process.on("message", (msg) => {
         const w2 = spawnWorker();
         const readyIds = await Promise.all(readyPromises);
 
+        const freePort = ports[0];
+        expect(freePort).toBeGreaterThan(0);
+        expect(ports).toEqual([freePort, freePort]);
         expect(readyIds.sort()).toEqual([w1.id, w2.id].sort());
         expect(onlineIds.sort()).toEqual([w1.id, w2.id].sort());
         expect(Object.keys(workers).length).toBe(2);
         expect(w1.isConnected()).toBe(true);
         expect(w1.isDead()).toBe(false);
 
-        const response = await new Promise<string>((resolve, reject) => {
+        const connect = () => new Promise<string>((resolve, reject) => {
           const client = net.connect(freePort, "127.0.0.1");
           const chunks: Buffer[] = [];
           client.on("data", (c) => chunks.push(c));
           client.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
           client.on("error", reject);
         });
-        expect(response === `worker:${w1.id}` || response === `worker:${w2.id}`).toBe(true);
+        const responses = [await connect(), await connect()];
+        expect(responses.sort()).toEqual([`worker:${w1.id}`, `worker:${w2.id}`].sort());
 
         w1.send("shutdown");
         w2.send("shutdown");
 
-        await new Promise<void>((resolve) => {
-          const check = () => {
-            if (exitIds.length === 2) return resolve();
-            setTimeout(check, 20);
-          };
-          check();
-        });
+        expect(await Promise.all(exits)).toEqual([0, 0]);
 
         expect(Object.keys(workers).length).toBe(0);
         expect(w1.isDead()).toBe(true);

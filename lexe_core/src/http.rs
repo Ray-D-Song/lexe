@@ -87,23 +87,44 @@ fn build_pool_idle_timeout() -> Option<u64> {
 
 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
 fn build_extra_ca_certs() -> StdResult<Option<Vec<CertificateDer<'static>>>, io::Error> {
-    if let Ok(extra_ca_certs) = env::var(environment::ENV_LEXE_EXTRA_CA_CERTS) {
-        if !extra_ca_certs.is_empty() {
-            let file = File::open(extra_ca_certs)
-                .map_err(|_| io::Error::other("Failed to open extra CA certificates file"))?;
-            let mut reader = io::BufReader::new(file);
-            return Ok(Some(
-                rustls_pemfile::certs(&mut reader)
-                    .filter_map(io::Result::ok)
-                    .collect(),
-            ));
-        }
+    let (path, optional) = match env::var_os(environment::ENV_LEXE_EXTRA_CA_CERTS) {
+        Some(path) => (path, false),
+        None => match env::var_os("NODE_EXTRA_CA_CERTS") {
+            Some(path) => (path, true),
+            None => return Ok(None),
+        },
+    };
+    if path.is_empty() {
+        return Ok(None);
     }
-    Ok(None)
+    let load = || {
+        let mut reader = io::BufReader::new(File::open(&path)?);
+        rustls_pemfile::certs(&mut reader).collect::<io::Result<Vec<_>>>()
+    };
+    match load() {
+        Ok(certs) => Ok(Some(certs)),
+        Err(error) if optional => {
+            // Node treats extra CAs as additive. Keep the existing trust
+            // store and verification settings when the file is unreadable.
+            eprintln!(
+                "Warning: Ignoring extra certs from `{}`, load failed: {error}",
+                path.to_string_lossy()
+            );
+            Ok(None)
+        },
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("Failed to load extra CA certificates file: {error}"),
+        )),
+    }
 }
 
 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
 fn build_tls_versions() -> Vec<&'static SupportedProtocolVersion> {
+    let (min, max) = crate::modules::tls::version::default_versions();
+    if min == max {
+        return vec![min.to_rustls()];
+    }
     match env::var(environment::ENV_LEXE_TLS_VERSION).as_deref() {
         Ok("1.3") => vec![&version::TLS13, &version::TLS12],
         _ => vec![&version::TLS12],
@@ -114,7 +135,11 @@ fn build_tls_versions() -> Vec<&'static SupportedProtocolVersion> {
 fn build_tls_version_openssl() -> Option<openssl::ssl::SslVersion> {
     match env::var(environment::ENV_LEXE_TLS_VERSION).as_deref() {
         Ok("1.3") => Some(openssl::ssl::SslVersion::TLS1_3),
-        _ => Some(openssl::ssl::SslVersion::TLS1_2),
+        _ => Some(
+            crate::modules::tls::version::default_versions()
+                .0
+                .to_openssl(),
+        ),
     }
 }
 

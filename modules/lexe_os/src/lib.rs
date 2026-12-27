@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #![allow(clippy::uninlined_format_args)]
 
-use std::env;
-
 use lexe_utils::{
     module::{export_default, ModuleInfo},
     sysinfo::{ARCH, PLATFORM},
@@ -80,9 +78,74 @@ fn get_machine() -> String {
     System::cpu_arch()
 }
 
-fn get_tmp_dir() -> String {
-    env::temp_dir().to_string_lossy().to_string()
+fn integer(
+    ctx: &Ctx<'_>,
+    name: &str,
+    value: Option<&rquickjs::Value<'_>>,
+    min: i32,
+    max: i32,
+) -> Result<i32> {
+    let n = value
+        .and_then(|v| v.as_number())
+        .ok_or_else(|| lexe_utils::error::invalid_arg(ctx, name, "number", value))?;
+    if n.fract() != 0.0 || n < min as f64 || n > max as f64 {
+        return Err(lexe_utils::error::out_of_range(ctx,
+            &format!("The value of \"{name}\" is out of range. It must be an integer >= {min} and <= {max}. Received {n}")));
+    }
+    Ok(n as i32)
 }
+
+fn pid_arg(ctx: &Ctx<'_>, value: Option<&rquickjs::Value<'_>>) -> Result<u32> {
+    if value.is_none_or(|v| v.is_undefined()) {
+        return Ok(0);
+    }
+    Ok(integer(ctx, "pid", value, i32::MIN, i32::MAX)? as u32)
+}
+
+fn priority_args(ctx: &Ctx<'_>, args: &[rquickjs::Value<'_>]) -> Result<(u32, i32)> {
+    let (pid, priority) = if args.get(1).is_none_or(|arg| arg.is_undefined()) {
+        (0, args.first())
+    } else {
+        (
+            integer(ctx, "pid", args.first(), i32::MIN, i32::MAX)? as u32,
+            args.get(1),
+        )
+    };
+    Ok((pid, integer(ctx, "priority", priority, -20, 19)?))
+}
+
+// Read this context's live environment, including a worker's private snapshot.
+const INSTALL: &str = r#"(function (os, fallback) {
+  const windows = os.platform() === "win32";
+  const info = os.userInfo;
+  os.userInfo = function userInfo(options) {
+    const encoding = options?.encoding;
+    const user = info();
+    if (encoding === "buffer") {
+      for (const field of ["username", "homedir", "shell"]) {
+        if (user[field] != null) user[field] = Buffer.from(user[field]);
+      }
+    }
+    return user;
+  };
+  os.tmpdir = function tmpdir() {
+    const env = globalThis.process?.env;
+    if (!env) return fallback();
+    const path = windows
+      ? env.TEMP || env.TMP || (env.SystemRoot || env.windir) + "\\temp"
+      : env.TMPDIR || env.TMP || env.TEMP || "/tmp";
+    return path.length > 1 && (windows ? path.endsWith("\\") && !path.endsWith(":\\") : path.endsWith("/"))
+      ? path.slice(0, -1) : path;
+  };
+  Object.defineProperty(os, "EOL", { writable: false });
+  for (const name of ["arch", "availableParallelism", "endianness", "freemem", "homedir",
+      "hostname", "machine", "platform", "release", "tmpdir", "totalmem", "type", "uptime", "version"]) {
+    if (typeof os[name] === "function") {
+      const method = os[name];
+      Object.defineProperty(method, Symbol.toPrimitive, { value: () => method(), configurable: true });
+    }
+  }
+})"#;
 
 #[cfg(feature = "system")]
 fn get_uptime() -> u64 {
@@ -147,7 +210,6 @@ impl ModuleDef for OsModule {
             default.set("platform", Func::from(|| PLATFORM))?;
             default.set("release", Func::from(get_release))?;
             default.set("setPriority", Func::from(set_priority))?;
-            default.set("tmpdir", Func::from(get_tmp_dir))?;
             default.set("type", Func::from(get_type))?;
             default.set("userInfo", Func::from(get_user_info))?;
             default.set("version", Func::from(get_version))?;
@@ -169,7 +231,11 @@ impl ModuleDef for OsModule {
                 default.set("machine", Func::from(get_machine))?;
                 default.set("uptime", Func::from(get_uptime))?;
             }
-            Ok(())
+            let install: rquickjs::Function = ctx.eval(INSTALL)?;
+            install.call((
+                default.clone(),
+                Func::from(|| std::env::temp_dir().to_string_lossy().into_owned()),
+            ))
         })
     }
 }

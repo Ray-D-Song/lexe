@@ -18,6 +18,10 @@ impl SniRegistry {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     pub fn insert(&mut self, hostname: impl Into<String>, context: Arc<SecureContext>) {
         self.map.insert(hostname.into().to_lowercase(), context);
     }
@@ -49,11 +53,20 @@ mod tests {
 
     fn empty_context() -> Arc<SecureContext> {
         Arc::new(SecureContext {
+            crls: Vec::new(),
+            additional_ca: Vec::new(),
             ca: None,
             allow_partial_trust_chain: false,
             cert_chain: Vec::new(),
             key: None,
             passphrase: None,
+            additional_identities: Vec::new(),
+            ciphers: None,
+            honor_cipher_order: true,
+            no_ticket: false,
+            request_ocsp: false,
+            stapled_ocsp: None,
+            sigalgs: None,
             min_version: TlsVersion::V1_2,
             max_version: TlsVersion::V1_3,
             alpn_protocols: None,

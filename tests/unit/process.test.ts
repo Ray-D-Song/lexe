@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import process from "node:process";
 
 import defaultImport from "node:process";
@@ -8,7 +9,7 @@ import {
   id as namedId,
   pid as namedPid,
 } from "node:process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -222,6 +223,15 @@ describe("Node compat identity", () => {
     expect(typeof process.versions.lexe).toBe("string");
     expect(process.versions.lexe.length > 0).toBeTruthy();
     expect(process.release.name).toBe("lexe");
+    expect(typeof process.versions.quickjs).toBe("string");
+    const vars = process.config.variables;
+    expect("node_builtin_shareable_builtins" in vars && Array.isArray(vars.node_builtin_shareable_builtins)).toBe(true);
+    expect(Object.keys(process.versions)[0]).toBe("node");
+    for (const prop of ["version", "versions", "release", "moduleLoadList"]) {
+      const descriptor = Object.getOwnPropertyDescriptor(process, prop)!;
+      expect(descriptor.writable).toBe(false);
+      expect(descriptor.configurable).toBe(true);
+    }
   });
 });
 
@@ -409,7 +419,8 @@ describe("extended Node process APIs", () => {
     ]);
     expect(code).toBe(0);
     expect(JSON.parse(stdout.trim())).toEqual({
-      execArgv: ["--no-warnings", "--enable-source-maps"],
+      execArgv: ["--no-warnings", "--enable-source-maps", "-e",
+        "console.log(JSON.stringify({ execArgv: process.execArgv, sm: process.sourceMapsEnabled }))"],
       sm: true,
     });
   });
@@ -706,6 +717,153 @@ describe("extended Node process APIs", () => {
     expect(typeof seaMod.isSea).toBe("function");
     expect(process.getBuiltinModule("sea")).toBeUndefined();
     expect(process.getBuiltinModule("nonexistent-builtin")).toBeUndefined();
-    expect(process.getBuiltinModule(123 as any)).toBeUndefined();
+    assert.throws(() => process.getBuiltinModule(123 as any), { code: "ERR_INVALID_ARG_TYPE" });
   });
+});
+
+describe("Node process contracts", () => {
+  it("keeps an independent environment snapshot and rejects non-string keys", () => {
+    const key = "LEXE_ENV_SNAPSHOT_" + process.pid;
+    const symbol = Symbol("env");
+    try {
+      process.env[key] = "initial";
+      const copy = structuredClone({ first: process.env, second: process.env });
+      process.env[key] = "updated";
+      expect(copy.first).toBe(copy.second);
+      expect(copy.first[key]).toBe("initial");
+      expect(process.env.hasOwnProperty).toBe(Object.prototype.hasOwnProperty);
+      assert.throws(() => ((process.env as any)[symbol] = 1), TypeError);
+      assert.throws(() => ((process.env as any)[key] = symbol), TypeError);
+      assert.throws(() => structuredClone(new Proxy({}, {})), { name: "DataCloneError" });
+    } finally {
+      delete process.env[key];
+    }
+  });
+
+  it("normalizes elapsed time, resource arguments and signal errors", () => {
+    const start = process.hrtime();
+    const elapsed = process.hrtime([start[0], 999_999_999]);
+    expect(elapsed[1] >= 0 && elapsed[1] < 1e9).toBe(true);
+    assert.throws(() => process.hrtime([] as any), { code: "ERR_OUT_OF_RANGE" });
+    assert.throws(() => process.cpuUsage({ user: -1, system: 0 }), { code: "ERR_INVALID_ARG_VALUE" });
+    assert.throws(() => process.kill(NaN, 0), { code: "ERR_INVALID_ARG_TYPE" });
+    assert.throws(() => process.kill(process.pid, "invalid" as any), { code: "ERR_UNKNOWN_SIGNAL" });
+    expect(process.kill(process.pid, 0)).toBe(true);
+    if (process.platform !== "win32") {
+      assert.throws(() => (process as any).setgroups([0, -1]), { code: "ERR_OUT_OF_RANGE" });
+      assert.throws(() => (process as any).execve("", ["bad\0arg"]), { code: "ERR_INVALID_ARG_VALUE" });
+    }
+  });
+
+  it("replaces only the child image and does not run exit handlers during execve", async () => {
+    if (process.platform === "win32") return;
+    const result = await spawnCapture(process.execPath, ["-e", `
+      process.on("exit", () => console.log("old image"));
+      process.execve(process.execPath, [process.execPath, "-e",
+        "console.log(process.env.LEXE_EXEC_IMAGE)"], { LEXE_EXEC_IMAGE: "new image" });
+    `]);
+    expect(result.code).toBe(0);
+    expect(result.stdout.trim()).toBe("new image");
+  });
+
+  it("distinguishes uncaught handlers that throw from a handled rejection", async () => {
+    const failed = await spawnCapture(process.execPath, ["-e", `
+      process.on("uncaughtException", () => { throw new Error("handler failed"); });
+      process.nextTick(() => { throw new Error("original"); });
+    `]);
+    expect(failed.code).toBe(7);
+    expect(failed.stderr).toContain("handler failed");
+    const observed = await spawnCapture(process.execPath, ["-e", `
+      process.on("uncaughtException", (e, origin) => console.log(origin, e.code));
+      process.on("multipleResolves", (type, p, result) => console.log(type, p === promise, result));
+      const promise = new Promise((resolve, reject) => { resolve(1); reject(2); resolve(3); });
+      Promise.reject(null);
+    `]);
+    expect(observed.code).toBe(0);
+    expect(observed.stdout).toContain("unhandledRejection ERR_UNHANDLED_REJECTION");
+    expect(observed.stdout).toContain("reject true 2\nresolve true 3");
+  });
+});
+
+describe("Node CLI execution phases", () => {
+  it("awaits imports after CommonJS preloads and checks syntax without evaluating the entry or dependencies", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lexe-preload-"));
+    try {
+      const req = join(dir, "setup.cjs");
+      const esm = join(dir, "ready.mjs");
+      const main = join(dir, "main.mjs");
+      const touched = join(dir, "side-effect");
+      writeFileSync(req, "console.log(module.parent.id, module.isPreloading)");
+      writeFileSync(esm, "await new Promise(resolve => setTimeout(resolve, 10)); console.log('ready')");
+      writeFileSync(main, `import 'missing-dependency'; import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(touched)}, 'bad')`);
+      const check = await spawnCapture(process.execPath, ["--import",esm,"-r",req,"--check",main]);
+      expect(check.code).toBe(0);
+      expect(check.stdout.trim()).toBe("internal/preload true\nready");
+      expect(existsSync(touched)).toBe(false);
+      writeFileSync(main, "console.log('entry', import.meta.main)");
+      const run = await spawnCapture(process.execPath, ["--import",esm,main],{env:{...process.env,NODE_OPTIONS:`--require="${req}"`}});
+      expect(run.code).toBe(0);
+      expect(run.stdout.trim()).toBe("internal/preload true\nready\nentry true");
+      writeFileSync(main, "const = ;");
+      expect((await spawnCapture(process.execPath, ["-c",main])).code).toBe(1);
+    } finally {rmSync(dir,{recursive:true,force:true});}
+  });
+
+  it("keeps compile cache writes inside the permission grants, including NODE_COMPILE_CACHE", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lexe-denied-cache-"));
+    const denied = join(dir, "denied");
+    try {
+      const run = await spawnCapture(process.execPath,[
+        "--permission","--allow-fs-read=*","--allow-fs-write="+join(dir,"allowed"),"-e",
+        `const m=require('node:module'); const result=m.enableCompileCache(${JSON.stringify(denied)});
+         console.log(result.status===m.constants.compileCacheStatus.FAILED,m.getCompileCacheDir());`,
+      ],{env:{...process.env,NODE_COMPILE_CACHE:denied,NODE_DISABLE_COMPILE_CACHE:""}});
+      expect(run.code).toBe(0);
+      expect(run.stdout.trim()).toBe("true undefined");
+      expect(existsSync(denied)).toBe(false);
+    } finally {rmSync(dir,{recursive:true,force:true});}
+  });
+});
+
+it("observes new local time zones without changing earlier formatters or the startup locale", async () => {
+  const child = await spawnCapture(process.execPath, ["-e", `
+    const assert = require("node:assert/strict");
+    const formatter = new Intl.DateTimeFormat();
+    assert.equal(formatter.resolvedOptions().locale, "fr-FR");
+    process.env.LANG = "en_US.UTF-8";
+    process.env.TZ = "Asia/Kathmandu";
+    assert.equal(new Date("2020-01-01T00:00:00Z").getTimezoneOffset(), -345);
+    assert.equal(new Date("2020-01-01T05:45:00").toISOString(), "2020-01-01T00:00:00.000Z");
+    assert.equal(formatter.resolvedOptions().timeZone, "UTC");
+    assert.equal(new Intl.DateTimeFormat().resolvedOptions().locale, "fr-FR");
+    process.env.TZ = "America/New_York";
+    assert.equal(new Date(2024, 2, 10, 2, 30).getHours(), 3);
+    const { Worker } = require("node:worker_threads");
+    new Worker('process.env.TZ="Europe/Berlin"', {eval:true}).once("exit", code => {
+      assert.equal(code, 0);
+      assert.equal(new Date("2024-07-01T00:00:00Z").getTimezoneOffset(), 240);
+      console.log("ok");
+    });
+  `], { env: { ...process.env, LC_ALL: "fr_FR.UTF-8", TZ: "UTC" } });
+  expect(child.code).toBe(0);
+  expect(child.stdout).toBe("ok\n");
+});
+
+it("keeps a closed standard descriptor unavailable inside its isolate", async () => {
+  if (process.platform === "win32") return;
+  const child = await spawnCapture(process.execPath, ["--expose-internals", "-e", `
+    const { internalBinding } = require("internal/test/binding");
+    const fs = require("node:fs");
+    const assert = require("node:assert/strict");
+    internalBinding("process_methods").resetStdioForTesting();
+    fs.closeSync(1);
+    assert.throws(() => fs.closeSync(1), {code:"EBADF"});
+    assert.throws(() => fs.writeSync(1, "closed"), {code:"EBADF"});
+    assert.equal(process.stdout.constructor.name, "Writable");
+    process.stdout.write("ignored");
+    process.stderr.write("ok");
+  `]);
+  expect(child.code).toBe(0);
+  expect(child.stdout).toBe("");
+  expect(child.stderr).toBe("ok");
 });

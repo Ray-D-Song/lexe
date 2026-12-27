@@ -13,6 +13,7 @@ mod http;
 pub mod libs;
 pub mod modules;
 mod security;
+pub mod startup;
 pub mod vm;
 
 pub use lexe_modules::VERSION;

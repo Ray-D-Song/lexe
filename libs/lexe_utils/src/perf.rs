@@ -272,9 +272,28 @@ pub fn add_events(rt: RtKey, delta: u64) {
     }
 }
 
-pub fn event_loop_utilization_ms(rt: RtKey) -> (f64, f64) {
-    let state = state_for(rt);
-    let idle_ns = state.cumulative_idle_ns.load(Ordering::Acquire);
+/// A worker can be sampled while its scheduler is parked. Keep only the
+/// counters, never a raw runtime address that could be reused after exit.
+pub struct WorkerPerformance(Arc<PerfRuntimeState>);
+
+impl WorkerPerformance {
+    pub fn start(rt: RtKey) -> Self {
+        mark_loop_start_once(rt);
+        Self(state_for(rt))
+    }
+
+    pub fn snapshot(&self) -> (f64, f64) {
+        let active = active_ns(&self.0);
+        let elapsed = time::monotonic_elapsed_nanos()
+            .saturating_sub(self.0.loop_start_ns.load(Ordering::Acquire));
+        (
+            elapsed.saturating_sub(active) as f64 / 1e6,
+            active as f64 / 1e6,
+        )
+    }
+}
+
+fn active_ns(state: &PerfRuntimeState) -> u64 {
     let mut active_ns = state.cumulative_active_ns.load(Ordering::Acquire);
     if state.active_depth.load(Ordering::Acquire) > 0 {
         let start = state.active_turn_start_ns.load(Ordering::Acquire);
@@ -283,7 +302,13 @@ pub fn event_loop_utilization_ms(rt: RtKey) -> (f64, f64) {
                 active_ns.saturating_add(time::monotonic_elapsed_nanos().saturating_sub(start));
         }
     }
-    (idle_ns as f64 / 1e6, active_ns as f64 / 1e6)
+    active_ns
+}
+
+pub fn event_loop_utilization_ms(rt: RtKey) -> (f64, f64) {
+    let state = state_for(rt);
+    let idle_ns = state.cumulative_idle_ns.load(Ordering::Acquire);
+    (idle_ns as f64 / 1e6, active_ns(&state) as f64 / 1e6)
 }
 
 pub fn node_timing_snapshot(rt: RtKey) -> NodeTimingSnapshot {

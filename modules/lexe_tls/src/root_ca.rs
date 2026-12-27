@@ -2,6 +2,30 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::sync::OnceLock;
 
+// Select roots once at launch. Worker threads must not silently revert
+// to a different trust policy when they have a separate execArgv.
+#[derive(Clone, Copy)]
+struct RootSources {
+    bundled: bool,
+    system: bool,
+}
+
+static ROOT_SOURCES: OnceLock<RootSources> = OnceLock::new();
+
+pub fn configure_root_sources(bundled: Option<bool>, system: Option<bool>) {
+    let _ = ROOT_SOURCES.set(RootSources {
+        bundled: bundled.unwrap_or(cfg!(feature = "webpki-roots") || system == Some(false)),
+        system: system.unwrap_or(cfg!(feature = "native-roots") && bundled != Some(true)),
+    });
+}
+
+fn root_sources() -> RootSources {
+    ROOT_SOURCES.get().copied().unwrap_or(RootSources {
+        bundled: cfg!(feature = "webpki-roots"),
+        system: cfg!(feature = "native-roots") || cfg!(feature = "tls-openssl"),
+    })
+}
+
 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
 use rustls::pki_types::{pem::PemObject, CertificateDer};
 
@@ -65,19 +89,72 @@ pub fn set_extra_ca_certs_bytes(certs: Vec<Vec<u8>>) {
 pub(crate) struct TrustStore {
     pub roots: rustls::RootCertStore,
     pub intermediates: Vec<CertificateDer<'static>>,
+    pub builtin_roots: usize,
+    /// Full DER of self-signed CA identities explicitly supplied by this
+    /// connection. Never populate this from system, bundled or extra roots.
+    pub peer_pins: Vec<CertificateDer<'static>>,
+    pub crls: Vec<webpki::CertRevocationList<'static>>,
+}
+
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
+pub(crate) fn parse_crl(pem: &[u8]) -> Result<Vec<u8>, String> {
+    use rustls::pki_types::CertificateRevocationListDer;
+    let der = CertificateRevocationListDer::from_pem_slice(pem)
+        .map_err(|_| "Invalid certificate revocation list")?;
+    let (rest, crl) = x509_parser::parse_x509_crl(der.as_ref()).map_err(|_| "Invalid CRL")?;
+    if !rest.is_empty()
+        || crl.next_update().is_none()
+        || (crl.version().is_none()
+            && (!crl.extensions().is_empty()
+                || crl
+                    .iter_revoked_certificates()
+                    .any(|e| !e.extensions().is_empty())))
+    {
+        return Err("Invalid CRL extensions or validity".into());
+    }
+    if crl.last_update() > x509_parser::time::ASN1Time::now() {
+        return Err("CRL is not yet valid".into());
+    }
+    webpki::OwnedCertRevocationList::from_der(der.as_ref())
+        .map_err(|e| format!("Invalid CRL: {e}"))?;
+    Ok(der.as_ref().to_vec())
 }
 
 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
 impl TrustStore {
+    pub(crate) fn from_context(
+        ctx: &crate::secure_context::SecureContext,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let mut trust = load_rustls_trust(ctx.ca.as_deref(), ctx.allow_partial_trust_chain)?;
+        for block in &ctx.additional_ca {
+            for cert in CertificateDer::pem_slice_iter(block) {
+                trust.add(cert?, ctx.allow_partial_trust_chain, false)?;
+            }
+        }
+        if !ctx.crls.is_empty() {
+            trust.peer_pins.clear();
+            for der in &ctx.crls {
+                trust
+                    .crls
+                    .push(webpki::OwnedCertRevocationList::from_der(der)?.into());
+            }
+        }
+        Ok(trust)
+    }
+
     fn add(
         &mut self,
         der: CertificateDer<'static>,
         partial: bool,
+        explicit: bool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let (_, cert) = x509_parser::parse_x509_certificate(der.as_ref())
             .map_err(|_| "Invalid CA certificate")?;
         // A configured intermediate can fill a gap in the peer chain.
         // It becomes a trust anchor only with explicit partial-chain trust.
+        if explicit && cert.subject() == cert.issuer() && cert.is_ca() {
+            self.peer_pins.push(der.clone());
+        }
         if partial || cert.subject() == cert.issuer() {
             self.roots.add(der)?;
         } else {
@@ -95,11 +172,14 @@ pub(crate) fn load_rustls_trust(
     let mut trust = TrustStore {
         roots: rustls::RootCertStore::empty(),
         intermediates: Vec::new(),
+        builtin_roots: 0,
+        peer_pins: Vec::new(),
+        crls: Vec::new(),
     };
     if let Some(ca) = custom_ca {
         for pem in ca {
             for cert in CertificateDer::pem_slice_iter(pem) {
-                trust.add(cert?, partial)?;
+                trust.add(cert?, partial, true)?;
             }
         }
         // An explicit empty CA array must not silently enable system roots.
@@ -107,16 +187,16 @@ pub(crate) fn load_rustls_trust(
     }
     let root_certificates = &mut trust.roots;
 
-    #[cfg(feature = "webpki-roots")]
-    {
-        use webpki_roots::TLS_SERVER_ROOTS;
-        for cert in TLS_SERVER_ROOTS.iter().cloned() {
-            root_certificates.roots.push(cert);
-        }
+    let sources = root_sources();
+    #[cfg(any(feature = "webpki-roots", feature = "native-roots"))]
+    if sources.bundled {
+        // Use the anchors with Mozilla's additional name constraints here.
+        // The full certificates are used only by the JS inventory API.
+        root_certificates.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
 
     #[cfg(feature = "native-roots")]
-    {
+    if sources.system {
         let load_results = rustls_native_certs::load_native_certs();
         for cert in load_results.certs {
             if let Err(err) = root_certificates.add(cert) {
@@ -125,9 +205,10 @@ pub(crate) fn load_rustls_trust(
         }
     }
 
+    trust.builtin_roots = trust.roots.len();
     if let Some(extra_ca_certs) = get_extra_ca_certs() {
         for der in extra_ca_certs {
-            trust.add(der, partial)?;
+            trust.add(der, partial, false)?;
         }
     }
 
@@ -136,8 +217,9 @@ pub(crate) fn load_rustls_trust(
 
 pub fn get_ca_certificates(kind: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
-    let include_bundled = matches!(kind, "default" | "bundled");
-    let include_system = matches!(kind, "default" | "system");
+    let sources = root_sources();
+    let include_bundled = kind == "bundled" || (kind == "default" && sources.bundled);
+    let include_system = kind == "system" || (kind == "default" && sources.system);
     let include_extra = matches!(kind, "default" | "extra");
     if !matches!(kind, "default" | "bundled" | "system" | "extra") {
         return Err(format!("Invalid CA certificate type: {kind}"));
@@ -145,38 +227,27 @@ pub fn get_ca_certificates(kind: &str) -> Result<Vec<String>, String> {
 
     #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
     {
-        let mut add_pem = |der: &[u8]| {
+        let mut add_pem = |der: &[u8], bundled: bool| {
             if let Ok(s) = String::from_utf8(crate::pem::der_to_pem("CERTIFICATE", der)) {
-                out.push(s);
+                out.push(if bundled { s.trim_end().to_owned() } else { s });
             }
         };
+        #[cfg(any(feature = "webpki-roots", feature = "native-roots"))]
         if include_bundled {
-            #[cfg(feature = "webpki-roots")]
-            for anchor in webpki_roots::TLS_SERVER_ROOTS.iter() {
-                // TrustAnchor stores subject/spki rather than full X.509 DER;
-                // include native/extra certs when full X.509 DER is requested below.
-                let _ = anchor;
+            for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+                add_pem(cert.as_ref(), true);
             }
-            #[cfg(feature = "native-roots")]
-            {
-                let load_results = rustls_native_certs::load_native_certs();
-                for cert in load_results.certs {
-                    add_pem(cert.as_ref());
-                }
-            }
-        } else if include_system {
-            #[cfg(feature = "native-roots")]
-            {
-                let load_results = rustls_native_certs::load_native_certs();
-                for cert in load_results.certs {
-                    add_pem(cert.as_ref());
-                }
+        }
+        #[cfg(feature = "native-roots")]
+        if include_system {
+            for cert in rustls_native_certs::load_native_certs().certs {
+                add_pem(cert.as_ref(), false);
             }
         }
         if include_extra {
             if let Some(extra) = get_extra_ca_certs() {
                 for cert in extra {
-                    add_pem(cert.as_ref());
+                    add_pem(cert.as_ref(), false);
                 }
             }
         }

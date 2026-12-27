@@ -78,7 +78,7 @@ pub fn build_client_config(
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification::new(provider)))
     } else {
         let trust = load_rustls_trust(options.ca.as_deref(), options.allow_partial_trust_chain)?;
-        if trust.intermediates.is_empty() {
+        if trust.intermediates.is_empty() && trust.roots.len() == trust.builtin_roots {
             builder.with_root_certificates(trust.roots)
         } else {
             builder

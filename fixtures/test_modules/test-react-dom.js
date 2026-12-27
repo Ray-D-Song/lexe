@@ -1,3 +1,5 @@
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
 const assert = require("assert");
 
 import * as dom1 from "elem-react-dom/server.edge";

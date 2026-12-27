@@ -1,5 +1,7 @@
 # Node 24 P1 inventory
 
+See the [grouped results](RESULTS.md) for the comparison and outstanding cases.
+
 The reference is the [Linux GNU safety run](../safety/RESULTS.md) at 87570835 with Node v24.3.0 and seed 12345. The inventory covers all 3,184 observations labelled P1 out of 100,265. It includes 156 timeouts and 12 bad outputs. The unit of acceptance is the full ID, including separate strict and sloppy modes. The 606 diagnostic groups are for investigation. A single implementation change can resolve several groups and several modules can contribute to the same group.
 
 | Suite | Observations | Files or registered tests | Groups within suite |

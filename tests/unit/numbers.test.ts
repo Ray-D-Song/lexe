@@ -26,8 +26,8 @@ describe("Number to base conversion within 32-bit range", () => {
 
     { num: 2147483647, radix: 16, expected: "7fffffff" }, // max 32bit signed
     { num: -2147483648, radix: 16, expected: "-80000000" }, // min 32bit signed
-    { num: 12345.6789, radix: 16, expected: "3039.adcc63f14" },
-    { num: -12345.6789, radix: 16, expected: "-3039.adcc63f14" },
+    { num: 12345.6789, radix: 16, expected: "3039.adcc63f142" },
+    { num: -12345.6789, radix: 16, expected: "-3039.adcc63f142" },
     { num: NaN, radix: 16, expected: "NaN" },
     { num: Infinity, radix: 16, expected: "Infinity" },
     { num: -Infinity, radix: 16, expected: "-Infinity" },

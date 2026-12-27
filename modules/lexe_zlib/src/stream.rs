@@ -52,7 +52,21 @@ pub fn create_encoder_js<'js>(
     encoding: String,
     options: Opt<Value<'js>>,
 ) -> Result<Class<'js, EncoderHandle>> {
-    let opts = parse_zlib_options(&ctx, options, true)?;
+    let opts = if matches!(encoding.as_str(), "br" | "zstd") {
+        let level = options
+            .0
+            .as_ref()
+            .and_then(Value::as_object)
+            .map(|o| o.get::<_, i32>("level"))
+            .transpose()?
+            .unwrap_or(-1);
+        lexe_compression::raw_zlib::ZlibOptions {
+            level,
+            ..Default::default()
+        }
+    } else {
+        parse_zlib_options(&ctx, options, true)?
+    };
     let encoder = StreamingEncoder::new_with_options(&encoding, opts)
         .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
     Class::instance(

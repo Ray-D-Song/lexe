@@ -1054,9 +1054,9 @@ async fn take_provided<'js>(
     }
 
     let bytes = if let Ok(blob) = Class::<Blob>::from_value(&provided) {
-        blob.borrow().get_bytes()
+        blob.borrow().get_bytes(ctx)?
     } else if let Ok(file) = Class::<File>::from_value(&provided) {
-        file.borrow().get_blob().get_bytes()
+        file.borrow().get_blob().get_bytes(ctx)?
     } else {
         let obj_bytes = ObjectBytes::from(ctx, &provided)?;
         obj_bytes.as_bytes(ctx)?.to_vec()

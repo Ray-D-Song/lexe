@@ -10,7 +10,7 @@ use lexe_utils::{
     event_loop::{self, EventLoopRef},
 };
 use rquickjs::{
-    prelude::{Opt, This},
+    prelude::{OnceFn, Opt, This},
     CatchResultExt, Ctx, Function, Object, Result, Value,
 };
 use std::{
@@ -71,14 +71,23 @@ pub(crate) struct DuplexIo<'js> {
 #[derive(Clone, Default)]
 pub(crate) struct Activity(Option<Rc<Progress>>);
 
+// A JS Duplex can forward data to any other Duplex in this runtime. Its
+// peer can advance without waking this endpoint until a later nextTick.
+#[derive(Default, Clone, rquickjs::JsLifetime)]
+struct DuplexEpoch(Rc<Cell<u64>>);
+
 #[derive(Default)]
 struct Progress {
-    epoch: Cell<u64>,
+    epoch: Rc<Cell<u64>>,
     writes: Cell<usize>,
     flushed: tokio::sync::Notify,
 }
 
 impl Activity {
+    pub fn is_duplex(&self) -> bool {
+        self.0.is_some()
+    }
+
     fn touch(&self) {
         if let Some(p) = &self.0 {
             p.epoch.set(p.epoch.get().wrapping_add(1));
@@ -91,18 +100,31 @@ impl Activity {
                 p.flushed.notified().await;
             }
             tokio::task::yield_now().await;
+            // A drain listener may resume a producer in a Promise reaction.
+            self.touch();
         }
     }
 
-    pub async fn idle(&self, handle: Arc<EventLoopRef>) {
+    pub async fn idle(&self, ctx: &Ctx<'_>, handle: Arc<EventLoopRef>) -> Result<()> {
         loop {
             event_loop::wait_until_io_unref(handle.clone()).await;
-            let Some(p) = &self.0 else { return };
-            let epoch = &p.epoch;
-            let before = epoch.get();
-            tokio::time::sleep(std::time::Duration::ZERO).await;
-            if before == epoch.get() && !event_loop::keeps_event_loop_alive(&handle) {
-                return;
+            let Some(p) = &self.0 else { return Ok(()) };
+            // Wait for a JS checkpoint and give the tasks it wakes a poll.
+            // A zero-duration timer can expire while the VM is still busy
+            // dispatching another stream, before either peer gets a turn.
+            let before = p.epoch.get();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let done = Function::new(
+                ctx.clone(),
+                OnceFn::new(move || {
+                    let _ = tx.send(());
+                }),
+            )?;
+            lexe_utils::ctx::enqueue_host_job(ctx.clone(), done, true)?;
+            let _ = rx.await;
+            tokio::task::yield_now().await;
+            if before == p.epoch.get() && !event_loop::keeps_event_loop_alive(&handle) {
+                return Ok(());
             }
         }
     }
@@ -122,6 +144,14 @@ impl<'js> DuplexIo<'js> {
             err.set("code", "ERR_INVALID_ARG_TYPE")?;
             return Err(ctx.throw(err.into_value()));
         };
+        let epoch = match ctx.userdata::<DuplexEpoch>().map(|epoch| epoch.clone()) {
+            Some(epoch) => epoch,
+            None => {
+                let epoch = DuplexEpoch::default();
+                ctx.store_userdata(epoch.clone())?;
+                epoch
+            },
+        };
         let signals = Rc::new(RefCell::new(Signals::default()));
         let mut listeners = Vec::new();
         let on: Function = socket.get("on")?;
@@ -131,13 +161,15 @@ impl<'js> DuplexIo<'js> {
                 let Some(signals) = weak.upgrade() else {
                     return;
                 };
+                // Reading a JS accessor may synchronously emit another event.
+                let error = (name == "error").then(|| {
+                    arg.0
+                        .and_then(|v| v.as_object()?.get("message").ok())
+                        .unwrap_or_else(|| "Duplex stream failed".to_owned())
+                });
                 let mut s = signals.borrow_mut();
-                if name == "error" {
-                    s.error = Some(
-                        arg.0
-                            .and_then(|v| v.as_object()?.get("message").ok())
-                            .unwrap_or_else(|| "Duplex stream failed".to_owned()),
-                    );
+                if error.is_some() {
+                    s.error = error;
                 }
                 if matches!(name, "end" | "close") {
                     s.eof = true;
@@ -160,12 +192,22 @@ impl<'js> DuplexIo<'js> {
         Ok((
             Self {
                 socket: socket.clone(),
-                read: socket.get("read")?,
+                // read() without a size coalesces buffered writes. A Duplex
+                // may have additional data listeners observing these chunks.
+                read: ctx.eval(
+                    r#"(function readChunk() {
+                    const n = this._readableState?.buffer?.head?.data?.length;
+                    return n ? this.read(n) : this.read();
+                })"#,
+                )?,
                 write: socket.get("write")?,
                 signals,
                 buffered: Bytes::new(),
                 ended: false,
-                activity: Activity(Some(Rc::default())),
+                activity: Activity(Some(Rc::new(Progress {
+                    epoch: epoch.0,
+                    ..Default::default()
+                }))),
             },
             Listeners {
                 socket: socket.clone(),

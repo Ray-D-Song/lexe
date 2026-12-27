@@ -6,7 +6,7 @@
 use lexe_buffer::Buffer;
 use lexe_context::CtxExtension;
 use lexe_utils::{error::ErrorExtensions, result::ResultExt};
-use rquickjs::{function::Opt, Ctx, Exception, Function, IntoJs, Null, Result, Value};
+use rquickjs::{Ctx, Exception, Function, IntoJs, Null, Result, Value};
 use scrypt::{scrypt as scrypt_kdf, Params as ScryptParams};
 
 use crate::{
@@ -16,10 +16,6 @@ use crate::{
     CRYPTO_PROVIDER,
 };
 
-const DEFAULT_SCRYPT_N: u32 = 16_384;
-const DEFAULT_SCRYPT_R: u32 = 8;
-const DEFAULT_SCRYPT_P: u32 = 1;
-const DEFAULT_SCRYPT_MAXMEM: u64 = 32 * 1024 * 1024;
 const MAX_KEYLEN: i64 = i32::MAX as i64;
 
 fn parse_non_neg_keylen(ctx: &Ctx<'_>, keylen: i64) -> Result<usize> {
@@ -32,6 +28,18 @@ fn parse_non_neg_keylen(ctx: &Ctx<'_>, keylen: i64) -> Result<usize> {
         );
     }
     Ok(keylen as usize)
+}
+
+pub(crate) fn kdf_digest(ctx: &Ctx<'_>, digest: &str) -> Result<HashAlgorithm> {
+    match HashAlgorithm::try_from(digest) {
+        Err(_) | Ok(HashAlgorithm::Md5) => throw_code_error(
+            ctx,
+            "TypeError",
+            "ERR_CRYPTO_INVALID_DIGEST",
+            &format!("Invalid digest: {digest}"),
+        ),
+        Ok(hash) => Ok(hash),
+    }
 }
 
 type ParsedPbkdf2Args = (Vec<u8>, Vec<u8>, u32, usize, HashAlgorithm);
@@ -61,14 +69,7 @@ fn parse_pbkdf2_args<'js>(
             Exception::throw_type(ctx, "The \"digest\" argument must be of type string")
         })?
         .to_string()?;
-    let hash_alg = HashAlgorithm::try_from(digest_str.as_str())
-        .map_err(|_| Exception::throw_type(ctx, &format!("Invalid digest: {digest_str}")))?;
-    if matches!(hash_alg, HashAlgorithm::Md5) {
-        return Err(Exception::throw_type(
-            ctx,
-            "Digest 'md5' is not supported for PBKDF2",
-        ));
-    }
+    let hash_alg = kdf_digest(ctx, &digest_str)?;
     Ok((pw, salt_bytes, iterations as u32, out_len, hash_alg))
 }
 
@@ -102,6 +103,7 @@ pub fn pbkdf2<'js>(
 ) -> Result<()> {
     let (pw, salt_bytes, iters, out_len, hash_alg) =
         parse_pbkdf2_args(&ctx, password, salt, iterations, keylen, digest)?;
+    let request = lexe_async_hooks::NativeRequest::new(&ctx, "PBKDF2REQUEST")?;
     ctx.clone().spawn_exit(async move {
         let res = tokio::task::spawn_blocking(move || {
             if out_len == 0 {
@@ -116,14 +118,17 @@ pub fn pbkdf2<'js>(
         .map_err(|e| format!("PBKDF2 task panicked: {e}"))
         .and_then(|r| r);
 
-        match res {
-            Ok(bytes) => {
-                let _: () = callback.call((Null.into_js(&ctx), Buffer(bytes)))?;
-            },
-            Err(msg) => {
-                let err = Exception::throw_message(&ctx, &msg).into_value(&ctx)?;
-                let _: () = callback.call((err,))?;
-            },
+        let _scope = request.enter()?;
+        let completion = match res {
+            Ok(bytes) => callback.call::<_, ()>((Null, Buffer(bytes))),
+            Err(msg) => callback.call::<_, ()>((Exception::from_message(ctx.clone(), &msg)?,)),
+        };
+        // Report while the native request's async context is still active.
+        if let Err(error) = completion {
+            lexe_context::report_callback_error(
+                &ctx,
+                rquickjs::CaughtError::from_error(&ctx, error),
+            );
         }
         Ok::<_, rquickjs::Error>(())
     })?;
@@ -139,100 +144,20 @@ struct ParsedScryptArgs {
     p: u32,
 }
 
-fn read_opt_u64<'js>(
-    ctx: &Ctx<'js>,
-    obj: &rquickjs::Object<'js>,
-    key: &str,
-) -> Result<Option<u64>> {
-    let val: Value = obj.get(key)?;
-    if val.is_undefined() || val.is_null() {
-        return Ok(None);
-    }
-    let Some(num) = val.as_number() else {
-        return throw_code_error(
-            ctx,
-            "TypeError",
-            "ERR_INVALID_ARG_TYPE",
-            &format!("The \"options.{key}\" property must be of type number"),
-        );
-    };
-    if !num.is_finite() || num < 0.0 || num.fract() != 0.0 {
-        return throw_code_error(
-            ctx,
-            "RangeError",
-            "ERR_OUT_OF_RANGE",
-            &format!("The value of \"options.{key}\" is out of range"),
-        );
-    }
-    Ok(Some(num as u64))
-}
-
 fn parse_scrypt_args<'js>(
     ctx: &Ctx<'js>,
     password: Value<'js>,
     salt: Value<'js>,
     keylen: i64,
-    options: Option<Value<'js>>,
+    options: rquickjs::Object<'js>,
 ) -> Result<ParsedScryptArgs> {
     let pw = value_to_bytes_with_encoding(ctx, &password, Some("utf8"), "password")?;
     let salt_bytes = value_to_bytes_with_encoding(ctx, &salt, Some("utf8"), "salt")?;
     let out_len = parse_non_neg_keylen(ctx, keylen)?;
-
-    let mut cost_n = DEFAULT_SCRYPT_N as u64;
-    let mut r = DEFAULT_SCRYPT_R as u64;
-    let mut p = DEFAULT_SCRYPT_P as u64;
-    let mut maxmem = DEFAULT_SCRYPT_MAXMEM;
-
-    if let Some(opt_val) = options {
-        if !opt_val.is_undefined() && !opt_val.is_null() {
-            let obj = opt_val.into_object().ok_or_else(|| {
-                Exception::throw_type(ctx, "The \"options\" argument must be of type object")
-            })?;
-            let opt_cost = read_opt_u64(ctx, &obj, "cost")?;
-            let opt_n = read_opt_u64(ctx, &obj, "N")?;
-            if opt_cost.is_some() && opt_n.is_some() {
-                return throw_code_error(
-                    ctx,
-                    "TypeError",
-                    "ERR_INVALID_ARG_VALUE",
-                    "Cannot specify both options.cost and options.N",
-                );
-            }
-            if let Some(v) = opt_cost.or(opt_n) {
-                cost_n = v;
-            }
-            let opt_bs = read_opt_u64(ctx, &obj, "blockSize")?;
-            let opt_r = read_opt_u64(ctx, &obj, "r")?;
-            if opt_bs.is_some() && opt_r.is_some() {
-                return throw_code_error(
-                    ctx,
-                    "TypeError",
-                    "ERR_INVALID_ARG_VALUE",
-                    "Cannot specify both options.blockSize and options.r",
-                );
-            }
-            if let Some(v) = opt_bs.or(opt_r) {
-                r = v;
-            }
-            let opt_par = read_opt_u64(ctx, &obj, "parallelization")?;
-            let opt_p = read_opt_u64(ctx, &obj, "p")?;
-            if opt_par.is_some() && opt_p.is_some() {
-                return throw_code_error(
-                    ctx,
-                    "TypeError",
-                    "ERR_INVALID_ARG_VALUE",
-                    "Cannot specify both options.parallelization and options.p",
-                );
-            }
-            if let Some(v) = opt_par.or(opt_p) {
-                p = v;
-            }
-            if let Some(v) = read_opt_u64(ctx, &obj, "maxmem")? {
-                maxmem = v;
-            }
-        }
-    }
-
+    let cost_n: u32 = options.get("N")?;
+    let r: u32 = options.get("r")?;
+    let p: u32 = options.get("p")?;
+    let maxmem: u64 = options.get("maxmem")?;
     if cost_n <= 1 || !cost_n.is_power_of_two() || r == 0 || p == 0 {
         return throw_code_error(
             ctx,
@@ -242,20 +167,18 @@ fn parse_scrypt_args<'js>(
         );
     }
     let log_n = cost_n.trailing_zeros() as u8;
-    let r_u32 =
-        u32::try_from(r).map_err(|_| Exception::throw_range(ctx, "Invalid scrypt blockSize"))?;
-    let p_u32 = u32::try_from(p)
-        .map_err(|_| Exception::throw_range(ctx, "Invalid scrypt parallelization"))?;
-
-    let mem_needed = 128u128
-        .saturating_mul(cost_n as u128)
-        .saturating_mul(r as u128);
-    if mem_needed > maxmem as u128 || ScryptParams::new(log_n, r_u32, p_u32).is_err() {
+    // V plus the input and the two scratch blocks, in bytes. Use
+    // wide arithmetic so an overflowing request cannot bypass maxmem.
+    let mem_needed = 128 * u128::from(r) * (u128::from(cost_n) + u128::from(p) + 2);
+    if u64::from(log_n) >= u64::from(r) * 16
+        || mem_needed > u128::from(maxmem)
+        || ScryptParams::new(log_n, r, p).is_err()
+    {
         return throw_code_error(
             ctx,
             "RangeError",
             "ERR_CRYPTO_INVALID_SCRYPT_PARAMS",
-            "Memory limit exceeded",
+            "Invalid scrypt params: memory limit exceeded",
         );
     }
 
@@ -264,8 +187,8 @@ fn parse_scrypt_args<'js>(
         salt: salt_bytes,
         keylen: out_len,
         log_n,
-        r: r_u32,
-        p: p_u32,
+        r,
+        p,
     })
 }
 
@@ -286,9 +209,9 @@ pub fn scrypt_sync<'js>(
     password: Value<'js>,
     salt: Value<'js>,
     keylen: i64,
-    options: Opt<Value<'js>>,
+    options: rquickjs::Object<'js>,
 ) -> Result<Buffer> {
-    let args = parse_scrypt_args(&ctx, password, salt, keylen, options.0)?;
+    let args = parse_scrypt_args(&ctx, password, salt, keylen, options)?;
     let out = run_scrypt(&args).or_throw(&ctx)?;
     Ok(Buffer(out))
 }
@@ -298,24 +221,18 @@ pub fn scrypt<'js>(
     password: Value<'js>,
     salt: Value<'js>,
     keylen: i64,
-    options_or_cb: Value<'js>,
-    cb_opt: Opt<Function<'js>>,
+    options: rquickjs::Object<'js>,
+    callback: Function<'js>,
 ) -> Result<()> {
-    let (options, callback) = if let Some(cb) = cb_opt.0 {
-        (Some(options_or_cb), cb)
-    } else {
-        let cb = options_or_cb.into_function().ok_or_else(|| {
-            Exception::throw_type(&ctx, "The \"callback\" argument must be of type function")
-        })?;
-        (None, cb)
-    };
     let args = parse_scrypt_args(&ctx, password, salt, keylen, options)?;
+    let request = lexe_async_hooks::NativeRequest::new(&ctx, "SCRYPTREQUEST")?;
     ctx.clone().spawn_exit(async move {
         let res = tokio::task::spawn_blocking(move || run_scrypt(&args))
             .await
             .map_err(|e| format!("scrypt task panicked: {e}"))
             .and_then(|r| r);
 
+        let _scope = request.enter()?;
         match res {
             Ok(bytes) => {
                 let _: () = callback.call((Null.into_js(&ctx), Buffer(bytes)))?;

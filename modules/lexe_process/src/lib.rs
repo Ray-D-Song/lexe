@@ -7,16 +7,14 @@ use std::time::UNIX_EPOCH;
 use std::sync::OnceLock;
 
 use lexe_events::{Emitter, EventEmitter};
-use lexe_hooking::{allocate_hook_resource_id, invoke_async_hook, HookType};
+use lexe_hooking::{allocate_hook_resource_id, init_async_resource};
 use lexe_utils::env_store::env_store_handle;
-use lexe_utils::provider::ProviderType;
 use lexe_utils::signals;
 
 use lexe_utils::primordials::{BasePrimordials, Primordial};
 pub use lexe_utils::sysinfo;
 use lexe_utils::{
     module::ModuleInfo,
-    result::ResultExt,
     sysinfo::{ARCH, PLATFORM},
     time, VERSION,
 };
@@ -34,6 +32,10 @@ use rquickjs::{
 
 pub static EXIT_CODE: AtomicU8 = AtomicU8::new(0);
 static EXITING: AtomicBool = AtomicBool::new(false);
+static SELF_SIGNAL: OnceLock<fn(i32)> = OnceLock::new();
+pub fn observe_self_signals(callback: fn(i32)) {
+    let _ = SELF_SIGNAL.set(callback);
+}
 static PROCESS_ARGV: OnceLock<Vec<String>> = OnceLock::new();
 
 pub static NO_WARNINGS: AtomicBool = AtomicBool::new(false);
@@ -41,9 +43,13 @@ pub static TRACE_WARNINGS: AtomicBool = AtomicBool::new(false);
 
 pub mod lifecycle;
 mod stats;
+#[cfg(unix)]
+mod unix;
 
 pub use stats::{
-    exec_argv, has_exec_flag, set_exec_argv, set_source_maps_default, set_worker_args,
+    allowed_env_flags, exec_argv, exec_option, has_exec_flag, inherited_env_flags, needs_value,
+    parse_env_content, set_env_flags, set_exec_argv, set_source_maps_default, set_title_writer,
+    set_worker_args, source_maps_default, visit_exec_options,
 };
 
 fn process_id() -> u32 {
@@ -72,6 +78,7 @@ pub fn argv() -> Vec<String> {
 }
 
 /// Node-compat identity advertised to ecosystem semver gates.
+const NODE_MODULE_VERSION: i32 = 137;
 const NODE_COMPAT_VERSION: &str = "24.3.0";
 
 const EVENT_EMITTER_METHODS: &[&str] = &[
@@ -118,6 +125,7 @@ const PROCESS_NAMED_EXPORTS: &[&str] = &[
     "allowedNodeEnvironmentFlags",
     "loadEnvFile",
     "getActiveResourcesInfo",
+    "_getActiveHandles",
     "setUncaughtExceptionCaptureCallback",
     "hasUncaughtExceptionCaptureCallback",
     "abort",
@@ -134,8 +142,13 @@ const PROCESS_NAMED_EXPORTS: &[&str] = &[
     "exitCode",
     "exit",
     "reallyExit",
+    "binding",
+    "moduleLoadList",
+    "_fatalException",
     "openStdin",
     "kill",
+    "_kill",
+    "_rawDebug",
     "nextTick",
     "stdin",
     "stdout",
@@ -159,6 +172,7 @@ const PROCESS_UNIX_EXPORTS: &[&str] = &[
     "getgroups",
     "setgroups",
     "initgroups",
+    "execve",
 ];
 
 #[cfg(feature = "napi")]
@@ -200,12 +214,9 @@ fn dlopen<'js>(
     Ok(())
 }
 
-fn tick_id(ctx: Ctx<'_>) -> Result<usize> {
-    if !lexe_hooking::is_async_tracking_active(&ctx) {
-        return Ok(0);
-    }
+fn tick_id<'js>(ctx: Ctx<'js>, resource: Object<'js>) -> Result<usize> {
     let uid = allocate_hook_resource_id();
-    invoke_async_hook(&ctx, HookType::Init, ProviderType::TickObject, uid)?;
+    init_async_resource(&ctx, "TickObject", uid, resource.into_value())?;
     Ok(uid)
 }
 
@@ -213,8 +224,22 @@ fn queue_tick<'js>(ctx: Ctx<'js>, cb: Function<'js>) -> Result<()> {
     lexe_utils::ctx::enqueue_host_job(ctx, cb, false)
 }
 
-fn fatal_exit<'js>(ctx: Ctx<'js>, message: String, error: Value<'js>) -> Result<()> {
+fn saved_error_stack(error: Value<'_>) -> Value<'_> {
+    // SAFETY: QuickJS returns an owned string or undefined in the same runtime.
+    unsafe {
+        Value::from_raw(
+            error.ctx().clone(),
+            rquickjs::qjs::JS_GetSavedErrorStack(error.as_raw()),
+        )
+    }
+}
+
+fn fatal_exit<'js>(ctx: Ctx<'js>, message: String, error: Value<'js>, status: i32) -> Result<()> {
     if let Some(worker) = lifecycle::WorkerExit::current(&ctx) {
+        if status == 6 {
+            lifecycle::set_exit_code(&ctx, Some(status));
+            return worker.terminate(&ctx, status, true);
+        }
         worker.fail(
             &ctx,
             error
@@ -225,13 +250,25 @@ fn fatal_exit<'js>(ctx: Ctx<'js>, message: String, error: Value<'js>) -> Result<
         return worker.terminate(&ctx, 1, false);
     }
     eprintln!("{message}");
-    exit(ctx.clone(), Opt(Some(Value::new_int(ctx, 1))))
+    if matches!(status, 1 | 7) && has_exec_flag("--abort-on-uncaught-exception") {
+        std::process::abort();
+    }
+    exit(ctx.clone(), Opt(Some(Value::new_int(ctx, status))))
 }
 
 fn cwd(ctx: Ctx<'_>) -> Result<String> {
-    env::current_dir()
-        .or_throw(&ctx)
-        .map(|path| path.to_string_lossy().to_string())
+    match env::current_dir() {
+        Ok(path) => Ok(path.to_string_lossy().into_owned()),
+        Err(error) => {
+            let code = io_error_code(&error);
+            let exception =
+                Exception::from_message(ctx.clone(), &format!("{code}: {error}, uv_cwd"))?;
+            exception.set("code", code)?;
+            exception.set("errno", -error.raw_os_error().unwrap_or(1))?;
+            exception.set("syscall", "uv_cwd")?;
+            Err(exception.throw())
+        },
+    }
 }
 
 /// Map `std::io::ErrorKind` to a Node-style system error code for `chdir`.
@@ -266,21 +303,15 @@ fn create_chdir_error<'js>(
 /// without implicit `String(value)` coercion (Node `ERR_INVALID_ARG_TYPE`).
 fn chdir(ctx: Ctx<'_>, path: Opt<Value<'_>>) -> Result<()> {
     require_main_thread(&ctx, "chdir")?;
-    let Some(value) = path.0 else {
-        return Err(Exception::throw_type(
+    let Some(value) = path.0.as_ref().and_then(Value::as_string) else {
+        return Err(lexe_utils::error::invalid_arg(
             &ctx,
-            "The \"directory\" argument must be of type string",
+            "directory",
+            "string",
+            path.0.as_ref(),
         ));
     };
-
-    let Some(js_string) = value.as_string() else {
-        return Err(Exception::throw_type(
-            &ctx,
-            "The \"directory\" argument must be of type string",
-        ));
-    };
-
-    let path = js_string.to_string()?;
+    let path = value.to_string()?;
 
     match env::set_current_dir(&path) {
         Ok(()) => Ok(()),
@@ -334,7 +365,10 @@ fn to_exit_code(ctx: &Ctx<'_>, value: &Value<'_>) -> Result<Option<i32>> {
     if number.fract() != 0.0 || number.abs() > 9_007_199_254_740_991.0 {
         return Err(out_of_range(
             ctx,
-            "The value of 'code' must be a safe integer",
+            &format!(
+                "The value of \"code\" is out of range. It must be an integer. Received {}",
+                value.get::<Coerced<String>>()?.0
+            ),
         ));
     }
     Ok(Some(number as i64 as i32))
@@ -342,6 +376,9 @@ fn to_exit_code(ctx: &Ctx<'_>, value: &Value<'_>) -> Result<Option<i32>> {
 
 /// Synchronously emit `process` `"exit"` without terminating the process.
 pub(crate) fn emit_exit<'js>(ctx: &Ctx<'js>, process: &Object<'js>, code: i32) -> Result<()> {
+    if process.get::<_, Option<bool>>("_exiting")?.unwrap_or(false) {
+        return Ok(());
+    }
     process.set("_exiting", true)?;
     let emit: Function = process.get("emit")?;
     let mut args = Args::new(ctx.clone(), 2);
@@ -366,10 +403,16 @@ fn exit(ctx: Ctx<'_>, code: Opt<Value<'_>>) -> Result<()> {
         std::process::exit(code);
     }
 
-    let process: Object = ctx.globals().get("process")?;
+    let process = process_object(&ctx)?;
     let _ = lifecycle::run_finalization_phase(&ctx, "exit");
-    let _ = emit_exit(&ctx, &process, code);
-    std::process::exit(code)
+    emit_exit(&ctx, &process, code)?;
+    let really_exit: Function = process.get("reallyExit")?;
+    let result = really_exit.call::<_, ()>((
+        rquickjs::prelude::This(process),
+        lifecycle::current_exit_code(&ctx),
+    ));
+    EXITING.store(false, Ordering::SeqCst);
+    result
 }
 
 fn really_exit(ctx: Ctx<'_>, code: Opt<Value<'_>>) -> Result<()> {
@@ -385,7 +428,7 @@ fn really_exit(ctx: Ctx<'_>, code: Opt<Value<'_>>) -> Result<()> {
 }
 
 fn open_stdin(ctx: Ctx<'_>) -> Result<Value<'_>> {
-    let process: Object = ctx.globals().get("process")?;
+    let process = process_object(&ctx)?;
     process.get("stdin")
 }
 
@@ -414,7 +457,7 @@ fn process_abort(ctx: Ctx<'_>) -> Result<()> {
 /// Use the same monitor, capture and exception listeners as nextTick and
 /// promise rejection checkpoints for exceptions from native callbacks.
 pub fn dispatch_uncaught_exception<'js>(ctx: &Ctx<'js>, error: Value<'js>) -> bool {
-    let Ok(process) = ctx.globals().get::<_, Object>("process") else {
+    let Ok(process) = process_object(ctx) else {
         return false;
     };
     let Ok(key) = rquickjs::Symbol::new_global(ctx.clone(), "lexe.fatalException") else {
@@ -433,6 +476,24 @@ pub fn dispatch_uncaught_exception<'js>(ctx: &Ctx<'js>, error: Value<'js>) -> bo
     true
 }
 
+/// Keep native callbacks and the module export bound to the original
+/// process even if guest code replaces globalThis.process.
+fn process_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    ctx.globals()
+        .get(rquickjs::Symbol::new_global(ctx.clone(), "lexe.process")?)
+}
+
+fn change_timezone(ctx: &Ctx<'_>, value: Option<&str>) {
+    if stats::worker_argv().is_none() {
+        let change = ctx
+            .userdata::<lexe_utils::env_store::TimeZoneChange>()
+            .map(|hook| hook.0);
+        if let Some(change) = change {
+            change(ctx, value)
+        }
+    }
+}
+
 fn build_env_proxy<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
     let h_get = env_store_handle(ctx);
     let h_set = env_store_handle(ctx);
@@ -445,17 +506,31 @@ fn build_env_proxy<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
         let guard = map.read().unwrap();
         Ok::<Option<String>, Error>(guard.get(&key).cloned())
     })?;
-    let env_set = Function::new(ctx.clone(), move |key: String, val: String| {
-        let map = h_set.0.read().unwrap().clone();
-        map.write().unwrap().insert(key, val);
-        Ok::<(), Error>(())
-    })?;
+    let env_set = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'_>, key: String, val: String| {
+            let map = h_set.0.read().unwrap().clone();
+            if !key.is_empty() && !key.contains('=') && !key.contains('\0') {
+                let value = val
+                    .split_once('\0')
+                    .map_or_else(|| val.clone(), |(head, _)| head.to_owned());
+                if key == "TZ" {
+                    change_timezone(&ctx, Some(&value));
+                }
+                map.write().unwrap().insert(key, value);
+            }
+            Ok::<(), Error>(())
+        },
+    )?;
     let env_has = Function::new(ctx.clone(), move |key: String| {
         let map = h_has.0.read().unwrap().clone();
         let guard = map.read().unwrap();
         Ok::<bool, Error>(guard.contains_key(&key))
     })?;
-    let env_del = Function::new(ctx.clone(), move |key: String| {
+    let env_del = Function::new(ctx.clone(), move |ctx: Ctx<'_>, key: String| {
+        if key == "TZ" {
+            change_timezone(&ctx, None);
+        }
         let map = h_del.0.read().unwrap().clone();
         map.write().unwrap().remove(&key);
         Ok::<(), Error>(())
@@ -468,28 +543,30 @@ fn build_env_proxy<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
 
     let factory: Function = ctx.eval(
         r#"(function(getFn, setFn, hasFn, delFn, keysFn) {
+          const { getOwnPropertyDescriptor, defineProperty } = Reflect;
+          const { hasOwn } = Object;
           return new Proxy({}, {
-            get(t, p) { return typeof p === "string" ? getFn(p) : Reflect.get(t, p); },
-            set(_t, p, v) { if (typeof p === "string") setFn(p, String(v)); return true; },
-            has(t, p) { return typeof p === "string" ? hasFn(p) : Reflect.has(t, p); },
-            deleteProperty(t, p) { if (typeof p === "string") delFn(p); else return Reflect.deleteProperty(t, p); return true; },
+            get(t, p) { return typeof p === "string" && hasFn(p) ? getFn(p) : t[p]; },
+            set(_t, p, v) { if (typeof p === "symbol") throw new TypeError("Cannot convert a Symbol value to a string"); setFn(p, `${v}`); return true; },
+            has(t, p) { return (typeof p === "string" && hasFn(p)) || p in t; },
+            deleteProperty(t, p) { if (typeof p === "string") delFn(p); else return delete t[p]; return true; },
             ownKeys() { return keysFn(); },
             getOwnPropertyDescriptor(t, p) {
-              if (typeof p !== "string") return Reflect.getOwnPropertyDescriptor(t, p);
+              if (typeof p !== "string") return getOwnPropertyDescriptor(t, p);
               const v = getFn(p);
               return v === undefined ? undefined : { value: v, writable: true, enumerable: true, configurable: true };
             },
             defineProperty(t, p, desc) {
-              if (typeof p !== "string") return Reflect.defineProperty(t, p, desc);
-              if (!Object.hasOwn(desc, "value") || !desc.configurable || !desc.enumerable || !desc.writable) {
-                const reason = Object.hasOwn(desc, "get") || Object.hasOwn(desc, "set")
+              if (typeof p !== "string") return defineProperty(t, p, desc);
+              if (!hasOwn(desc, "value") || !desc.configurable || !desc.enumerable || !desc.writable) {
+                const reason = hasOwn(desc, "get") || hasOwn(desc, "set")
                   ? "does not accept an accessor(getter/setter) descriptor"
                   : "only accepts a configurable, writable, and enumerable data descriptor";
                 throw Object.assign(new TypeError("'process.env' " + reason), {
                   code: "ERR_INVALID_OBJECT_DEFINE_PROPERTY"
                 });
               }
-              setFn(p, String(desc.value));
+              setFn(p, `${desc.value}`);
               return true;
             },
           });
@@ -519,26 +596,6 @@ fn getegid() -> u32 {
 }
 
 #[cfg(unix)]
-fn setuid(id: u32) -> i32 {
-    unsafe { libc::setuid(id) }
-}
-
-#[cfg(unix)]
-fn setgid(id: u32) -> i32 {
-    unsafe { libc::setgid(id) }
-}
-
-#[cfg(unix)]
-fn seteuid(id: u32) -> i32 {
-    unsafe { libc::seteuid(id) }
-}
-
-#[cfg(unix)]
-fn setegid(id: u32) -> i32 {
-    unsafe { libc::setegid(id) }
-}
-
-#[cfg(unix)]
 fn getgroups(ctx: Ctx<'_>) -> Result<Vec<u32>> {
     let len = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
     if len < 0 {
@@ -559,82 +616,31 @@ fn getgroups(ctx: Ctx<'_>) -> Result<Vec<u32>> {
     Ok(out)
 }
 
-#[cfg(unix)]
-fn resolve_gid(ctx: &Ctx<'_>, val: Value<'_>) -> Result<libc::gid_t> {
-    if let Some(n) = val.as_int() {
-        return Ok(n as libc::gid_t);
-    }
-    if let Some(f) = val.as_number() {
-        if f.is_finite() && f >= 0.0 {
-            return Ok(f as libc::gid_t);
-        }
-    }
-    if let Some(s) = val.as_string() {
-        let name = s.to_string()?;
-        let cname = std::ffi::CString::new(name.as_str())
-            .map_err(|_| Exception::throw_type(ctx, "group name contains NUL bytes"))?;
-        let grp = unsafe { libc::getgrnam(cname.as_ptr()) };
-        if grp.is_null() {
-            return Err(Exception::throw_message(
-                ctx,
-                &format!("setgroups: group '{name}' does not exist"),
-            ));
-        }
-        return Ok(unsafe { (*grp).gr_gid });
-    }
-    Err(Exception::throw_type(
-        ctx,
-        "group argument must be a number or string",
-    ))
-}
+#[derive(rquickjs::JsLifetime)]
+struct SyncWarning<'js>(Function<'js>);
 
-#[cfg(unix)]
-fn setgroups<'js>(ctx: Ctx<'js>, groups: Array<'js>) -> Result<()> {
-    let mut gids = Vec::with_capacity(groups.len());
-    for item in groups.iter::<Value>() {
-        gids.push(resolve_gid(&ctx, item?)?);
-    }
-    let rc = unsafe { libc::setgroups(gids.len() as _, gids.as_ptr()) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(Exception::throw_message(&ctx, &format!("setgroups: {err}")));
+/// Startup diagnostics must be delivered before a fatal compile error can
+/// terminate the process. Share warning policy with process.emitWarning.
+pub fn emit_warning_sync(ctx: &Ctx<'_>, message: &str) -> Result<()> {
+    let emit = ctx.userdata::<SyncWarning>().map(|w| w.0.clone());
+    if let Some(emit) = emit {
+        emit.call::<_, ()>((message,))?;
     }
     Ok(())
 }
 
-#[cfg(unix)]
-fn initgroups<'js>(ctx: Ctx<'js>, user: Value<'js>, extra_group: Value<'js>) -> Result<()> {
-    let gid = resolve_gid(&ctx, extra_group)?;
-    let uname = if let Some(s) = user.as_string() {
-        s.to_string()?
-    } else if let Some(uid) = user.as_int() {
-        let pw = unsafe { libc::getpwuid(uid as libc::uid_t) };
-        if pw.is_null() {
-            return Err(Exception::throw_message(
-                &ctx,
-                &format!("initgroups: uid {uid} not found"),
-            ));
+#[derive(rquickjs::JsLifetime)]
+struct ModuleLoads<'js>(Array<'js>);
+
+pub fn record_builtin_load(ctx: &Ctx<'_>, name: &str) {
+    if let Some(entries) = ctx.userdata::<ModuleLoads>().map(|v| v.0.clone()) {
+        // A sealed diagnostic list cannot prevent an actual module load.
+        if let Err(err) = entries.set(entries.len(), format!("NativeModule {name}")) {
+            if err.is_exception() {
+                ctx.catch();
+            }
         }
-        unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }
-            .to_string_lossy()
-            .into_owned()
-    } else {
-        return Err(Exception::throw_type(
-            &ctx,
-            "user argument must be a string or number",
-        ));
-    };
-    let cuser = std::ffi::CString::new(uname.as_str())
-        .map_err(|_| Exception::throw_type(&ctx, "user contains NUL bytes"))?;
-    let rc = unsafe { libc::initgroups(cuser.as_ptr(), gid as _) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(Exception::throw_message(
-            &ctx,
-            &format!("initgroups: {err}"),
-        ));
     }
-    Ok(())
 }
 
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
@@ -658,21 +664,48 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     let process = Object::from_value(process_class.into_value())?;
 
     let process_versions = Object::new(ctx.clone())?;
-    process_versions.set("lexe", VERSION)?;
-    process_versions.set("node", NODE_COMPAT_VERSION)?;
-    process_versions.set("sqlite", "3.50.1")?;
+    // Report the compatibility ABI alongside the actual runtime. Consumers
+    // use component names (particularly v8 and openssl) as feature probes.
+    let version = |name: &str, value: &str| {
+        process_versions.prop(name, Property::from(value).enumerable().configurable())
+    };
+    version("node", NODE_COMPAT_VERSION)?;
+    version("lexe", VERSION)?;
+    let qjs_version = unsafe { std::ffi::CStr::from_ptr(rquickjs::qjs::JS_GetVersion()) };
+    version("quickjs", &qjs_version.to_string_lossy())?;
+    version("modules", &NODE_MODULE_VERSION.to_string())?;
+    #[cfg(feature = "napi")]
+    version("napi", &lexe_napi::NAPI_VERSION.to_string())?;
+    version("cjs_module_lexer", "2.1.0")?;
+    version("sqlite", "3.50.1")?;
 
+    if let Some(n) = stats::exec_option("--stack-trace-limit").and_then(|n| n.parse::<i32>().ok()) {
+        globals
+            .get::<_, Object>("Error")?
+            .set("stackTraceLimit", n.max(0))?;
+    }
+    if stats::has_exec_flag("--disallow-code-generation-from-strings") {
+        unsafe {
+            rquickjs::qjs::JS_SetCodegenFromStrings(ctx.as_raw().as_ptr(), false);
+        }
+    }
     let hr_time = Function::new(ctx.clone(), hr_time)?;
     hr_time.set("bigint", Func::from(hr_time_big_int))?;
 
     let release = Object::new(ctx.clone())?;
-    release.prop("name", Property::from("lexe").enumerable())?;
+    release.prop("name", Property::from("lexe").enumerable().configurable())?;
 
     let mut args: Vec<String> = argv();
     let is_worker = stats::worker_argv().is_some();
 
     if let Some(arg) = args.get(1) {
-        if !is_worker && args.len() >= 3 && (arg == "-e" || arg == "--eval") {
+        if !is_worker
+            && args.len() >= 3
+            && matches!(
+                arg.as_str(),
+                "-e" | "--eval" | "-p" | "--print" | "-pe" | "-ep"
+            )
+        {
             args.remove(1);
             args.remove(1);
         }
@@ -683,24 +716,30 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     let initial_argv0 = args.first().cloned().unwrap_or_default();
     stats::init_title(initial_argv0.clone());
 
+    globals.prop(
+        rquickjs::Symbol::new_global(ctx.clone(), "lexe.envProxy")?,
+        Property::from(env_proxy.clone()),
+    )?;
+    let loads = Array::new(ctx.clone())?;
+    let _ = ctx.store_userdata(ModuleLoads(loads.clone()));
+    process.prop(
+        "moduleLoadList",
+        Property::from(loads).enumerable().configurable(),
+    )?;
     process.set("env", env_proxy)?;
     process.set("cwd", Func::from(cwd))?;
     process.set("chdir", Func::from(chdir))?;
     process.set("argv0", initial_argv0.clone())?;
     process.set("execPath", stats::exec_path(&initial_argv0))?;
     process.set("execArgv", stats::exec_argv())?;
-    if is_worker {
-        process.set(
-            "execve",
-            Func::from(|ctx: Ctx<'_>| -> Result<()> {
-                Err(stats::throw_coded(
-                    &ctx,
-                    true,
-                    "ERR_WORKER_UNSUPPORTED_OPERATION",
-                    "process.execve() is not supported in workers",
-                ))
-            }),
-        )?;
+    for (option, key) in [
+        ("--no-deprecation", "noDeprecation"),
+        ("--trace-deprecation", "traceDeprecation"),
+        ("--throw-deprecation", "throwDeprecation"),
+    ] {
+        if has_exec_flag(option) {
+            process.set(key, true)?;
+        }
     }
     // Lexe-legacy name kept for compatibility (ordinary writable data property).
     // Prefer process.pid for Node compatibility.
@@ -722,9 +761,20 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     process.set("hrtime", hr_time)?;
     process.set("uptime", Func::from(uptime))?;
     process.set("abort", Func::from(process_abort))?;
-    process.set("release", release)?;
-    process.set("version", format!("v{NODE_COMPAT_VERSION}"))?;
-    process.set("versions", process_versions)?;
+    process.prop(
+        "release",
+        Property::from(release).enumerable().configurable(),
+    )?;
+    process.prop(
+        "version",
+        Property::from(format!("v{NODE_COMPAT_VERSION}"))
+            .enumerable()
+            .configurable(),
+    )?;
+    process.prop(
+        "versions",
+        Property::from(process_versions).enumerable().configurable(),
+    )?;
 
     let mem_fn = Function::new(ctx.clone(), stats::memory_usage)?;
     mem_fn.set("rss", Func::from(stats::memory_usage_rss))?;
@@ -744,7 +794,9 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
             },
             |ctx, value: Coerced<String>| {
                 let _ctx: Ctx<'_> = ctx;
-                stats::set_title(value.0);
+                if stats::worker_argv().is_none() {
+                    stats::set_title(value.0);
+                }
                 Ok::<(), Error>(())
             },
         )
@@ -783,6 +835,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         write_report_fn,
         iso_start,
         stats::glibc_version_runtime(),
+        lexe_utils::error::validators(ctx)?,
     ))?;
 
     process.prop(
@@ -800,15 +853,28 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
                 Ok::<_, Error>(())
             },
         )
-        .configurable()
         .enumerable(),
     )?;
     process.set("exit", Func::from(exit))?;
+    if has_exec_flag("--trace-exit") {
+        let wrap: Function = ctx.eval(r#"((proc, threadId) => {
+            const terminate = proc.exit;
+            const origin = threadId ? "(node:" + proc.pid + ", thread:" + threadId + ")" : "(node:" + proc.pid + ")";
+            proc.exit = function exit(...args) {
+                proc._rawDebug(origin + " WARNING: Exited the environment with code " +
+                    (args[0] ?? proc.exitCode ?? 0) + "\n" + new Error().stack);
+                return terminate(...args);
+            };
+        })"#)?;
+        wrap.call::<_, ()>((process.clone(), stats::worker_thread_id()))?;
+    }
     process.set("reallyExit", Func::from(really_exit))?;
     process.set("openStdin", Func::from(open_stdin))?;
     let warning: Function = ctx.eval(
         r#"
-        ((proc, silent, trace) => function emitWarning(warning, type, code) {
+        ((proc, silent, trace, writeWarning, disabled, sync) => {
+          const isDisabled = disabled.includes.bind(disabled);
+          return function emitWarning(warning, type, code) {
             if (proc.noDeprecation && type === "DeprecationWarning") return;
             let detail;
             if (type !== null && typeof type === "object" && !Array.isArray(type)) {
@@ -842,21 +908,24 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
             if (deprecated && proc.throwDeprecation) {
                 return proc.nextTick(() => { throw error; });
             }
-            proc.nextTick(() => {
-                if (!silent && proc.env.NODE_NO_WARNINGS !== "1" && !(deprecated && proc.noDeprecation)) {
+            const deliver = () => {
+                if (!silent && !isDisabled(error.name) && !isDisabled(error.code) && proc.env.NODE_NO_WARNINGS !== "1" && !(deprecated && proc.noDeprecation)) {
                     const code = error.code == null ? "" : "[" + error.code + "] ";
                     let text = "(node:" + proc.pid + ") " + code + error.name + ": " + error.message;
-                    if (trace && typeof error.stack === "string") {
+                    if ((trace || (deprecated && proc.traceDeprecation)) && typeof error.stack === "string") {
                         const frames = error.stack.split("\n").filter(line =>
                             /^\s+at /.test(line) && !/^\s+at emitWarning /.test(line));
                         for (const frame of frames) {
                             text += "\n" + frame.replace(/at <anonymous> \((.+\.c?js:\d+:\d+)\)/, "at Object.<anonymous> ($1)");
                         }
                     }
-                    proc.stderr.write(text + "\n");
+                    if (!writeWarning(text)) proc.stderr.write(text + "\n");
                 }
                 proc.emit("warning", error);
-            });
+            };
+            if (sync) deliver();
+            else proc.nextTick(deliver);
+          };
         })
     "#,
     )?;
@@ -870,11 +939,62 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     } else {
         TRACE_WARNINGS.load(Ordering::Relaxed)
     };
-    let emit_warning: Function = warning.call((process.clone(), silent, trace))?;
+    let redirect = exec_option("--redirect-warnings")
+        .or_else(|| env::var("NODE_REDIRECT_WARNINGS").ok())
+        .filter(|s| !s.is_empty());
+    let write_warning = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'_>, text: String| -> Result<bool> {
+            use std::io::Write;
+            let Some(path) = redirect.as_ref() else {
+                return Ok(false);
+            };
+            lexe_utils::permissions::ensure_fs_write(&ctx, path)?;
+            Ok(std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut file| writeln!(file, "{text}"))
+                .is_ok())
+        },
+    )?;
+    let mut disabled = vec![];
+    visit_exec_options(|name, val| {
+        if let ("--disable-warning", Some(v)) = (name, val) {
+            disabled.push(v.to_owned())
+        }
+    });
+    let disabled = rquickjs::IntoJs::into_js(disabled, ctx)?;
+    let sync_warning: Function = warning.call((
+        process.clone(),
+        silent,
+        trace,
+        write_warning.clone(),
+        disabled.clone(),
+        true,
+    ))?;
+    let _ = ctx.store_userdata(SyncWarning(sync_warning));
+    let emit_warning: Function = warning.call((
+        process.clone(),
+        silent,
+        trace,
+        write_warning,
+        disabled,
+        false,
+    ))?;
     process.set("emitWarning", emit_warning)?;
     process.set(
-        "kill",
-        Func::from(|ctx, pid, signal| signals::kill(&ctx, pid, signal)),
+        "_kill",
+        Func::from(|ctx, pid, signal| {
+            signals::kill(&ctx, pid, signal, false).map(|_| {
+                if pid == process_id() as i32 && signal > 0 {
+                    if let Some(notify) = SELF_SIGNAL.get() {
+                        notify(signal)
+                    }
+                }
+                0i32
+            })
+        }),
     )?;
 
     #[cfg(unix)]
@@ -883,14 +1003,34 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         process.set("getgid", Func::from(getgid))?;
         process.set("geteuid", Func::from(geteuid))?;
         process.set("getegid", Func::from(getegid))?;
-        process.set("setuid", Func::from(setuid))?;
-        process.set("setgid", Func::from(setgid))?;
-        process.set("seteuid", Func::from(seteuid))?;
-        process.set("setegid", Func::from(setegid))?;
         process.set("getgroups", Func::from(getgroups))?;
-        process.set("setgroups", Func::from(setgroups))?;
-        process.set("initgroups", Func::from(initgroups))?;
+        process.set("setgroups", Func::from(unix::setgroups))?;
+        process.set("initgroups", Func::from(unix::initgroups))?;
+        process.set("execve", Func::from(unix::execve))?;
     }
+    #[cfg(unix)]
+    let set_id = Function::new(ctx.clone(), unix::set_id)?;
+    #[cfg(not(unix))]
+    let set_id = Value::new_undefined(ctx.clone());
+    let mut options = rquickjs::context::EvalOptions::default();
+    options.filename = Some("node:internal/process/per_thread".into());
+    let install: Function = ctx.eval_with_options(include_str!("platform.js"), options)?;
+    install.call::<_, ()>((
+        process.clone(),
+        lexe_utils::error::validators(ctx)?,
+        Func::from(|v| signals::parse_signal(Some(v))),
+        Func::from(|message: String| {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{message}");
+        }),
+        set_id,
+    ))?;
+
+    let handles: Function = ctx.eval(include_str!("active_handles.js"))?;
+    let register: Function =
+        handles.call((process.clone(), Func::from(stats::active_handle_ids)))?;
+    ctx.store_userdata(lexe_utils::event_loop::RegisterHandle(register))
+        .map_err(|_| Exception::throw_message(ctx, "Failed to initialize active handles"))?;
 
     let install_ticks: Function = ctx.eval(include_str!("next_tick.js"))?;
     install_ticks.call::<_, ()>((
@@ -898,6 +1038,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         Func::from(queue_tick),
         Func::from(tick_id),
         Func::from(fatal_exit),
+        Func::from(saved_error_stack),
     ))?;
 
     #[cfg(feature = "napi")]
@@ -913,9 +1054,16 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         let install: Function = ctx.eval(include_str!("stdin.js"))?;
         install.call::<_, ()>((process.clone(), stdin))?;
     }
-    process.set("stdout", lexe_tty::WriteStream::new(ctx.clone(), 1)?)?;
-    process.set("stderr", lexe_tty::WriteStream::new(ctx.clone(), 2)?)?;
+    for (name, fd) in [("stdout", 1), ("stderr", 2)] {
+        let stream = lexe_tty::WriteStream::new(ctx.clone(), fd)?;
+        stream.set("_isStdio", true)?;
+        process.set(name, stream)?;
+    }
 
+    globals.prop(
+        rquickjs::Symbol::new_global(ctx.clone(), "lexe.process")?,
+        Property::from(process.clone()),
+    )?;
     globals.set("process", process)?;
 
     Ok(())
@@ -924,7 +1072,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
 pub struct ProcessModule;
 
 const PROCESS_EXTRAS_JS: &str = r#"(function () {
-  return function installProcessExtras(proc, initialSourceMapsEnabled, writeReportHost, startMs, glibcVersionRuntime) {
+  return function installProcessExtras(proc, initialSourceMapsEnabled, writeReportHost, startMs, glibcVersionRuntime, validators) {
     "use strict";
 
     // --- Uncaught exception capture callback ---
@@ -939,19 +1087,25 @@ const PROCESS_EXTRAS_JS: &str = r#"(function () {
         return true;
       },
     });
+    Object.defineProperty(proc, Symbol.for("lexe.checkDomain"), {
+      value() {
+        if (captureCallback === null) return;
+        const error = new Error("A callback was registered through process.setUncaughtExceptionCaptureCallback(), which is mutually exclusive with using the `domain` module");
+        error.code = "ERR_DOMAIN_CALLBACK_NOT_AVAILABLE";
+        throw error;
+      },
+    });
     proc.setUncaughtExceptionCaptureCallback = function setUncaughtExceptionCaptureCallback(fn) {
-      if (fn === null || fn === undefined) {
+      if (fn === null) {
         captureCallback = null;
         return;
       }
       if (typeof fn !== "function") {
-        const err = new TypeError('The "fn" argument must be of type function or null');
-        err.code = "ERR_INVALID_ARG_TYPE";
-        throw err;
+        throw validators.invalidType("fn","of type function or null",fn);
       }
       if (captureCallback !== null) {
         const err = new Error(
-          "process.setUncaughtExceptionCaptureCallback() called while a capture callback is already active"
+          "process.setupUncaughtExceptionCapture() was called while a capture callback was already active"
         );
         err.code = "ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET";
         throw err;
@@ -979,6 +1133,9 @@ const PROCESS_EXTRAS_JS: &str = r#"(function () {
       if (typeof val !== "boolean") {
         const err = new TypeError('The "val" argument must be of type boolean');
         err.code = "ERR_INVALID_ARG_TYPE";
+        Object.defineProperty(err, "toString", {
+          value() {return this.name+" ["+this.code+"]: "+this.message;}, configurable:true, writable:true
+        });
         throw err;
       }
       const prev = proc[symSourceMaps] || { nodeModules: false, generatedCode: false };
@@ -998,16 +1155,13 @@ const PROCESS_EXTRAS_JS: &str = r#"(function () {
     });
 
     // --- process.ref() / process.unref() ---
-    proc.ref = function ref(maybeRefable) {
-      if (maybeRefable && typeof maybeRefable.ref === "function") {
-        maybeRefable.ref();
-      }
-    };
-    proc.unref = function unref(maybeRefable) {
-      if (maybeRefable && typeof maybeRefable.unref === "function") {
-        maybeRefable.unref();
-      }
-    };
+    for (const method of ["ref", "unref"]) {
+      const symbol = Symbol.for("nodejs." + method);
+      proc[method] = (target) => {
+        const fn = target?.[symbol] ?? target?.[method];
+        if (typeof fn === "function") fn.call(target);
+      };
+    }
 
     // --- process.finalization ---
     const entries = [];
@@ -1189,8 +1343,7 @@ impl ModuleDef for ProcessModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-        let globals = ctx.globals();
-        let process: Object = globals.get("process")?;
+        let process = process_object(ctx)?;
 
         // Only export the fixed declared surface. Do not iterate runtime keys —
         // user-added enumerable properties must not break module evaluation.

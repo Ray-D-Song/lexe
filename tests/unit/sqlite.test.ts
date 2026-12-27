@@ -865,3 +865,86 @@ describe("enableDefensive and limits", () => {
     }
   });
 });
+
+it("decodes database and backup file URLs before use and rejects encoded null bytes", async () => {
+  const fs = require("node:fs");
+  const { pathToFileURL } = require("node:url");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-db-"));
+  const file = path.join(dir, "input #1.db");
+  const dest = path.join(dir, "copy %2.db");
+  const db = new DatabaseSync(pathToFileURL(file));
+  try {
+    db.exec("CREATE TABLE t(x); INSERT INTO t VALUES (2), (3)");
+    db.aggregate("sum_x", {
+      start: 0,
+      step: (total: number, x) => total + (x as number),
+      inverse: (total: number, x, y) => total - (x as number) - (y as number),
+    });
+    expect(db.prepare("SELECT sum_x(x, 0) AS n FROM t").get()?.n).toBe(5);
+    await backup(db, pathToFileURL(dest));
+    expect(fs.readdirSync(dir).sort()).toEqual(["copy %2.db", "input #1.db"]);
+    const nul = new URL(pathToFileURL(file).href + "%00");
+    expect(() => new DatabaseSync(nul)).toThrow(/without null bytes/);
+    expect(() => backup(db, nul)).toThrow(/without null bytes/);
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("validates the SQLite receiver and open state before converting missing arguments", () => {
+  const { throws } = require("node:assert/strict");
+  const db = new DatabaseSync(":memory:", { open: false });
+  throws(() => (DatabaseSync as any)(), { code: "ERR_CONSTRUCT_CALL_REQUIRED" });
+  throws(() => (db as any).exec(), { code: "ERR_INVALID_STATE" });
+  db.open();
+  try {
+    throws(() => (db as any).prepare(), { code: "ERR_INVALID_ARG_TYPE" });
+    throws(() => (db as any).function("f", null, () => 0), { code: "ERR_INVALID_ARG_TYPE" });
+    throws(() => (db as any).aggregate("f", { step() {} }), { code: "ERR_INVALID_ARG_TYPE" });
+  } finally {
+    db.close();
+  }
+});
+
+it("opens Web Storage lazily and keeps UTF-16 keys, session data and quota isolated", async () => {
+  const fs = require("node:fs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-storage-"));
+  const file = path.join(dir, "store.sqlite");
+  const run = (source: string) => spawnCapture(process.execPath, [
+    "--experimental-webstorage", "--localstorage-file", file, "-e", source,
+  ]);
+  try {
+    const first = await run(`
+      const assert = require('node:assert/strict');
+      const s = localStorage;
+      assert.ok(s instanceof Storage);
+      assert.equal(require('node:fs').existsSync(${JSON.stringify(file)}), false);
+      sessionStorage.name = 'session';
+      s.name = 'disk';
+      s['𠜎'] = '\\ud800';
+      s.setItem('getItem', 'key');
+      assert.equal(s.getItem('getItem'), 'key');
+      assert.deepEqual(Object.keys(s).sort(), ['name', '𠜎'].sort());
+      assert.equal(s.length, 3);
+      assert.throws(() => { s.name = 'a'.repeat(5242880); }, { name: 'QuotaExceededError' });
+      assert.equal(s.name, 'disk');
+      assert.equal(sessionStorage.name, 'session');
+    `);
+    expect(first.code).toBe(0);
+    expect(first.stderr).toMatch(/ExperimentalWarning: Web Storage/);
+    const second = await run(`
+      const s = localStorage;
+      console.log([s.name, s['𠜎'].charCodeAt(0), sessionStorage.length].join(','));
+      delete s.name;
+      s.removeItem('getItem');
+      console.log(s.key(0), s.getItem('name'));
+      s.clear();
+      console.log(s.length);
+    `);
+    expect(second.code).toBe(0);
+    expect(second.stdout).toBe("disk,55296,0\n𠜎 null\n0\n");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

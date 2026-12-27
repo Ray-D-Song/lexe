@@ -90,12 +90,14 @@ pub fn decode_to_js<'js>(
 ) -> Result<Value<'js>> {
     let max = super::MAX_STRING_LENGTH as usize;
     let too_long = || {
-        throw_coded(
-            ctx,
-            false,
-            "ERR_STRING_TOO_LONG",
-            format!("Cannot create a string longer than 0x{max:x} characters"),
-        )
+        let message = format!("Cannot create a string longer than 0x{max:x} characters");
+        let primordials = BasePrimordials::get(ctx).expect("primordials");
+        let err: Object = primordials
+            .constructor_error
+            .construct((message,))
+            .expect("error");
+        err.set("code", "ERR_STRING_TOO_LONG").expect("code");
+        ctx.throw(err.into_value())
     };
     if matches!(encoding, NodeEncoding::Utf8) {
         // Valid UTF-8 can be passed directly to QuickJS. In the usual case

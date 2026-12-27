@@ -7,7 +7,7 @@
 //
 // Evaluated once per context; the returned object's properties are attached to
 // the `Module` constructor and exported from `node:module`.
-(function () {
+(function (extractSourceMapURLMagicComment) {
   "use strict";
 
   const load = (name) => globalThis.require(name);
@@ -19,6 +19,10 @@
       enumerable: true,
       configurable: true,
       writable: true,
+    });
+    Object.defineProperty(error,"toString",{
+      value(){return this.name + " [" + this.code + "]: " + this.message;},
+      configurable:true,writable:true
     });
     return error;
   }
@@ -290,7 +294,6 @@
   // ------------------------------------------------------- source map support
 
   const kLeadingProtocol = /^\w+:\/\//;
-  const kSourceMappingURLMagicComment = /\/[*/]#\s+sourceMappingURL=(?<sourceMappingURL>[^\s]+)/g;
   const kNodeModulesRE = /^(?:.*)[\\/]node_modules[\\/]/;
 
   const kSourceMapsSym = Symbol.for("lexe.sourceMapsSupport");
@@ -331,15 +334,6 @@
 
   function isUnderNodeModules(filename) {
     return Boolean(filename) && kNodeModulesRE.exec(filename) !== null;
-  }
-
-  function extractSourceMapURLMagicComment(content) {
-    let match;
-    let lastMatch;
-    kSourceMappingURLMagicComment.lastIndex = 0;
-    while ((match = kSourceMappingURLMagicComment.exec(content))) lastMatch = match;
-    if (lastMatch == null) return null;
-    return lastMatch.groups.sourceMappingURL;
   }
 
   function lineLengths(content) {
@@ -408,9 +402,15 @@
 
   const sourceMapCache = new Map();
 
-  // Node fills its cache from the CJS/ESM loaders while support is enabled.
-  // Lexe's loaders do not feed it, so a lookup that misses reads the file on
-  // demand, and only while support is enabled.
+  // The TypeScript loader transforms in memory. The original file on disk
+  // cannot supply the mappings for this generated code.
+  function cacheSourceMap(url, mappings) {
+    sourceMapCache.set(url, {
+      __proto__: null,
+      data: { version: 3, sources: [url], names: [], mappings },
+    });
+  }
+
   function cacheFromDisk(sourceURL) {
     const { fileURLToPath } = load("node:url");
     let content;
@@ -419,6 +419,7 @@
     } catch {
       return undefined;
     }
+    if (!content.includes("sourceMappingURL=")) return undefined;
     const sourceMapURL = extractSourceMapURLMagicComment(content);
     if (typeof sourceMapURL !== "string") return undefined;
     const data = dataFromUrl(sourceURL, sourceMapURL);
@@ -700,6 +701,7 @@
 
   return {
     SourceMap,
+    cacheSourceMap,
     findSourceMap,
     getSourceMapsSupport,
     setSourceMapsSupport,
@@ -709,4 +711,4 @@
     getCompileCacheDir,
     constants,
   };
-})()
+})

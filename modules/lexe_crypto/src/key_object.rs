@@ -3,7 +3,11 @@
 
 //! Node-compatible `KeyObject`, `createSecretKey`, `createPrivateKey`, and `createPublicKey`.
 
+mod bridge;
 mod legacy;
+mod pss;
+use bridge::OpaqueKey;
+pub(crate) use pss::RsaKind;
 
 use const_oid::db::{rfc5912, rfc8410};
 use der::{
@@ -32,7 +36,27 @@ use spki::{
     SubjectPublicKeyInfoRef,
 };
 
-use crate::subtle::EllipticCurve;
+// Classic crypto supports secp256k1 in addition to WebCrypto's NIST curves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCurve {
+    P256,
+    P384,
+    P521,
+    K256,
+}
+
+impl KeyCurve {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::P256 => "P-256",
+            Self::P384 => "P-384",
+            Self::P521 => "P-521",
+            Self::K256 => "secp256k1",
+        }
+    }
+}
+
+const OID_SECP256K1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.10");
 
 const EC_PUBLIC_KEY_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 const OID_PRIME256V1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
@@ -42,25 +66,16 @@ const OID_RSA_PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.1135
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum KeyMaterial {
+    Opaque(OpaqueKey),
+    DhPrivate(crate::dh::key::Key),
+    DhPublic(crate::dh::key::Key),
     DsaPrivate(Box<dsa::SigningKey>),
     DsaPublic(Box<dsa::VerifyingKey>),
-    Secret(Vec<u8>),
-    RsaPrivate {
-        pkcs1_der: Vec<u8>,
-        is_pss: bool,
-    },
-    RsaPublic {
-        pkcs1_der: Vec<u8>,
-        is_pss: bool,
-    },
-    EcPrivate {
-        curve: EllipticCurve,
-        pkcs8_der: Vec<u8>,
-    },
-    EcPublic {
-        curve: EllipticCurve,
-        sec1: Vec<u8>,
-    },
+    Secret(crate::secure_heap::SecretBytes),
+    RsaPrivate { pkcs1_der: Vec<u8>, kind: RsaKind },
+    RsaPublic { pkcs1_der: Vec<u8>, kind: RsaKind },
+    EcPrivate { curve: KeyCurve, pkcs8_der: Vec<u8> },
+    EcPublic { curve: KeyCurve, sec1: Vec<u8> },
     Ed25519Private(Vec<u8>),
     Ed25519Public(Vec<u8>),
     Ed448Private(Vec<u8>),
@@ -85,13 +100,8 @@ impl KeyObject {
 
     pub(crate) fn export_pkcs8_der(&self) -> std::result::Result<Vec<u8>, String> {
         match &self.material {
-            KeyMaterial::RsaPrivate { pkcs1_der, .. } => {
-                let key = RsaPrivateKey::from_pkcs1_der(pkcs1_der)
-                    .map_err(|e| format!("Invalid RSA private key: {e}"))?;
-                key.to_pkcs8_der()
-                    .map(|doc| doc.as_bytes().to_vec())
-                    .map_err(|e| format!("Failed to encode RSA private key: {e}"))
-            },
+            KeyMaterial::RsaPrivate { pkcs1_der, kind } => kind.encode(pkcs1_der, true),
+            KeyMaterial::DhPrivate(key) => key.encode(true),
             KeyMaterial::DsaPrivate(key) => key
                 .to_pkcs8_der()
                 .map(|doc| doc.as_bytes().to_vec())
@@ -107,19 +117,8 @@ impl KeyObject {
 
     pub(crate) fn export_spki_der(&self) -> std::result::Result<Vec<u8>, String> {
         match &self.material {
-            KeyMaterial::RsaPublic { pkcs1_der, .. } => {
-                let alg = spki::AlgorithmIdentifier::<der::asn1::Any> {
-                    oid: rfc5912::RSA_ENCRYPTION,
-                    parameters: Some(der::asn1::Null.into()),
-                };
-                let spki = SubjectPublicKeyInfo {
-                    algorithm: alg,
-                    subject_public_key: spki::der::asn1::BitString::from_bytes(pkcs1_der)
-                        .map_err(|e| format!("Invalid RSA public key: {e}"))?,
-                };
-                spki.to_der()
-                    .map_err(|e| format!("Failed to encode SPKI: {e}"))
-            },
+            KeyMaterial::RsaPublic { pkcs1_der, kind } => kind.encode(pkcs1_der, false),
+            KeyMaterial::DhPublic(key) => key.encode(false),
             KeyMaterial::DsaPublic(key) => key
                 .to_public_key_der()
                 .map(|doc| doc.as_bytes().to_vec())
@@ -147,13 +146,14 @@ impl KeyObject {
     pub(crate) fn derive_public_material(&self) -> std::result::Result<KeyMaterial, String> {
         match &self.material {
             KeyMaterial::RsaPublic { .. }
+            | KeyMaterial::DhPublic(_)
             | KeyMaterial::DsaPublic(_)
             | KeyMaterial::EcPublic { .. }
             | KeyMaterial::Ed25519Public(_)
             | KeyMaterial::Ed448Public(_)
             | KeyMaterial::X25519Public(_)
             | KeyMaterial::X448Public(_) => Ok(self.material.clone()),
-            KeyMaterial::RsaPrivate { pkcs1_der, is_pss } => {
+            KeyMaterial::RsaPrivate { pkcs1_der, kind } => {
                 let priv_key = RsaPrivateKey::from_pkcs1_der(pkcs1_der)
                     .map_err(|e| format!("Invalid RSA private key: {e}"))?;
                 let pub_der = priv_key
@@ -162,9 +162,10 @@ impl KeyObject {
                     .map_err(|e| format!("Failed to extract RSA public key: {e}"))?;
                 Ok(KeyMaterial::RsaPublic {
                     pkcs1_der: pub_der.as_bytes().to_vec(),
-                    is_pss: *is_pss,
+                    kind: *kind,
                 })
             },
+            KeyMaterial::DhPrivate(key) => Ok(KeyMaterial::DhPublic(key.public()?)),
             KeyMaterial::DsaPrivate(key) => Ok(KeyMaterial::DsaPublic(Box::new(
                 key.verifying_key().clone(),
             ))),
@@ -214,6 +215,7 @@ impl KeyObject {
                 let pub_key = x448::PublicKey::from(&secret);
                 Ok(KeyMaterial::X448Public(pub_key.as_bytes().to_vec()))
             },
+            KeyMaterial::Opaque(_) => Err("key is not extractable".into()),
             KeyMaterial::Secret(_) => Err("Secret keys cannot derive a public key".into()),
         }
     }
@@ -234,8 +236,10 @@ impl KeyObject {
     #[qjs(get, rename = "type")]
     pub fn key_type(&self) -> &'static str {
         match &self.material {
+            KeyMaterial::Opaque(key) => key.0.kind.as_str(),
             KeyMaterial::Secret(_) => "secret",
             KeyMaterial::RsaPrivate { .. }
+            | KeyMaterial::DhPrivate(_)
             | KeyMaterial::DsaPrivate(_)
             | KeyMaterial::EcPrivate { .. }
             | KeyMaterial::Ed25519Private(_)
@@ -243,6 +247,7 @@ impl KeyObject {
             | KeyMaterial::X25519Private(_)
             | KeyMaterial::X448Private(_) => "private",
             KeyMaterial::RsaPublic { .. }
+            | KeyMaterial::DhPublic(_)
             | KeyMaterial::DsaPublic(_)
             | KeyMaterial::EcPublic { .. }
             | KeyMaterial::Ed25519Public(_)
@@ -255,6 +260,9 @@ impl KeyObject {
     #[qjs(get, rename = "symmetricKeySize")]
     pub fn symmetric_key_size<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         match &self.material {
+            KeyMaterial::Opaque(key) if key.0.kind == crate::subtle::KeyKind::Secret => {
+                Ok(Value::new_number(ctx, key.0.handle.len() as f64))
+            },
             KeyMaterial::Secret(bytes) => Ok(Value::new_number(ctx, bytes.len() as f64)),
             _ => Ok(Value::new_undefined(ctx)),
         }
@@ -263,14 +271,16 @@ impl KeyObject {
     #[qjs(get, rename = "asymmetricKeyType")]
     pub fn asymmetric_key_type<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         let name = match &self.material {
+            KeyMaterial::Opaque(key) => return key.asymmetric_type().into_js(&ctx),
             KeyMaterial::Secret(_) => return Ok(Value::new_undefined(ctx)),
-            KeyMaterial::RsaPrivate { is_pss, .. } | KeyMaterial::RsaPublic { is_pss, .. } => {
-                if *is_pss {
+            KeyMaterial::RsaPrivate { kind, .. } | KeyMaterial::RsaPublic { kind, .. } => {
+                if kind.is_pss() {
                     "rsa-pss"
                 } else {
                     "rsa"
                 }
             },
+            KeyMaterial::DhPrivate(_) | KeyMaterial::DhPublic(_) => "dh",
             KeyMaterial::DsaPrivate(_) | KeyMaterial::DsaPublic(_) => "dsa",
             KeyMaterial::EcPrivate { .. } | KeyMaterial::EcPublic { .. } => "ec",
             KeyMaterial::Ed25519Private(_) | KeyMaterial::Ed25519Public(_) => "ed25519",
@@ -285,21 +295,28 @@ impl KeyObject {
     pub fn asymmetric_key_details<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         let obj = Object::new(ctx.clone())?;
         match &self.material {
-            KeyMaterial::Secret(_) => return Ok(Value::new_undefined(ctx)),
-            KeyMaterial::RsaPrivate { pkcs1_der, .. } => {
+            KeyMaterial::Opaque(_) | KeyMaterial::Secret(_) => {
+                return Ok(Value::new_undefined(ctx))
+            },
+            KeyMaterial::RsaPrivate { pkcs1_der, kind } => {
+                kind.details(&obj)?;
                 let parsed = rsa::pkcs1::RsaPrivateKey::from_der(pkcs1_der).or_throw(&ctx)?;
-                let mod_bits = (parsed.modulus.as_bytes().len() * 8) as u32;
+                let mod_bits = rsa::BoxedUint::from_be_slice_vartime(parsed.modulus.as_bytes())
+                    .bit_width_vartime();
                 let exp_u64 = be_bytes_to_u64(parsed.public_exponent.as_bytes()).unwrap_or(65537);
                 obj.set("modulusLength", mod_bits)?;
                 obj.set("publicExponent", BigInt::from_u64(ctx.clone(), exp_u64)?)?;
             },
-            KeyMaterial::RsaPublic { pkcs1_der, .. } => {
+            KeyMaterial::RsaPublic { pkcs1_der, kind } => {
+                kind.details(&obj)?;
                 let parsed = rsa::pkcs1::RsaPublicKey::from_der(pkcs1_der).or_throw(&ctx)?;
-                let mod_bits = (parsed.modulus.as_bytes().len() * 8) as u32;
+                let mod_bits = rsa::BoxedUint::from_be_slice_vartime(parsed.modulus.as_bytes())
+                    .bit_width_vartime();
                 let exp_u64 = be_bytes_to_u64(parsed.public_exponent.as_bytes()).unwrap_or(65537);
                 obj.set("modulusLength", mod_bits)?;
                 obj.set("publicExponent", BigInt::from_u64(ctx.clone(), exp_u64)?)?;
             },
+            KeyMaterial::DhPrivate(_) | KeyMaterial::DhPublic(_) => {},
             KeyMaterial::DsaPrivate(key) => dsa_details(&obj, key.verifying_key())?,
             KeyMaterial::DsaPublic(key) => dsa_details(&obj, key)?,
             KeyMaterial::EcPrivate { curve, .. } | KeyMaterial::EcPublic { curve, .. } => {
@@ -325,7 +342,27 @@ impl KeyObject {
             )
         })?;
         let other = other_cls.borrow();
-        Ok(self.material == other.material)
+        self.same_material(&ctx, &other)
+    }
+
+    #[qjs(static, rename = "from")]
+    pub fn from_web_key<'js>(
+        ctx: Ctx<'js>,
+        key: Class<'js, crate::subtle::CryptoKey<'js>>,
+    ) -> Result<Class<'js, Self>> {
+        let mat = bridge::material_from_crypto(&ctx, &key.borrow())?;
+        Class::instance(ctx, Self::from_material(mat))
+    }
+
+    #[qjs(rename = "toCryptoKey")]
+    pub fn to_crypto_key<'js>(
+        &self,
+        ctx: Ctx<'js>,
+        algorithm: Value<'js>,
+        extractable: bool,
+        usages: rquickjs::Array<'js>,
+    ) -> Result<Class<'js, crate::subtle::CryptoKey<'js>>> {
+        self.import_crypto(ctx, algorithm, extractable, usages)
     }
 
     pub fn export<'js>(&self, ctx: Ctx<'js>, options: Opt<Value<'js>>) -> Result<Value<'js>> {
@@ -371,12 +408,44 @@ impl KeyObject {
         cipher: Option<&str>,
         passphrase: Option<&[u8]>,
     ) -> Result<Value<'js>> {
+        if matches!(&self.material,KeyMaterial::RsaPrivate{kind,..}|KeyMaterial::RsaPublic{kind,..} if kind.is_pss())
+        {
+            if format == Some("jwk") {
+                return throw_code_error(
+                    ctx,
+                    "Error",
+                    "ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE",
+                    "Unsupported JWK Key Type.",
+                );
+            }
+            if key_type == Some("pkcs1") {
+                return throw_code_error(
+                    ctx,
+                    "Error",
+                    "ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS",
+                    "The selected key encoding pkcs1 does not support RSA-PSS.",
+                );
+            }
+        }
+        if format == Some("jwk") && (passphrase.is_some() || cipher.is_some()) {
+            return throw_code_error(
+                ctx,
+                "Error",
+                "ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS",
+                "The selected key encoding jwk does not support encryption.",
+            );
+        }
         match &self.material {
+            KeyMaterial::Opaque(_) => Err(crate::subtle::dom_error(
+                ctx,
+                "InvalidAccessError",
+                "key is not extractable",
+            )),
             KeyMaterial::Secret(bytes) => {
                 if format == Some("jwk") {
                     let obj = Object::new(ctx.clone())?;
                     obj.set("kty", "oct")?;
-                    obj.set("k", bytes_to_b64_url_safe_string(bytes))?;
+                    obj.set("k", bytes.read(|bytes| bytes_to_b64_url_safe_string(bytes)))?;
                     return Ok(obj.into_value());
                 }
                 if let Some(fmt) = format {
@@ -387,9 +456,10 @@ impl KeyObject {
                         ));
                     }
                 }
-                Buffer(bytes.clone()).into_js(ctx)
+                Buffer(bytes.to_vec()).into_js(ctx)
             },
             KeyMaterial::RsaPrivate { .. }
+            | KeyMaterial::DhPrivate(_)
             | KeyMaterial::DsaPrivate(_)
             | KeyMaterial::EcPrivate { .. }
             | KeyMaterial::Ed25519Private(_)
@@ -413,52 +483,68 @@ impl KeyObject {
                         "options.cipher is required when options.passphrase is specified",
                     ));
                 }
-                let (pem_label, der_bytes) =
-                    if let (Some(c_name), Some(pass)) = (cipher, passphrase) {
-                        if ty != "pkcs8" {
-                            return Err(Exception::throw_type(
-                                ctx,
-                                "Encrypted key export currently requires type: 'pkcs8'",
-                            ));
-                        }
-                        let c_lower = c_name.to_ascii_lowercase();
-                        if c_lower != "aes-256-cbc" {
+                let (pem_label, der_bytes) = if let (Some(c_name), Some(pass)) =
+                    (cipher, passphrase)
+                {
+                    if ty != "pkcs8" {
+                        return Err(Exception::throw_type(
+                            ctx,
+                            "Encrypted key export currently requires type: 'pkcs8'",
+                        ));
+                    }
+                    use pkcs8::pkcs5::pbes2::{EncryptionScheme, Parameters};
+                    let plain_pkcs8 =
+                        zeroize::Zeroizing::new(self.export_pkcs8_der().or_throw(ctx)?);
+                    let info = PrivateKeyInfoRef::try_from(plain_pkcs8.as_slice())
+                        .map_err(|e| format!("Invalid PKCS#8 key: {e}"))
+                        .or_throw(ctx)?;
+                    // Preserve the provider's recommended KDF and fresh salt/IV.
+                    // Only the explicitly selected AES variant changes.
+                    let mut params = Parameters::generate_scrypt(&mut rand::rng()).or_throw(ctx)?;
+                    let EncryptionScheme::Aes256Cbc { iv } = params.encryption else {
+                        return Err(Exception::throw_message(
+                            ctx,
+                            "Unsupported PBES2 provider defaults",
+                        ));
+                    };
+                    params.encryption = match c_name.to_ascii_lowercase().as_str() {
+                        "aes-128-cbc" | "aes128" => EncryptionScheme::Aes128Cbc { iv },
+                        "aes-192-cbc" | "aes192" => EncryptionScheme::Aes192Cbc { iv },
+                        "aes-256-cbc" | "aes256" => EncryptionScheme::Aes256Cbc { iv },
+                        _ => {
                             return Err(Exception::throw_type(
                                 ctx,
                                 &format!("Unsupported cipher for private key encryption: {c_name}"),
-                            ));
-                        }
-                        let plain_pkcs8 = self.export_pkcs8_der().or_throw(ctx)?;
-                        let info = PrivateKeyInfoRef::try_from(plain_pkcs8.as_slice())
-                            .map_err(|e| format!("Invalid PKCS#8 key: {e}"))
-                            .or_throw(ctx)?;
-                        let mut rng = rand::rng();
-                        let encrypted = info
-                            .encrypt_with_rng(&mut rng, pass)
-                            .map_err(|e| format!("Failed to encrypt private key: {e}"))
-                            .or_throw(ctx)?;
-                        ("ENCRYPTED PRIVATE KEY", encrypted.as_bytes().to_vec())
-                    } else {
-                        match (ty, &self.material) {
-                            ("pkcs8", _) => ("PRIVATE KEY", self.export_pkcs8_der().or_throw(ctx)?),
-                            ("pkcs1", KeyMaterial::RsaPrivate { pkcs1_der, .. }) => {
-                                ("RSA PRIVATE KEY", pkcs1_der.clone())
-                            },
-                            ("sec1", KeyMaterial::EcPrivate { curve, pkcs8_der }) => (
-                                "EC PRIVATE KEY",
-                                ec_sec1_from_pkcs8(*curve, pkcs8_der).or_throw(ctx)?,
-                            ),
-                            _ => {
-                                return Err(Exception::throw_type(
-                                    ctx,
-                                    &format!("Invalid private key export type '{ty}'"),
-                                ));
-                            },
-                        }
+                            ))
+                        },
                     };
+                    let encrypted = info
+                        .encrypt_with_params(params, pass)
+                        .map_err(|e| format!("Failed to encrypt private key: {e}"))
+                        .or_throw(ctx)?;
+                    ("ENCRYPTED PRIVATE KEY", encrypted.as_bytes().to_vec())
+                } else {
+                    match (ty, &self.material) {
+                        ("pkcs8", _) => ("PRIVATE KEY", self.export_pkcs8_der().or_throw(ctx)?),
+                        ("pkcs1", KeyMaterial::RsaPrivate { pkcs1_der, .. }) => {
+                            ("RSA PRIVATE KEY", pkcs1_der.clone())
+                        },
+                        ("sec1", KeyMaterial::EcPrivate { curve, pkcs8_der }) => (
+                            "EC PRIVATE KEY",
+                            ec_sec1_from_pkcs8(*curve, pkcs8_der).or_throw(ctx)?,
+                        ),
+                        _ => {
+                            return Err(Exception::throw_type(
+                                ctx,
+                                &format!("Invalid private key export type '{ty}'"),
+                            ));
+                        },
+                    }
+                };
                 format_exported_key(ctx, fmt, pem_label, der_bytes)
             },
             KeyMaterial::RsaPublic { .. }
+            | KeyMaterial::DhPublic(_)
             | KeyMaterial::DsaPublic(_)
             | KeyMaterial::EcPublic { .. }
             | KeyMaterial::Ed25519Public(_)
@@ -597,15 +683,18 @@ impl KeyObject {
                 obj.set("x", bytes_to_b64_url_safe_string(&pub56))?;
                 obj.set("d", bytes_to_b64_url_safe_string(raw56))?;
             },
-            KeyMaterial::DsaPrivate(_) | KeyMaterial::DsaPublic(_) => {
+            KeyMaterial::DhPrivate(_)
+            | KeyMaterial::DhPublic(_)
+            | KeyMaterial::DsaPrivate(_)
+            | KeyMaterial::DsaPublic(_) => {
                 return throw_code_error(
                     ctx,
                     "Error",
                     "ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE",
-                    "Unsupported JWK key type for DSA",
+                    "Unsupported JWK Key Type.",
                 )
             },
-            KeyMaterial::Secret(_) => unreachable!(),
+            KeyMaterial::Opaque(_) | KeyMaterial::Secret(_) => unreachable!(),
         }
         Ok(obj.into_value())
     }
@@ -618,7 +707,12 @@ pub fn create_secret_key<'js>(
 ) -> Result<Class<'js, KeyObject>> {
     let enc = optional_encoding(&ctx, encoding.0)?;
     let bytes = value_to_bytes_with_encoding(&ctx, &key, enc.as_deref(), "key")?;
-    Class::instance(ctx, KeyObject::from_material(KeyMaterial::Secret(bytes)))
+    secret_instance(ctx, bytes)
+}
+
+pub(crate) fn secret_instance<'js>(ctx: Ctx<'js>, bytes: Vec<u8>) -> Result<Class<'js, KeyObject>> {
+    let secret = crate::secure_heap::SecretBytes::new(&ctx, bytes)?;
+    Class::instance(ctx, KeyObject::from_material(KeyMaterial::Secret(secret)))
 }
 
 pub fn create_private_key<'js>(ctx: Ctx<'js>, key: Value<'js>) -> Result<Class<'js, KeyObject>> {
@@ -636,6 +730,7 @@ pub(crate) fn parse_private_key_value<'js>(ctx: &Ctx<'js>, key: Value<'js>) -> R
         let borrowed = ko.borrow().clone();
         return match borrowed.material {
             KeyMaterial::RsaPrivate { .. }
+            | KeyMaterial::DhPrivate(_)
             | KeyMaterial::DsaPrivate(_)
             | KeyMaterial::EcPrivate { .. }
             | KeyMaterial::Ed25519Private(_)
@@ -651,6 +746,7 @@ pub(crate) fn parse_private_key_value<'js>(ctx: &Ctx<'js>, key: Value<'js>) -> R
 
     let spec = parse_key_input_spec(ctx, key, true)?;
     match spec {
+        KeyInputSpec::Handle(key) => parse_private_key_value(ctx, key.into_value()),
         KeyInputSpec::Jwk(obj) => {
             let mat = parse_jwk_key(ctx, &obj, true)?;
             Ok(KeyObject::from_material(mat))
@@ -663,7 +759,17 @@ pub(crate) fn parse_private_key_value<'js>(ctx: &Ctx<'js>, key: Value<'js>) -> R
         } => {
             let mat = match format.as_deref() {
                 Some("der") => {
-                    parse_private_der(&bytes, ty.as_deref(), passphrase.as_deref()).or_throw(ctx)?
+                    if passphrase.is_none() && EncryptedPrivateKeyInfoRef::from_der(&bytes).is_ok()
+                    {
+                        return throw_code_error(
+                            ctx,
+                            "TypeError",
+                            "ERR_MISSING_PASSPHRASE",
+                            "Passphrase required for encrypted key",
+                        );
+                    }
+                    parse_private_der(&bytes, ty.as_deref(), passphrase.as_deref())
+                        .map_err(|e| key_import_error(ctx, e))?
                 },
                 Some("pem") | None => {
                     parse_private_pem_or_der(&bytes, ty.as_deref(), passphrase.as_deref())
@@ -689,6 +795,7 @@ pub(crate) fn parse_public_key_value<'js>(ctx: &Ctx<'js>, key: Value<'js>) -> Re
 
     let spec = parse_key_input_spec(ctx, key, false)?;
     match spec {
+        KeyInputSpec::Handle(key) => parse_public_key_value(ctx, key.into_value()),
         KeyInputSpec::Jwk(obj) => {
             let mat = parse_jwk_key(ctx, &obj, false)?;
             let ko = KeyObject::from_material(mat);
@@ -702,7 +809,8 @@ pub(crate) fn parse_public_key_value<'js>(ctx: &Ctx<'js>, key: Value<'js>) -> Re
             passphrase,
         } => {
             let mat = match format.as_deref() {
-                Some("der") => parse_public_der(&bytes, ty.as_deref()).or_throw(ctx)?,
+                Some("der") => parse_public_der(&bytes, ty.as_deref(), passphrase.as_deref())
+                    .map_err(|e| key_import_error(ctx, e))?,
                 Some("pem") | None => {
                     parse_public_pem_or_der(&bytes, ty.as_deref(), passphrase.as_deref())
                         .map_err(|e| key_import_error(ctx, e))?
@@ -720,6 +828,7 @@ pub(crate) fn parse_public_key_value<'js>(ctx: &Ctx<'js>, key: Value<'js>) -> Re
 }
 
 enum KeyInputSpec<'js> {
+    Handle(Class<'js, KeyObject>),
     Jwk(Object<'js>),
     Bytes {
         bytes: Vec<u8>,
@@ -771,6 +880,9 @@ fn parse_key_input_spec<'js>(
                 "The \"key\" property is required on key options object",
             )
         })?;
+        if let Ok(ko) = Class::<KeyObject>::from_js(ctx, inner.clone()) {
+            return Ok(KeyInputSpec::Handle(ko));
+        }
         if inner.is_undefined() || inner.is_null() {
             return Err(Exception::throw_type(
                 ctx,
@@ -778,9 +890,14 @@ fn parse_key_input_spec<'js>(
             ));
         }
         if format.as_deref() == Some("jwk") {
-            let jwk_obj = inner.into_object().ok_or_else(|| {
-                Exception::throw_type(ctx, "The \"key\" property must be an object for jwk format")
-            })?;
+            let Some(jwk_obj) = inner.into_object() else {
+                return throw_code_error(
+                    ctx,
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    "The \"key.key\" property must be of type object",
+                );
+            };
             return Ok(KeyInputSpec::Jwk(jwk_obj));
         }
         let bytes = value_to_bytes_with_encoding(ctx, &inner, enc.as_deref(), "options.key")?;
@@ -817,6 +934,9 @@ fn parse_private_pem_or_der(
     passphrase: Option<&[u8]>,
 ) -> std::result::Result<KeyMaterial, String> {
     if looks_like_pem(bytes) {
+        if passphrase.is_some_and(|p| p.len() > 1024) {
+            return Err("bad password read".into());
+        }
         let (label, der) = legacy::decode_pem(bytes, passphrase)?;
         return match label {
             "PRIVATE KEY" => parse_pkcs8_private_der(&der),
@@ -868,7 +988,30 @@ fn dsa_details(obj: &Object<'_>, key: &dsa::VerifyingKey) -> Result<()> {
 }
 
 fn key_import_error(ctx: &Ctx<'_>, message: String) -> rquickjs::Error {
+    if message.starts_with("Invalid PKCS#1 RSA private key:")
+        || message.starts_with("Invalid RSA private key:")
+        || message.starts_with("Invalid SEC1 EC private key:")
+    {
+        let err = Exception::throw_message(ctx, "error:1E08010C:DECODER routines::unsupported");
+        let _ = lexe_utils::error::with_code(ctx, err, "ERR_OSSL_UNSUPPORTED");
+        let val = ctx.catch();
+        if let Some(obj) = val.as_object() {
+            let _ = obj.set("library", "DECODER routines");
+            let _ = obj.set("reason", "unsupported");
+        }
+        return ctx.throw(val);
+    }
+    if message == "Missing passphrase for encrypted private key" {
+        let err = Exception::throw_message(
+            ctx,
+            "error:07880109:common libcrypto routines::interrupted or cancelled",
+        );
+        return lexe_utils::error::with_code(ctx, err, "ERR_OSSL_CRYPTO_INTERRUPTED_OR_CANCELLED");
+    }
     let err = Exception::throw_message(ctx, &message);
+    if message == "bad password read" {
+        return lexe_utils::error::with_code(ctx, err, "ERR_OSSL_PEM_BAD_PASSWORD_READ");
+    }
     if message == legacy::BAD_DECRYPT {
         lexe_utils::error::with_code(ctx, err, "ERR_OSSL_BAD_DECRYPT")
     } else {
@@ -904,13 +1047,21 @@ fn parse_public_pem_or_der(
             other => Err(format!("Unsupported PEM public key label: {other}")),
         };
     }
-    parse_public_der(bytes, ty)
+    parse_public_der(bytes, ty, passphrase)
 }
 
-fn parse_public_der(der: &[u8], ty: Option<&str>) -> std::result::Result<KeyMaterial, String> {
+fn parse_public_der(
+    der: &[u8],
+    ty: Option<&str>,
+    passphrase: Option<&[u8]>,
+) -> std::result::Result<KeyMaterial, String> {
     match ty {
         Some("spki") => parse_public_key_from_spki_der(der),
-        Some("pkcs1") => parse_rsa_pkcs1_public_der(der),
+        Some("pkcs8" | "sec1") => KeyObject::from_material(parse_private_der(der, ty, passphrase)?)
+            .derive_public_material(),
+        Some("pkcs1") => parse_rsa_pkcs1_public_der(der).or_else(|_| {
+            KeyObject::from_material(parse_rsa_pkcs1_private_der(der)?).derive_public_material()
+        }),
         Some(other) => Err(format!("Unsupported public DER key type: {other}")),
         None => parse_public_key_from_spki_der(der).or_else(|_| parse_rsa_pkcs1_public_der(der)),
     }
@@ -921,7 +1072,7 @@ fn parse_rsa_pkcs1_private_der(der: &[u8]) -> std::result::Result<KeyMaterial, S
         .map_err(|e| format!("Invalid PKCS#1 RSA private key: {e}"))?;
     Ok(KeyMaterial::RsaPrivate {
         pkcs1_der: der.to_vec(),
-        is_pss: false,
+        kind: RsaKind::Rsa,
     })
 }
 
@@ -929,7 +1080,7 @@ fn parse_rsa_pkcs1_public_der(der: &[u8]) -> std::result::Result<KeyMaterial, St
     RsaPublicKey::from_pkcs1_der(der).map_err(|e| format!("Invalid PKCS#1 RSA public key: {e}"))?;
     Ok(KeyMaterial::RsaPublic {
         pkcs1_der: der.to_vec(),
-        is_pss: false,
+        kind: RsaKind::Rsa,
     })
 }
 
@@ -939,19 +1090,25 @@ fn parse_ec_sec1_private_der(der: &[u8]) -> std::result::Result<KeyMaterial, Str
     let curve = ec_curve_from_sec1_params(sec1.parameters)
         .ok_or_else(|| "EC private key is missing supported named curve parameters".to_string())?;
     let pkcs8_der = match curve {
-        EllipticCurve::P256 => p256::SecretKey::from_sec1_der(der)
+        KeyCurve::P256 => p256::SecretKey::from_sec1_der(der)
             .map_err(|_| "Invalid P-256 SEC1 private key".to_string())?
             .to_pkcs8_der()
             .map_err(|_| "Failed to encode P-256 PKCS#8".to_string())?
             .as_bytes()
             .to_vec(),
-        EllipticCurve::P384 => p384::SecretKey::from_sec1_der(der)
+        KeyCurve::K256 => k256::SecretKey::from_sec1_der(der)
+            .map_err(|_| "Invalid secp256k1 SEC1 private key".to_string())?
+            .to_pkcs8_der()
+            .map_err(|_| "Failed to encode secp256k1 PKCS#8".to_string())?
+            .as_bytes()
+            .to_vec(),
+        KeyCurve::P384 => p384::SecretKey::from_sec1_der(der)
             .map_err(|_| "Invalid P-384 SEC1 private key".to_string())?
             .to_pkcs8_der()
             .map_err(|_| "Failed to encode P-384 PKCS#8".to_string())?
             .as_bytes()
             .to_vec(),
-        EllipticCurve::P521 => p521::SecretKey::from_sec1_der(der)
+        KeyCurve::P521 => p521::SecretKey::from_sec1_der(der)
             .map_err(|_| "Invalid P-521 SEC1 private key".to_string())?
             .to_pkcs8_der()
             .map_err(|_| "Failed to encode P-521 PKCS#8".to_string())?
@@ -965,6 +1122,13 @@ fn parse_pkcs8_private_der(der: &[u8]) -> std::result::Result<KeyMaterial, Strin
     let pk_info =
         PrivateKeyInfoRef::from_der(der).map_err(|e| format!("Invalid PKCS#8 private key: {e}"))?;
     let oid = pk_info.algorithm.oid;
+    if oid == crate::dh::key::OID {
+        return crate::dh::key::Key::decode(
+            pk_info.algorithm.parameters,
+            pk_info.private_key.as_bytes(),
+        )
+        .map(KeyMaterial::DhPrivate);
+    }
     if oid == dsa::OID {
         return dsa::SigningKey::from_pkcs8_der(der)
             .map(|k| KeyMaterial::DsaPrivate(Box::new(k)))
@@ -976,7 +1140,7 @@ fn parse_pkcs8_private_der(der: &[u8]) -> std::result::Result<KeyMaterial, Strin
             .map_err(|e| format!("Invalid RSA PKCS#8 private key: {e}"))?;
         return Ok(KeyMaterial::RsaPrivate {
             pkcs1_der: inner.to_vec(),
-            is_pss: oid == OID_RSA_PSS,
+            kind: RsaKind::parse(pk_info.algorithm)?,
         });
     }
     if oid == EC_PUBLIC_KEY_OID {
@@ -997,19 +1161,25 @@ fn parse_pkcs8_private_der(der: &[u8]) -> std::result::Result<KeyMaterial, Strin
         } else {
             let inner = pk_info.private_key.as_bytes();
             match curve {
-                EllipticCurve::P256 => p256::SecretKey::from_sec1_der(inner)
+                KeyCurve::P256 => p256::SecretKey::from_sec1_der(inner)
                     .map_err(|_| "Invalid P-256 PKCS#8 key".to_string())?
                     .to_pkcs8_der()
                     .map_err(|_| "Failed to encode P-256 PKCS#8".to_string())?
                     .as_bytes()
                     .to_vec(),
-                EllipticCurve::P384 => p384::SecretKey::from_sec1_der(inner)
+                KeyCurve::K256 => k256::SecretKey::from_sec1_der(inner)
+                    .map_err(|_| "Invalid secp256k1 PKCS#8 key".to_string())?
+                    .to_pkcs8_der()
+                    .map_err(|_| "Failed to encode secp256k1 PKCS#8".to_string())?
+                    .as_bytes()
+                    .to_vec(),
+                KeyCurve::P384 => p384::SecretKey::from_sec1_der(inner)
                     .map_err(|_| "Invalid P-384 PKCS#8 key".to_string())?
                     .to_pkcs8_der()
                     .map_err(|_| "Failed to encode P-384 PKCS#8".to_string())?
                     .as_bytes()
                     .to_vec(),
-                EllipticCurve::P521 => p521::SecretKey::from_sec1_der(inner)
+                KeyCurve::P521 => p521::SecretKey::from_sec1_der(inner)
                     .map_err(|_| "Invalid P-521 PKCS#8 key".to_string())?
                     .to_pkcs8_der()
                     .map_err(|_| "Failed to encode P-521 PKCS#8".to_string())?
@@ -1047,6 +1217,14 @@ pub(crate) fn parse_public_key_from_spki_der(
     let spki =
         SubjectPublicKeyInfoRef::try_from(der).map_err(|e| format!("Invalid SPKI key: {e}"))?;
     let oid = spki.algorithm.oid;
+    if oid == crate::dh::key::OID {
+        let raw = spki
+            .subject_public_key
+            .as_bytes()
+            .ok_or("Invalid DH public key encoding")?;
+        return crate::dh::key::Key::decode(spki.algorithm.parameters, raw)
+            .map(KeyMaterial::DhPublic);
+    }
     if oid == dsa::OID {
         return dsa::VerifyingKey::from_public_key_der(der)
             .map(|k| KeyMaterial::DsaPublic(Box::new(k)))
@@ -1058,7 +1236,7 @@ pub(crate) fn parse_public_key_from_spki_der(
             .map_err(|e| format!("Invalid RSA SPKI key: {e}"))?;
         return Ok(KeyMaterial::RsaPublic {
             pkcs1_der: key_bytes.to_vec(),
-            is_pss: oid == OID_RSA_PSS,
+            kind: RsaKind::parse(spki.algorithm)?,
         });
     }
     if oid == EC_PUBLIC_KEY_OID {
@@ -1135,7 +1313,7 @@ fn parse_jwk_key<'js>(
                 RsaPrivateKey::from_pkcs1_der(&der).or_throw(ctx)?;
                 Ok(KeyMaterial::RsaPrivate {
                     pkcs1_der: der,
-                    is_pss: false,
+                    kind: RsaKind::Rsa,
                 })
             } else {
                 if require_private {
@@ -1152,7 +1330,7 @@ fn parse_jwk_key<'js>(
                 RsaPublicKey::from_pkcs1_der(&der).or_throw(ctx)?;
                 Ok(KeyMaterial::RsaPublic {
                     pkcs1_der: der,
-                    is_pss: false,
+                    kind: RsaKind::Rsa,
                 })
             }
         },
@@ -1165,19 +1343,27 @@ fn parse_jwk_key<'js>(
             if let Some(d_str) = obj.get_optional::<_, String>("d")? {
                 let d = pad_left_bytes(decode_b64url_str(ctx, &d_str)?, coord_len);
                 let pkcs8_der = match curve {
-                    EllipticCurve::P256 => p256::SecretKey::from_slice(&d)
+                    KeyCurve::P256 => p256::SecretKey::from_slice(&d)
                         .map_err(|_| Exception::throw_type(ctx, "Invalid P-256 JWK private key"))?
                         .to_pkcs8_der()
                         .or_throw(ctx)?
                         .as_bytes()
                         .to_vec(),
-                    EllipticCurve::P384 => p384::SecretKey::from_slice(&d)
+                    KeyCurve::K256 => k256::SecretKey::from_slice(&d)
+                        .map_err(|_| {
+                            Exception::throw_type(ctx, "Invalid secp256k1 JWK private key")
+                        })?
+                        .to_pkcs8_der()
+                        .or_throw(ctx)?
+                        .as_bytes()
+                        .to_vec(),
+                    KeyCurve::P384 => p384::SecretKey::from_slice(&d)
                         .map_err(|_| Exception::throw_type(ctx, "Invalid P-384 JWK private key"))?
                         .to_pkcs8_der()
                         .or_throw(ctx)?
                         .as_bytes()
                         .to_vec(),
-                    EllipticCurve::P521 => p521::SecretKey::from_slice(&d)
+                    KeyCurve::P521 => p521::SecretKey::from_slice(&d)
                         .map_err(|_| Exception::throw_type(ctx, "Invalid P-521 JWK private key"))?
                         .to_pkcs8_der()
                         .or_throw(ctx)?
@@ -1370,33 +1556,36 @@ pub(crate) fn encode_pem(label: &str, der: &[u8]) -> std::result::Result<String,
         .map_err(|e| format!("Failed to encode PEM: {e}"))
 }
 
-pub(crate) fn parse_ec_curve_name(name: &str) -> Option<EllipticCurve> {
+pub(crate) fn parse_ec_curve_name(name: &str) -> Option<KeyCurve> {
     match name {
-        "P-256" | "prime256v1" | "secp256r1" => Some(EllipticCurve::P256),
-        "P-384" | "secp384r1" => Some(EllipticCurve::P384),
-        "P-521" | "secp521r1" => Some(EllipticCurve::P521),
+        "secp256k1" => Some(KeyCurve::K256),
+        "P-256" | "prime256v1" | "secp256r1" => Some(KeyCurve::P256),
+        "P-384" | "secp384r1" => Some(KeyCurve::P384),
+        "P-521" | "secp521r1" => Some(KeyCurve::P521),
         _ => None,
     }
 }
 
-pub(crate) fn openssl_curve_name(curve: EllipticCurve) -> &'static str {
+pub(crate) fn openssl_curve_name(curve: KeyCurve) -> &'static str {
     match curve {
-        EllipticCurve::P256 => "prime256v1",
-        EllipticCurve::P384 => "secp384r1",
-        EllipticCurve::P521 => "secp521r1",
+        KeyCurve::P256 => "prime256v1",
+        KeyCurve::K256 => "secp256k1",
+        KeyCurve::P384 => "secp384r1",
+        KeyCurve::P521 => "secp521r1",
     }
 }
 
-pub(crate) fn ec_coord_len(curve: EllipticCurve) -> usize {
+pub(crate) fn ec_coord_len(curve: KeyCurve) -> usize {
     match curve {
-        EllipticCurve::P256 => 32,
-        EllipticCurve::P384 => 48,
-        EllipticCurve::P521 => 66,
+        KeyCurve::P256 => 32,
+        KeyCurve::K256 => 32,
+        KeyCurve::P384 => 48,
+        KeyCurve::P521 => 66,
     }
 }
 
 pub(crate) fn normalize_ec_point(
-    curve: EllipticCurve,
+    curve: KeyCurve,
     sec1: &[u8],
 ) -> std::result::Result<Vec<u8>, String> {
     use elliptic_curve::sec1::ToSec1Point;
@@ -1420,17 +1609,22 @@ pub(crate) fn normalize_ec_point(
     };
 
     let out = match curve {
-        EllipticCurve::P256 => p256::PublicKey::from_sec1_bytes(bytes)
+        KeyCurve::P256 => p256::PublicKey::from_sec1_bytes(bytes)
             .map_err(|_| "Invalid P-256 public key".to_string())?
             .to_sec1_point(false)
             .as_bytes()
             .to_vec(),
-        EllipticCurve::P384 => p384::PublicKey::from_sec1_bytes(bytes)
+        KeyCurve::K256 => k256::PublicKey::from_sec1_bytes(bytes)
+            .map_err(|_| "Invalid secp256k1 public key".to_string())?
+            .to_sec1_point(false)
+            .as_bytes()
+            .to_vec(),
+        KeyCurve::P384 => p384::PublicKey::from_sec1_bytes(bytes)
             .map_err(|_| "Invalid P-384 public key".to_string())?
             .to_sec1_point(false)
             .as_bytes()
             .to_vec(),
-        EllipticCurve::P521 => p521::PublicKey::from_sec1_bytes(bytes)
+        KeyCurve::P521 => p521::PublicKey::from_sec1_bytes(bytes)
             .map_err(|_| "Invalid P-521 public key".to_string())?
             .to_sec1_point(false)
             .as_bytes()
@@ -1439,51 +1633,60 @@ pub(crate) fn normalize_ec_point(
     Ok(out)
 }
 
-fn ec_curve_from_sec1_params(params: Option<sec1::EcParameters>) -> Option<EllipticCurve> {
+fn ec_curve_from_sec1_params(params: Option<sec1::EcParameters>) -> Option<KeyCurve> {
     match params? {
         sec1::EcParameters::NamedCurve(oid) => curve_from_oid(oid),
     }
 }
 
-fn curve_from_oid(oid: ObjectIdentifier) -> Option<EllipticCurve> {
-    if oid == OID_PRIME256V1 {
-        Some(EllipticCurve::P256)
+fn curve_from_oid(oid: ObjectIdentifier) -> Option<KeyCurve> {
+    if oid == OID_SECP256K1 {
+        Some(KeyCurve::K256)
+    } else if oid == OID_PRIME256V1 {
+        Some(KeyCurve::P256)
     } else if oid == OID_SECP384R1 {
-        Some(EllipticCurve::P384)
+        Some(KeyCurve::P384)
     } else if oid == OID_SECP521R1 {
-        Some(EllipticCurve::P521)
+        Some(KeyCurve::P521)
     } else {
         None
     }
 }
 
-fn curve_oid(curve: EllipticCurve) -> ObjectIdentifier {
+fn curve_oid(curve: KeyCurve) -> ObjectIdentifier {
     match curve {
-        EllipticCurve::P256 => OID_PRIME256V1,
-        EllipticCurve::P384 => OID_SECP384R1,
-        EllipticCurve::P521 => OID_SECP521R1,
+        KeyCurve::P256 => OID_PRIME256V1,
+        KeyCurve::K256 => OID_SECP256K1,
+        KeyCurve::P384 => OID_SECP384R1,
+        KeyCurve::P521 => OID_SECP521R1,
     }
 }
 
 fn ec_public_sec1_from_pkcs8(
-    curve: EllipticCurve,
+    curve: KeyCurve,
     pkcs8_der: &[u8],
 ) -> std::result::Result<Vec<u8>, String> {
     use elliptic_curve::sec1::ToSec1Point;
     match curve {
-        EllipticCurve::P256 => Ok(p256::SecretKey::from_pkcs8_der(pkcs8_der)
+        KeyCurve::P256 => Ok(p256::SecretKey::from_pkcs8_der(pkcs8_der)
             .map_err(|_| "Invalid P-256 private key".to_string())?
             .public_key()
             .to_sec1_point(false)
             .as_bytes()
             .to_vec()),
-        EllipticCurve::P384 => Ok(p384::SecretKey::from_pkcs8_der(pkcs8_der)
+        KeyCurve::K256 => Ok(k256::SecretKey::from_pkcs8_der(pkcs8_der)
+            .map_err(|_| "Invalid secp256k1 private key".to_string())?
+            .public_key()
+            .to_sec1_point(false)
+            .as_bytes()
+            .to_vec()),
+        KeyCurve::P384 => Ok(p384::SecretKey::from_pkcs8_der(pkcs8_der)
             .map_err(|_| "Invalid P-384 private key".to_string())?
             .public_key()
             .to_sec1_point(false)
             .as_bytes()
             .to_vec()),
-        EllipticCurve::P521 => Ok(p521::SecretKey::from_pkcs8_der(pkcs8_der)
+        KeyCurve::P521 => Ok(p521::SecretKey::from_pkcs8_der(pkcs8_der)
             .map_err(|_| "Invalid P-521 private key".to_string())?
             .public_key()
             .to_sec1_point(false)
@@ -1492,18 +1695,18 @@ fn ec_public_sec1_from_pkcs8(
     }
 }
 
-fn ec_sec1_from_pkcs8(
-    curve: EllipticCurve,
-    pkcs8_der: &[u8],
-) -> std::result::Result<Vec<u8>, String> {
+fn ec_sec1_from_pkcs8(curve: KeyCurve, pkcs8_der: &[u8]) -> std::result::Result<Vec<u8>, String> {
     let doc = match curve {
-        EllipticCurve::P256 => p256::SecretKey::from_pkcs8_der(pkcs8_der)
+        KeyCurve::P256 => p256::SecretKey::from_pkcs8_der(pkcs8_der)
             .map_err(|_| "Invalid P-256 private key".to_string())?
             .to_sec1_der(),
-        EllipticCurve::P384 => p384::SecretKey::from_pkcs8_der(pkcs8_der)
+        KeyCurve::K256 => k256::SecretKey::from_pkcs8_der(pkcs8_der)
+            .map_err(|_| "Invalid secp256k1 private key".to_string())?
+            .to_sec1_der(),
+        KeyCurve::P384 => p384::SecretKey::from_pkcs8_der(pkcs8_der)
             .map_err(|_| "Invalid P-384 private key".to_string())?
             .to_sec1_der(),
-        EllipticCurve::P521 => p521::SecretKey::from_pkcs8_der(pkcs8_der)
+        KeyCurve::P521 => p521::SecretKey::from_pkcs8_der(pkcs8_der)
             .map_err(|_| "Invalid P-521 private key".to_string())?
             .to_sec1_der(),
     }
@@ -1512,7 +1715,7 @@ fn ec_sec1_from_pkcs8(
 }
 
 fn ec_xy_from_sec1(
-    curve: EllipticCurve,
+    curve: KeyCurve,
     sec1: &[u8],
 ) -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
     let coord_len = ec_coord_len(curve);
@@ -1527,10 +1730,10 @@ fn ec_xy_from_sec1(
 
 type EcXyd = (Vec<u8>, Vec<u8>, Vec<u8>);
 
-fn ec_xyd_from_pkcs8(curve: EllipticCurve, pkcs8_der: &[u8]) -> std::result::Result<EcXyd, String> {
+fn ec_xyd_from_pkcs8(curve: KeyCurve, pkcs8_der: &[u8]) -> std::result::Result<EcXyd, String> {
     use elliptic_curve::sec1::ToSec1Point;
     match curve {
-        EllipticCurve::P256 => {
+        KeyCurve::P256 => {
             let sk = p256::SecretKey::from_pkcs8_der(pkcs8_der)
                 .map_err(|_| "Invalid P-256 private key".to_string())?;
             let pt = sk.public_key().to_sec1_point(false);
@@ -1540,7 +1743,17 @@ fn ec_xyd_from_pkcs8(curve: EllipticCurve, pkcs8_der: &[u8]) -> std::result::Res
                 sk.to_bytes().to_vec(),
             ))
         },
-        EllipticCurve::P384 => {
+        KeyCurve::K256 => {
+            let sk = k256::SecretKey::from_pkcs8_der(pkcs8_der)
+                .map_err(|_| "Invalid secp256k1 private key".to_string())?;
+            let pt = sk.public_key().to_sec1_point(false);
+            Ok((
+                pt.x().unwrap().to_vec(),
+                pt.y().unwrap().to_vec(),
+                sk.to_bytes().to_vec(),
+            ))
+        },
+        KeyCurve::P384 => {
             let sk = p384::SecretKey::from_pkcs8_der(pkcs8_der)
                 .map_err(|_| "Invalid P-384 private key".to_string())?;
             let pt = sk.public_key().to_sec1_point(false);
@@ -1550,7 +1763,7 @@ fn ec_xyd_from_pkcs8(curve: EllipticCurve, pkcs8_der: &[u8]) -> std::result::Res
                 sk.to_bytes().to_vec(),
             ))
         },
-        EllipticCurve::P521 => {
+        KeyCurve::P521 => {
             let sk = p521::SecretKey::from_pkcs8_der(pkcs8_der)
                 .map_err(|_| "Invalid P-521 private key".to_string())?;
             let pt = sk.public_key().to_sec1_point(false);

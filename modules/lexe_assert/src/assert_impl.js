@@ -1,4 +1,4 @@
-(function () {
+(function (plainTypedArray, equalBytes) {
   "use strict";
 
   const SINGLETON_KEY = Symbol.for("lexe.assert.singleton");
@@ -9,6 +9,18 @@
   const objectToString = Object.prototype.toString;
   const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
   const isObjectLike = (v) => typeof v === "object" && v !== null;
+  // The native accessor checks the RegExp brand across realms without
+  // trusting Symbol.toStringTag or running a user-provided method.
+  const regexpSource = Object.getOwnPropertyDescriptor(RegExp.prototype, "source").get;
+  function isRegExp(value) {
+    if (!isObjectLike(value) || value === RegExp.prototype) return false;
+    try {
+      regexpSource.call(value);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   const tagOf = (v) => objectToString.call(v).slice(8, -1);
 
   const sameValueZero = (a, b) => a === b || (a !== a && b !== b);
@@ -134,9 +146,11 @@
       if (kind !== typedArrayName.call(b)) return false;
       if (!strict && /^Float/.test(kind)) {
         if (!compareSequence(a, b, false, (x, y) => x === y)) return false;
-      } else if (!compareSequence(bytesOf(a), bytesOf(b), partial, (x, y) => x === y)) {
-        return false;
-      }
+      } else if (partial) {
+        if (!compareSequence(bytesOf(a), bytesOf(b), true, (x, y) => x === y)) return false;
+      } else if (!equalBytes(bytesOf(a), bytesOf(b))) return false;
+      // Preserve comparisons of custom enumerable string and symbol keys.
+      if (plainTypedArray(a) && plainTypedArray(b)) return true;
       skipIndices = true;
     } else if (Error.isError(a) || Error.isError(b) || a instanceof Error || b instanceof Error) {
       if (Error.isError(a) !== Error.isError(b) || a.name !== b.name ||
@@ -607,7 +621,7 @@
 
   function matchError(thrown, expected, custom) {
     if (expected == null) return null;
-    if (expected instanceof RegExp) {
+    if (isRegExp(expected)) {
       const input = String(thrown);
       return expected.test(input) ? null : regexpFailure(input, expected, false);
     }
@@ -645,7 +659,7 @@
     let mismatch = false;
     for (const key of keys) {
       const actual = thrown[key], pattern = expected[key];
-      const matches = typeof actual === "string" && pattern instanceof RegExp && pattern.test(actual);
+      const matches = typeof actual === "string" && isRegExp(pattern) && pattern.test(actual);
       if (key in thrown) Object.defineProperty(left, key, {__proto__: null, value: actual, enumerable: true});
       Object.defineProperty(right, key, {__proto__: null, value: matches ? actual : pattern, enumerable: true});
       if (!hasOwn(left, key) || !(matches || deepStrictEqual(actual, pattern))) mismatch = true;
@@ -677,7 +691,7 @@
     }
     const problem = matchError(actual, expected, message);
     if (problem == null) return;
-    const diff = isObjectLike(expected) && !(expected instanceof RegExp) && !isObjectLike(actual);
+    const diff = isObjectLike(expected) && !isRegExp(expected) && !isObjectLike(actual);
     throw new AssertionError({
       message: diff ? problem : message ?? problem, actual, expected, operator, generatedMessage: message == null,
     });
@@ -688,7 +702,7 @@
       message = expected;
       expected = undefined;
     }
-    if (expected != null && typeof expected !== "function" && !(expected instanceof RegExp)) {
+    if (expected != null && typeof expected !== "function" && !isRegExp(expected)) {
       invalidType("expected", "of type function or an instance of RegExp", expected);
     }
     if (matchError(actual, expected) !== null) throw actual;
@@ -741,7 +755,7 @@
   }
 
   function checkMatch(value, regexp, message, negative) {
-    if (!(regexp instanceof RegExp)) invalidType("regexp", "an instance of RegExp", regexp);
+    if (!isRegExp(regexp)) invalidType("regexp", "an instance of RegExp", regexp);
     if (typeof value === "string" && regexp.test(value) !== negative) return;
     if (Error.isError(message)) throw message;
     const problem = typeof value === "string" ? regexpFailure(value, regexp, negative)
@@ -938,4 +952,4 @@
   });
 
   return assert;
-})()
+})

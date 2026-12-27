@@ -1,44 +1,39 @@
-use lexe_test::{call_test, test_async_with, ModuleEvaluator};
+use lexe_test::{call_test, ModuleEvaluator};
 use lexe_test_net::test_with_net;
-use rquickjs::{Class, Ctx, Function};
+use rquickjs::{Ctx, Function, Object};
 
 use super::HttpModule;
 use crate::HttpsModule;
 
-fn init_test_runtime(ctx: &Ctx<'_>) {
-    lexe_async_hooks::init(ctx).expect("async_hooks init");
-}
-
-async fn eval_http_module(ctx: Ctx<'_>) {
-    init_test_runtime(&ctx);
-    ModuleEvaluator::eval_rust::<HttpModule>(ctx.clone(), "http")
-        .await
-        .unwrap();
-}
-
 async fn test_http_with_net<F>(func: F)
 where
     F: for<'js> FnOnce(Ctx<'js>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'js>>
-        + Send,
+        + Send
+        + 'static,
 {
     test_with_net(
-        |m| m.with_module(lexe_net::NetModule).with_module(HttpModule),
-        func,
+        |m| {
+            m.with_module(lexe_net::NetModule)
+                .with_module(lexe_tls::TlsModule)
+                .with_module(HttpModule)
+                .with_module(HttpsModule)
+        },
+        move |ctx| {
+            Box::pin(async move {
+                use rquickjs::CatchResultExt;
+                ctx.eval::<(), _>("require('node:http')")
+                    .catch(&ctx)
+                    .expect("load node:http");
+                func(ctx).await;
+            })
+        },
     )
     .await;
 }
 
-async fn eval_https_module(ctx: Ctx<'_>) {
-    eval_http_module(ctx.clone()).await;
-    ModuleEvaluator::eval_rust::<HttpsModule>(ctx, "https")
-        .await
-        .unwrap();
-}
-
 #[tokio::test]
 async fn exposes_http_and_node_http() {
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import http, { METHODS, STATUS_CODES } from 'http';
                 export function test() {
@@ -65,8 +60,7 @@ async fn exposes_http_and_node_http() {
 async fn serves_a_request_and_streams_response_body() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -100,8 +94,7 @@ async fn serves_a_request_and_streams_response_body() {
 async fn write_head_commits_headers_before_end() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -125,8 +118,7 @@ async fn write_head_commits_headers_before_end() {
 async fn writes_status_message() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -147,8 +139,7 @@ async fn writes_status_message() {
 async fn write_head_accepts_status_message_and_headers() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -171,8 +162,7 @@ async fn write_head_accepts_status_message_and_headers() {
 async fn exposes_the_connection_socket_on_request() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -202,8 +192,7 @@ async fn exposes_the_connection_socket_on_request() {
 async fn request_socket_destroy_closes_the_tcp_connection() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -225,8 +214,7 @@ async fn request_socket_destroy_closes_the_tcp_connection() {
 async fn combines_duplicate_headers_and_preserves_raw_headers() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -234,7 +222,7 @@ async fn combines_duplicate_headers_and_preserves_raw_headers() {
                     const ok = req.headers['x-test'] === 'one, two'
                       && req.headers.cookie === 'a=1; b=2'
                       && req.headers['set-cookie'].join('|') === 'a=1|b=2'
-                      && req.rawHeaders.filter(v => v === 'x-test').length === 2;
+                      && req.rawHeaders.filter(v => v === 'X-Test').length === 2;
                     res.end(ok ? 'ok' : 'bad');
                   });
                   server.listen(0, '127.0.0.1');
@@ -253,8 +241,7 @@ async fn combines_duplicate_headers_and_preserves_raw_headers() {
 async fn request_data_events_deliver_buffers() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -279,8 +266,7 @@ async fn request_data_events_deliver_buffers() {
 async fn rejects_invalid_response_headers_at_api_boundary() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -309,8 +295,7 @@ async fn listens_on_a_unix_socket() {
     let path = std::env::temp_dir().join(format!("lexe-http-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let path_string = path.to_string_lossy().to_string();
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test(path) {
@@ -326,7 +311,10 @@ async fn listens_on_a_unix_socket() {
             let mut response = Vec::new(); socket.read_to_end(&mut response).await.unwrap();
             assert!(String::from_utf8(response).unwrap().contains("unix"));
         })).await;
-    std::fs::remove_file(path).unwrap();
+    assert!(
+        !path.exists(),
+        "closing the listener must unlink the socket"
+    );
 }
 
 #[cfg(unix)]
@@ -335,8 +323,7 @@ async fn listens_on_a_unix_socket_path_argument() {
     let path = std::env::temp_dir().join(format!("lexe-http-path-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let path_string = path.to_string_lossy().to_string();
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test(path) {
@@ -348,19 +335,25 @@ async fn listens_on_a_unix_socket_path_argument() {
             let address: String = call_test(&ctx, &module, (path_string.clone(),)).await;
             assert_eq!(address, path_string);
         })).await;
-    std::fs::remove_file(path).unwrap();
+    assert!(
+        !path.exists(),
+        "closing the listener must unlink the socket"
+    );
 }
 
 #[tokio::test]
 async fn enforces_max_headers_count() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
-                  const server = createServer((req, res) => res.end('unexpected'));
+                  const server = createServer((req, res) => {
+                    // maxHeadersCount limits the exposed header pairs. The
+                    // byte limit, maxHeaderSize, separately triggers a 431.
+                    res.end(JSON.stringify([req.headers, req.rawHeaders]));
+                  });
                   server.maxHeadersCount = 1;
                   server.listen(0, '127.0.0.1');
                   return new Promise(resolve => server.once('listening', () => resolve(server.address().port)));
@@ -370,7 +363,9 @@ async fn enforces_max_headers_count() {
             let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             socket.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Test: one\r\nConnection: close\r\n\r\n").await.unwrap();
             let mut response = Vec::new(); socket.read_to_end(&mut response).await.unwrap();
-            assert!(String::from_utf8(response).unwrap().starts_with("HTTP/1.1 431"));
+            let text = String::from_utf8(response).unwrap();
+            assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+            assert!(text.ends_with(r#"[{"host":"localhost"},["Host","localhost"]]"#), "{text}");
         })).await;
 }
 
@@ -378,8 +373,7 @@ async fn enforces_max_headers_count() {
 async fn enforces_max_header_size() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -402,12 +396,11 @@ async fn enforces_max_header_size() {
 async fn closes_slow_headers_after_headers_timeout() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
-                  const server = createServer((req, res) => res.end('unexpected'));
+                  const server = createServer({ connectionsCheckingInterval: 5 }, (req, res) => res.end('unexpected'));
                   server.headersTimeout = 10;
                   server.listen(0, '127.0.0.1');
                   return new Promise(resolve => server.once('listening', () => resolve(server.address().port)));
@@ -419,7 +412,7 @@ async fn closes_slow_headers_after_headers_timeout() {
             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
             let mut response = Vec::new();
             socket.read_to_end(&mut response).await.unwrap();
-            assert!(response.is_empty());
+            assert!(response.starts_with(b"HTTP/1.1 408"));
         })).await;
 }
 
@@ -427,12 +420,11 @@ async fn closes_slow_headers_after_headers_timeout() {
 async fn enforces_request_body_timeout() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
-                  const server = createServer({ requestTimeout: 10 }, (req, res) => req.on('data', () => {}));
+                  const server = createServer({ requestTimeout: 10, connectionsCheckingInterval: 5 }, (req, res) => req.on('data', () => {}));
                   server.listen(0, '127.0.0.1');
                   return new Promise(resolve => server.once('listening', () => resolve(server.address().port)));
                 }
@@ -449,8 +441,7 @@ async fn enforces_request_body_timeout() {
 async fn does_not_block_completed_response_on_unread_body() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -469,15 +460,18 @@ async fn does_not_block_completed_response_on_unread_body() {
 }
 
 #[tokio::test]
-async fn rejects_upgrade_and_connect_without_listeners() {
+async fn serves_unhandled_upgrade_as_http_and_rejects_unhandled_connect() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
-                  const server = createServer(() => { throw new Error('request must not run'); });
+                  const server = createServer((req, res) => {
+                    if (req.method !== 'GET') throw new Error('CONNECT must not be routed to request');
+                    res.writeHead(200, {Connection:'close'});
+                    res.end('ordinary');
+                  });
                   server.listen(0, '127.0.0.1');
                   return new Promise(resolve => server.once('listening', () => resolve(server.address().port)));
                 }
@@ -491,7 +485,9 @@ async fn rejects_upgrade_and_connect_without_listeners() {
                 socket.write_all(request).await.unwrap();
                 let mut response = Vec::new(); let _ = socket.read_to_end(&mut response).await;
                 let response = String::from_utf8(response).unwrap();
-                assert!(!response.starts_with("HTTP/1.1 101") && !response.starts_with("HTTP/1.1 200"), "{response}");
+                if request.starts_with(b"GET") {
+                    assert!(response.starts_with("HTTP/1.1 200") && response.contains("ordinary"), "{response}");
+                } else { assert!(response.is_empty(), "{response}"); }
             }
         })).await;
 }
@@ -500,8 +496,7 @@ async fn rejects_upgrade_and_connect_without_listeners() {
 async fn limits_buffered_request_body_size() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -522,8 +517,7 @@ async fn limits_buffered_request_body_size() {
 async fn closes_idle_keep_alive_connections() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -547,8 +541,7 @@ async fn closes_idle_keep_alive_connections() {
 async fn reports_and_closes_connections() {
     use tokio::io::AsyncReadExt;
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -578,14 +571,17 @@ async fn reports_and_closes_connections() {
 
 #[tokio::test]
 async fn closes_idle_connections_on_demand() {
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
-                  globalThis.server = createServer(() => {});
+                  globalThis.server = createServer((req, res) => {
+                    res.setHeader("Content-Length", "2");
+                    res.end("ok");
+                  });
+                  globalThis.server.once("connection", () => globalThis.server.closeIdleConnections());
                   globalThis.server.listen(0, '127.0.0.1');
                   return new Promise(resolve => globalThis.server.once('listening', () => resolve(globalThis.server.address().port)));
                 }
@@ -593,11 +589,23 @@ async fn closes_idle_connections_on_demand() {
             "#).await.unwrap();
             let port: u16 = call_test(&ctx, &module, ()).await;
             let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            let close_idle: Function = module.get("closeIdle").unwrap();
-            close_idle.call::<_, ()>(()).unwrap();
-            let mut buffer = [0; 1];
-            assert_eq!(socket.read(&mut buffer).await.unwrap(), 0);
+            // First closeIdleConnections() is invoked on accept, before
+            // request headers. It must not discard the first request.
+            socket.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+            let mut socket=BufReader::new(socket);
+            tokio::time::timeout(std::time::Duration::from_secs(3),async {
+                let mut line=String::new();
+                while line!="\r\n" {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(),0);
+                }
+                let mut body=[0;2];
+                socket.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body,b"ok");
+                let close_idle:Function=module.get("closeIdle").unwrap();
+                close_idle.call::<_,()>(()).unwrap();
+                assert_eq!(socket.read(&mut body).await.unwrap(),0);
+            }).await.expect("keep-alive connection did not close");
         })).await;
 }
 
@@ -605,8 +613,7 @@ async fn closes_idle_connections_on_demand() {
 async fn serves_http1_pipelined_requests_in_order() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -630,8 +637,7 @@ async fn serves_http1_pipelined_requests_in_order() {
 async fn suppresses_response_body_for_head_requests() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -652,8 +658,7 @@ async fn suppresses_response_body_for_head_requests() {
 async fn suppresses_response_body_for_204_and_304() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -676,8 +681,7 @@ async fn suppresses_response_body_for_204_and_304() {
 async fn handles_expect_continue_like_node() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -701,12 +705,15 @@ async fn handles_expect_continue_like_node() {
 async fn check_continue_can_reject_without_sending_100() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
-                  const server = createServer(() => { throw new Error('request must not run'); });
+                  const server = createServer((req, res) => {
+                    if (req.method !== 'GET') throw new Error('CONNECT must not be routed to request');
+                    res.writeHead(200, {Connection:'close'});
+                    res.end('ordinary');
+                  });
                   server.on('checkContinue', (_req, res) => { res.statusCode = 417; res.end('no'); });
                   server.listen(0, '127.0.0.1');
                   return new Promise(resolve => server.once('listening', () => resolve(server.address().port)));
@@ -726,8 +733,7 @@ async fn check_continue_can_reject_without_sending_100() {
 async fn emits_client_error_for_malformed_requests() {
     use tokio::io::AsyncWriteExt;
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -745,15 +751,14 @@ async fn emits_client_error_for_malformed_requests() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             let error_code: Function = module.get("errorCode").unwrap();
             let code: String = error_code.call(()).unwrap();
-            assert_eq!(code, "HPE_INVALID_REQUEST");
+            assert_eq!(code, "HPE_INVALID_METHOD");
         })).await;
 }
 
 #[tokio::test]
 async fn close_waits_for_listener_shutdown() {
-    test_async_with(|ctx| {
+    test_http_with_net(|ctx| {
         Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
             let module = ModuleEvaluator::eval_js(
                 ctx.clone(),
                 "test",
@@ -781,8 +786,7 @@ async fn close_waits_for_listener_shutdown() {
 async fn close_waits_for_active_connections() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
@@ -832,7 +836,11 @@ async fn upgrades_a_connection_to_a_net_socket() {
                 export function test(handshake) {
                   const server = createServer();
                   server.on('upgrade', (_req, socket) => {
-                    socket.write(handshake);
+                    // Only user-supplied bytes may reach the upgraded
+                    // connection, even if the header ends across writes.
+                    socket.write(handshake.slice(0, -3));
+                    socket.write(handshake.slice(-3, -1));
+                    socket.write(handshake.slice(-1));
                     socket.end('upgraded');
                   });
                   server.listen(0, '127.0.0.1');
@@ -920,7 +928,11 @@ async fn routes_connect_to_connect_event() {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
-                  const server = createServer(() => { throw new Error('request must not run'); });
+                  const server = createServer((req, res) => {
+                    if (req.method !== 'GET') throw new Error('CONNECT must not be routed to request');
+                    res.writeHead(200, {Connection:'close'});
+                    res.end('ordinary');
+                  });
                   server.on('connect', (_req, socket) => {
                     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
                     socket.end('tunnel');
@@ -942,13 +954,13 @@ async fn routes_connect_to_connect_event() {
 async fn exposes_request_trailers_before_end() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
+    test_http_with_net(|ctx| Box::pin(async move {
             let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
                 import { createServer } from 'http';
                 export function test() {
                   const server = createServer((req, res) => {
                     req.on('end', () => res.end(req.trailers['x-trailer']));
+                    req.resume();
                   });
                   server.listen(0, '127.0.0.1');
                   return new Promise(resolve => server.once('listening', () => resolve(server.address().port)));
@@ -964,9 +976,8 @@ async fn exposes_request_trailers_before_end() {
 
 #[tokio::test]
 async fn http_get_fetches_local_server() {
-    test_async_with(|ctx| {
+    test_http_with_net(|ctx| {
         Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
             let module = ModuleEvaluator::eval_js(
                 ctx.clone(),
                 "test",
@@ -1008,9 +1019,8 @@ fn js_string_literal(s: &str) -> String {
 async fn https_create_server_serves_over_tls() {
     use lexe_test_tls::fixtures;
 
-    test_async_with(|ctx| {
+    test_http_with_net(|ctx| {
         Box::pin(async move {
-            eval_https_module(ctx.clone()).await;
             let cert = js_string_literal(fixtures::SERVER_CERT);
             let key = js_string_literal(fixtures::SERVER_KEY);
             let module = ModuleEvaluator::eval_js(
@@ -1074,9 +1084,8 @@ async fn https_create_server_serves_over_tls() {
 async fn lenient_parser_accepts_bare_lf_multi_space_ctl_headers_and_obs_fold() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| {
+    test_http_with_net(|ctx| {
         Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
             let module = ModuleEvaluator::eval_js(
                 ctx.clone(),
                 "test",
@@ -1126,9 +1135,8 @@ async fn lenient_parser_accepts_bare_lf_multi_space_ctl_headers_and_obs_fold() {
 async fn lenient_parser_rejects_space_before_colon_with_invalid_header_token() {
     use tokio::io::AsyncWriteExt;
 
-    test_async_with(|ctx| {
+    test_http_with_net(|ctx| {
         Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
             let module = ModuleEvaluator::eval_js(
                 ctx.clone(),
                 "test",
@@ -1167,9 +1175,8 @@ async fn lenient_parser_rejects_space_before_colon_with_invalid_header_token() {
 async fn server_response_write_early_hints_and_processing() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| {
+    test_http_with_net(|ctx| {
         Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
             let module = ModuleEvaluator::eval_js(
                 ctx.clone(),
                 "test",
@@ -1220,9 +1227,8 @@ async fn server_response_write_early_hints_and_processing() {
 async fn server_check_expectation_and_max_requests_per_socket() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| {
+    test_http_with_net(|ctx| {
         Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
             let module = ModuleEvaluator::eval_js(
                 ctx.clone(),
                 "test",
@@ -1269,6 +1275,7 @@ async fn server_check_expectation_and_max_requests_per_socket() {
             s2.write_all(b"GET /one HTTP/1.1\r\nHost: localhost\r\n\r\nGET /two HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .await
                 .unwrap();
+            s2.shutdown().await.unwrap();
             let mut r2 = Vec::new();
             s2.read_to_end(&mut r2).await.unwrap();
             let r2 = String::from_utf8(r2).unwrap();
@@ -1284,12 +1291,11 @@ async fn server_check_expectation_and_max_requests_per_socket() {
 }
 
 #[tokio::test]
-async fn normal_connection_clears_raw_destroy_without_gc() {
+async fn normal_connection_releases_fd_without_gc() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| {
+    test_http_with_net(|ctx| {
         Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
             let module = ModuleEvaluator::eval_js(
                 ctx.clone(),
                 "test",
@@ -1339,12 +1345,12 @@ async fn normal_connection_clears_raw_destroy_without_gc() {
 
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
             let get_sockets: Function = module.get("retainedSockets").unwrap();
-            let sockets: Vec<Class<lexe_net::Socket>> = get_sockets.call(()).unwrap();
+            let sockets: Vec<Object> = get_sockets.call(()).unwrap();
             assert_eq!(sockets.len(), 2);
             for sock in sockets {
                 assert!(
-                    !sock.borrow().has_raw_destroy(),
-                    "raw_destroy must be cleared when HTTP connection finishes, even without GC"
+                    sock.get::<_,Object>("_handle").unwrap().get::<_,i32>("fd").unwrap() == -1,
+                    "the transport descriptor must be released when HTTP connection finishes, even without GC"
                 );
             }
         })
@@ -1356,9 +1362,8 @@ async fn normal_connection_clears_raw_destroy_without_gc() {
 async fn socket_destroy_on_retained_request_aborts_connection_and_clears_handle() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    test_async_with(|ctx| {
+    test_http_with_net(|ctx| {
         Box::pin(async move {
-            eval_http_module(ctx.clone()).await;
             let module = ModuleEvaluator::eval_js(
                 ctx.clone(),
                 "test",
@@ -1398,12 +1403,53 @@ async fn socket_destroy_on_retained_request_aborts_connection_and_clears_handle(
             assert!(read_res.is_ok(), "destroyed socket must close promptly");
 
             let get_sock: Function = module.get("retainedSock").unwrap();
-            let sock: Class<lexe_net::Socket> = get_sock.call(()).unwrap();
+            let sock: Object = get_sock.call(()).unwrap();
             assert!(
-                !sock.borrow().has_raw_destroy(),
-                "raw_destroy must be cleared immediately by destroy()"
+                sock.get::<_,Object>("_handle").unwrap().get::<_,i32>("fd").unwrap() == -1,
+                "the transport descriptor must be released immediately by destroy()"
             );
         })
     })
     .await;
+}
+
+#[tokio::test]
+async fn chunked_terminators_and_trailers_preserve_the_pipelined_request() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    test_http_with_net(|ctx| Box::pin(async move {
+        let module = ModuleEvaluator::eval_js(ctx.clone(), "test", r#"
+            import { createServer } from 'node:http';
+            export function test() {
+                const server = createServer((req, res) => {
+                    if (req.url === '/after') {
+                        res.writeHead(204);
+                        return res.end();
+                    }
+                    let text = '';
+                    req.on('data', data => text += data);
+                    req.on('end', () => {
+                        res.writeHead(200, { 'Trailer': 'X-Item' });
+                        res.write(text);
+                        res.addTrailers({ 'X-Item': req.trailersDistinct['x-item'] });
+                        res.end();
+                    });
+                });
+                return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+            }
+        "#).await.unwrap();
+        let port: u16 = call_test(&ctx, &module, ()).await;
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        for part in [
+            "POST / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n0\r\n\r\n\r",
+            "\n0\r\nX-Item: one\r\nX-Item: two\r\n\r",
+            "\nGET /after HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n",
+        ] {
+            socket.write_all(part.as_bytes()).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        let mut response = String::new();
+        socket.read_to_string(&mut response).await.unwrap();
+        assert!(response.contains("\r\n\r\n5\r\n0\r\n\r\n\r\n0\r\nX-Item: one\r\nX-Item: two\r\n\r\nHTTP/1.1 204 No Content\r\n"), "{response}");
+    })).await;
 }

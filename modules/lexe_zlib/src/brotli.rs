@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use lexe_compression::raw_zlib::read_limited;
 use lexe_context::CtxExtension;
-use lexe_utils::{bytes::ObjectBytes, result::ResultExt};
+use lexe_utils::{bytes::ObjectBytes, object::ObjectExt, result::ResultExt};
 use rquickjs::{
     prelude::{Opt, Rest},
     Ctx, Error, Exception, Function, IntoJs, Null, Result, Value,
@@ -26,7 +26,15 @@ fn brotli_converter<'js>(
     let src = bytes.as_bytes(&ctx)?;
     let result = match command {
         BrotliCommand::Compress => {
-            read_limited(lexe_compression::brotli::encoder(src), output.limit)
+            let quality = options
+                .0
+                .as_ref()
+                .map(|opts| opts.get_optional::<_, u8>("level"))
+                .transpose()?
+                .flatten()
+                .unwrap_or(11);
+            lexe_compression::brotli::encoder_with_quality(src, quality)
+                .and_then(|reader| read_limited(reader, output.limit))
         },
         BrotliCommand::Decompress => {
             read_limited(lexe_compression::brotli::decoder(src), output.limit)

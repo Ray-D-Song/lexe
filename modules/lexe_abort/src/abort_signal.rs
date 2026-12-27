@@ -389,7 +389,12 @@ fn get_reason_or_dom_exception<'js>(
     let reason = if let Some(reason) = reason {
         reason.clone()
     } else {
-        let ex = DOMException::new_with_name(ctx, name, String::new())?;
+        let message = match name {
+            DOMExceptionName::AbortError => "This operation was aborted",
+            DOMExceptionName::TimeoutError => "The operation was aborted due to timeout",
+            _ => "",
+        };
+        let ex = DOMException::new_with_name(ctx, name, message.into())?;
         ex
     };
     Ok(reason)
@@ -446,8 +451,11 @@ fn build_transferred_signal<'js>(ctx: &Ctx<'js>, shared_id: u64) -> Result<Value
         let reason_val = match reason_wire {
             Some(ref wire) => deserialize(ctx, wire)?,
             None => {
-                let ex =
-                    DOMException::new_with_name(ctx, DOMExceptionName::AbortError, String::new())?;
+                let ex = DOMException::new_with_name(
+                    ctx,
+                    DOMExceptionName::AbortError,
+                    "This operation was aborted".into(),
+                )?;
                 ex
             },
         };
@@ -469,7 +477,7 @@ fn build_transferred_signal<'js>(ctx: &Ctx<'js>, shared_id: u64) -> Result<Value
                     let ex = DOMException::new_with_name(
                         ctx,
                         DOMExceptionName::AbortError,
-                        String::new(),
+                        "This operation was aborted".into(),
                     )?;
                     ex
                 },
@@ -547,7 +555,11 @@ fn rebuild_abort_signal_value<'js>(
     Ok(Some(build_transferred_signal(ctx, transferred.shared_id)?))
 }
 
-fn transfer_abort_signal<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Option<Value<'js>>> {
+fn transfer_abort_signal<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    _for_wire: bool,
+) -> Result<Option<Value<'js>>> {
     let Ok(cls) = Class::<AbortSignal<'js>>::from_value(value) else {
         return Ok(None);
     };

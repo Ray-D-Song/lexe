@@ -57,6 +57,7 @@ jobs:
               - '.cargo/**'
               - 'Makefile'
               - 'build.mjs'
+              - 'patches/**'
               - 'index.mjs'
               - 'bundle/**'
               - 'compat/**'

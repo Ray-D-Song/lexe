@@ -189,7 +189,7 @@ mod security {
                             return new Promise((resolve, reject) => {
                                 const socket = connect({ port, host: '127.0.0.1', ca, rejectUnauthorized: true });
                                 socket.on('secureConnect', () => {
-                                    resolve(socket.authorized === true && socket.servername == null);
+                                    resolve(socket.authorized === true && socket.servername === false);
                                 });
                                 socket.on('error', reject);
                             });
@@ -250,7 +250,7 @@ mod security {
             Box::pin(async move {
                 init_tls_modules(&ctx).await;
 
-                let seen: Option<String> = eval_tls_test(
+                let seen: bool = eval_tls_test(
                     &ctx,
                     r#"
                         import tls, { connect } from 'tls';
@@ -259,7 +259,7 @@ mod security {
                             return new Promise((resolve, reject) => {
                                 const server = tls.createServer({ cert, key, ca });
                                 server.on('secureConnection', (socket) => {
-                                    resolve(socket.servername ?? null);
+                                    resolve(socket.servername);
                                 });
                                 server.listen(0, '127.0.0.1', () => {
                                     const port = server.address().port;
@@ -283,7 +283,7 @@ mod security {
                 )
                 .await;
 
-                assert!(seen.is_none());
+                assert!(!seen);
             })
         })
         .await;

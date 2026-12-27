@@ -4,6 +4,11 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, RwLock,
 };
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 use lexe_context::CtxExtension;
 use lexe_events::{EmitError, Emitter, EventEmitter, EventList};
@@ -29,6 +34,39 @@ use tokio::{
 use super::{impl_stream_events, set_destroyed_and_error, SteamEvents};
 
 pub type WriteHalf = Box<dyn AsyncWrite + Send + Unpin>;
+
+// Transfer the original close policy with the writer. In particular a
+// dropped TCP writer must not implicitly send FIN ahead of a pending reset.
+struct TransferredWriter<T> {
+    inner: Option<T>,
+    release: fn(T),
+}
+
+impl<T> Drop for TransferredWriter<T> {
+    fn drop(&mut self) {
+        if let Some(writer) = self.inner.take() {
+            (self.release)(writer);
+        }
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for TransferredWriter<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(self.inner.as_mut().unwrap()).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.inner.as_mut().unwrap()).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.inner.as_mut().unwrap()).poll_shutdown(cx)
+    }
+}
 
 pub const DEFAULT_HIGH_WATER_MARK: usize = if cfg!(windows) { 16 * 1024 } else { 64 * 1024 };
 
@@ -78,6 +116,10 @@ impl<'js> WritableStreamInner<'js> {
 
     /// Whether the writable side has stopped accepting writes.
     #[inline]
+    pub fn write_queue_size(&self) -> usize {
+        self.pending_bytes
+    }
+
     pub fn is_finished(&self) -> bool {
         self.is_finished
     }
@@ -544,7 +586,17 @@ where
                                         let result = tokio::select! {
                                             biased;
                                             result = async {
-                                                writer.write_all(&data).await?;
+                                                // Socket timeout checks need progress within a large
+                                                // write, even before its completion callback fires.
+                                                let mut remaining = data.as_slice();
+                                                while !remaining.is_empty() {
+                                                    let sent = writer.write(remaining).await?;
+                                                    if sent == 0 {
+                                                        return Err(std::io::ErrorKind::WriteZero.into());
+                                                    }
+                                                    this2.borrow_mut().inner_mut().pending_bytes -= sent;
+                                                    remaining = &remaining[sent..];
+                                                }
                                                 if flush {
                                                     writer.flush().await?;
                                                 }
@@ -562,7 +614,6 @@ where
                                                 let drain = {
                                                     let mut borrow = this2.borrow_mut();
                                                     let inner = borrow.inner_mut();
-                                                    inner.pending_bytes -= data.len();
                                                     inner.pending_bytes == 0
                                                         && std::mem::take(&mut inner.need_drain)
                                                         && !inner.is_finished && !inner.is_destroyed
@@ -635,7 +686,10 @@ where
                                             continue;
                                         }
                                         writer.flush().await.or_throw(&ctx3)?;
-                                        let _ = tx.send(Box::new(writer.into_inner()));
+                                        let _ = tx.send(Box::new(TransferredWriter {
+                                            inner: Some(writer.into_inner()),
+                                            release,
+                                        }));
                                         handoff_completed2.store(true, Ordering::SeqCst);
                                         return Ok(());
                                     },

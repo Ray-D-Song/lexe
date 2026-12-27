@@ -28,6 +28,7 @@ function matchLocale(tag) {
   }
   return lookup(available, localeRecord(tag).baseName);
 }
+let defaultLocale;
 function resolve(requested) {
   for (const tag of requested) {
     const base = matchLocale(tag);
@@ -38,7 +39,15 @@ function resolve(requested) {
         accepted: create(null),
       };
   }
-  return { base: "en-US", extensions: create(null), accepted: create(null) };
+  if (!defaultLocale) {
+    try {
+      defaultLocale = matchLocale(native.defaultLocale);
+    } catch {
+      // C, POSIX and invalid locale strings use the default fallback.
+    }
+    defaultLocale ||= "en-US";
+  }
+  return { base: defaultLocale, extensions: create(null), accepted: create(null) };
 }
 function relevant(locale, key, option, allowed, fallback) {
   const extension = locale.extensions[key];

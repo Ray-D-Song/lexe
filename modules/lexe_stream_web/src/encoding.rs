@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use rquickjs::{Ctx, Object, Result, Value};
+use rquickjs::{Ctx, Result, Value};
 
 pub fn define_text_encoding_constructors(ctx: &Ctx<'_>) -> Result<()> {
     lexe_util::define_text_encoding_constructors(ctx)
@@ -128,14 +128,5 @@ pub fn install_encoding_streams(ctx: &Ctx<'_>) -> Result<()> {
     globals.set("TextEncoderStream", encoder_stream)?;
     globals.set("TextDecoderStream", decoder_stream)?;
 
-    Ok(())
-}
-
-pub fn export_encoding_streams(default: &Object<'_>) -> Result<()> {
-    let globals = default.ctx().globals();
-    let encoder_stream: Value = globals.get("TextEncoderStream")?;
-    let decoder_stream: Value = globals.get("TextDecoderStream")?;
-    default.set("TextEncoderStream", encoder_stream)?;
-    default.set("TextDecoderStream", decoder_stream)?;
     Ok(())
 }

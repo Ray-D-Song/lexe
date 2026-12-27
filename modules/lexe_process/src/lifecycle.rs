@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::HashSet,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, AtomicI32, Ordering},
         Arc, Mutex, RwLock,
@@ -15,7 +16,7 @@ use lexe_utils::{error::WorkerError, event_loop::WorkerTasks};
 
 use rquickjs::{
     function::{Args, This},
-    Class, Ctx, Exception, Function, Object, Result, Value,
+    Class, Ctx, Exception, Function, Result, Value,
 };
 
 use crate::{emit_exit, EXIT_CODE};
@@ -78,6 +79,15 @@ impl WorkerExit {
             waker.wake();
         }
         true
+    }
+
+    /// Called by the runtime interrupt. JS heap allocation has failed, so
+    /// never call into the isolate, even to dispatch process exit listeners.
+    pub fn out_of_memory(&self) {
+        if self.request(1) {
+            *self.error.lock().unwrap() = Some(WorkerError::out_of_memory());
+            self.tasks.stop();
+        }
     }
 
     pub fn fail(&self, ctx: &Ctx<'_>, message: WorkerError) {
@@ -143,7 +153,7 @@ pub(crate) fn set_exit_code(ctx: &Ctx<'_>, code: Option<i32>) {
 }
 
 pub fn run_finalization_phase<'js>(ctx: &Ctx<'js>, phase: &str) -> Result<()> {
-    let process: Object = ctx.globals().get("process")?;
+    let process = super::process_object(ctx)?;
     let hook_fn: Value = ctx.eval(
         r#"(function (proc, phase) {
   const fn = proc[Symbol.for("lexe.runFinalization")];
@@ -157,7 +167,7 @@ pub fn run_finalization_phase<'js>(ctx: &Ctx<'js>, phase: &str) -> Result<()> {
 }
 
 pub fn emit_before_exit<'js>(ctx: &Ctx<'js>) -> Result<()> {
-    let process: Object = ctx.globals().get("process")?;
+    let process = super::process_object(ctx)?;
     let code = current_exit_code(ctx);
     let emit: Function = process.get("emit")?;
     let mut args = Args::new(ctx.clone(), 2);
@@ -170,25 +180,75 @@ pub fn emit_before_exit<'js>(ctx: &Ctx<'js>) -> Result<()> {
 }
 
 pub fn emit_process_exit<'js>(ctx: &Ctx<'js>) -> Result<()> {
-    let process: Object = ctx.globals().get("process")?;
+    let process = super::process_object(ctx)?;
     let code = current_exit_code(ctx);
     run_finalization_phase(ctx, "exit")?;
-    emit_exit(ctx, &process, code)?;
+    match emit_exit(ctx, &process, code) {
+        Err(err) if err.is_exception() => {
+            let error = ctx.catch();
+            if super::dispatch_uncaught_exception(ctx, error.clone()) {
+                Ok(())
+            } else {
+                Err(ctx.throw(error))
+            }
+        },
+        result => result,
+    }
+}
+
+// Mirror only the signal names across threads. Request IDs and hook
+// callbacks stay on the JS thread. Removing a handler from its callback
+// defers destroy until after that invocation has left its async scope.
+#[derive(Default, rquickjs::JsLifetime)]
+struct SignalHooks {
+    listeners: HashMap<String, usize>,
+    dispatching: Vec<usize>,
+}
+
+fn signal_hook(ctx: &Ctx<'_>, phase: &str, uid: usize) -> Result<()> {
+    if let Some(dispatch) = ctx
+        .globals()
+        .get::<_, Option<Function>>("invokeAsyncHook")?
+    {
+        dispatch.call::<_, ()>((phase, "SIGNALWRAP", uid))?;
+    }
     Ok(())
 }
 
+fn update_signal_hook(ctx: &Ctx<'_>, name: &str, added: bool) {
+    if lexe_utils::signals::signal_from_str(name).is_none() {
+        return;
+    }
+    let Some(hooks) = ctx.userdata::<RefCell<SignalHooks>>() else {
+        return;
+    };
+    if added {
+        let uid = lexe_hooking::allocate_hook_resource_id();
+        hooks.borrow_mut().listeners.insert(name.to_owned(), uid);
+        let _ = signal_hook(ctx, "init", uid);
+    } else {
+        let uid = hooks.borrow_mut().listeners.remove(name);
+        if let Some(uid) = uid.filter(|id| !hooks.borrow().dispatching.contains(id)) {
+            let _ = signal_hook(ctx, "destroy", uid);
+        }
+    }
+}
+
 pub fn observe_process_events(ctx: &Ctx<'_>) -> Result<Arc<RwLock<HashSet<String>>>> {
-    let process: Class<EventEmitter> = ctx.globals().get("process")?;
+    let process = Class::<EventEmitter>::from_value(&super::process_object(ctx)?.into_value())?;
     let names = Arc::new(RwLock::new(HashSet::new()));
     let mirror = names.clone();
+    ctx.store_userdata(RefCell::new(SignalHooks::default()))?;
     process
         .borrow_mut()
-        .observe_event_names(ctx, move |_, name, added| {
-            let mut names = mirror.write().unwrap();
-            if added {
-                names.insert(name.to_owned());
+        .observe_event_names(ctx, move |ctx, name, added| {
+            let changed = if added {
+                mirror.write().unwrap().insert(name.to_owned())
             } else {
-                names.remove(name);
+                mirror.write().unwrap().remove(name)
+            };
+            if changed {
+                update_signal_hook(ctx, name, added);
             }
         });
     Ok(names)
@@ -197,14 +257,32 @@ pub fn observe_process_events(ctx: &Ctx<'_>) -> Result<Arc<RwLock<HashSet<String
 /// Deliver the actual signal name on the JS thread, where the listener set
 /// is current even if the handler was registered in the preceding callback.
 pub fn emit_os_signal<'js>(ctx: &Ctx<'js>, signal_name: &str) -> Result<bool> {
-    let process: Object = ctx.globals().get("process")?;
+    let process = super::process_object(ctx)?;
     let emit: Function = process.get("emit")?;
     #[cfg(unix)]
     let number = lexe_utils::signals::signal_from_str(signal_name).unwrap_or_default();
     #[cfg(not(unix))]
     let number = 2; // The Windows bridge forwards Ctrl+C as SIGINT.
-    let handled: bool = emit.call((This(process.clone()), signal_name, signal_name, number))?;
-    if handled {
+    let hooks = ctx.userdata::<RefCell<SignalHooks>>();
+    let uid = hooks
+        .as_ref()
+        .and_then(|h| h.borrow().listeners.get(signal_name).copied());
+    if let (Some(hooks), Some(uid)) = (&hooks, uid) {
+        signal_hook(ctx, "before", uid)?;
+        hooks.borrow_mut().dispatching.push(uid);
+    }
+    let handled = rquickjs::CaughtError::catch(
+        ctx,
+        emit.call::<_, bool>((This(process.clone()), signal_name, signal_name, number)),
+    );
+    if let (Some(hooks), Some(uid)) = (&hooks, uid) {
+        hooks.borrow_mut().dispatching.pop();
+        signal_hook(ctx, "after", uid)?;
+        if hooks.borrow().listeners.get(signal_name) != Some(&uid) {
+            signal_hook(ctx, "destroy", uid)?;
+        }
+    }
+    if handled.map_err(|err| err.throw(ctx))? {
         return Ok(true);
     }
     // Compatibility with older Lexe programs forwarding "signal" themselves.

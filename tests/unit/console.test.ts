@@ -38,25 +38,25 @@ it("should log module", () => {
 
   expect(module).toEqual(
     `
-{
-  clearImmediate: [function: (anonymous)],
-  clearInterval: [function: (anonymous)],
-  clearTimeout: [function: (anonymous)],
+[Module: null prototype] {
+  clearImmediate: [Function: clearImmediate],
+  clearInterval: [Function: clearInterval],
+  clearTimeout: [Function: clearTimeout],
   default: {
-    setTimeout: [function: setTimeout],
-    clearTimeout: [function: (anonymous)],
-    setInterval: [function: setInterval],
-    clearInterval: [function: (anonymous)],
-    setImmediate: [function: setImmediate],
-    clearImmediate: [function: (anonymous)],
-    queueMicrotask: [function: (anonymous)],
-    promises: { setTimeout: [function: setTimeout], setInterval: [function: setInterval], setImmediate: [function: setImmediate], scheduler: Scheduler {} }
+    setTimeout: [Function: setTimeout],
+    clearTimeout: [Function: clearTimeout],
+    setInterval: [Function: setInterval],
+    clearInterval: [Function: clearInterval],
+    setImmediate: [Function: setImmediate],
+    clearImmediate: [Function: clearImmediate],
+    queueMicrotask: [Function: queueMicrotask],
+    promises: { setTimeout: [Function: setTimeout], setInterval: [AsyncGeneratorFunction: setInterval], setImmediate: [Function: setImmediate], scheduler: Scheduler {} }
   },
   promises: [Circular],
-  queueMicrotask: [function: (anonymous)],
-  setImmediate: [function: setImmediate],
-  setInterval: [function: setInterval],
-  setTimeout: [function: setTimeout]
+  queueMicrotask: [Function: queueMicrotask],
+  setImmediate: [Function: setImmediate],
+  setInterval: [Function: setInterval],
+  setTimeout: [Function: setTimeout]
 }
 `.trim()
   );
@@ -189,12 +189,12 @@ it("should log complex object", () => {
   o: [Circular],
   p: {},
   q: Foo {},
-  r: [function: r],
-  s: [function: s],
-  t: [function: foo],
-  u: [function: func],
+  r: [Function: r],
+  s: [Function: s],
+  t: [Function: foo],
+  u: [Function: func],
   v: Instance {},
-  x: [class: Instance],
+  x: [class Instance],
   y: null,
   z: undefined,
   '3.14': 1,
@@ -418,7 +418,7 @@ describe("Console constructor, streams, and options", () => {
     c1.dirxml("xml", { x: 1 });
     c1.warn("warn");
     c1.error("err");
-    expect(out1.getOutput()).toBe("out\ninfo\ndebug\nxml {\n  x: 1\n}\n");
+    expect(out1.getOutput()).toBe("out\ninfo\ndebug\nxml { x: 1 }\n");
     expect(err1.getOutput()).toBe("warn\nerr\n");
 
     const out2 = makeMemorySink();
@@ -499,13 +499,7 @@ describe("Console constructor, streams, and options", () => {
     cIndent.dir({ z: 1, a: 2 }, { compact: false });
     expect(outIndent.getOutput()).toBe(
       "grp\n" +
-        "    {\n" +
-        "      a: {\n" +
-        "        b: [Object]\n" +
-        "      },\n" +
-        "      arr: [ 1, 2, ... 2 more items ],\n" +
-        "      z: 1\n" +
-        "    }\n" +
+        "    { a: { b: [Object] }, arr: [ 1, 2, ... 2 more items ], z: 1 }\n" +
         "{ a: 1, b: { c: [Object] } }\n" +
         "{ a: 1, b: { c: { d: 1 } } }\n" +
         "'quoted'\n" +
@@ -522,6 +516,20 @@ describe("Console constructor, streams, and options", () => {
 
     const cThrow = new Console({ stdout: throwingStream, ignoreErrors: false });
     expect(() => cThrow.log("fail")).toThrow("write boom");
+  });
+
+  it("previews remaining map entries without consuming the iterator and aligns wide cells", () => {
+    const out = makeMemorySink();
+    const { table } = new Console({ stdout: out, colorMode: false });
+    const entries = new Map([[10, 20], [30, 40]]).entries();
+    entries.next();
+    table(entries);
+    expect(out.getOutput()).toContain("│ 0                 │ 30  │ 40     │");
+    expect(out.getOutput()).not.toContain("10");
+    expect(entries.next().value).toEqual([30, 40]);
+    out.clearOutput();
+    table({ 你好: "￥" });
+    expect(out.getOutput()).toContain("│ 你好    │ '￥'   │");
   });
 
   it("supports assert truthiness, trace stack output, and devtools no-op methods", () => {
@@ -585,4 +593,20 @@ describe("Console constructor, streams, and options", () => {
       "{ a: 2, z: [Object] }"
     );
   });
+});
+
+it("bounds recursive inspection even with unlimited user depth", async () => {
+  const { spawnCapture } = await import("./test-utils");
+  const result = await spawnCapture(process.execPath, ["-e", `
+    const root = { label: 'top' };
+    let node = root;
+    for (let n = 0; n < 1400; ++n) {
+      node.next = { ancestor: root, link: node };
+      node = node.next;
+    }
+    const value = require('node:util').inspect(root, {depth:Infinity});
+    console.log(value.includes('top'), value.includes('Circular'));
+  `]);
+  expect(result.code).toBe(0);
+  expect(result.stdout.trim()).toBe("true true");
 });

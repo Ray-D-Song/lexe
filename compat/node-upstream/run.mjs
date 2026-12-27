@@ -7,7 +7,7 @@ import path from "node:path";
 
 const ROOT = process.cwd();
 const PARALLEL_DIR = path.join(ROOT, "refs/node/test/parallel");
-const HARNESS_PATH = path.join(ROOT, "compat/node-upstream/harness.mjs");
+const HARNESS_PATH = path.join(ROOT, "compat/node-upstream/harness.cjs");
 const DEFAULT_MANIFEST_PATH = path.join(ROOT, "compat/node-upstream/manifest.json");
 const DEFAULT_LOG_PATH = path.join(ROOT, "compat/node-upstream/compat.log");
 
@@ -266,7 +266,6 @@ async function main() {
         {
           ...process.env,
           NODE_SKIP_FLAG_CHECK: "1",
-          NODE_TEST_KNOWN_GLOBALS: "0",
           NODE_TEST_DIR: tmpRoot,
           TEST_THREAD_ID: `l${idx}`,
         },

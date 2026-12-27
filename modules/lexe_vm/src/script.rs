@@ -23,32 +23,7 @@ use crate::{
 
 const DEFAULT_FILENAME: &str = "evalmachine.<anonymous>";
 
-pub fn parse_source_directives(source: &str) -> (String, String) {
-    let mut source_url = String::new();
-    let mut source_map_url = String::new();
-
-    for line in source.lines() {
-        let trimmed = line.trim_start();
-        let rest = if let Some(r) = trimmed.strip_prefix("//#") {
-            r
-        } else if let Some(r) = trimmed.strip_prefix("//@") {
-            r
-        } else {
-            continue;
-        };
-        let rest = rest.trim_start_matches([' ', '\t']);
-        if let Some(after) = rest.strip_prefix("sourceURL=") {
-            if let Some(val) = after.split_whitespace().next() {
-                source_url = val.to_string();
-            }
-        } else if let Some(after) = rest.strip_prefix("sourceMappingURL=") {
-            if let Some(val) = after.split_whitespace().next() {
-                source_map_url = val.to_string();
-            }
-        }
-    }
-    (source_url, source_map_url)
-}
+pub use lexe_utils::js_lexer::parse_source_directives;
 
 pub fn build_cache_meta(
     kind: &str,
@@ -153,6 +128,13 @@ fn validate_compiled_bytecode(ctx: &Ctx<'_>, raw_bytes: &[u8]) -> bool {
 pub struct VmScriptNative<'js> {
     #[qjs(skip_trace)]
     bytecode: Vec<u8>,
+    source: Value<'js>,
+    #[qjs(skip_trace)]
+    filename: String,
+    #[qjs(skip_trace)]
+    first_line: i32,
+    #[qjs(skip_trace)]
+    first_column: i32,
     #[qjs(skip_trace)]
     meta_key: Vec<u8>,
     #[qjs(skip_trace)]
@@ -227,8 +209,9 @@ impl<'js> VmScriptNative<'js> {
         referencing: &Value<'js>,
         run_options: Option<Value<'js>>,
     ) -> Result<Value<'js>> {
-        let (timeout_ms, break_on_sigint) = parse_run_options(caller_ctx, run_options.as_ref())?;
-        let binding = import_binding(caller_ctx, self.import_spec(referencing))?;
+        let (timeout_ms, break_on_sigint, display) =
+            parse_run_options(caller_ctx, run_options.as_ref())?;
+        let binding = import_binding(caller_ctx, self.import_spec(referencing), true)?;
         let interrupt_guard = InterruptGuard::enter(caller_ctx, timeout_ms, break_on_sigint);
 
         let fun_obj = unsafe {
@@ -255,10 +238,28 @@ impl<'js> VmScriptNative<'js> {
             {
                 return Err(err);
             }
-            if target_ctx == caller_ctx.as_raw().as_ptr() {
-                return Err(Error::Exception);
+            let err = unsafe { transfer_exception(target_ctx, caller_ctx) };
+            if !err.is_exception() {
+                return Err(err);
             }
-            return Err(unsafe { transfer_exception(target_ctx, caller_ctx) });
+            let thrown = caller_ctx.catch();
+            if thrown.is_error() {
+                let format = caller_ctx
+                    .userdata::<crate::errors::VmPrimordials>()
+                    .map(|primordials| primordials.format_script_error.clone());
+                if let Some(format) = format {
+                    // Diagnostics must never replace the original exception.
+                    let _ = format.call::<_, ()>((
+                        thrown.clone(),
+                        &self.source,
+                        self.filename.as_str(),
+                        self.first_line,
+                        self.first_column,
+                        display,
+                    ));
+                }
+            }
+            return Err(caller_ctx.throw(thrown));
         }
 
         if let Err(err) =
@@ -272,12 +273,15 @@ impl<'js> VmScriptNative<'js> {
     }
 }
 
-fn parse_run_options(ctx: &Ctx<'_>, opts_val: Option<&Value<'_>>) -> Result<(Option<u64>, bool)> {
+fn parse_run_options(
+    ctx: &Ctx<'_>,
+    opts_val: Option<&Value<'_>>,
+) -> Result<(Option<u64>, bool, bool)> {
     let Some(val) = opts_val else {
-        return Ok((None, false));
+        return Ok((None, false, true));
     };
     if val.is_undefined() {
-        return Ok((None, false));
+        return Ok((None, false, true));
     }
     if !is_non_function_object(val) {
         return Err(throw_invalid_arg_type(
@@ -301,12 +305,44 @@ fn parse_run_options(ctx: &Ctx<'_>, opts_val: Option<&Value<'_>>) -> Result<(Opt
             &display_val,
         ));
     }
-    Ok((timeout_ms, break_on_sigint))
+    Ok((
+        timeout_ms,
+        break_on_sigint,
+        display_val.as_bool().unwrap_or(true),
+    ))
+}
+
+fn offset(ctx: &Ctx<'_>, name: &str, value: Value<'_>) -> Result<i32> {
+    if value.is_undefined() {
+        return Ok(0);
+    }
+    let n = value
+        .as_number()
+        .ok_or_else(|| throw_invalid_arg_type(ctx, name, "of type number", &value))?;
+    if n.fract() != 0.0 || n < i32::MIN as f64 || n > i32::MAX as f64 {
+        return Err(crate::errors::throw_out_of_range(
+            ctx,
+            name,
+            "an integer >= -2147483648 and <= 2147483647",
+            &n.to_string(),
+        ));
+    }
+    Ok(n as i32)
+}
+
+fn invalid_context(ctx: &Ctx<'_>, sandbox: &Value<'_>) -> Error {
+    let expected = if is_non_function_object(sandbox) {
+        "an vm.Context"
+    } else {
+        "of type object"
+    };
+    throw_invalid_arg_type(ctx, "contextifiedObject", expected, sandbox)
 }
 
 struct ParsedScriptOptions<'js> {
     filename: String,
     line_offset: i32,
+    column_offset: i32,
     produce_cached_data: bool,
     cached_data: Option<Vec<u8>>,
     import_kind: u8,
@@ -320,6 +356,7 @@ fn parse_script_options<'js>(
     let mut parsed = ParsedScriptOptions {
         filename: DEFAULT_FILENAME.to_string(),
         line_offset: 0,
+        column_offset: 0,
         produce_cached_data: false,
         cached_data: None,
         import_kind: 0,
@@ -354,23 +391,8 @@ fn parse_script_options<'js>(
         parsed.filename = s.to_string()?;
     }
 
-    let line_val: Value = opts.get("lineOffset")?;
-    if !line_val.is_undefined() {
-        let n = line_val.as_number().ok_or_else(|| {
-            throw_invalid_arg_type(ctx, "options.lineOffset", "of type number", &line_val)
-        })?;
-        parsed.line_offset = n as i32;
-    }
-
-    let col_val: Value = opts.get("columnOffset")?;
-    if !col_val.is_undefined() && col_val.as_number().is_none() {
-        return Err(throw_invalid_arg_type(
-            ctx,
-            "options.columnOffset",
-            "of type number",
-            &col_val,
-        ));
-    }
+    parsed.line_offset = offset(ctx, "options.lineOffset", opts.get("lineOffset")?)?;
+    parsed.column_offset = offset(ctx, "options.columnOffset", opts.get("columnOffset")?)?;
 
     let prod_val: Value = opts.get("produceCachedData")?;
     if !prod_val.is_undefined() {
@@ -430,30 +452,27 @@ fn compile_script_native<'js>(
     let (source_url, source_map_url) = parse_source_directives(&lossy);
 
     let line_num = 1_i32.saturating_add(opts.line_offset);
-    let meta_key = build_cache_meta("script", code_cstr.as_bytes(), &opts.filename, line_num, "");
+    let meta_key = build_cache_meta(
+        "script",
+        code_cstr.as_bytes(),
+        &opts.filename,
+        line_num,
+        &opts.column_offset.to_string(),
+    );
 
-    let mut cached_data_rejected = None;
-    let mut bytecode_opt = None;
-
-    if let Some(cd) = &opts.cached_data {
-        if let Some(payload) = decode_cache(CacheKind::Script, &meta_key, cd) {
-            if validate_compiled_bytecode(ctx, payload) {
-                cached_data_rejected = Some(false);
-                bytecode_opt = Some(payload.to_vec());
-            } else {
-                cached_data_rejected = Some(true);
-            }
-        } else {
-            cached_data_rejected = Some(true);
-        }
-    }
-
-    let bytecode = match bytecode_opt {
-        Some(b) => b,
-        None => {
-            let (ptr, _len) = code_cstr.as_ptr_len();
-            compile_global_bytecode(ctx, code_cstr.as_bytes(), ptr, &opts.filename, line_num)?
-        },
+    let cached = opts.cached_data.as_deref();
+    let local = cached
+        .and_then(|data| decode_cache(CacheKind::Script, &meta_key, data))
+        .filter(|payload| validate_compiled_bytecode(ctx, payload));
+    let (bytecode, cached_data_rejected) = if let Some(payload) = local {
+        (payload.to_vec(), Some(false))
+    } else {
+        let (ptr, _) = code_cstr.as_ptr_len();
+        let compiled =
+            compile_global_bytecode(ctx, code_cstr.as_bytes(), ptr, &opts.filename, line_num)?;
+        let rejected =
+            cached.map(|data| !crate::cache::verify_portable_script(&meta_key, data, &compiled));
+        (compiled, rejected)
     };
 
     let cached_data_val = if opts.produce_cached_data {
@@ -466,6 +485,10 @@ fn compile_script_native<'js>(
     Ok((
         VmScriptNative {
             bytecode,
+            source: code,
+            filename: opts.filename,
+            first_line: line_num,
+            first_column: opts.column_offset,
             meta_key,
             source_url,
             source_map_url,
@@ -517,14 +540,14 @@ pub fn install_script_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             |ctx: Ctx<'js>,
              native: rquickjs::Class<'js, VmScriptNative<'js>>,
              referencing: Value<'js>,
-             options: Option<Value<'js>>|
+             options: Value<'js>|
              -> Result<Value<'js>> {
                 native.borrow().eval_in_target(
                     &ctx,
                     ctx.as_raw().as_ptr(),
                     false,
                     &referencing,
-                    options,
+                    Some(options),
                 )
             },
         ),
@@ -536,22 +559,16 @@ pub fn install_script_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
              native: rquickjs::Class<'js, VmScriptNative<'js>>,
              referencing: Value<'js>,
              sandbox: Value<'js>,
-             options: Option<Value<'js>>|
+             options: Value<'js>|
              -> Result<Value<'js>> {
-                let meta = lookup_context_meta(&ctx, &sandbox)?.ok_or_else(|| {
-                    throw_invalid_arg_type(
-                        &ctx,
-                        "contextifiedObject",
-                        "an instance of vm.Context",
-                        &sandbox,
-                    )
-                })?;
+                let meta = lookup_context_meta(&ctx, &sandbox)?
+                    .ok_or_else(|| invalid_context(&ctx, &sandbox))?;
                 native.borrow().eval_in_target(
                     &ctx,
                     meta.raw_ctx,
                     meta.microtask_mode_after_eval,
                     &referencing,
-                    options,
+                    Some(options),
                 )
             },
         ),
@@ -562,17 +579,22 @@ pub fn install_script_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             |ctx: Ctx<'js>,
              native: rquickjs::Class<'js, VmScriptNative<'js>>,
              referencing: Value<'js>,
-             context_obj: Option<Value<'js>>,
-             options: Option<Value<'js>>|
+             context_obj: Value<'js>,
+             options: Value<'js>|
              -> Result<Value<'js>> {
-                let sb = create_context_with_prefix(&ctx, context_obj, options.clone(), "context")?;
+                let sb = create_context_with_prefix(
+                    &ctx,
+                    Some(context_obj),
+                    Some(options.clone()),
+                    "context",
+                )?;
                 let meta = lookup_context_meta(&ctx, &sb)?.ok_or(Error::Unknown)?;
                 native.borrow().eval_in_target(
                     &ctx,
                     meta.raw_ctx,
                     meta.microtask_mode_after_eval,
                     &referencing,
-                    options,
+                    Some(options),
                 )
             },
         ),
@@ -588,7 +610,7 @@ pub fn install_script_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 const info = natives.createScriptNative(code, options);
                 this[kNative] = info.native;
                 this.sourceURL = info.sourceURL;
-                this.sourceMapURL = info.sourceMapURL;
+                this.sourceMapURL = info.sourceMapURL || undefined;
                 this.cachedData = info.cachedData;
                 this.cachedDataProduced = info.cachedDataProduced;
                 this.cachedDataRejected = info.cachedDataRejected;
@@ -607,7 +629,7 @@ pub fn install_script_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             };
             Script.prototype.runInNewContext = function runInNewContext(contextObject, options) {
                 if (!this || !this[kNative]) {
-                    throw new TypeError("Illegal invocation");
+                    throw new TypeError("this.runInContext is not a function");
                 }
                 return natives.runInNewContextNative(this[kNative], this, contextObject, options);
             };
@@ -686,14 +708,8 @@ pub fn run_in_context_impl<'js>(
             &code,
         ));
     }
-    let meta = lookup_context_meta(&ctx, &contextified_object)?.ok_or_else(|| {
-        throw_invalid_arg_type(
-            &ctx,
-            "contextifiedObject",
-            "an instance of vm.Context",
-            &contextified_object,
-        )
-    })?;
+    let meta = lookup_context_meta(&ctx, &contextified_object)?
+        .ok_or_else(|| invalid_context(&ctx, &contextified_object))?;
     let (native, _) = compile_script_native(&ctx, code, options.clone())?;
     let ref_obj = Object::new(ctx.clone())?.into_value();
     native.eval_in_target(
@@ -779,10 +795,15 @@ pub fn compile_function_impl<'js>(
             let arr = p_val.as_array().ok_or_else(|| {
                 throw_invalid_arg_type(&ctx, "params", "an instance of Array", &p_val)
             })?;
-            for item in arr.iter::<Value<'js>>() {
+            for (index, item) in arr.iter::<Value<'js>>().enumerate() {
                 let item = item?;
                 let s = item.as_string().ok_or_else(|| {
-                    throw_invalid_arg_type(&ctx, "params[]", "of type string", &item)
+                    throw_invalid_arg_type(
+                        &ctx,
+                        &format!("params[{index}]"),
+                        "of type string",
+                        &item,
+                    )
                 })?;
                 param_list.push(s.to_string()?);
             }
@@ -791,6 +812,7 @@ pub fn compile_function_impl<'js>(
 
     let mut filename = String::new();
     let mut line_offset: i32 = 0;
+    let mut column_offset: i32 = 0;
     let mut produce_cached_data = false;
     let mut cached_data_bytes: Option<Vec<u8>> = None;
     let mut target_ctx_raw = ctx.as_raw().as_ptr();
@@ -817,23 +839,8 @@ pub fn compile_function_impl<'js>(
                 filename = s.to_string()?;
             }
 
-            let line_val: Value = opts.get("lineOffset")?;
-            if !line_val.is_undefined() {
-                let n = line_val.as_number().ok_or_else(|| {
-                    throw_invalid_arg_type(&ctx, "options.lineOffset", "of type number", &line_val)
-                })?;
-                line_offset = n as i32;
-            }
-
-            let col_val: Value = opts.get("columnOffset")?;
-            if !col_val.is_undefined() && col_val.as_number().is_none() {
-                return Err(throw_invalid_arg_type(
-                    &ctx,
-                    "options.columnOffset",
-                    "of type number",
-                    &col_val,
-                ));
-            }
+            line_offset = offset(&ctx, "options.lineOffset", opts.get("lineOffset")?)?;
+            column_offset = offset(&ctx, "options.columnOffset", opts.get("columnOffset")?)?;
 
             let prod_val: Value = opts.get("produceCachedData")?;
             if !prod_val.is_undefined() {
@@ -862,7 +869,7 @@ pub fn compile_function_impl<'js>(
                     throw_invalid_arg_type(
                         &ctx,
                         "options.parsingContext",
-                        "an instance of vm.Context",
+                        "an instance of Context",
                         &pc_val,
                     )
                 })?;
@@ -879,12 +886,12 @@ pub fn compile_function_impl<'js>(
                         &ext_val,
                     )
                 })?;
-                for item in arr.iter::<Value<'js>>() {
+                for (index, item) in arr.iter::<Value<'js>>().enumerate() {
                     let item = item?;
                     if !is_non_function_object(&item) {
                         return Err(throw_invalid_arg_type(
                             &ctx,
-                            "options.contextExtensions[...]",
+                            &format!("options.contextExtensions[{index}]"),
                             "of type object",
                             &item,
                         ));
@@ -905,61 +912,38 @@ pub fn compile_function_impl<'js>(
     let filename_cstr = validated_cstring(&ctx, "options.filename", &eff_filename)?;
     let target_ctx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(target_ctx_raw)) };
 
-    // Validate parameter syntax independently so malformed params cannot escape the wrapper.
+    // Have the parser validate the exact parameter and body boundaries.
+    // Syntax checking only a synthetic empty body would let a closing brace
+    // in user input turn the remainder of a wrapper into top-level code.
     let params_joined = param_list.join(", ");
-    let pcheck_src = format!("(function({params_joined}) {{}})");
-    let pcheck_bytes = pcheck_src.into_bytes();
-    let mut pcheck_with_nul = pcheck_bytes.clone();
-    pcheck_with_nul.push(0);
-    let mut pcheck_opts = qjs::JSEvalOptions {
-        version: qjs::JS_EVAL_OPTIONS_VERSION as std::ffi::c_int,
-        eval_flags: (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as std::ffi::c_int,
-        filename: filename_cstr.as_ptr(),
-        line_num: 1,
-    };
-    let pcheck_res = unsafe {
-        qjs::JS_Eval2(
-            target_ctx_raw,
-            pcheck_with_nul.as_ptr() as *const std::ffi::c_char,
-            pcheck_bytes.len() as qjs::size_t,
-            &mut pcheck_opts,
-        )
-    };
-    if unsafe { qjs::JS_VALUE_GET_NORM_TAG(pcheck_res) == qjs::JS_TAG_EXCEPTION } {
-        unsafe { qjs::JS_FreeValue(target_ctx_raw, pcheck_res) };
-        if target_ctx_raw == ctx.as_raw().as_ptr() {
-            return Err(Error::Exception);
-        }
-        return Err(unsafe { transfer_exception(target_ctx_raw, &ctx) });
-    }
-    unsafe { qjs::JS_FreeValue(target_ctx_raw, pcheck_res) };
-
-    // Build wrapper source preserving embedded NULs inside code bytes.
-    let mut wrapper_bytes: Vec<u8> = Vec::new();
-    if context_extensions.is_empty() {
-        wrapper_bytes.extend_from_slice(b"(function(");
-        wrapper_bytes.extend_from_slice(params_joined.as_bytes());
-        wrapper_bytes.extend_from_slice(b") {");
-        wrapper_bytes.extend_from_slice(code_cstr.as_bytes());
-        wrapper_bytes.extend_from_slice(b"\n})");
-    } else {
-        wrapper_bytes.extend_from_slice(b"(function(__lexe_vm_exts) { ");
+    let mut wrapper_bytes = vec![b'('];
+    if !context_extensions.is_empty() {
+        wrapper_bytes.extend_from_slice(b"function(__lexe_vm_exts) { ");
         for idx in 0..context_extensions.len() {
             wrapper_bytes.extend_from_slice(format!("with (__lexe_vm_exts[{idx}]) {{ ").as_bytes());
         }
-        wrapper_bytes.extend_from_slice(b"return (function(");
-        wrapper_bytes.extend_from_slice(params_joined.as_bytes());
-        wrapper_bytes.extend_from_slice(b") {");
-        wrapper_bytes.extend_from_slice(code_cstr.as_bytes());
-        wrapper_bytes.extend_from_slice(b"\n}); ");
-        for _ in 0..context_extensions.len() {
-            wrapper_bytes.extend_from_slice(b"} ");
-        }
+        wrapper_bytes.extend_from_slice(b"return (");
+    }
+    let function_start = wrapper_bytes.len();
+    wrapper_bytes.extend_from_slice(b"function (");
+    wrapper_bytes.extend_from_slice(params_joined.as_bytes());
+    let params_end = wrapper_bytes.len();
+    wrapper_bytes.extend_from_slice(b") {\n");
+    wrapper_bytes.extend_from_slice(code_cstr.as_bytes());
+    wrapper_bytes.push(b'\n');
+    let body_end = wrapper_bytes.len();
+    wrapper_bytes.extend_from_slice(b"})");
+    if !context_extensions.is_empty() {
+        wrapper_bytes.extend_from_slice(b"; ");
+        wrapper_bytes.extend(std::iter::repeat_n(b'}', context_extensions.len()));
         wrapper_bytes.extend_from_slice(b"})");
     }
 
     let line_num = 1_i32.saturating_add(line_offset);
-    let extra_meta = format!("{params_joined}\0{}", context_extensions.len());
+    let extra_meta = format!(
+        "{params_joined}\0{}\0{column_offset}",
+        context_extensions.len()
+    );
     let meta_key = build_cache_meta(
         "func",
         code_cstr.as_bytes(),
@@ -986,21 +970,17 @@ pub fn compile_function_impl<'js>(
     let bytecode = match bytecode_opt {
         Some(b) => b,
         None => {
-            let mut src_with_nul = wrapper_bytes.clone();
-            src_with_nul.push(0);
-            let mut eval_opts = qjs::JSEvalOptions {
-                version: qjs::JS_EVAL_OPTIONS_VERSION as std::ffi::c_int,
-                eval_flags: (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY)
-                    as std::ffi::c_int,
-                filename: filename_cstr.as_ptr(),
-                line_num: line_num as std::ffi::c_int,
-            };
+            let input_len = wrapper_bytes.len();
+            wrapper_bytes.push(0);
             let compiled = unsafe {
-                qjs::JS_Eval2(
+                qjs::JS_CompileFunctionWrapper(
                     target_ctx_raw,
-                    src_with_nul.as_ptr() as *const std::ffi::c_char,
-                    wrapper_bytes.len() as qjs::size_t,
-                    &mut eval_opts,
+                    wrapper_bytes.as_ptr().cast(),
+                    input_len as qjs::size_t,
+                    filename_cstr.as_ptr(),
+                    function_start as qjs::size_t,
+                    params_end as qjs::size_t,
+                    body_end as qjs::size_t,
                 )
             };
             if unsafe { qjs::JS_VALUE_GET_NORM_TAG(compiled) == qjs::JS_TAG_EXCEPTION } {
@@ -1079,8 +1059,11 @@ pub fn compile_function_impl<'js>(
         &func_val,
         "options.importModuleDynamically",
     )?;
-    let binding = import_binding(&ctx, spec)?;
-    unsafe { qjs::JS_BindDynamicImport(func_val.as_raw(), binding.as_raw()) };
+    let binding = import_binding(&ctx, spec, true)?;
+    unsafe {
+        qjs::JS_SetVMFunctionLocation(func_val.as_raw(), line_offset, column_offset);
+        qjs::JS_BindDynamicImport(func_val.as_raw(), binding.as_raw());
+    }
 
     if let Some(func_obj) = func_val.as_object() {
         if produce_cached_data {

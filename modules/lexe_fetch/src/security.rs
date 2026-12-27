@@ -25,6 +25,16 @@ pub fn get_deny_list() -> Option<&'static Vec<Uri>> {
 }
 
 pub fn ensure_url_access(ctx: &Ctx<'_>, uri: &Uri) -> Result<()> {
+    check_endpoint(ctx, uri)?;
+    if let Some(proxy) = lexe_http::proxy_endpoint(uri)
+        .map_err(|_| Exception::throw_type(ctx, "Invalid proxy URL"))?
+    {
+        check_endpoint(ctx, &proxy)?;
+    }
+    Ok(())
+}
+
+fn check_endpoint(ctx: &Ctx<'_>, uri: &Uri) -> Result<()> {
     if let Some(allow_list) = HTTP_ALLOW_LIST.get() {
         if !url_match(allow_list, uri) {
             return Err(url_restricted_error(ctx, "URL not allowed", uri));

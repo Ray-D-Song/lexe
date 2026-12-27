@@ -27,7 +27,7 @@ impl Resolver for EmbeddedResolver {
         let name = name.trim_start_matches(CJS_IMPORT_PREFIX);
         // Only node:test resolves to the embedded runner. A bare "test" can
         // be a user package and must continue through package resolution.
-        if name.trim_end_matches('/') == "test" {
+        if matches!(name.trim_end_matches('/'), "test" | "test/reporters") {
             return Err(Error::new_resolving(base, name));
         }
         let name = name.trim_start_matches("node:").trim_end_matches("/");

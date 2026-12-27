@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Per-realm `WasmRealm` (the `wasmi::Store` + [`HostState`] pair) and the
-//! private, non-enumerable/non-configurable holder object that anchors its
-//! lifetime to a single QuickJS context's `globalThis`.
+//! private host data that anchors its
+//! lifetime to a single QuickJS context.
 //!
 //! We deliberately do *not* use `Ctx::store_userdata` to store the `Store`
 //! *directly* the way the implementation plan originally sketched (see the
@@ -17,7 +17,7 @@
 //! Instead we use a hybrid of two mechanisms:
 //!
 //! 1. A private native holder ([`WasmRealmHolder`]) is installed directly on
-//!    `globalThis`, holding *only* a plain `u64` realm id (plus a handle to a
+//!    the context's host data, holding *only* a plain `u64` realm id (plus a handle to a
 //!    plain, non-GC-reachable removal queue -- see point 3 below) -- no
 //!    `Ctx`, no `Persistent`, nothing GC-cycle-shaped.
 //! 2. The actual [`WasmRealm`] (which, transitively through [`HostState`],
@@ -76,14 +76,19 @@ use rquickjs::{class::Trace, object::Property, Class, Ctx, JsLifetime, Result};
 
 use crate::host_state::{ErrorConstructors, HostState};
 
-/// Hidden property name used to anchor the realm holder to `globalThis`.
-///
-/// The leading NUL byte keeps this out of the way of any realistic
-/// user-defined property name; the property itself is installed with no
-/// `enumerable`/`configurable`/`writable` flags (i.e. all `false`), so it is
-/// invisible to `for..in`, `Object.keys`, `JSON.stringify`, cannot be
-/// reassigned, and cannot be deleted or redefined by user code.
-const HOLDER_KEY: &str = "\0lexe:webassembly_realm";
+/// Private host data belongs to the JSContext, even when the user
+/// replaces, freezes, or enumerates its global object.
+pub(crate) fn realm_data<'js>(ctx: &Ctx<'js>) -> Result<rquickjs::Object<'js>> {
+    let data = unsafe { rquickjs::qjs::JS_GetContextHostData(ctx.as_raw().as_ptr()) };
+    if unsafe { rquickjs::qjs::JS_IsException(data) } {
+        return Err(rquickjs::Error::Exception);
+    }
+    unsafe { rquickjs::Value::from_raw(ctx.clone(), data) }
+        .into_object()
+        .ok_or(rquickjs::Error::Unknown)
+}
+
+const HOLDER_KEY: &str = "webAssemblyRealm";
 
 /// The realm-scoped `wasmz::Engine` + `wasmz::Store` + [`HostState`].
 ///
@@ -224,7 +229,7 @@ fn condemned_list(ctx: &Ctx<'_>) -> CondemnedList {
     with_registry(ctx, |registry| registry.condemned.clone())
 }
 
-/// The private `globalThis` holder. Deliberately holds only a plain `u64`
+/// The private realm holder. Deliberately holds only a plain `u64`
 /// realm id plus a clone of the shared [`CondemnedList`] -- see the module
 /// docs for why it must never hold a `Ctx`, `Persistent`, or anything else
 /// that embeds one; `CondemnedList` itself is a plain `Rc<RefCell<..>>` and
@@ -232,15 +237,15 @@ fn condemned_list(ctx: &Ctx<'_>) -> CondemnedList {
 ///
 /// When this holder is eventually finalized by QuickJS -- in practice, per
 /// rquickjs 0.12.1's own behavior, only once the whole `AsyncRuntime` this
-/// context lives on is torn down, *not* eagerly when just this one context's
-/// `globalThis` becomes unreachable (see the module docs' point 3, and the
+/// context lives on is torn down, *not* eagerly when just this one context
+/// becomes unreachable (see the module docs' point 3, and the
 /// `context_teardown_defers_realm_removal_until_runtime_teardown` test, for
 /// why) -- its [`Drop`] impl below queues this realm's id for removal.
 /// It deliberately does *not* remove (and thus drop) the realm itself right
 /// there: this `Drop` impl runs as a QuickJS class-instance *finalizer
 /// callback*, i.e. reentrantly from inside the engine's own object-freeing
 /// machinery (this holder's underlying JS object is itself only being freed
-/// as a side effect of the owning context's `globalThis` being freed).
+/// as a side effect of the owning context being freed).
 /// Dropping a `WasmRealm` there would drop every `Persistent<Value>` its
 /// `HostState` owns, each of which calls back into the engine to release a
 /// JS value -- and doing that reentrantly, from inside another value's own
@@ -270,8 +275,8 @@ impl<'js> Trace<'js> for WasmRealmHolder {
     fn trace<'a>(&self, _tracer: rquickjs::class::Tracer<'a, 'js>) {}
 }
 
-/// Creates the realm for `ctx` and anchors it to `globalThis` via the private
-/// holder property. Must be called exactly once per context, during
+/// Creates the realm for `ctx` and anchors it to the context via private
+/// host data. Must be called exactly once per context, during
 /// `WebAssembly` global installation.
 pub fn install<'js>(ctx: &Ctx<'js>, errors: ErrorConstructors) -> Result<Rc<WasmRealm>> {
     let realm = Rc::new(WasmRealm::new(ctx, errors));
@@ -285,7 +290,7 @@ pub fn install<'js>(ctx: &Ctx<'js>, errors: ErrorConstructors) -> Result<Rc<Wasm
             condemned,
         },
     )?;
-    ctx.globals().prop(HOLDER_KEY, Property::from(holder))?;
+    realm_data(ctx)?.prop(HOLDER_KEY, Property::from(holder))?;
     Ok(realm)
 }
 
@@ -296,7 +301,7 @@ pub fn install<'js>(ctx: &Ctx<'js>, errors: ErrorConstructors) -> Result<Rc<Wasm
 /// `ModuleBuilder`, but child contexts created via `vm.runInNewContext` do not
 /// currently run global attachment at all -- see API.md).
 pub fn realm(ctx: &Ctx<'_>) -> Result<Rc<WasmRealm>> {
-    let holder: Class<WasmRealmHolder> = ctx.globals().get(HOLDER_KEY).map_err(|_| {
+    let holder: Class<WasmRealmHolder> = realm_data(ctx)?.get(HOLDER_KEY).map_err(|_| {
         rquickjs::Exception::throw_internal(
             ctx,
             "WebAssembly realm state is not initialized for this context",
@@ -329,7 +334,7 @@ mod tests {
             Ok(())
         })
         .await;
-        // Dropping the runtime/context tears down `globalThis` (freeing the
+        // Dropping the runtime/context tears down host data (freeing the
         // `WasmRealmHolder`, which holds nothing GC-reachable) and then, via
         // rquickjs's `RawRuntime::drop`, clears the `Runtime`-userdata
         // `RealmRegistry` -- dropping the `Rc<WasmRealm>` and every
@@ -468,7 +473,7 @@ mod tests {
             );
             id
             // `ctx1` (the `AsyncContext`, and with it this context's
-            // `globalThis` and `WasmRealmHolder`) is dropped here.
+            // the host data and `WasmRealmHolder`) is dropped here.
         };
 
         // As documented above: a second, sibling context on the *same*

@@ -40,6 +40,9 @@ pub fn parse_zlib_options<'js>(
         return Ok(opts);
     }
 
+    if let Some(flush) = val.get_optional::<_, i32>("finishFlush")? {
+        opts.finish_flush = flush;
+    }
     if let Some(level) = val.get_optional::<_, i32>("level")? {
         if is_encode && !(-1..=9).contains(&level) {
             return Err(throw_coded(

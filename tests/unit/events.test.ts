@@ -547,20 +547,25 @@ describe("EventEmitter.on async iterator", () => {
       lowWaterMark: lwm,
     });
 
+    const state = (iter as any)[Symbol.for("nodejs.watermarkData")];
+    expect([state.high, state.low]).toEqual([hwm, lwm]);
     // Queue past HWM without consuming
     for (let i = 0; i < 5; i++) {
       ee.emit("data", i);
     }
     expect(pauseCount).toBe(1);
+    expect([state.isPaused, state.size]).toEqual([true, 5]);
 
     // Drain one by one; no events lost
     const values: number[][] = [];
     for (let i = 0; i < 5; i++) {
       const r = await iter.next();
       values.push(r.value as number[]);
+      if (state.size === lwm) expect(state.isPaused).toBe(true);
     }
     expect(values).toEqual([[0], [1], [2], [3], [4]]);
-    // Resume called once when queue falls to LWM
+    // Resume only after dropping strictly below LWM.
+    expect([state.isPaused, state.size]).toEqual([false, 0]);
     expect(resumeCount).toBe(1);
     // Further emit after drain below LWM should not re-pause until HWM again
     ee.emit("data", 99);
@@ -810,7 +815,13 @@ describe("EventEmitterAsyncResource", () => {
     expect(resource).toBeInstanceOf(EventEmitterAsyncResource);
     expect(typeof resource.asyncId).toBe("number");
     expect(typeof resource.triggerAsyncId).toBe("number");
-    expect(resource.asyncResource).toBeTruthy();
+    expect(resource.asyncResource.eventEmitter).toBe(resource);
+    class Response extends EventEmitterAsyncResource {}
+    const response = new Response();
+    expect(response.asyncResource.eventEmitter).toBe(response);
+    const getId = Object.getOwnPropertyDescriptor(EventEmitterAsyncResource.prototype, "asyncId")!.get!;
+    expect(() => getId.call({})).toThrow(TypeError);
+    response.emitDestroy();
 
     let observed: any = null;
     resource.on("msg", (payload: string) => {

@@ -53,13 +53,13 @@ describe("util.types / util/types", () => {
 });
 
 describe("util.deprecate", () => {
-  it("returns the same function identity and preserves call semantics", () => {
+  it("wraps the deprecated function and preserves its receiver and result", () => {
     const { deprecate } = defaultImport;
     const fn = function sample(this: { n: number }, x: number) {
       return this.n + x;
     };
     const wrapped = deprecate(fn, "use other", "DEP0000");
-    expect(wrapped).toBe(fn);
+    expect(wrapped).not.toBe(fn);
     expect(wrapped.call({ n: 1 }, 2)).toBe(3);
   });
 
@@ -141,6 +141,15 @@ describe("promisify", () => {
 
 describe("parseArgs", () => {
   const { parseArgs } = defaultImport;
+  it("uses the long name in short-option hints and protects the values prototype", () => {
+    const options = { with: { type: "string", short: "w" } } as const;
+    expect(() => parseArgs({ args: ["-w", "-x"], options })).toThrow("'--with=-XYZ' or '-w-XYZ'");
+    const { values } = parseArgs({ args: ["--__proto__=x", "-w"], strict: false, options });
+    expect(Object.getPrototypeOf(values)).toBeNull();
+    expect(Object.hasOwn(values, "__proto__")).toBe(false);
+    expect(values.with).toBe(true);
+  });
+
 
   it("parses flags, short clusters, inline values, negative flags, defaults, and tokens", () => {
     const res = parseArgs({
@@ -226,7 +235,7 @@ describe("util.inspect options parity", () => {
     const withProxy = inspect(proxy, { showProxy: true });
     expect(withProxy).toContain("Proxy [");
     expect(withProxy).toContain("a: 1");
-    expect(withProxy).toContain("get: [function: get]");
+    expect(withProxy).toContain("get: [Function: get]");
   });
 
   it("supports getters (true, 'get', 'set', throwing getter)", () => {

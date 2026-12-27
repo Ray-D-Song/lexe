@@ -1,3 +1,4 @@
+import { constants } from "node:crypto";
 import defaultImport from "node:tls";
 import legacyImport from "tls";
 
@@ -31,10 +32,14 @@ it("ESM import works", async () => {
 
 it("TLSSocket exposes setKeepAlive, setNoDelay, and live TLS getters", () => {
   const sock = new legacyImport.TLSSocket();
+  expect(sock.getFinished()).toBeUndefined();
+  expect(sock.getPeerFinished()).toBeUndefined();
+  expect(() => (sock as any).renegotiate({}, false)).toThrow(TypeError);
+  expect(() => (sock as any).renegotiate()).toThrow(TypeError);
   expect(sock.encrypted).toBe(true);
   expect(sock.alpnProtocol).toBe(false);
   expect(sock.authorized).toBe(false);
-  expect(Array.isArray(sock.autoSelectFamilyAttemptedAddresses)).toBe(true);
+  expect(sock.autoSelectFamilyAttemptedAddresses).toBeUndefined();
   expect(sock.setNoDelay(true)).toBe(sock);
   expect(sock.setKeepAlive(true, 1000)).toBe(sock);
   sock.destroy();
@@ -159,6 +164,123 @@ it("exposes rootCertificates and getCACertificates", () => {
   expect(Object.isFrozen(legacyImport.rootCertificates)).toBe(true);
   expect(Array.isArray(legacyImport.getCACertificates("default"))).toBe(true);
   expect(() => (legacyImport as any).getCACertificates("bogus")).toThrow();
+});
+
+it("releases a half-open socket connected after wrapping it in TLS", async () => {
+  const { Socket } = await import("node:net");
+  const server = legacyImport.createServer({ key: SERVER_KEY, cert: SERVER_CERT }, peer => {
+    peer.resume();
+    peer.end("response");
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  const raw = new Socket({ allowHalfOpen: true });
+  const client = legacyImport.connect({ socket: raw, servername: "localhost", ca: ROOT_CA });
+  try {
+    let body = "";
+    await new Promise<void>((resolve, reject) => {
+      let closed = 0;
+      const finish = () => { if (++closed === 2) resolve(); };
+      raw.once("close", finish);
+      client.once("close", finish);
+      raw.on("error", reject);
+      client.on("error", reject);
+      client.on("data", bytes => { body += bytes; });
+      raw.connect(port, "127.0.0.1");
+      client.end("request");
+    });
+    expect(body).toBe("response");
+    expect(raw.destroyed).toBe(true);
+  } finally {
+    client.destroy();
+    raw.destroy();
+    server.close();
+  }
+});
+
+if (process.platform !== "win32") {
+  it("releases the Unix descriptor after a TLS handoff even when the old socket is retained", async () => {
+    const { createServer, connect } = await import("node:net");
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { once } = await import("node:events");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(require("node:os").tmpdir(), "uds-"));
+    const path = join(dir, "s");
+    const server = createServer(peer => {
+      // Wait for ClientHello so TLS owns the stream when the peer sends FIN.
+      peer.once("data", () => peer.end());
+    });
+    try {
+      server.listen(path);
+      await once(server, "listening");
+      const raw = connect(path);
+      await once(raw, "connect");
+      const client = legacyImport.connect({ socket: raw });
+      const closed = new Promise<void>(resolve => client.once("close", resolve));
+      const [error] = await once(client, "error");
+      expect(error.code).toBe("ECONNRESET");
+      await closed;
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      expect(raw.destroyed).toBe(true);
+    } finally {
+      if (server.listening) server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+it("acknowledges encrypted writes only after the wrapped Duplex consumes them", async () => {
+  const { duplexPair } = await import("node:stream");
+  const [local, remote] = duplexPair();
+  const server = new legacyImport.TLSSocket(remote, { isServer: true, key: SERVER_KEY, cert: SERVER_CERT });
+  const client = legacyImport.connect({ socket: local, host: "localhost", ca: ROOT_CA });
+  try {
+    const received = await new Promise<string | undefined>((resolve, reject) => {
+      client.on("error", reject);
+      server.on("error", reject);
+      client.once("secureConnect", () => {
+        client.write("hello", (err) => {
+          if (err) return reject(err);
+          resolve(server.read()?.toString());
+        });
+        expect(client.bufferSize).toBe(5);
+        expect((client as any)._handle.writeQueueSize).toBeGreaterThan(0);
+      });
+    });
+    expect(received).toBe("hello");
+    expect(client.bufferSize).toBe(0);
+    expect((client as any)._handle.writeQueueSize).toBe(0);
+  } finally {
+    client.destroy();
+    server.destroy();
+  }
+});
+
+it("publishes TLS tickets before an HTTPS response can start another request", async () => {
+  const https = await import("node:https");
+  const server = https.createServer({ key: SERVER_KEY, cert: SERVER_CERT }, (_req, res) => res.end("ok"));
+  const agent = new https.Agent({ keepAlive: false, maxCachedSessions: 1 });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  const fetch = () => new Promise<boolean>((resolve, reject) => {
+    const req = https.get({ agent, host: "127.0.0.1", port, servername: "localhost", ca: ROOT_CA }, (res) => {
+      const reused = (res.socket as import("node:tls").TLSSocket).isSessionReused();
+      res.on("error", reject);
+      res.on("end", () => resolve(reused));
+      res.resume();
+    });
+    req.on("error", reject);
+  });
+  try {
+    expect(await fetch()).toBe(false);
+    expect(await fetch()).toBe(true);
+    server.setTicketKeys(require("node:crypto").randomBytes(48));
+    expect(await fetch()).toBe(false);
+    expect(await fetch()).toBe(true);
+  } finally {
+    agent.destroy();
+    server.close();
+  }
 });
 
 it("keeps the destroy reason when a pending TLS write races shutdown", async () => {
@@ -385,6 +507,7 @@ it("supports async SNICallback, ALPNCallback, soft mTLS, write backpressure, and
             port,
             servername: "localhost",
             ca: ROOT_CA,
+            ALPNProtocols: ["custom-proto", "http/1.1"],
             session,
           },
           () => {
@@ -400,5 +523,238 @@ it("supports async SNICallback, ALPNCallback, soft mTLS, write backpressure, and
     expect(b2).toBe("hi:reused");
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+it("resumes only a verified session with matching peer and policy, and rotates ticket keys", async () => {
+  const server = legacyImport.createServer({ key: SERVER_KEY, cert: SERVER_CERT }, peer => {
+    // A client can reject the hostname after the server's handshake.
+    peer.on("error", (err: NodeJS.ErrnoException) => expect(err.code).toBe("ECONNRESET"));
+    peer.once("data", () => peer.end("ok"));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  const dial = (session?: Buffer, overrides: Record<string, unknown> = {}) =>
+    new Promise<{ reused: boolean; session?: Buffer; authorized: boolean }>((resolve, reject) => {
+      const socket = legacyImport.connect({
+        port, host: "127.0.0.1", servername: "localhost", ca: ROOT_CA, session, ...overrides,
+      });
+      let ticket: Buffer | undefined;
+      const order: string[] = [];
+      socket.on("secureConnect", () => {
+        order.push("secure");
+        socket.write("ping");
+      });
+      socket.on("session", bytes => {
+        expect(order[0]).toBe("secure");
+        expect(socket.getSession()?.equals(bytes)).toBe(true);
+        ticket ??= bytes;
+      });
+      socket.once("error", reject);
+      socket.once("end", () => resolve({
+        reused: socket.isSessionReused(), authorized: socket.authorized, session: ticket,
+      }));
+      socket.resume();
+    });
+  try {
+    const keys = server.getTicketKeys();
+    const foreign = Buffer.alloc(32, 7);
+    const first = await dial(foreign);
+    expect(first.reused).toBe(false);
+    expect(first.authorized).toBe(true);
+    expect(first.session!.equals(foreign)).toBe(false);
+    expect((await dial(first.session)).reused).toBe(true);
+    expect((await dial(first.session, { ALPNProtocols: ["http/1.1"] })).reused).toBe(false);
+    expect((await dial(first.session, { ca: [], rejectUnauthorized: false })).authorized).toBe(false);
+    const denied = await dial(first.session, { servername: "wrong.invalid" }).catch(e => e);
+    expect(denied.code).toBe("ERR_TLS_CERT_ALTNAME_INVALID");
+    const service = await dial(first.session, { servername: "shard.0" }).catch(e => e);
+    expect(service.code).toBe("ERR_TLS_CERT_ALTNAME_INVALID");
+    const replacement = Buffer.from(keys);
+    replacement[0] ^= 1;
+    server.setTicketKeys(replacement);
+    expect((await dial(first.session)).reused).toBe(false);
+    server.setTicketKeys(keys);
+    expect(server.getTicketKeys().equals(keys)).toBe(true);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it("exposes matching TLS exporter output and the peer chain for the negotiated connection", async () => {
+  const label = "EXPORTER-lexe-channel-binding";
+  const context = Buffer.from([2, 7]);
+  const server = legacyImport.createServer({ key: SERVER_KEY, cert: SERVER_CERT }, peer => {
+    peer.end(Buffer.concat([
+      peer.exportKeyingMaterial(32, label, context), peer.getFinished()!, peer.getPeerFinished()!,
+    ]));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  try {
+    for (const prefix of ["X509 ", "TRUSTED "]) {
+      const ca = ROOT_CA.replace(/CERTIFICATE/g, prefix + "CERTIFICATE");
+      await new Promise<void>((resolve, reject) => {
+        const client = legacyImport.connect({ port, host: "127.0.0.1", servername: "localhost", ca });
+        const response: Buffer[] = [];
+        let local: Buffer;
+        client.on("secureConnect", () => {
+          expect(client.authorized).toBe(true);
+          expect(client.getPeerX509Certificate()?.raw.equals(client.getPeerCertificate().raw)).toBe(true);
+          local = client.exportKeyingMaterial(32, label, context);
+          const withoutContext = client as typeof client & {
+            exportKeyingMaterial(length: number, label: string): Buffer;
+          };
+          expect(local.equals(withoutContext.exportKeyingMaterial(32, label))).toBe(false);
+        });
+        client.on("data", (bytes: Buffer) => response.push(bytes));
+        client.on("error", reject);
+        client.on("end", () => {
+          const bytes = Buffer.concat(response);
+          expect(bytes.subarray(0, local.length).equals(local)).toBe(true);
+          expect(bytes.subarray(local.length).equals(Buffer.concat([
+            client.getPeerFinished()!, client.getFinished()!,
+          ]))).toBe(true);
+          resolve();
+        });
+      });
+    }
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it("gates TLS 1.2 session ID resumption on the async server callback", async () => {
+  const secureOptions = constants.SSL_OP_NO_TICKET;
+  const server = legacyImport.createServer({ key: SERVER_KEY, cert: SERVER_CERT, secureOptions },
+    peer => peer.end("ok"));
+  const sessions = new Map<string, Buffer>();
+  let invalid = false;
+  let resumes = 0;
+  server.on("newSession", (id, bytes, done) => {
+    sessions.set(id.toString("hex"), bytes);
+    setImmediate(done);
+  });
+  server.on("resumeSession", (id, cb) => {
+    resumes++;
+    const cached = sessions.get(id.toString("hex"))!;
+    const value = Buffer.from(cached);
+    if (invalid) value[0] ^= 1;
+    setImmediate(() => cb(null, value));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  const dial = (session?: Buffer) => new Promise<{ session: Buffer; reused: boolean }>((resolve, reject) => {
+    const client = legacyImport.connect({ port, host: "127.0.0.1", servername: "localhost", ca: ROOT_CA,
+      secureOptions, maxVersion: "TLSv1.2", session });
+    client.on("error", reject);
+    client.on("end", () => resolve({ session: client.getSession()!, reused: client.isSessionReused() }));
+    client.resume();
+  });
+  try {
+    const first = await dial();
+    expect(first.reused).toBe(false);
+    expect(sessions.size).toBe(1);
+    expect((await dial(first.session)).reused).toBe(true);
+    invalid = true;
+    expect((await dial(first.session)).reused).toBe(false);
+    expect(resumes).toBe(2);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it("delivers stapled OCSP data before secureConnect and only on request", async () => {
+  const server = legacyImport.createServer({ key: SERVER_KEY, cert: SERVER_CERT, ca: ROOT_CA },
+    peer => peer.end("ok"));
+  const response = Buffer.from([3, 0, 0, 2]);
+  let requests = 0;
+  server.on("OCSPRequest", (cert, issuer, done) => {
+    expect(Buffer.isBuffer(cert)).toBe(true);
+    expect(Buffer.isBuffer(issuer)).toBe(true);
+    requests++;
+    setImmediate(() => done(null, response));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  try {
+    for (const requestOCSP of [true, false]) {
+      const order: string[] = [];
+      await new Promise<void>((resolve, reject) => {
+        const options = { port, host: "127.0.0.1", servername: "localhost", ca: ROOT_CA, requestOCSP };
+        const client = legacyImport.connect(options);
+        client.on("OCSPResponse", bytes => {
+          expect(bytes.equals(response)).toBe(true);
+          order.push("response");
+        });
+        client.on("secureConnect", () => order.push("secure"));
+        client.on("error", reject);
+        client.on("end", resolve);
+        client.resume();
+      });
+      expect(order).toEqual(requestOCSP ? ["response", "secure"] : ["secure"]);
+    }
+    expect(requests).toBe(1);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it("restricts TLS handshake signatures to the common scheme list", async () => {
+  const sigalgs = "RSA-PSS+SHA256:ECDSA+SHA256";
+  const server = legacyImport.createServer({ key: SERVER_KEY, cert: SERVER_CERT, sigalgs }, peer => {
+    peer.end(peer.getSharedSigalgs().join(","));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  const dial = (algorithms: string) => new Promise<string>((resolve, reject) => {
+    const client = legacyImport.connect({ port, host: "127.0.0.1", servername: "localhost", ca: ROOT_CA,
+      sigalgs: algorithms });
+    let text = "";
+    client.on("data", bytes => { text += bytes; });
+    client.on("error", reject);
+    client.on("end", () => resolve(text));
+  });
+  try {
+    expect(await dial("rsa_pss_rsae_sha256:RSA-PSS+SHA384")).toBe("RSA-PSS+SHA256");
+    const denied = await dial("RSA-PSS+SHA384").catch(error => error);
+    expect(denied.code).toBe("ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE");
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it("applies TLS CLI bounds, rejects conflicts and warns on missing optional roots", () => {
+  const { spawnSync } = require("node:child_process");
+  const probe = (...flags: string[]) => spawnSync(process.execPath,
+    [...flags, "-p", "tls.DEFAULT_MIN_VERSION + '/' + tls.DEFAULT_MAX_VERSION"], {
+      encoding: "utf8",
+      env: { ...process.env, LEXE_EXTRA_CA_CERTS: undefined, NODE_EXTRA_CA_CERTS: "/missing-" + process.pid + "/extra.pem" },
+    });
+  const lower = probe("--tls-min-v1.3");
+  expect(lower.stdout.trim()).toBe("TLSv1.3/TLSv1.3");
+  expect(lower.stderr).toMatch(/Warning: Ignoring extra certs from .*extra\.pem.*load failed/);
+  expect(probe("--tls-max-v1.2").stdout.trim()).toBe("TLSv1.2/TLSv1.2");
+  const conflict = probe("--tls-min-v1.3", "--tls-max-v1.2");
+  expect(conflict.status).toBe(9);
+  expect(conflict.stderr).toContain("not both");
+});
+
+it("exits with an unreferenced TLS handshake when a peer accepts but never responds", async () => {
+  const { execFile } = require("node:child_process");
+  const server = require("node:net").createServer((socket: import("node:net").Socket) => socket.resume());
+  await new Promise<void>((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+  try {
+    const source = `
+      const client = require("node:tls").connect(${server.address().port}, "127.0.0.1");
+      client.once("connect", () => {
+        console.log("connected");
+        client.unref();
+      });
+    `;
+    const { stdout } = await require("node:util").promisify(execFile)(process.execPath, ["-e", source], { timeout: 3500 });
+    expect(stdout.trim()).toBe("connected");
+  } finally {
+    await new Promise(resolve => server.close(resolve));
   }
 });

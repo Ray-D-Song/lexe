@@ -48,3 +48,14 @@ pub fn get_http_version() -> HttpVersion {
         }
     })
 }
+
+static DEFAULT_MAX_HEADER_SIZE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(16 * 1024);
+
+pub fn set_default_max_header_size(size: u32) {
+    DEFAULT_MAX_HEADER_SIZE.store(size, Ordering::Relaxed);
+}
+
+pub fn default_max_header_size() -> u32 {
+    DEFAULT_MAX_HEADER_SIZE.load(Ordering::Relaxed)
+}

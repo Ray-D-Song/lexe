@@ -9,7 +9,7 @@ use rquickjs::qjs;
 use rquickjs::{class::Trace, function::Function, Ctx, Error, Object, Persistent, Result, Value};
 
 use crate::database::DatabaseInner;
-use crate::error::{throw_invalid_arg_type, throw_sqlite_error, throw_type_error};
+use crate::error::{throw_invalid_arg_type, throw_sqlite_error, throw_type_error_code};
 use crate::ffi::{
     self, sqlite3_context, sqlite3_value, SQLITE_DETERMINISTIC, SQLITE_DIRECTONLY, SQLITE_UTF8,
 };
@@ -551,9 +551,10 @@ pub fn register_aggregate<'js>(
     options: Object<'js>,
 ) -> Result<()> {
     let start_v: Value = options.get("start")?;
-    if start_v.is_undefined() {
-        return Err(throw_type_error(
+    if start_v.is_undefined() || (start_v.is_object() && !start_v.is_function()) {
+        return Err(throw_type_error_code(
             ctx,
+            "ERR_INVALID_ARG_TYPE",
             "The \"options.start\" argument must be a function or a primitive value.",
         ));
     }
@@ -600,11 +601,17 @@ pub fn register_aggregate<'js>(
     db.register_callback(&entry);
 
     let c_name = CString::new(name).map_err(|_| Error::Unknown)?;
-    let step_len = get_function_length(ctx, &step)?;
     let argc = if varargs {
         -1
     } else {
-        step_len.saturating_sub(1).max(0)
+        // Both callbacks receive the accumulator before the SQL arguments.
+        let step_len = get_function_length(ctx, &step)?;
+        let inverse_len = inverse
+            .as_ref()
+            .map(|callback| get_function_length(ctx, callback))
+            .transpose()?
+            .unwrap_or(0);
+        step_len.max(inverse_len).saturating_sub(1).max(0)
     };
 
     let mut text_rep = SQLITE_UTF8;

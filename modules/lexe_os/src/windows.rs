@@ -53,8 +53,8 @@ fn open_priority_handle(pid: u32, access: u32) -> Option<(Handle, bool)> {
     }
 }
 
-pub fn get_priority(ctx: Ctx<'_>, who: Opt<u32>) -> rquickjs::Result<i32> {
-    let pid = who.0.unwrap_or(0);
+pub fn get_priority(ctx: Ctx<'_>, who: Opt<rquickjs::Value>) -> rquickjs::Result<i32> {
+    let pid = crate::pid_arg(&ctx, who.0.as_ref())?;
     let Some((handle, should_close)) = open_priority_handle(pid, PROCESS_QUERY_LIMITED_INFORMATION)
     else {
         return Err(Exception::throw_message(
@@ -85,22 +85,7 @@ pub fn get_priority(ctx: Ctx<'_>, who: Opt<u32>) -> rquickjs::Result<i32> {
 }
 
 pub fn set_priority(ctx: Ctx<'_>, args: Rest<rquickjs::Value>) -> rquickjs::Result<()> {
-    let mut args_iter = args.0.into_iter().rev();
-    let prio: i32 = args_iter
-        .next()
-        .and_then(|v| v.as_number())
-        .ok_or_else(|| {
-            Exception::throw_type(&ctx, "The `priority` argument must be of type number.")
-        })? as i32;
-    let pid: u32 = args_iter.next().and_then(|v| v.as_number()).unwrap_or(0f64) as u32;
-
-    if !(-20..=19).contains(&prio) {
-        return Err(Exception::throw_range(
-            &ctx,
-            "The value of `priority` is out of range. It must be >= -20 && <= 19.",
-        ));
-    }
-
+    let (pid, prio) = crate::priority_args(&ctx, &args.0)?;
     let class = if prio < -14 {
         REALTIME_PRIORITY_CLASS
     } else if prio < -7 {

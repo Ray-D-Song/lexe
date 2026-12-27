@@ -33,18 +33,6 @@ pub fn install_compression_streams(ctx: &Ctx<'_>) -> Result<()> {
 }
 
 /// Export both constructors from the `stream/web` module.
-pub fn export_compression_streams(default: &rquickjs::Object<'_>) -> Result<()> {
-    let globals = default.ctx().globals();
-    default.set(
-        "CompressionStream",
-        globals.get::<_, Value>("CompressionStream")?,
-    )?;
-    default.set(
-        "DecompressionStream",
-        globals.get::<_, Value>("DecompressionStream")?,
-    )?;
-    Ok(())
-}
 
 /// The transform subclass shared by both directions.
 ///

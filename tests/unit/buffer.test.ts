@@ -61,11 +61,11 @@ describe("Buffer.alloc", () => {
     }
   });
 
-  it("should throw an error when fill argument is invalid", () => {
+  it("coerces a boolean fill to its numeric value", () => {
     const size = 10;
-    let buffer = Buffer.alloc(size, true as any);
+    const buffer = Buffer.alloc(size, true as any);
     for (const byte of buffer) {
-      expect(byte).toEqual(0);
+      expect(byte).toEqual(1);
     }
   });
 });
@@ -88,11 +88,11 @@ describe("Buffer.allocUnsafe", () => {
     expect(buffer.length).toEqual(size);
   });
 
-  it("should throw a TypeError when size is negative", () => {
+  it("rejects negative sizes with a RangeError", () => {
     expect(() => {
       const size = -1;
       const buffer = Buffer.allocUnsafe(size);
-    }).toThrow(TypeError);
+    }).toThrow(RangeError);
   });
 });
 
@@ -114,11 +114,11 @@ describe("Buffer.allocUnsafeSlow", () => {
     expect(buffer.length).toEqual(size);
   });
 
-  it("should throw a TypeError when size is negative", () => {
+  it("rejects negative sizes with a RangeError", () => {
     expect(() => {
       const size = -1;
       const buffer = Buffer.allocUnsafeSlow(size);
-    }).toThrow(TypeError);
+    }).toThrow(RangeError);
   });
 });
 
@@ -204,8 +204,7 @@ describe("Buffer.concat", () => {
   it("should throw an error when the totalLength is too large", () => {
     expect(() => {
       const buffer1 = Buffer.from("Hello");
-      const buffer2 = Buffer.alloc(2 ** 32); // 1 GB buffer
-      Buffer.concat([buffer1, buffer2], 2 ** 33); // totalLength exceeding maximum allowed
+      Buffer.concat([buffer1], Number.MAX_SAFE_INTEGER + 1);
     }).toThrow(RangeError);
   });
 
@@ -222,13 +221,14 @@ describe("Buffer.concat", () => {
     expect(resultBuffer2.toString()).toEqual("123");
   });
 
-  it("should throw an error when totalLength is less than the actual length of concatenated buffers", () => {
+  it("zero pads when totalLength exceeds the input length", () => {
     const buffer1 = Buffer.from("Hello");
     const buffer2 = Buffer.from("World");
     const resultBuffer = Buffer.concat([buffer1, buffer2], 999);
 
-    expect(resultBuffer.toString()).toEqual("HelloWorld");
-    expect(resultBuffer.length).toEqual(buffer1.length + buffer2.length);
+    expect(resultBuffer.toString("utf8", 0, 10)).toEqual("HelloWorld");
+    expect(resultBuffer.length).toEqual(999);
+    expect(resultBuffer.subarray(10)).toEqual(Buffer.alloc(989));
   });
 });
 
@@ -358,6 +358,23 @@ describe("Buffer.from", () => {
       expect(error).toBeInstanceOf(RangeError);
       expect(error.code).toBe("ERR_BUFFER_OUT_OF_BOUNDS");
     }
+  });
+
+  it("tracks a resizable ArrayBuffer only when length is omitted or undefined", () => {
+    const ab = Reflect.construct(ArrayBuffer, [5, { maxByteLength: 16 }]) as ArrayBuffer & {
+      resize(length: number): void;
+    };
+    const tracked = Buffer.from(ab, 1);
+    const explicit = Buffer.from(ab, 1, undefined);
+    const fixed = Buffer.from(ab, 1, 4);
+    tracked.set([1, 2, 3, 4]);
+    ab.resize(9);
+    expect([tracked.length, explicit.length, fixed.length]).toEqual([8, 8, 4]);
+    const target = Buffer.alloc(4, 9);
+    const index = { valueOf() { ab.resize(3); return 0; } };
+    expect(tracked.copy(target, index as unknown as number, 0, 4)).toBe(2);
+    expect([...target]).toEqual([1, 2, 9, 9]);
+    expect([tracked.length, explicit.length, fixed.length]).toEqual([2, 2, 0]);
   });
 
   it("shares ArrayBuffer storage and copies typed array elements", () => {
@@ -691,7 +708,7 @@ describe("copy", () => {
     expect(sourceEndCalled).toEqual(false);
   });
 
-  it("returns 0 when index valueOf detaches or resizes the backing buffer", () => {
+  it("copies only the valid range after index valueOf detaches or resizes the backing buffer", () => {
     // targetStart.valueOf() detaches source
     {
       const ab = new ArrayBuffer(4);
@@ -757,7 +774,8 @@ describe("copy", () => {
       abShrink = undefined;
     }
     if (abShrink) {
-      const src = Buffer.from(abShrink);
+      // A fixed-length view goes out of bounds when the backing store shrinks.
+      const src = Buffer.from(abShrink, 0, 8);
       src.set([1, 2, 3, 4, 5, 6, 7, 8]);
       const dst = Buffer.alloc(8, 9);
       const ab = abShrink;
@@ -1894,5 +1912,47 @@ describe("File class", () => {
   it("is an instance of Blob", () => {
     const file = new File(["file content"], "example.txt");
     expect(file).toBeInstanceOf(Blob);
+  });
+});
+
+describe("Buffer backing stores", () => {
+  it("retains its intrinsic range across shadowed lengths and coercions", () => {
+    const byte = Buffer.from([0x61]);
+    Object.defineProperty(byte, "length", { value: 2 ** 32 + 1 });
+    expect(byte.toString()).toBe("a");
+    const detached = Buffer.alloc(8, 1);
+    const offset = { valueOf() { structuredClone(detached.buffer, { transfer: [detached.buffer] }); return 0; } };
+    expect(detached.toString("utf8", offset as any)).toBe("");
+  });
+
+  it("does not transfer a shared slab through structuredClone", () => {
+    const first = Buffer.from("first");
+    const second = Buffer.from("second");
+    expect(() => structuredClone(first, { transfer: [first.buffer] })).toThrow();
+    expect(second.toString()).toBe("second");
+    expect(first.toString()).toBe("first");
+  });
+
+  it("uses numeric offsets without wrapping into the first page", () => {
+    if (process.arch !== "x64" && process.arch !== "arm64") return;
+    const start = 2 ** 32;
+    let storage: ArrayBuffer;
+    try {
+      storage = new ArrayBuffer(start + 16);
+    } catch (error) {
+      // Some CI hosts cannot reserve this much virtual address space.
+      if (error instanceof RangeError && error.message === "Array buffer allocation failed") return;
+      throw error;
+    }
+    const bytes = Buffer.from(storage);
+    bytes[0] = 7;
+    bytes[start] = 65;
+    new DataView(storage, start + 1).setUint8(0, 66);
+    expect(bytes[0]).toBe(7);
+    expect(bytes.toString("utf8", start, start + 2)).toBe("AB");
+    expect(bytes.subarray(start, start + 2).byteOffset).toBe(start);
+    expect(Object.getOwnPropertyDescriptor(bytes, String(start))?.value).toBe(65);
+    expect(Reflect.deleteProperty(bytes, String(start))).toBe(false);
+    expect(Uint8Array.prototype.indexOf.call(bytes, 66, start)).toBe(start + 1);
   });
 });

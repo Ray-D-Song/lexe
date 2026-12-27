@@ -446,6 +446,37 @@ it("closes an active HTTP/2 upload once when the TLS peer starts writing", async
   }
 });
 
+it("finishes concurrent Duplex exchanges before exit without a timer keeping the VM alive", () => {
+  const { spawnSync } = require("node:child_process");
+  const result = spawnSync(process.execPath, ["-e", `
+    const { duplexPair } = require("node:stream");
+    const http2 = require("node:http2");
+    const received = [];
+    for (let i = 0; i < 8; i++) {
+      const [client, peer] = duplexPair();
+      const server = http2.createServer();
+      server.on("stream", stream => {
+        process.nextTick(() => Promise.resolve().then(() => stream.end(String(i))));
+      });
+      server.emit("connection", peer);
+      const session = http2.connect("http://localhost", { createConnection: () => client });
+      const req = session.request();
+      req.end();
+      let data = "";
+      req.on("data", chunk => { data += chunk; });
+      req.on("end", () => {
+        received.push(data);
+        session.destroy();
+        client.destroy();
+        peer.destroy();
+      });
+    }
+    process.on("exit", () => console.log(received.sort().join("")));
+  `], { encoding: "utf8", timeout: 5000 });
+  expect(result.status).toBe(0);
+  expect(result.stdout.trim()).toBe("01234567");
+});
+
 it("sends the first HTTP/2 write before buffering the write that triggers backpressure", async () => {
   const { duplexPair } = await import("node:stream");
   const [a, b] = duplexPair();
@@ -624,6 +655,185 @@ it("delivers GOAWAY on simultaneous close and publishes normal close before dest
     expect(events).toEqual(["finish", "diagnostic true false", "close true"]);
   } finally {
     topic.unsubscribe(onClose);
+    client.destroy();
+    server.close();
+  }
+});
+
+it("resets only the over-limit stream and preserves the next request's ID and sensitive fields", async () => {
+  const server = http2.createServer({ maxHeaderListPairs: 7 });
+  const accepted: unknown[] = [];
+  server.on("stream", (stream, headers, _flags, raw) => {
+    accepted.push([stream.id, raw.slice(0, 2), Reflect.get(headers, http2.sensitiveHeaders)]);
+    stream.end("ok");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as net.AddressInfo).port;
+  const client = http2.connect(`http://127.0.0.1:${port}`);
+  try {
+    await once(client, "connect");
+    Reflect.get(client, "setNextStreamID").call(client, 7);
+    const rejected = client.request({ one: "1", two: "2", three: "3", four: "4" });
+    const error = once(rejected, "error");
+    const valid = client.request({
+      ":path": "/ok",
+      "x-private": "value",
+      [http2.sensitiveHeaders]: ["x-private"],
+    });
+    expect([rejected.id, valid.id]).toEqual([7, 9]);
+    const done = once(valid, "end");
+    valid.resume();
+    expect((await error)[0].code).toBe("ERR_HTTP2_STREAM_ERROR");
+    expect(rejected.rstCode).toBe(http2.constants.NGHTTP2_ENHANCE_YOUR_CALM);
+    await done;
+    expect(accepted).toEqual([[9, [":path", "/ok"], ["x-private"]]]);
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
+it("aligns padded HEADERS and DATA without exposing padding to a Duplex reader", async () => {
+  const { duplexPair } = await import("node:stream");
+  const [a, b] = duplexPair();
+  const { PADDING_STRATEGY_ALIGNED: paddingStrategy } = http2.constants as typeof http2.constants & {
+    PADDING_STRATEGY_ALIGNED: number;
+  };
+  const server = http2.createServer({ paddingStrategy });
+  const parts: Buffer[] = [];
+  a.on("data", chunk => parts.push(chunk));
+  server.on("stream", stream => stream.end("binary body"));
+  server.emit("connection", b);
+  const client = http2.connect("http://localhost", { paddingStrategy, createConnection: () => a });
+  try {
+    const request = client.request();
+    const body: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => body.push(chunk));
+    await once(request, "end");
+    expect(Buffer.concat(body).toString()).toBe("binary body");
+    const wire = Buffer.concat(parts);
+    const types: number[] = [];
+    for (let offset = 0; offset < wire.length;) {
+      const size = wire.readUIntBE(offset, 3) + 9;
+      const type = wire[offset + 3];
+      if (type === 0 || type === 1) {
+        expect(size % 8).toBe(0);
+        expect(offset + size).toBeLessThanOrEqual(wire.length);
+        types.push(type);
+      }
+      offset += size;
+    }
+    expect(types).toEqual([1, 0]);
+  } finally {
+    client.destroy();
+    a.destroy();
+    b.destroy();
+  }
+});
+
+it("cancels a ping without invoking unacknowledged settings on session destruction", async () => {
+  const server = http2.createServer();
+  const events: string[] = [];
+  server.on("session", session => {
+    session.settings({}, () => events.push("settings"));
+    session.ping(err => events.push((err as any)?.code));
+    session.once("close", () => events.push("closed"));
+    session.destroy();
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const client = http2.connect(`http://127.0.0.1:${(server.address() as net.AddressInfo).port}`);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      client.once("error", (err: any) => {
+        if (err.code !== "ECONNRESET") reject(err);
+      });
+      client.once("close", resolve);
+    });
+    expect(events).toEqual(["ERR_HTTP2_PING_CANCEL", "closed"]);
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
+it("resets a response written after end and calls the write callback before the stream error", async () => {
+  const events: string[] = [];
+  const server = http2.createServer((_req, res) => {
+    res.stream.on("error", (error: NodeJS.ErrnoException) => events.push("stream " + error.code));
+    res.end("ok");
+    events.push(String(res.write("too late", (error) => events.push("callback " + (error as NodeJS.ErrnoException)?.code))));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  const session = http2.connect(`http://127.0.0.1:${port}`);
+  try {
+    const errorCode = await new Promise<string | undefined>((resolve, reject) => {
+      session.on("error", reject);
+      const req = session.request({ ":path": "/" });
+      req.on("error", (error: NodeJS.ErrnoException) => resolve(error.code));
+      req.on("end", () => reject(new Error("late write reported success to peer")));
+      req.resume();
+    });
+    expect(errorCode).toBe("ERR_HTTP2_STREAM_ERROR");
+    expect(events).toEqual(["false", "callback ERR_STREAM_WRITE_AFTER_END", "stream ERR_STREAM_WRITE_AFTER_END"]);
+  } finally {
+    session.destroy();
+    server.close();
+  }
+});
+
+it("flushes headers and queued bytes before destroying a stream without an error", async () => {
+  const server = http2.createServer();
+  server.on("stream", (stream, headers) => {
+    (stream as http2.ServerHttp2Stream).respond({ ":status": 200 });
+    if (headers[":path"] === "/body") stream.write("reply");
+    stream.destroy();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  const client = http2.connect(`http://127.0.0.1:${port}`);
+  try {
+    for (const path of ["/body", "/empty"]) {
+      const req = client.request({ ":path": path });
+      const closed = once(req, "close");
+      let status: unknown;
+      let data = "";
+      req.on("response", (headers) => (status = headers[":status"]));
+      req.on("data", (chunk) => (data += chunk));
+      await closed;
+      expect(status).toBe(200);
+      expect(data).toBe(path === "/body" ? "reply" : "");
+      expect(req.rstCode).toBe(0);
+    }
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
+it("cancels a queued stream when close runs in the first check phase", async () => {
+  const server = http2.createServer();
+  let received = false;
+  server.on("stream", stream => {
+    received = true;
+    (stream as http2.ServerHttp2Stream).respond();
+    stream.end();
+  });
+  server.listen(0);
+  await once(server, "listening");
+  const client = http2.connect(`http://localhost:${(server.address() as net.AddressInfo).port}`);
+  try {
+    const closed = once(client, "close");
+    const request = client.request();
+    const events: string[] = [];
+    request.on("error", error => events.push((error as NodeJS.ErrnoException).code!));
+    request.on("close", () => events.push("close"));
+    request.resume();
+    setImmediate(() => client.close());
+    await closed;
+    expect(events).toEqual(["ERR_HTTP2_GOAWAY_SESSION", "close"]);
+    expect(received).toBe(false);
+  } finally {
     client.destroy();
     server.close();
   }

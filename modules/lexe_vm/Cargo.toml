@@ -11,6 +11,8 @@ name = "lexe_vm"
 path = "src/lib.rs"
 
 [dependencies]
+sha2 = { version = "0.11", default-features = false }
+lexe_process = { version = "0.1.19", path = "../lexe_process", default-features = false }
 lexe_intl = { version = "0.1.19", path = "../lexe_intl", optional = true }
 lexe_buffer = { version = "0.1.19", path = "../lexe_buffer" }
 lexe_utils = { version = "0.1.19", path = "../../libs/lexe_utils", default-features = false }

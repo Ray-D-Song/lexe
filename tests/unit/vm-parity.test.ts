@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -103,12 +105,18 @@ it("implements live contextification with isolated realm intrinsics, symbols, an
 
   const ctx = createContext(sandbox);
   expect(runInContext("globalThis === this", ctx)).toBe(true);
-  expect(runInContext("globalThis !== sandboxRef", Object.assign(sandbox, { sandboxRef: sandbox }))).toBe(true);
+  expect(runInContext("globalThis === sandboxRef", Object.assign(sandbox, { sandboxRef: sandbox }))).toBe(true);
   expect(runInContext("Object !== hostObj", Object.assign(sandbox, { hostObj: Object }))).toBe(true);
   expect(runInContext("selfThis === sandboxRef", ctx)).toBe(true);
   expect(runInContext("hidden", ctx)).toBe("secret");
   expect(runInContext("globalThis[s]", Object.assign(sandbox, { s: sym }))).toBe("symVal");
   expect(runInContext("inheritedVal", ctx)).toBe(77);
+  expect(runInContext("'inheritedVal' in globalThis", ctx)).toBe(false);
+  expect(runInContext("var localVar = 42; delete localVar; localVar", ctx)).toBe(42);
+  expect(sandbox.localVar).toBeUndefined();
+  assert.throws(() => runInContext("noSuchVariable", ctx), { name: "ReferenceError" });
+  expect(runInContext("typeof noSuchVariable", ctx)).toBe("undefined");
+  assert.throws(() => { throw new Error("cross realm"); }, runInContext("/cross realm/", ctx));
   // Builtin Object.prototype properties still come from the child realm, not the host realm
   expect(runInContext("toString === Object.prototype.toString", ctx)).toBe(true);
 
@@ -389,6 +397,10 @@ it("resolves default VM imports against the script and shares the main module ca
       expect(namespace.token).toBe(absolute.token);
       expect(namespace.realm).toBe(Object);
     }
+    fs.unlinkSync(target);
+    expect((await runInThisContext(expr, options)).token).toBe(absolute.token);
+    const other = { ...options, filename: pathToFileURL(filename).href + "?fresh" };
+    await expect(runInThisContext(expr, other)).rejects.toMatchObject({ code: "ERR_MODULE_NOT_FOUND" });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -479,33 +491,45 @@ it("implements importModuleDynamically on Script and SourceTextModule", async ()
   expect(typeof pathNs.join).toBe("function");
   expect(pathNs.join("foo", "bar")).toContain("bar");
 
-  const calls: Array<{ spec: string; sameRef: boolean; attrsProto: unknown; typeAttr: unknown }> = [];
-  const ctx = createContext({ factor: 6 });
-  const sCustom = new Script("import('dyn-dep', { with: { type: 'custom' } })", {
-    async importModuleDynamically(specifier: string, referencingScriptOrModule: unknown, importAttributes: Record<string, string>) {
-      calls.push({
-        spec: specifier,
-        sameRef: referencingScriptOrModule === sCustom,
-        attrsProto: Object.getPrototypeOf(importAttributes),
-        typeAttr: importAttributes.type,
-      });
-      const mod = new SourceTextModule("export const answer = factor * 7;", { context: ctx });
-      await mod.link(() => {
-        throw new Error("unexpected link");
-      });
-      await mod.evaluate();
-      return mod;
-    },
-  });
-  const ns = await (sCustom.runInContext(ctx) as Promise<{ answer: number }>);
-  expect(ns.answer).toBe(42);
-  expect(calls.length).toBe(1);
-  expect(calls[0]).toEqual({
-    spec: "dyn-dep",
-    sameRef: true,
-    attrsProto: null,
-    typeAttr: "custom",
-  });
+  const code = `
+    const { Script, createContext, SourceTextModule, compileFunction } = require("vm");
+    const assert = require("assert");
+    (async () => {
+      const calls = [];
+      const context = createContext({ factor: 6 });
+      const source = "import('dyn-dep', { with: { type: 'custom' } })";
+      const options = {
+        async importModuleDynamically(spec, ref, attrs) {
+          calls.push([spec, ref, Object.getPrototypeOf(attrs), attrs.type]);
+          const mod = new SourceTextModule("export const answer = factor * 7;", { context });
+          await mod.link(() => { throw new Error("unexpected link"); });
+          await mod.evaluate();
+          return mod;
+        },
+      };
+      const script = new Script(source, options);
+      const fn = compileFunction("return " + source, [], options);
+      if (process.execArgv.includes("--experimental-vm-modules")) {
+        assert.strictEqual((await script.runInContext(context)).answer, 42);
+        assert.strictEqual((await fn()).answer, 42);
+        assert.deepStrictEqual(calls, [
+          ["dyn-dep", script, null, "custom"],
+          ["dyn-dep", fn, null, "custom"],
+        ]);
+      } else {
+        const error = { code: "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING_FLAG" };
+        await assert.rejects(script.runInContext(context), error);
+        await assert.rejects(fn(), error);
+        assert.deepStrictEqual(calls, []);
+      }
+      console.log("done");
+    })().catch(error => { console.error(error); process.exitCode = 1; });
+  `;
+  for (const flags of [[], ["--experimental-vm-modules"]]) {
+    const child = spawnSync(process.execPath, [...flags, "-e", code], { encoding: "utf8" });
+    assert.strictEqual(child.status, 0, child.stderr);
+    expect(child.stdout.trim()).toBe("done");
+  }
 });
 
 it("implements Module, SourceTextModule, SyntheticModule, cyclic links, TLA, import.meta, and cache", async () => {
@@ -669,4 +693,107 @@ it("implements measureMemory", async () => {
   expect(typeof detailed.current.jsMemoryEstimate).toBe("number");
   expect(Array.isArray(detailed.other)).toBe(true);
   expect(typeof detailed.WebAssembly.code).toBe("number");
+});
+
+it("validates cached scripts from a different process before reusing their bytecode", () => {
+  const code = "answer * 2";
+  const child = spawnSync(process.execPath, [
+    "-e", "process.stdout.write(new (require('node:vm').Script)(process.argv[1]).createCachedData())", code,
+  ]);
+  expect(child.status).toBe(0);
+  const cachedData = child.stdout;
+  const valid = new Script(code, { cachedData });
+  expect(valid.cachedDataRejected).toBe(false);
+  expect(valid.runInNewContext({ answer: 21 })).toBe(42);
+  expect(new Script(code, { cachedData: new DataView(cachedData.buffer, cachedData.byteOffset, cachedData.length) }).cachedDataRejected).toBe(false);
+  expect(new Script("answer + 2", { cachedData }).cachedDataRejected).toBe(true);
+  for (const index of [0, 7, cachedData.length - 1]) {
+    const damaged = Buffer.from(cachedData);
+    damaged[index] ^= 1;
+    const rebuilt = new Script(code, { cachedData: damaged });
+    expect(rebuilt.cachedDataRejected).toBe(true);
+    expect(rebuilt.runInNewContext({ answer: 21 })).toBe(42);
+  }
+});
+
+it("checks wrapper boundaries, integer offsets and displayed script locations", () => {
+  const ctx = createContext({});
+  for (const value of [1.25, NaN, Infinity, -(2 ** 31) - 1, 2 ** 31]) {
+    assert.throws(() => new Script("", { columnOffset: value }), { code: "ERR_OUT_OF_RANGE" });
+    assert.throws(() => compileFunction("", [], { lineOffset: value }), { code: "ERR_OUT_OF_RANGE" });
+  }
+  assert.throws(() => compileFunction("}); (function () {"), SyntaxError);
+  assert.throws(() => compileFunction("", ["a) { return 1; }); (function (b"]), SyntaxError);
+  const source = "  throw new Error('bad')";
+  const script = new Script(source, { filename: "source.js", lineOffset: 4, columnOffset: 7 });
+  expect(script.sourceMapURL).toBeUndefined();
+  assert.throws(() => script.runInContext(ctx), (e: Error) => {
+    assert.match(e.stack!, /^source\.js:5\n  throw.*\n  \^/);
+    assert.match(e.stack!, /source\.js:5:16/);
+    return true;
+  });
+  assert.throws(() => script.runInContext(ctx, { displayErrors: false }),
+    (e: Error) => !e.stack!.startsWith("source.js:5\n"));
+  for (const value of [null, undefined]) {
+    let thrown: unknown = "not thrown";
+    try { runInContext("throw " + value, ctx); } catch (error) { thrown = error; }
+    expect(thrown).toBe(value);
+  }
+});
+
+it("includes the other VM realms and attributes their own buffer allocations", async () => {
+  const settings = { mode: "detailed", execution: "eager" } as const;
+  type DetailedMemory = { other: { jsMemoryEstimate: number }[] };
+  const measure = measureMemory as (options: typeof settings) => Promise<vm.MemoryMeasurement & DetailedMemory>;
+  const initial = await measure(settings);
+  const ctx = createContext({});
+  runInContext("globalThis.bytes = new ArrayBuffer(524288)", ctx);
+  const after = await measure(settings);
+  expect(after.other.length).toBeGreaterThan(initial.other.length);
+  expect(after.other.some(entry => entry.jsMemoryEstimate >= 524288)).toBe(true);
+  expect(runInContext("bytes.byteLength", ctx)).toBe(524288);
+});
+
+it("isolates ShadowRealm preloads, hooks, module state and callable arguments", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-realm-"));
+  try {
+    fs.writeFileSync(path.join(dir, "pre.cjs"), "globalThis.outer = 42;");
+    fs.writeFileSync(path.join(dir, "state.mjs"), "let n = 0; export const next = () => n++;");
+    fs.writeFileSync(path.join(dir, "re.mjs"), 'export { next } from "./state.mjs";');
+    const code = `
+      const assert = require("node:assert/strict");
+      const realm = new ShadowRealm();
+      assert.equal(outer, 42);
+      assert.equal(realm.evaluate("typeof outer + typeof process"), "undefinedundefined");
+      assert.throws(() => realm.evaluate("({})"), TypeError);
+      const run = realm.evaluate("(fn, x) => fn(x) + 1");
+      assert.equal(run(x => x * 2, 6), 13);
+      assert.throws(() => run(() => ({}), 0), TypeError);
+      assert.throws(() => run(() => 0, {}), TypeError);
+      const stack = realm.evaluate("new Error('inner').stack");
+      assert.equal(stack.split("\\n")[0], "Error: inner");
+      (async () => {
+        const get = await realm.importValue("./re.mjs", "next");
+        const getAgain = await realm.importValue("./state.mjs", "next");
+        assert.notEqual(get, getAgain);
+        assert.equal(get(), 0);
+        assert.equal(getAgain(), 1);
+        assert.equal((await import("./state.mjs")).next(), 0);
+        require("node:module").registerHooks({ resolve(name, ctx, next) {
+          if (name === "private") return { shortCircuit: true, url: "data:text/javascript,export default 42" };
+          return next(name, ctx);
+        } });
+        assert.equal((await import("private")).default, 42);
+        await assert.rejects(realm.importValue("private", "default"), TypeError);
+        await assert.rejects(realm.importValue("node:fs", "readFile"), TypeError);
+        console.log("ok");
+      })().catch(e => { console.error(e); process.exitCode = 1; });
+    `;
+    const child = spawnSync(process.execPath, ["--experimental-shadow-realm", "-r", "./pre.cjs", "-e", code],
+      { cwd: dir, encoding: "utf8" });
+    assert.strictEqual(child.status, 0, child.stderr);
+    expect(child.stdout.trim()).toBe("ok");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

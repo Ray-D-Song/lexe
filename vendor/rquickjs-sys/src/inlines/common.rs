@@ -134,6 +134,7 @@ pub type JSDynamicImportHook = ::core::option::Option<
         binding: JSValueConst,
         specifier: JSValueConst,
         attributes: JSValueConst,
+        source_phase: bool,
         loader_ctx: *mut *mut JSContext,
         opaque: *mut c_void,
     ) -> JSValue,
@@ -141,20 +142,55 @@ pub type JSDynamicImportHook = ::core::option::Option<
 
 #[cfg(not(feature = "bindgen"))]
 extern "C" {
+    pub fn JS_SetWorkerMemoryLimit(rt: *mut JSRuntime, limit: size_t, interval: size_t);
+    pub fn JS_SetNearHeapLimitCallback(
+        rt: *mut JSRuntime, count: u32, cb: Option<unsafe extern "C" fn(*mut JSContext)>,
+    );
+    pub fn JS_WorkerHeapExhausted(rt: *mut JSRuntime) -> bool;
+    pub fn JS_GetLastGCMallocSize(rt: *mut JSRuntime) -> size_t;
+    pub fn JS_SetTickHandler(
+        rt: *mut JSRuntime,
+        handler: Option<unsafe extern "C" fn(*mut c_void, u64, *const c_char, *const c_char, i32)>,
+        release: Option<unsafe extern "C" fn(*mut c_void)>,
+        opaque: *mut c_void,
+        interval_us: u64,
+    );
+    pub fn JS_SetMathRandomSeed(ctx: *mut JSContext, seed: u64);
     pub fn JS_SetGCHook(rt: *mut JSRuntime, gc_hook: JSGCHook, opaque: *mut c_void);
+    pub fn JS_CompileFunctionWrapper(
+        ctx: *mut JSContext, input: *const core::ffi::c_char, len: size_t,
+        filename: *const core::ffi::c_char, start: size_t, params_end: size_t, body_end: size_t,
+    ) -> JSValue;
+    pub fn JS_SetVMFunctionLocation(func: JSValueConst, line_offset: c_int, column_offset: c_int);
     pub fn JS_BindDynamicImport(func: JSValueConst, binding: JSValueConst);
     pub fn JS_SetDynamicImportHook(
         rt: *mut JSRuntime,
         cb: JSDynamicImportHook,
         opaque: *mut c_void,
     );
+    pub fn JS_IsUnsettledImport(ctx:*mut JSContext,value:JSValue)->bool;
+    pub fn JS_ThrowUnsettledImport(ctx:*mut JSContext);
+    pub fn JS_SetNextModuleScope(ctx: *mut JSContext, scope: i32);
+    pub fn JS_PreviewCollection(ctx: *mut JSContext, value: JSValueConst, pairs: *mut bool) -> JSValue;
+    pub fn JS_HasStackSpace(rt: *mut JSRuntime, reserve: size_t) -> bool;
+    pub fn JS_SetTimeZoneOffsetHandler(rt: *mut JSRuntime,
+        callback: Option<unsafe extern "C" fn(*mut JSContext, i64, bool) -> c_int>);
+    pub fn JS_SetDefaultAtomHashSeed(seed: u32);
+    pub fn JS_GetAtomHashSeed(rt: *mut JSRuntime) -> u32;
+    pub fn JS_SetModuleSourceLoader(ctx: *mut JSContext, loader: JSValueConst);
+    pub fn JS_SetShadowRealm(ctx: *mut JSContext);
+    pub fn JS_IsShadowRealm(ctx: *mut JSContext) -> bool;
     pub fn JS_SetCodegenFromStrings(ctx: *mut JSContext, allow: bool);
+    pub fn JS_GetContextHostData(ctx: *mut JSContext) -> JSValue;
     pub fn JS_SetGlobalObject(ctx: *mut JSContext, global_obj: JSValue);
     pub fn JS_GetPendingModuleName(ctx: *mut JSContext, line: *mut c_int) -> JSValue;
     pub fn JS_SetDynamicImportTrace(ctx: *mut JSContext, observer: JSValueConst);
     pub fn JS_MarkPromiseHandled(ctx: *mut JSContext, promise: JSValueConst);
     pub fn JS_EnqueueHostJob(ctx: *mut JSContext, callback: JSValueConst, checkpoint: bool) -> c_int;
     pub fn JS_EndHostCallback(ctx: *mut JSContext);
+    pub fn JS_ComputeRealmSizes(
+        rt: *mut JSRuntime, realms: *const *mut JSContext, count: size_t, sizes: *mut i64,
+    ) -> bool;
     pub fn JS_ComputeMemoryUsageWithBuffers(
         rt: *mut JSRuntime,
         usage: *mut JSMemoryUsage,
@@ -162,11 +198,16 @@ extern "C" {
         opaque: *mut core::ffi::c_void,
     );
     pub fn JS_ExecutePendingJobForContext(rt: *mut JSRuntime, target_ctx: *mut JSContext) -> c_int;
+    pub fn JS_SetMultipleResolveHandler(
+        ctx: *mut JSContext,
+        cb: Option<unsafe extern "C" fn(*mut JSContext, JSValue, JSValue, c_int)>,
+    );
     pub fn JS_SetJobErrorHandler(
         ctx: *mut JSContext,
         cb: Option<unsafe extern "C" fn(*mut JSContext)>,
     );
     pub fn JS_DiscardPendingJobsForContext(target_ctx: *mut JSContext);
+    pub fn JS_GetSavedErrorStack(val: JSValueConst) -> JSValue;
     pub fn JS_SetWorkerId(rt: *mut JSRuntime, id: u64);
     pub fn JS_SetVMInterruptHandler(rt: *mut JSRuntime, cb: JSInterruptHandler);
     pub fn JS_WakeWorker(id: u64);

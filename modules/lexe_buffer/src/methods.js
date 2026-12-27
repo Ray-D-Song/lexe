@@ -2,10 +2,31 @@
 // refs/node/lib/internal/buffer.js. The byte-level work (compare, search,
 // fill, slice, write, swap) is done by `natives`; argument handling and
 // error behavior follow Node.
-(function (natives, Buffer) {
+(function (natives, FastBuffer, kMaxLength) {
   "use strict";
 
-  const kMaxLength = 2 ** 53 - 1;
+  let warned = false;
+  function Buffer(arg, encodingOrOffset, length) {
+    if (!warned && typeof process === "object" && typeof process.emitWarning === "function" &&
+        (process.env.NODE_PENDING_DEPRECATION === "1" || process.execArgv.includes("--pending-deprecation") ||
+         !natives.calledFromDependency())) {
+      warned = true;
+      process.emitWarning(
+        "Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), " +
+          "Buffer.allocUnsafe(), or Buffer.from() methods instead.",
+        "DeprecationWarning", "DEP0005"
+      );
+    }
+    if (typeof arg === "number") {
+      if (typeof encodingOrOffset === "string") throw invalidArgType("string", "string", arg);
+      return Buffer.alloc(arg);
+    }
+    return Buffer.from(arg, encodingOrOffset, length);
+  }
+  Object.setPrototypeOf(Buffer, Uint8Array);
+  Buffer.prototype = FastBuffer.prototype;
+  Buffer.prototype.constructor = Buffer;
+  Object.defineProperty(Buffer, Symbol.species, { get: () => FastBuffer, configurable: true });
   const proto = Buffer.prototype;
   const TypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
   const typedArrayTag = Object.getOwnPropertyDescriptor(TypedArrayProto, Symbol.toStringTag).get;
@@ -683,6 +704,63 @@
   };
   Buffer.of = of;
 
+  Buffer.isBuffer = natives.isBuffer;
+  Buffer.isEncoding = natives.isEncoding;
+  Buffer.alloc = function alloc(size, fill, encoding) {
+    validateNumber(size, "size", 0, kMaxLength);
+    const result = new FastBuffer(size);
+    if (fill !== undefined && fill !== 0 && size > 0) {
+      _fill(result, fill, 0, result.length, typeof encoding === "string" ? encoding : undefined);
+    }
+    return result;
+  };
+  Buffer.allocUnsafeSlow = function allocUnsafeSlow(size) {
+    validateNumber(size, "size", 0, kMaxLength);
+    return new FastBuffer(size);
+  };
+  Buffer.allocUnsafe = function allocUnsafe(size) {
+    validateNumber(size, "size", 0, kMaxLength);
+    return natives.allocUnsafe(Math.trunc(size));
+  };
+  Buffer.from = function from(value, encodingOrOffset, length) {
+    const result = natives.from(value, encodingOrOffset, length);
+    if (result === undefined)
+      throw invalidArgType("first argument", ["string", "Buffer", "ArrayBuffer", "Array", "Array-like Object"], value);
+    return result;
+  };
+  Buffer.byteLength = function byteLength(value, encoding) {
+    const length = natives.byteLength(value, encoding);
+    if (length === undefined)
+      throw invalidArgType("string", ["string", "Buffer", "ArrayBuffer"], value);
+    return length;
+  };
+  Buffer.concat = function concat(list, totalLength) {
+    if (!Array.isArray(list)) throw invalidArgType("list", "Array", list);
+    if (list.length === 0) return new FastBuffer(0);
+    if (totalLength === undefined) {
+      totalLength = 0;
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (!isUint8Array(item)) throw invalidArgType("list[" + i + "]", ["Buffer", "Uint8Array"], item);
+        totalLength += item.byteLength;
+      }
+    } else {
+      validateOffset(totalLength, "length");
+    }
+    const result = Buffer.allocUnsafe(totalLength);
+    let position = 0;
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (!isUint8Array(item)) throw invalidArgType("list[" + i + "]", ["Buffer", "Uint8Array"], item);
+      const count = Math.min(item.byteLength, totalLength - position);
+      if (count > 0) {
+        TypedArrayProto.set.call(result, count < item.byteLength ? item.subarray(0, count) : item, position);
+        position += count;
+      }
+    }
+    if (position < totalLength && result.buffer.byteLength !== totalLength) TypedArrayProto.fill.call(result, 0, position);
+    return result;
+  };
   Buffer.poolSize = 64 * 1024;
   for (const [name, key] of [["parent", "buffer"], ["offset", "byteOffset"]]) {
     Object.defineProperty(proto, name, {
@@ -1700,4 +1778,5 @@
   Object.defineProperty(inspectBuffer, "name", { value: "inspect" });
   proto.inspect = inspectBuffer;
   proto[Symbol.for("nodejs.util.inspect.custom")] = inspectBuffer;
+  return Buffer;
 });

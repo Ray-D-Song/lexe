@@ -14,9 +14,7 @@ use rquickjs::{
     Ctx, Function, IntoJs, Object, Result,
 };
 
-mod crypto;
-
-use self::crypto::visit_crypto_constants;
+use lexe_utils::crypto_constants::visit_crypto_constants;
 
 pub struct ConstantsModule;
 

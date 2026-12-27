@@ -41,6 +41,40 @@ async function readAllBytes(readable: any): Promise<Uint8Array> {
   return out;
 }
 
+describe("Web Stream transfers and Node observers", () => {
+  it("only locks after a successful graph clone and preserves aliases", async () => {
+    const stream = new streamWeb.TransformStream<number, number>({
+      transform(value, c) { c.enqueue(value * 2); },
+    });
+    expect(() => structuredClone({ stream, fn() {} }, { transfer: [stream] })).toThrow();
+    expect(stream.readable.locked).toBe(false);
+    expect(stream.writable.locked).toBe(false);
+    const [copy, same] = structuredClone([stream, stream], { transfer: [stream] });
+    expect(copy).toBe(same);
+    const reader = copy.readable.getReader();
+    const writer = copy.writable.getWriter();
+    const write = writer.write(2);
+    expect((await reader.read()).value).toBe(4);
+    await write;
+    await writer.close();
+    expect((await reader.read()).done).toBe(true);
+  });
+
+  it("observes the controller without taking a lock and propagates abort to the reader", async () => {
+    const { addAbortSignal } = await import("node:stream");
+    const { finished } = await import("node:stream/promises");
+    const stream = new ReadableStream();
+    const ac = new AbortController();
+    addAbortSignal(ac.signal, stream);
+    const done = finished(stream);
+    const reader = stream.getReader();
+    const failed = [done, reader.read(), reader.closed].map(p =>
+      p.then(() => null, (error: Error) => error.name));
+    ac.abort();
+    expect(await Promise.all(failed)).toEqual(["AbortError", "AbortError", "AbortError"]);
+  });
+});
+
 describe("TransformStream spec compliance", () => {
   it("validates readableType/writableType and accepts null/undefined strategies", () => {
     expect(() => new TransformStream({ readableType: "bytes" })).toThrow(RangeError);

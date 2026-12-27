@@ -6,6 +6,10 @@
 
 use ed25519_dalek::{Signature as EdSignature, Signer, Verifier};
 use elliptic_curve::{sec1::ToSec1Point, Generate};
+use k256::{
+    ecdsa::{Signature as K256Sig, SigningKey as K256SignKey, VerifyingKey as K256VerifyKey},
+    SecretKey as K256Secret,
+};
 use lexe_buffer::Buffer;
 use lexe_context::CtxExtension;
 use lexe_utils::{
@@ -40,6 +44,7 @@ use sha1::Sha1;
 
 use crate::{
     hash::HashAlgorithm,
+    key_object::KeyCurve,
     key_object::{
         ec_coord_len, encode_bytes_to_output, normalize_ec_point, optional_encoding,
         parse_ec_curve_name, parse_private_key_value, parse_public_key_value,
@@ -47,7 +52,6 @@ use crate::{
     },
     provider::{CryptoProvider, SimpleDigest},
     rsa::{RSA_PKCS1_PADDING, RSA_PKCS1_PSS_PADDING, RSA_PSS_SALTLEN_DIGEST},
-    subtle::EllipticCurve,
     CRYPTO_PROVIDER,
 };
 
@@ -94,22 +98,32 @@ pub fn timing_safe_equal<'js>(ctx: Ctx<'js>, a: Value<'js>, b: Value<'js>) -> Re
     Ok(diff == 0)
 }
 
-fn hkdf_derive_impl<'js>(
+struct HkdfParams {
+    ikm: Vec<u8>,
+    salt: Vec<u8>,
+    info: Vec<u8>,
+    keylen: usize,
+    digest: HashAlgorithm,
+}
+
+impl HkdfParams {
+    fn derive(self) -> std::result::Result<Vec<u8>, crate::provider::CryptoError> {
+        if self.keylen == 0 {
+            return Ok(Vec::new());
+        }
+        CRYPTO_PROVIDER.hkdf_derive_key(&self.ikm, &self.salt, &self.info, self.keylen, self.digest)
+    }
+}
+
+fn parse_hkdf<'js>(
     ctx: &Ctx<'js>,
     digest: String,
     ikm: Value<'js>,
     salt: Value<'js>,
     info: Value<'js>,
     keylen: i64,
-) -> Result<Vec<u8>> {
-    let hash_alg = HashAlgorithm::try_from(digest.as_str())
-        .map_err(|e| Exception::throw_type(ctx, &format!("Invalid digest: {e}")))?;
-    if matches!(hash_alg, HashAlgorithm::Md5) {
-        return Err(Exception::throw_type(
-            ctx,
-            "Digest 'md5' is not supported for HKDF",
-        ));
-    }
+) -> Result<HkdfParams> {
+    let hash_alg = crate::kdf::kdf_digest(ctx, &digest)?;
     if keylen < 0 {
         return throw_range_with_code(
             ctx,
@@ -129,7 +143,7 @@ fn hkdf_derive_impl<'js>(
 
     let ikm_bytes = if let Ok(ko) = Class::<KeyObject>::from_js(ctx, ikm.clone()) {
         match &ko.borrow().material {
-            KeyMaterial::Secret(b) => b.clone(),
+            KeyMaterial::Secret(b) => b.to_vec(),
             _ => {
                 return Err(Exception::throw_type(
                     ctx,
@@ -143,12 +157,13 @@ fn hkdf_derive_impl<'js>(
     let salt_bytes = value_to_bytes_with_encoding(ctx, &salt, Some("utf8"), "salt")?;
     let info_bytes = value_to_bytes_with_encoding(ctx, &info, Some("utf8"), "info")?;
 
-    if keylen == 0 {
-        return Ok(Vec::new());
-    }
-    CRYPTO_PROVIDER
-        .hkdf_derive_key(&ikm_bytes, &salt_bytes, &info_bytes, keylen, hash_alg)
-        .or_throw(ctx)
+    Ok(HkdfParams {
+        ikm: ikm_bytes,
+        salt: salt_bytes,
+        info: info_bytes,
+        keylen,
+        digest: hash_alg,
+    })
 }
 
 pub fn hkdf_sync<'js>(
@@ -159,7 +174,9 @@ pub fn hkdf_sync<'js>(
     info: Value<'js>,
     keylen: i64,
 ) -> Result<ArrayBuffer<'js>> {
-    let out = hkdf_derive_impl(&ctx, digest, ikm, salt, info, keylen)?;
+    let out = parse_hkdf(&ctx, digest, ikm, salt, info, keylen)?
+        .derive()
+        .or_throw(&ctx)?;
     ArrayBuffer::new(ctx, out)
 }
 
@@ -172,15 +189,21 @@ pub fn hkdf<'js>(
     keylen: i64,
     callback: Function<'js>,
 ) -> Result<()> {
-    let derived = hkdf_derive_impl(&ctx, digest, ikm, salt, info, keylen);
+    let params = parse_hkdf(&ctx, digest, ikm, salt, info, keylen)?;
+    let request = lexe_async_hooks::NativeRequest::new(&ctx, "HKDFREQUEST")?;
     ctx.clone().spawn_exit(async move {
+        let derived = tokio::task::spawn_blocking(move || params.derive())
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|v| v.map_err(|e| e.to_string()));
+        let _scope = request.enter()?;
         match derived {
             Ok(bytes) => {
                 let ab = ArrayBuffer::new(ctx.clone(), bytes)?;
                 let _: () = callback.call((Null.into_js(&ctx), ab))?;
             },
             Err(err) => {
-                let js_err = err.into_value(&ctx)?;
+                let js_err = Exception::throw_message(&ctx, &err).into_value(&ctx)?;
                 let _: () = callback.call((js_err,))?;
             },
         }
@@ -224,14 +247,14 @@ impl EcPointFormat {
 #[derive(Trace, JsLifetime)]
 pub struct ECDH {
     #[qjs(skip_trace)]
-    curve: EllipticCurve,
+    curve: KeyCurve,
     private_scalar: Option<Vec<u8>>,
     public_uncompressed: Option<Vec<u8>>,
 }
 
 impl ECDH {
     fn derive_pub_from_scalar(
-        curve: EllipticCurve,
+        curve: KeyCurve,
         scalar: &[u8],
     ) -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
         let coord_len = ec_coord_len(curve);
@@ -241,17 +264,22 @@ impl ECDH {
         let mut padded = vec![0u8; coord_len - scalar.len()];
         padded.extend_from_slice(scalar);
         let pub_bytes = match curve {
-            EllipticCurve::P256 => {
+            KeyCurve::P256 => {
                 let sk = P256Secret::from_slice(&padded)
                     .map_err(|_| "Invalid P-256 private key".to_string())?;
                 sk.public_key().to_sec1_point(false).as_bytes().to_vec()
             },
-            EllipticCurve::P384 => {
+            KeyCurve::K256 => {
+                let sk = K256Secret::from_slice(&padded)
+                    .map_err(|_| "Invalid secp256k1 private key".to_string())?;
+                sk.public_key().to_sec1_point(false).as_bytes().to_vec()
+            },
+            KeyCurve::P384 => {
                 let sk = P384Secret::from_slice(&padded)
                     .map_err(|_| "Invalid P-384 private key".to_string())?;
                 sk.public_key().to_sec1_point(false).as_bytes().to_vec()
             },
-            EllipticCurve::P521 => {
+            KeyCurve::P521 => {
                 let sk = P521Secret::from_slice(&padded)
                     .map_err(|_| "Invalid P-521 private key".to_string())?;
                 sk.public_key().to_sec1_point(false).as_bytes().to_vec()
@@ -261,24 +289,29 @@ impl ECDH {
     }
 
     fn format_point(
-        curve: EllipticCurve,
+        curve: KeyCurve,
         uncompressed: &[u8],
         fmt: EcPointFormat,
     ) -> std::result::Result<Vec<u8>, String> {
         match fmt {
             EcPointFormat::Uncompressed => Ok(uncompressed.to_vec()),
             EcPointFormat::Compressed => match curve {
-                EllipticCurve::P256 => Ok(p256::PublicKey::from_sec1_bytes(uncompressed)
+                KeyCurve::P256 => Ok(p256::PublicKey::from_sec1_bytes(uncompressed)
                     .map_err(|_| "Invalid P-256 point".to_string())?
                     .to_sec1_point(true)
                     .as_bytes()
                     .to_vec()),
-                EllipticCurve::P384 => Ok(p384::PublicKey::from_sec1_bytes(uncompressed)
+                KeyCurve::K256 => Ok(k256::PublicKey::from_sec1_bytes(uncompressed)
+                    .map_err(|_| "Invalid secp256k1 point".to_string())?
+                    .to_sec1_point(true)
+                    .as_bytes()
+                    .to_vec()),
+                KeyCurve::P384 => Ok(p384::PublicKey::from_sec1_bytes(uncompressed)
                     .map_err(|_| "Invalid P-384 point".to_string())?
                     .to_sec1_point(true)
                     .as_bytes()
                     .to_vec()),
-                EllipticCurve::P521 => Ok(p521::PublicKey::from_sec1_bytes(uncompressed)
+                KeyCurve::P521 => Ok(p521::PublicKey::from_sec1_bytes(uncompressed)
                     .map_err(|_| "Invalid P-521 point".to_string())?
                     .to_sec1_point(true)
                     .as_bytes()
@@ -317,7 +350,7 @@ impl ECDH {
         let fmt = EcPointFormat::from_opt(&ctx, format.0)?;
         let mut rng = rand::rng();
         let (priv_bytes, pub_uncompressed) = match self.curve {
-            EllipticCurve::P256 => {
+            KeyCurve::P256 => {
                 let sk = P256Secret::try_generate_from_rng(&mut rng)
                     .map_err(|_| Exception::throw_message(&ctx, "Key generation failed"))?;
                 (
@@ -325,7 +358,15 @@ impl ECDH {
                     sk.public_key().to_sec1_point(false).as_bytes().to_vec(),
                 )
             },
-            EllipticCurve::P384 => {
+            KeyCurve::K256 => {
+                let sk = K256Secret::try_generate_from_rng(&mut rng)
+                    .map_err(|_| Exception::throw_message(&ctx, "Key generation failed"))?;
+                (
+                    sk.to_bytes().to_vec(),
+                    sk.public_key().to_sec1_point(false).as_bytes().to_vec(),
+                )
+            },
+            KeyCurve::P384 => {
                 let sk = P384Secret::try_generate_from_rng(&mut rng)
                     .map_err(|_| Exception::throw_message(&ctx, "Key generation failed"))?;
                 (
@@ -333,7 +374,7 @@ impl ECDH {
                     sk.public_key().to_sec1_point(false).as_bytes().to_vec(),
                 )
             },
-            EllipticCurve::P521 => {
+            KeyCurve::P521 => {
                 let sk = P521Secret::try_generate_from_rng(&mut rng)
                     .map_err(|_| Exception::throw_message(&ctx, "Key generation failed"))?;
                 (
@@ -420,21 +461,28 @@ impl ECDH {
         )?;
         let peer_sec1 = normalize_ec_point(self.curve, &peer_raw).or_throw(&ctx)?;
         let shared = match self.curve {
-            EllipticCurve::P256 => {
+            KeyCurve::P256 => {
                 let sk = P256Secret::from_slice(priv_bytes).or_throw(&ctx)?;
                 let pk = p256::PublicKey::from_sec1_bytes(&peer_sec1).or_throw(&ctx)?;
                 p256::elliptic_curve::ecdh::diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine())
                     .raw_secret_bytes()
                     .to_vec()
             },
-            EllipticCurve::P384 => {
+            KeyCurve::K256 => {
+                let sk = K256Secret::from_slice(priv_bytes).or_throw(&ctx)?;
+                let pk = k256::PublicKey::from_sec1_bytes(&peer_sec1).or_throw(&ctx)?;
+                k256::elliptic_curve::ecdh::diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine())
+                    .raw_secret_bytes()
+                    .to_vec()
+            },
+            KeyCurve::P384 => {
                 let sk = P384Secret::from_slice(priv_bytes).or_throw(&ctx)?;
                 let pk = p384::PublicKey::from_sec1_bytes(&peer_sec1).or_throw(&ctx)?;
                 p384::elliptic_curve::ecdh::diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine())
                     .raw_secret_bytes()
                     .to_vec()
             },
-            EllipticCurve::P521 => {
+            KeyCurve::P521 => {
                 let sk = P521Secret::from_slice(priv_bytes).or_throw(&ctx)?;
                 let pk = p521::PublicKey::from_sec1_bytes(&peer_sec1).or_throw(&ctx)?;
                 p521::elliptic_curve::ecdh::diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine())
@@ -454,14 +502,14 @@ impl ECDH {
         output_encoding: Opt<Value<'js>>,
         format: Opt<Value<'js>>,
     ) -> Result<Value<'js>> {
-        let curve = parse_ec_curve_name(&curve_name).ok_or_else(|| {
-            Exception::throw_type(&ctx, &format!("Invalid EC curve: {curve_name}"))
-        })?;
+        let curve = parse_ec_curve_name(&curve_name)
+            .ok_or_else(|| Exception::throw_type(&ctx, "Invalid EC curve name"))?;
         let in_enc = optional_encoding(&ctx, input_encoding.0)?;
         let out_enc = optional_encoding(&ctx, output_encoding.0)?;
         let fmt = EcPointFormat::from_opt(&ctx, format.0)?;
         let raw = value_to_bytes_with_encoding(&ctx, &key, in_enc.as_deref(), "key")?;
-        let uncompressed = normalize_ec_point(curve, &raw).or_throw(&ctx)?;
+        let uncompressed = normalize_ec_point(curve, &raw)
+            .map_err(|_| Exception::throw_message(&ctx, "Failed to convert Buffer to EC_POINT"))?;
         let formatted = Self::format_point(curve, &uncompressed, fmt).or_throw(&ctx)?;
         encode_bytes_to_output(&ctx, formatted, out_enc.as_deref())
     }
@@ -469,7 +517,7 @@ impl ECDH {
 
 pub fn create_ecdh<'js>(ctx: Ctx<'js>, curve_name: String) -> Result<Class<'js, ECDH>> {
     let curve = parse_ec_curve_name(&curve_name)
-        .ok_or_else(|| Exception::throw_type(&ctx, &format!("Invalid EC curve: {curve_name}")))?;
+        .ok_or_else(|| Exception::throw_type(&ctx, "Invalid EC curve name"))?;
     Class::instance(
         ctx,
         ECDH {
@@ -480,30 +528,53 @@ pub fn create_ecdh<'js>(ctx: Ctx<'js>, curve_name: String) -> Result<Class<'js, 
     )
 }
 
-pub fn diffie_hellman<'js>(ctx: Ctx<'js>, options: Object<'js>) -> Result<Buffer> {
-    let priv_val: Value = options.get("privateKey").map_err(|_| {
-        Exception::throw_type(&ctx, "The \"options.privateKey\" property is required")
+pub fn diffie_hellman<'js>(
+    ctx: Ctx<'js>,
+    options: Object<'js>,
+    callback: Opt<Function<'js>>,
+) -> Result<Value<'js>> {
+    let priv_key = parse_private_key_value(&ctx, options.get("privateKey")?)?.material;
+    let pub_key = parse_public_key_value(&ctx, options.get("publicKey")?)?.material;
+    let derive = move || derive_secret(&priv_key, &pub_key);
+    let Some(callback) = callback.0 else {
+        return Buffer(derive().or_throw(&ctx)?).into_js(&ctx);
+    };
+    let request = lexe_async_hooks::NativeRequest::new(&ctx, "DERIVEBITSREQUEST")?;
+    ctx.clone().spawn_exit(async move {
+        let result = tokio::task::spawn_blocking(derive)
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|v| v);
+        let _scope = request.enter()?;
+        match result {
+            Ok(bytes) => callback.call::<_, ()>((Null, Buffer(bytes)))?,
+            Err(msg) => {
+                let err = Exception::throw_message(&ctx, &msg).into_value(&ctx)?;
+                callback.call::<_, ()>((err,))?;
+            },
+        }
+        Ok::<_, rquickjs::Error>(())
     })?;
-    let pub_val: Value = options.get("publicKey").map_err(|_| {
-        Exception::throw_type(&ctx, "The \"options.publicKey\" property is required")
-    })?;
-    let priv_ko = parse_private_key_value(&ctx, priv_val)?;
-    let pub_ko = parse_public_key_value(&ctx, pub_val)?;
+    Ok(Value::new_undefined(options.ctx().clone()))
+}
 
-    let shared = match (&priv_ko.material, &pub_ko.material) {
+fn derive_secret(
+    private: &KeyMaterial,
+    public: &KeyMaterial,
+) -> std::result::Result<Vec<u8>, String> {
+    match (private, public) {
+        (KeyMaterial::DhPrivate(key), KeyMaterial::DhPublic(peer)) => key.secret(peer),
         (KeyMaterial::X25519Private(priv32), KeyMaterial::X25519Public(pub32)) => CRYPTO_PROVIDER
             .x25519_derive_bits(priv32, pub32)
-            .or_throw(&ctx)?,
+            .map_err(|_| "failed during derivation".to_owned()),
         (KeyMaterial::X448Private(priv56), KeyMaterial::X448Public(pub56)) => {
             let priv_arr: [u8; 56] = priv56
                 .as_slice()
                 .try_into()
-                .map_err(|_| Exception::throw_type(&ctx, "Invalid X448 private key"))?;
-            let pub_key = x448::PublicKey::from_bytes(pub56)
-                .ok_or_else(|| Exception::throw_type(&ctx, "Invalid X448 public key"))?;
+                .map_err(|_| "Invalid X448 private key")?;
+            let pub_key = x448::PublicKey::from_bytes(pub56).ok_or("Invalid X448 public key")?;
             let secret = x448::StaticSecret::from(priv_arr);
-            let shared = secret.diffie_hellman(&pub_key);
-            shared.as_bytes().to_vec()
+            Ok(secret.diffie_hellman(&pub_key).as_bytes().to_vec())
         },
         (
             KeyMaterial::EcPrivate {
@@ -513,24 +584,29 @@ pub fn diffie_hellman<'js>(ctx: Ctx<'js>, options: Object<'js>) -> Result<Buffer
             KeyMaterial::EcPublic { curve: c2, sec1 },
         ) => {
             if c1 != c2 {
-                return Err(Exception::throw_type(
-                    &ctx,
-                    "Diffie-Hellman keys must use the same elliptic curve",
-                ));
+                return Err("mismatching domain parameters".into());
             }
+            let curve = match c1 {
+                KeyCurve::P256 => crate::subtle::EllipticCurve::P256,
+                KeyCurve::P384 => crate::subtle::EllipticCurve::P384,
+                KeyCurve::P521 => crate::subtle::EllipticCurve::P521,
+                KeyCurve::K256 => {
+                    let sk = K256Secret::from_pkcs8_der(pkcs8_der).map_err(|_| "Invalid EC key")?;
+                    let pk = k256::PublicKey::from_sec1_bytes(sec1)
+                        .map_err(|_| "Invalid EC public key")?;
+                    return Ok(
+                        k256::ecdh::diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine())
+                            .raw_secret_bytes()
+                            .to_vec(),
+                    );
+                },
+            };
             CRYPTO_PROVIDER
-                .ecdh_derive_bits(*c1, pkcs8_der, sec1)
-                .or_throw(&ctx)?
+                .ecdh_derive_bits(curve, pkcs8_der, sec1)
+                .map_err(|e| e.to_string())
         },
-        _ => {
-            return Err(Exception::throw_type(
-                &ctx,
-                "Keys must be compatible EC, X25519, or X448 keys for diffieHellman",
-            ))
-        },
-    };
-
-    Ok(Buffer(shared))
+        _ => Err("Keys must be compatible DH, EC, X25519, or X448 keys for diffieHellman".into()),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -587,12 +663,7 @@ pub(crate) fn parse_sign_verify_key<'js>(
         },
     };
 
-    let inner_key: Value = obj.get("key")?;
-    let target = if Class::<KeyObject>::from_js(ctx, inner_key.clone()).is_ok() {
-        inner_key
-    } else {
-        val.clone()
-    };
+    let target = val;
     let ko = if is_private {
         parse_private_key_value(ctx, target)?
     } else {
@@ -702,7 +773,7 @@ pub(crate) fn sign_material_bytes(
                 hash_opt.ok_or_else(|| "ECDSA sign requires a digest algorithm".to_string())?;
             let digest = digest_bytes(hash, data);
             match curve {
-                EllipticCurve::P256 => {
+                KeyCurve::P256 => {
                     let sk = P256Secret::from_pkcs8_der(pkcs8_der)
                         .map_err(|_| "Invalid P-256 private key".to_string())?;
                     let sig: P256Sig = P256SignKey::from(sk)
@@ -713,7 +784,18 @@ pub(crate) fn sign_material_bytes(
                         DsaEncoding::Der => sig.to_der().as_bytes().to_vec(),
                     })
                 },
-                EllipticCurve::P384 => {
+                KeyCurve::K256 => {
+                    let sk = K256Secret::from_pkcs8_der(pkcs8_der)
+                        .map_err(|_| "Invalid secp256k1 private key".to_string())?;
+                    let sig: K256Sig = K256SignKey::from(sk)
+                        .sign_prehash(&digest)
+                        .map_err(|_| "ECDSA signing failed".to_string())?;
+                    Ok(match dsa_encoding {
+                        DsaEncoding::IeeeP1363 => sig.to_bytes().to_vec(),
+                        DsaEncoding::Der => sig.to_der().as_bytes().to_vec(),
+                    })
+                },
+                KeyCurve::P384 => {
                     let sk = P384Secret::from_pkcs8_der(pkcs8_der)
                         .map_err(|_| "Invalid P-384 private key".to_string())?;
                     let sig: P384Sig = P384SignKey::from(sk)
@@ -724,7 +806,7 @@ pub(crate) fn sign_material_bytes(
                         DsaEncoding::Der => sig.to_der().as_bytes().to_vec(),
                     })
                 },
-                EllipticCurve::P521 => {
+                KeyCurve::P521 => {
                     let sk = P521Secret::from_pkcs8_der(pkcs8_der)
                         .map_err(|_| "Invalid P-521 private key".to_string())?;
                     let sig: P521Sig = P521SignKey::from(sk)
@@ -737,19 +819,20 @@ pub(crate) fn sign_material_bytes(
                 },
             }
         },
-        KeyMaterial::RsaPrivate { pkcs1_der, is_pss } => {
+        KeyMaterial::RsaPrivate { pkcs1_der, kind } => {
             let hash =
                 hash_opt.ok_or_else(|| "RSA sign requires a digest algorithm".to_string())?;
             let digest = digest_bytes(hash, data);
             let sk = RsaPrivateKey::from_pkcs1_der(pkcs1_der)
                 .map_err(|_| "Invalid RSA private key".to_string())?;
             let mut rng = rand::rng();
-            let default_pad = if *is_pss {
+            let default_pad = if kind.is_pss() {
                 RSA_PKCS1_PSS_PADDING
             } else {
                 RSA_PKCS1_PADDING
             };
             let pad = padding.unwrap_or(default_pad);
+            kind.validate(hash, pad, salt_length)?;
             match pad {
                 RSA_PKCS1_PADDING => match hash {
                     HashAlgorithm::Sha1 => {
@@ -769,7 +852,7 @@ pub(crate) fn sign_material_bytes(
                 .map_err(|_| "RSA signing failed".to_string()),
                 RSA_PKCS1_PSS_PADDING => {
                     let hlen = hash.digest_len();
-                    let mod_bits = sk.n().bit_width();
+                    let mod_bits = sk.n().bit_width_vartime();
                     let em_len = (mod_bits as usize - 1).div_ceil(8);
                     let slen = match salt_length {
                         Some(v) if v == RSA_PSS_SALTLEN_DIGEST => hlen,
@@ -777,6 +860,7 @@ pub(crate) fn sign_material_bytes(
                         Some(v) => v as usize,
                         None => em_len.saturating_sub(hlen + 2),
                     };
+                    kind.check_salt(slen, em_len.saturating_sub(hlen + 2))?;
                     match hash {
                         HashAlgorithm::Sha1 => {
                             sk.sign_with_rng(&mut rng, Pss::<Sha1>::new_with_salt(slen), &digest)
@@ -869,7 +953,7 @@ pub(crate) fn verify_material_bytes(
                 hash_opt.ok_or_else(|| "ECDSA verify requires a digest algorithm".to_string())?;
             let digest = digest_bytes(hash, data);
             match curve {
-                EllipticCurve::P256 => {
+                KeyCurve::P256 => {
                     let vk = P256VerifyKey::from_sec1_bytes(sec1)
                         .map_err(|_| "Invalid P-256 public key".to_string())?;
                     let sig = match dsa_encoding {
@@ -881,7 +965,19 @@ pub(crate) fn verify_material_bytes(
                     };
                     Ok(vk.verify_prehash(&digest, &sig).is_ok())
                 },
-                EllipticCurve::P384 => {
+                KeyCurve::K256 => {
+                    let vk = K256VerifyKey::from_sec1_bytes(sec1)
+                        .map_err(|_| "Invalid secp256k1 public key".to_string())?;
+                    let sig = match dsa_encoding {
+                        DsaEncoding::IeeeP1363 => K256Sig::from_slice(sig_bytes),
+                        DsaEncoding::Der => K256Sig::from_der(sig_bytes),
+                    };
+                    let Ok(sig) = sig else {
+                        return Ok(false);
+                    };
+                    Ok(vk.verify_prehash(&digest, &sig).is_ok())
+                },
+                KeyCurve::P384 => {
                     let vk = P384VerifyKey::from_sec1_bytes(sec1)
                         .map_err(|_| "Invalid P-384 public key".to_string())?;
                     let sig = match dsa_encoding {
@@ -893,7 +989,7 @@ pub(crate) fn verify_material_bytes(
                     };
                     Ok(vk.verify_prehash(&digest, &sig).is_ok())
                 },
-                EllipticCurve::P521 => {
+                KeyCurve::P521 => {
                     let vk = P521VerifyKey::from_sec1_bytes(sec1)
                         .map_err(|_| "Invalid P-521 public key".to_string())?;
                     let sig = match dsa_encoding {
@@ -907,18 +1003,19 @@ pub(crate) fn verify_material_bytes(
                 },
             }
         },
-        KeyMaterial::RsaPublic { pkcs1_der, is_pss } => {
+        KeyMaterial::RsaPublic { pkcs1_der, kind } => {
             let hash =
                 hash_opt.ok_or_else(|| "RSA verify requires a digest algorithm".to_string())?;
             let digest = digest_bytes(hash, data);
             let pk = RsaPublicKey::from_pkcs1_der(pkcs1_der)
                 .map_err(|_| "Invalid RSA public key".to_string())?;
-            let default_pad = if *is_pss {
+            let default_pad = if kind.is_pss() {
                 RSA_PKCS1_PSS_PADDING
             } else {
                 RSA_PKCS1_PADDING
             };
             let pad = padding.unwrap_or(default_pad);
+            kind.validate(hash, pad, salt_length)?;
             match pad {
                 RSA_PKCS1_PADDING => Ok(match hash {
                     HashAlgorithm::Sha1 => pk
@@ -938,11 +1035,20 @@ pub(crate) fn verify_material_bytes(
                     },
                 }),
                 RSA_PKCS1_PSS_PADDING => {
+                    let max_len = (pk.n().bit_width_vartime() as usize - 1)
+                        .div_ceil(8)
+                        .saturating_sub(hash.digest_len() + 2);
                     let explicit_slen = match salt_length {
                         Some(v) if v == RSA_PSS_SALTLEN_DIGEST => Some(hash.digest_len()),
                         Some(v) if v >= 0 => Some(v as usize),
+                        _ if matches!(kind, crate::key_object::RsaKind::Restricted { .. }) => {
+                            Some(max_len)
+                        },
                         _ => None,
                     };
+                    if let Some(len) = explicit_slen {
+                        kind.check_salt(len, max_len)?;
+                    }
                     Ok(match hash {
                         HashAlgorithm::Sha1 => pk
                             .verify(
@@ -996,7 +1102,7 @@ pub(crate) fn verify_material_bytes(
                 other => Err(format!("Unsupported RSA padding mode: {other}")),
             }
         },
-        _ => Err("Invalid key type for verification".into()),
+        _ => Err("operation not supported for this keytype".into()),
     }
 }
 

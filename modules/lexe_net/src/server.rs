@@ -2,14 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 #![allow(clippy::uninlined_format_args)]
 
-use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
-use std::str::FromStr;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, RwLock,
 };
 use std::task::{Context, Poll, Waker};
+use std::{
+    cell::RefCell,
+    future::{poll_fn, Future},
+    pin::Pin,
+    rc::Rc,
+};
 
 use lexe_context::CtxExtension;
 use lexe_events::{EmitError, Emitter, EventEmitter, EventList};
@@ -17,6 +20,7 @@ use lexe_stream::{impl_stream_events, SteamEvents};
 use lexe_utils::{
     accept::{classify_accept_error, AcceptBackoff, AcceptErrorAction},
     diagnostics,
+    error::{socket_error, with_code},
     event_loop::EventLoopRef,
     object::ObjectExt,
     result::ResultExt,
@@ -30,13 +34,13 @@ use rquickjs::{
     CatchResultExt, CaughtError, Class, Ctx, Exception, Function, JsLifetime, Null, Object, Result,
     Undefined, Value,
 };
-use socket2::{Domain, Protocol, SockAddr, Type};
+#[cfg(unix)]
+use socket2::{Domain, SockAddr, Type};
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::ServerOptions as NamedPipeServerOptions;
 #[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::{
-    net::{lookup_host, TcpListener},
     select,
     sync::{
         broadcast::{self, Sender},
@@ -45,7 +49,7 @@ use tokio::{
 };
 use tracing::trace;
 
-use super::{get_address_parts, get_hostname, socket::Socket, BlockList, Listener, NetStream};
+use super::{socket::Socket, BlockList, Listener, NetStream};
 
 impl_stream_events!(Server);
 
@@ -59,6 +63,19 @@ struct ServerOptions {
     high_water_mark: Option<usize>,
 }
 
+// Own the descriptor in the pending accept. A synchronous close can drop
+// that future and release the port before dispatching the next-tick event,
+// including when the server is backed by a named pipe.
+type PendingAccept = Pin<Box<dyn Future<Output = (Listener, std::io::Result<NetStream>)>>>;
+type Acceptor = Rc<RefCell<Option<PendingAccept>>>;
+
+fn accepting(mut listener: Listener) -> PendingAccept {
+    Box::pin(async move {
+        let result = listener.accept_io().await;
+        (listener, result)
+    })
+}
+
 #[rquickjs::class]
 pub struct Server<'js> {
     emitter: EventEmitter<'js>,
@@ -69,7 +86,12 @@ pub struct Server<'js> {
     listening: Arc<AtomicBool>,
     max_connections: Value<'js>,
     sockets: ReuseList<Class<'js, Socket<'js>>>,
+    acceptor: Option<Acceptor>,
     should_close: Arc<AtomicBool>,
+    #[cfg(unix)]
+    bound_path: Option<super::listener::BoundPath>,
+    unref: bool,
+    close_notify: Arc<Notify>,
     loop_ref: Arc<EventLoopRef>,
 }
 
@@ -147,7 +169,7 @@ impl<'js> Server<'js> {
         let (close_tx, _) = broadcast::channel::<()>(1);
         let rt_ptr = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
         let rt_key = lexe_utils::event_loop::rt_key_from_ptr(rt_ptr as *mut std::ffi::c_void);
-        let loop_ref = EventLoopRef::new_referenced(rt_key);
+        let loop_ref = EventLoopRef::new_unreferenced_named(rt_key, "TCPServerWrap");
 
         let instance = Class::instance(
             ctx.clone(),
@@ -160,7 +182,12 @@ impl<'js> Server<'js> {
                 listening: Arc::new(AtomicBool::new(false)),
                 max_connections: Undefined.into_value(ctx.clone()),
                 sockets: ReuseList::with_capacity(8),
+                acceptor: None,
                 should_close: Arc::new(AtomicBool::new(false)),
+                #[cfg(unix)]
+                bound_path: None,
+                unref: false,
+                close_notify: Arc::new(Notify::new()),
                 loop_ref,
             },
         )?;
@@ -215,21 +242,61 @@ impl<'js> Server<'js> {
         ctx: Ctx<'js>,
         cb: Opt<Value<'js>>,
     ) -> Result<Class<'js, Self>> {
-        let count = this.borrow().sockets.len();
+        let count = this.borrow().active_connections();
         super::defer_connection_count(&ctx, cb, count)?;
         Ok(this.0)
     }
 
     #[qjs(rename = "ref")]
     pub fn js_ref(this: This<Class<'js, Self>>) -> Class<'js, Self> {
-        this.borrow().loop_ref.reference();
+        {
+            let mut handle = this.borrow_mut();
+            handle.unref = false;
+            if handle.already_listen.load(Ordering::Acquire) {
+                handle.loop_ref.reference();
+            }
+        }
         this.0
     }
 
     #[qjs(rename = "unref")]
     pub fn js_unref(this: This<Class<'js, Self>>) -> Class<'js, Self> {
+        this.borrow_mut().unref = true;
         this.borrow().loop_ref.unreference();
         this.0
+    }
+
+    #[cfg(unix)]
+    #[qjs(rename = "_acceptCluster")]
+    pub fn accept_cluster(this: This<Class<'js, Self>>, ctx: Ctx<'js>, fd: i32) -> Result<bool> {
+        let (notify, options) = {
+            let server = this.borrow();
+            if !server.listening.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            if server
+                .max_connections
+                .as_number()
+                .is_some_and(|max| server.sockets.len() as f64 >= max)
+            {
+                drop(server);
+                if !this
+                    .get_optional::<_, bool>("dropMaxConnection")?
+                    .unwrap_or(false)
+                {
+                    return Ok(false);
+                }
+                let stream = NetStream::from_cluster(fd).or_throw(&ctx)?;
+                let info = stream.drop_info(&ctx)?;
+                drop(stream);
+                Self::emit_str(this.0, &ctx, "drop", vec![info.into_value()], false)?;
+                return Ok(true);
+            }
+            (server.close_notify.clone(), server.options)
+        };
+        let stream = NetStream::from_cluster(fd).or_throw(&ctx)?;
+        Self::handle_socket_connection(this.0, ctx, Ok(stream), notify, options, None)?;
+        Ok(true)
     }
 
     #[allow(unused_assignments)]
@@ -239,6 +306,19 @@ impl<'js> Server<'js> {
         args: Rest<Value<'js>>,
     ) -> Result<Class<'js, Self>> {
         let raw_options = args.0.first().and_then(Value::as_object).cloned();
+        let owner = this
+            .get_optional::<_, Object>("_handle")?
+            .and_then(|handle| handle.get_optional::<_, Object>("jsOwnerRef").transpose())
+            .transpose()?;
+        this.borrow()
+            .loop_ref
+            .register_owner(owner.as_ref().unwrap_or(&this.0))?;
+        let passive = match raw_options.as_ref() {
+            Some(o) => o
+                .get_optional::<_, bool>("_clusterPassive")?
+                .unwrap_or(false),
+            None => false,
+        };
         let mut args_iter = args.0.into_iter();
         let mut port = None;
         let mut path = None;
@@ -246,17 +326,35 @@ impl<'js> Server<'js> {
         let mut backlog = None;
         let mut callback = None;
 
-        let borrow = this.borrow();
-        let mut close_rx = borrow.close_tx.subscribe();
-        let options = borrow.options;
-        let already_running = borrow.already_listen.clone();
-        let listening = borrow.listening.clone();
-        let should_close = borrow.should_close.clone();
-        drop(borrow);
-
-        if already_running.load(Ordering::Relaxed) {
-            return Err(Exception::throw_message(&ctx, "ERR_SERVER_ALREADY_LISTEN"));
-        }
+        let (mut close_rx, options, already_running, listening, should_close, notify) = {
+            let mut server = this.borrow_mut();
+            if server.already_listen.load(Ordering::Relaxed) {
+                return Err(with_code(
+                    &ctx,
+                    Exception::throw_message(
+                        &ctx,
+                        "Listen method has been called more than once without closing.",
+                    ),
+                    "ERR_SERVER_ALREADY_LISTEN",
+                ));
+            }
+            // Each listen cycle owns its cancellation flags. A close followed
+            // immediately by listen must not cancel the new listener.
+            server.already_listen = Arc::new(AtomicBool::new(false));
+            server.listening = Arc::new(AtomicBool::new(false));
+            server.should_close = Arc::new(AtomicBool::new(false));
+            if !server.unref {
+                server.loop_ref.reference();
+            }
+            (
+                server.close_tx.subscribe(),
+                server.options,
+                server.already_listen.clone(),
+                server.listening.clone(),
+                server.should_close.clone(),
+                server.close_notify.clone(),
+            )
+        };
 
         if let Some(first) = args_iter.next() {
             if let Some(callback_arg) = first.as_function() {
@@ -323,6 +421,15 @@ impl<'js> Server<'js> {
         }
 
         let ret_this = this.0.clone();
+        let server_resource = Rc::new(lexe_async_hooks::NativeRequest::new(
+            &ctx,
+            if path.is_some() {
+                "PIPESERVERWRAP"
+            } else {
+                "TCPSERVERWRAP"
+            },
+        )?);
+        let notify_listening = server_resource.child("TickObject")?;
 
         already_running.store(true, Ordering::Relaxed);
         let bind_ctx = ctx.clone();
@@ -338,7 +445,7 @@ impl<'js> Server<'js> {
             {
                 let message = Object::new(bind_ctx.clone())?;
                 message.set("server", server.clone())?;
-                let opts = if let Some(obj) = raw_options {
+                let opts = if let Some(obj) = raw_options.clone() {
                     obj
                 } else {
                     let obj = Object::new(bind_ctx.clone())?;
@@ -359,9 +466,17 @@ impl<'js> Server<'js> {
             } else {
                 None
             };
-            let result = Self::bind(server, bind_ctx.clone(), port, host, path, backlog)
-                .await
-                .catch(&bind_ctx);
+            let result = Self::bind(
+                server,
+                bind_ctx.clone(),
+                port,
+                host,
+                path,
+                backlog,
+                raw_options,
+            )
+            .await
+            .catch(&bind_ctx);
             is_listening.store(result.is_ok(), Ordering::Relaxed);
             if let Some(message) = trace {
                 if let Err(CaughtError::Exception(err)) = &result {
@@ -385,7 +500,14 @@ impl<'js> Server<'js> {
                 Some(result) => result,
                 None => bind.await.catch(&ctx2),
             };
-            let mut listener = match result {
+            if should_close.load(Ordering::Relaxed) {
+                drop(result);
+                listening.store(false,Ordering::Relaxed);
+                if Arc::ptr_eq(&this.borrow().already_listen,&already_running) {listen_loop_ref.unreference();}
+                Self::emit_str(this.0, &ctx2, "close", vec![], false)?;
+                return Ok(());
+            }
+            let listener = match result {
                 Ok(listener) => listener,
                 Err(error) => {
                     already_running.store(false, Ordering::Relaxed);
@@ -395,10 +517,14 @@ impl<'js> Server<'js> {
                     return Ok(());
                 },
             };
-            Self::emit_str(this.clone(), &ctx2, "listening", vec![], false)?;
+            let acceptor = Rc::new(RefCell::new(Some(accepting(listener))));
+            this.borrow_mut().acceptor = Some(acceptor.clone());
+            {
+                let _scope = notify_listening.enter()?;
+                Self::emit_str(this.clone(), &ctx2, "listening", vec![], false)?;
+            }
+            drop(notify_listening);
 
-            let notify = Arc::new(Notify::new());
-            let close_notify = notify.notified();
             let mut accept_backoff = AcceptBackoff::new();
 
             loop {
@@ -413,7 +539,13 @@ impl<'js> Server<'js> {
                     _ = lexe_utils::event_loop::wait_until_io_unref(listen_loop_ref.clone()) => {
                         break;
                     }
-                    accepted = listener.accept_io() => {
+                    accepted = poll_fn(|cx| {
+                        let mut slot = acceptor.borrow_mut();
+                        let Some(pending) = slot.as_mut() else { return Poll::Pending };
+                        let (listener, result) = std::task::ready!(pending.as_mut().poll(cx));
+                        *slot = Some(accepting(listener));
+                        Poll::Ready(result)
+                    }), if !passive => {
                         let socket = match accepted {
                             Ok(socket) => {
                                 accept_backoff.reset();
@@ -441,6 +573,7 @@ impl<'js> Server<'js> {
                             Ok(socket),
                             notify.clone(),
                             options,
+                            Some(server_resource.clone()),
                         ).emit_error("handle_socket_connection",&ctx3, this2)?;
                     },
                     _ = close_rx.recv() => {
@@ -451,24 +584,40 @@ impl<'js> Server<'js> {
 
             // The listener stops owning a reference as soon as it stops
             // accepting connections. Each accepted socket has its own ref.
-            drop(listener);
-            listen_loop_ref.unreference();
-            if !this.borrow().sockets.is_empty() {
-                trace!("Waiting for sockets to finish");
-                close_notify.await;
-                trace!("Sockets finished");
-            } else {
-                trace!("No sockets to wait for, closing");
+            if acceptor.borrow_mut().take().is_none() {
+                // The close event was already queued by close().
+                return Ok(());
+            }
+            if Arc::ptr_eq(&this.borrow().already_listen,&already_running) {
+                this.borrow_mut().acceptor = None;
+                listen_loop_ref.unreference();
+            }
+            // A notification may have fired between any two accepts.
+            // Only an empty set after accepting stops can close the server.
+            loop {
+                let closed = notify.notified();
+                if this.borrow().active_connections() == 0 {
+                    break;
+                }
+                closed.await;
             }
 
             already_running.store(false, Ordering::Relaxed);
             listening.store(false, Ordering::Relaxed);
+            if let Some(workers) = this.get_optional::<_,rquickjs::Array>("_workers")? {
+                if !workers.is_empty() {
+                    let wait:Function=ctx2.eval("workers => Promise.all(workers.map(w => w.closed))")?;
+                    wait.call::<_,rquickjs::Promise>((workers,))?.into_future::<()>().await?;
+                }
+            }
             should_close.store(false, Ordering::Relaxed);
 
             // Node resets `server.address()` to null once the listener is gone,
             // so code that probes it after `close` gets the documented value
             // instead of the last bound address.
-            this.borrow_mut().address = Null.into_value(ctx2.clone());
+            if Arc::ptr_eq(&this.borrow().already_listen,&already_running) {
+                this.borrow_mut().address = Null.into_value(ctx2.clone());
+            }
 
             Self::emit_str(this.0, &ctx2, "close", vec![], false)?;
 
@@ -487,10 +636,39 @@ impl<'js> Server<'js> {
         if let Some(cb) = cb.0 {
             Self::add_event_listener_str(this.clone(), &ctx, "close", cb, false, true)?;
         }
-        let borrow = this.borrow_mut();
+        let has_workers = this
+            .get_optional::<_, rquickjs::Array>("_workers")?
+            .is_some_and(|workers| !workers.is_empty());
+        let mut borrow = this.borrow_mut();
+        if !borrow.already_listen.swap(false, Ordering::Relaxed) {
+            drop(borrow);
+            let server = this.0.clone();
+            ctx.clone().spawn_exit(async move {
+                Self::emit_str(server, &ctx, "close", vec![], false)?;
+                Ok(())
+            })?;
+            return Ok(this.0);
+        }
+        #[cfg(unix)]
+        borrow.bound_path.take();
+        borrow.address = Null.into_value(ctx.clone());
+        borrow.listening.store(false, Ordering::Relaxed);
         borrow.should_close.store(true, Ordering::Relaxed);
         let _ = borrow.close_tx.send(());
+        let acceptor = borrow.acceptor.take();
+        let drained = !has_workers
+            && borrow.active_connections() == 0
+            && acceptor.is_some_and(|slot| slot.borrow_mut().take().is_some());
+        if drained {
+            borrow.loop_ref.unreference();
+        }
         drop(borrow);
+        if drained {
+            let notify = Function::new(ctx.clone(), |ctx: Ctx<'js>, server: Class<'js, Self>| {
+                Self::emit_str(server, &ctx, "close", vec![], false)
+            })?;
+            lexe_utils::ctx::next_tick(&ctx, notify.into_value(), (this.0.clone(),))?;
+        }
         Ok(this.0)
     }
 }
@@ -503,61 +681,83 @@ impl<'js> Server<'js> {
         host: Option<String>,
         path: Option<String>,
         backlog: Option<i32>,
+        raw_options: Option<Object<'js>>,
     ) -> Result<Listener> {
+        let flag = |name: &str| -> Result<bool> {
+            Ok(match raw_options.as_ref() {
+                Some(obj) => obj.get_optional::<_, bool>(name)?.unwrap_or(false),
+                None => false,
+            })
+        };
         let backlog = backlog.unwrap_or(511).max(1);
         let listener = if let Some(port) = port {
             let port_u16 = u16::try_from(port)
                 .map_err(|_| Exception::throw_range(&ctx, "port should be between 0 and 65535"))?;
-            let host_str = host.unwrap_or_else(|| String::from("0.0.0.0"));
-            let addr = if let Ok(ip) = IpAddr::from_str(&host_str) {
-                SocketAddr::new(ip, port_u16)
-            } else {
-                lookup_host(get_hostname(&host_str, port_u16))
-                    .await
-                    .or_throw(&ctx)?
-                    .next()
-                    .ok_or_else(|| {
-                        Exception::throw_message(&ctx, &format!("Failed to resolve {host_str}"))
-                    })?
-            };
-
-            let sock =
-                socket2::Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
-                    .or_throw(&ctx)?;
+            let mut config = super::ListenOptions::parse(raw_options.as_ref())?;
+            config.backlog = Some(backlog);
+            let (listener, address) = config
+                .bind_tcp(&ctx, host.as_deref().unwrap_or(""), port_u16)
+                .await?;
+            this.borrow_mut().address = address;
             #[cfg(unix)]
-            {
-                sock.set_reuse_address(true).or_throw(&ctx)?;
-                if std::env::var_os("NODE_UNIQUE_ID").is_some() && port_u16 != 0 {
-                    let _ = sock.set_reuse_port(true);
-                }
+            if let Some(handle) = this.get_optional::<_, Object>("_handle")? {
+                use std::os::fd::AsRawFd;
+                handle.set("fd", listener.as_raw_fd())?;
             }
-            sock.set_nonblocking(true).or_throw(&ctx)?;
-            sock.bind(&SockAddr::from(addr)).or_throw(&ctx)?;
-            sock.listen(backlog).or_throw(&ctx)?;
-            let std_listener: std::net::TcpListener = sock.into();
-            let listener = TcpListener::from_std(std_listener).or_throw(&ctx)?;
-
-            let address_object = Object::new(ctx.clone())?;
-
-            let (address, port, family) = get_address_parts(&ctx, listener.local_addr())?;
-            address_object.set("address", address)?;
-            address_object.set("port", port)?;
-            address_object.set("family", family)?;
-
-            this.borrow_mut().address = address_object.into_value();
-
             Listener::Tcp(listener)
         } else if let Some(path) = path {
             #[cfg(unix)]
             {
-                let sock = socket2::Socket::new(Domain::UNIX, Type::STREAM, None).or_throw(&ctx)?;
-                sock.set_nonblocking(true).or_throw(&ctx)?;
-                sock.bind(&SockAddr::unix(&path).or_throw(&ctx)?)
-                    .or_throw(&ctx)?;
-                sock.listen(backlog).or_throw(&ctx)?;
+                let inherited = match &raw_options {
+                    Some(o) => o.get_optional::<_, i32>("fd")?,
+                    None => None,
+                };
+                let bind_unix = || -> std::io::Result<socket2::Socket> {
+                    if let Some(fd) = inherited {
+                        let sock = socket2::Socket::from(lexe_utils::io::duplicate_fd(fd)?);
+                        if sock.r#type()? != Type::STREAM
+                            || !sock.local_addr()?.is_unix()
+                            || sock.peer_addr().is_ok()
+                        {
+                            return Err(std::io::ErrorKind::InvalidInput.into());
+                        }
+                        sock.set_nonblocking(true)?;
+                        sock.listen(backlog)?;
+                        return Ok(sock);
+                    }
+                    let sock = socket2::Socket::new(Domain::UNIX, Type::STREAM, None)?;
+                    sock.set_nonblocking(true)?;
+                    sock.bind(&SockAddr::unix(&path)?)?;
+                    sock.listen(backlog)?;
+                    Ok(sock)
+                };
+                let sock = match bind_unix() {
+                    Ok(s) => s,
+                    Err(err) => {
+                        return Err(socket_error(&ctx, "listen", &err, &path, None, None)?.throw())
+                    },
+                };
+                let bound = if inherited.is_none() {
+                    super::listener::BoundPath::capture(&path)
+                } else {
+                    None
+                };
+                let mode = (if flag("readableAll")? { 0o444 } else { 0 })
+                    | (if flag("writableAll")? { 0o222 } else { 0 });
+                if mode != 0 {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut permissions = std::fs::metadata(&path).or_throw(&ctx)?.permissions();
+                    permissions.set_mode(permissions.mode() | mode);
+                    std::fs::set_permissions(&path, permissions).or_throw(&ctx)?;
+                }
                 let std_listener: std::os::unix::net::UnixListener = sock.into();
                 let listener = UnixListener::from_std(std_listener).or_throw(&ctx)?;
+                if let Some(handle) = this.get_optional::<_, Object>("_handle")? {
+                    use std::os::fd::AsRawFd;
+                    handle.set("fd", listener.as_raw_fd())?;
+                }
                 this.borrow_mut().address = path.into_js(&ctx)?;
+                this.borrow_mut().bound_path = bound;
                 Listener::Unix(listener)
             }
             #[cfg(windows)]
@@ -584,12 +784,28 @@ impl<'js> Server<'js> {
         Ok(listener)
     }
 
+    // A TLS owner can finish shutdown synchronously from a close()
+    // callback. Do not count the detached raw socket again until its
+    // background I/O task has been scheduled to clean up the slot.
+    fn active_connections(&self) -> usize {
+        self.sockets
+            .iter()
+            .filter(|s| {
+                s.borrow()
+                    .handoff_closed
+                    .as_ref()
+                    .is_none_or(|lease| !*lease.borrow() && lease.has_changed().is_ok())
+            })
+            .count()
+    }
+
     fn handle_socket_connection(
         this: Class<'js, Self>,
         ctx: Ctx<'js>,
         stream_result: Result<NetStream>,
         notify_close: Arc<Notify>,
         options: ServerOptions,
+        resource: Option<Rc<lexe_async_hooks::NativeRequest<'js>>>,
     ) -> Result<()> {
         let net_stream = stream_result.or_throw(&ctx)?;
 
@@ -622,24 +838,32 @@ impl<'js> Server<'js> {
             // native read/write loops must run on *that same object's* handle.
             // Building a bare handle here would give the two sides different
             // objects and the pushed bytes would never reach the stream.
-            let (js_socket, socket_instance) = build_accepted_socket(&ctx, options)?;
+            let scope = resource.as_ref().map(|r| r.enter()).transpose()?;
+            let (js_socket, socket_instance) =
+                build_accepted_socket(&ctx, options, matches!(net_stream, NetStream::Tcp(_)))?;
 
-            if options.no_delay {
-                let _ = Socket::set_no_delay(
-                    This(socket_instance.clone()),
-                    ctx.clone(),
-                    Opt(Some(true)),
-                );
-            }
-            if options.keep_alive {
-                let enable = Value::new_bool(ctx.clone(), true);
-                let delay = Value::new_float(ctx.clone(), options.keep_alive_initial_delay as f64);
-                let _ = Socket::set_keep_alive(
-                    This(socket_instance.clone()),
-                    ctx.clone(),
-                    Opt(Some(enable)),
-                    Opt(Some(delay)),
-                );
+            if let Some(handle) = this.get_optional::<_, Object>("_handle")? {
+                let connected: Function = handle.get("onconnection")?;
+                connected.call::<_, ()>((This(handle), 0, socket_instance.clone()))?;
+            } else {
+                if options.no_delay {
+                    Socket::set_no_delay(
+                        This(socket_instance.clone()),
+                        ctx.clone(),
+                        Opt(Some(true)),
+                    )?;
+                }
+                if options.keep_alive {
+                    let enable = Value::new_bool(ctx.clone(), true);
+                    let delay =
+                        Value::new_float(ctx.clone(), options.keep_alive_initial_delay as f64);
+                    Socket::set_keep_alive(
+                        This(socket_instance.clone()),
+                        ctx.clone(),
+                        Opt(Some(enable)),
+                        Opt(Some(delay)),
+                    )?;
+                }
             }
             if options.pause_on_connect {
                 Socket::pause_reading(This(socket_instance.clone()));
@@ -666,10 +890,16 @@ impl<'js> Server<'js> {
             {
                 lexe_context::report_callback_error(&ctx, err);
             }
+            drop(scope);
+            drop(resource);
             let joined =
                 super::join_socket_io(&ctx, &socket_instance, reader, writer, Socket::is_detached)
                     .await;
-            socket_instance.borrow_mut().tcp_control = None;
+            socket_instance.borrow_mut().release_control(false);
+            let handoff = socket_instance.borrow().handoff_closed.clone();
+            if let Some(mut closed) = handoff {
+                let _ = closed.changed().await;
+            }
             let result =
                 joined.and_then(|had_error| Socket::emit_close(socket_instance, &ctx, had_error));
             {
@@ -677,10 +907,10 @@ impl<'js> Server<'js> {
                 server_borrow.sockets.remove(socket_index);
 
                 if server_borrow.sockets.is_empty()
-                    && server_borrow.should_close.load(Ordering::Relaxed)
+                    || server_borrow.should_close.load(Ordering::Relaxed)
                 {
                     trace!("Sockets empty, notify close");
-                    notify_close.notify_one();
+                    notify_close.notify_waiters();
                 }
             }
 
@@ -767,21 +997,6 @@ mod tests {
     }
 }
 
-/// Share accepted-socket construction with HTTP so upgrades expose a Duplex,
-/// rather than the native backend that lacks stream methods such as cork().
-pub fn create_accepted_socket<'js>(
-    ctx: &Ctx<'js>,
-    allow_half_open: bool,
-) -> Result<(Value<'js>, Class<'js, Socket<'js>>)> {
-    build_accepted_socket(
-        ctx,
-        ServerOptions {
-            allow_half_open,
-            ..ServerOptions::default()
-        },
-    )
-}
-
 /// Build an accepted connection as the JS `net.Socket` class.
 ///
 /// Returns the user-facing object plus the native handle taken out of it, so
@@ -790,12 +1005,17 @@ pub fn create_accepted_socket<'js>(
 fn build_accepted_socket<'js>(
     ctx: &Ctx<'js>,
     options: ServerOptions,
+    tcp: bool,
 ) -> Result<(Value<'js>, Class<'js, Socket<'js>>)> {
     let ctor: Value = ctx.globals().get("__lexeNetSocketClass")?;
     let ctor = ctor.as_constructor().cloned();
     if let Some(ctor) = ctor {
         let opts = Object::new(ctx.clone())?;
         opts.set("allowHalfOpen", options.allow_half_open)?;
+        opts.set(
+            "_acceptedTransport",
+            if tcp { "TCPWRAP" } else { "PIPEWRAP" },
+        )?;
         if let Some(hwm) = options.high_water_mark {
             opts.set("highWaterMark", hwm)?;
         }

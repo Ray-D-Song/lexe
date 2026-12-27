@@ -96,11 +96,11 @@ fn extract_blob_data<'js>(
     };
     if let Ok(blob) = Class::<Blob>::from_value(&val) {
         let b = blob.borrow();
-        return Ok((b.get_bytes(), b.mime_type()));
+        return Ok((b.get_bytes(ctx)?, b.mime_type()));
     }
     if let Ok(file) = Class::<File>::from_value(&val) {
         let f = file.borrow();
-        return Ok((f.get_blob().get_bytes(), f.mime_type()));
+        return Ok((f.get_blob().get_bytes(ctx)?, f.mime_type()));
     }
     Err(Exception::throw_type(
         ctx,

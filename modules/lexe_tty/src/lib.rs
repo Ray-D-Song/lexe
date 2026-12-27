@@ -1605,7 +1605,7 @@ impl<'js> WriteStream<'js> {
                 err.as_object().set("code", code)?;
                 err.as_object().set("syscall", "write")?;
                 err.as_object()
-                    .set("errno", e.raw_os_error().unwrap_or(-1))?;
+                    .set("errno", -e.raw_os_error().unwrap_or(1).abs())?;
                 let err_val = err.into_value();
                 if let Some(cb) = callback {
                     let cb2 = cb;
@@ -1822,6 +1822,11 @@ impl<'js> WriteStream<'js> {
     #[qjs(get, rename = "isTTY")]
     pub fn is_tty_prop(&self) -> bool {
         self.is_tty
+    }
+
+    #[qjs(set, rename = "isTTY")]
+    pub fn set_is_tty(&mut self, value: bool) {
+        self.is_tty = value;
     }
 
     #[qjs(get)]
@@ -2056,6 +2061,15 @@ impl ModuleDef for TtyModule {
                 Class::<ReadStream>::create_constructor(ctx)?.expect("ReadStream constructor");
             let ws_ctor =
                 Class::<WriteStream>::create_constructor(ctx)?.expect("WriteStream constructor");
+            let inherit: rquickjs::Function = ctx.eval(r#"(function(a,b){
+                const attach = socket => {
+                    Object.setPrototypeOf(a, socket);
+                    Object.setPrototypeOf(b, socket);
+                };
+                if (globalThis.__lexeNetSocketClass) attach(globalThis.__lexeNetSocketClass);
+                else Object.defineProperty(globalThis,"__lexeAttachTty",{value:attach,configurable:true});
+            })"#)?;
+            inherit.call::<_, ()>((rs_ctor.clone(), ws_ctor.clone()))?;
             default.set("ReadStream", rs_ctor)?;
             default.set("WriteStream", ws_ctor)?;
             Ok(())

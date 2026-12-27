@@ -1,7 +1,8 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 import { EventEmitter as EE } from "node:events";
-import { WriteStream as TtyOutput } from "node:tty";
+// @ts-ignore
+import { AbortError } from "readable-stream/lib/ours/errors.js";
 // @ts-ignore
 import { Readable } from "readable-stream/lib/_stream_readable.js";
 // @ts-ignore
@@ -13,7 +14,9 @@ import { Transform } from "readable-stream/lib/_stream_transform.js";
 // @ts-ignore
 import { PassThrough } from "readable-stream/lib/_stream_passthrough.js";
 // @ts-ignore
-import finished from "readable-stream/lib/internal/streams/end-of-stream.js";
+import { destroyer } from "readable-stream/lib/internal/streams/destroy.js";
+// @ts-ignore
+import endOfStream from "readable-stream/lib/internal/streams/end-of-stream.js";
 // @ts-ignore
 import { addAbortSignal as attachAbortSignal } from "readable-stream/lib/internal/streams/add-abort-signal.js";
 // @ts-ignore
@@ -24,6 +27,18 @@ import compose from "readable-stream/lib/internal/streams/compose.js";
 import { inherits } from "node:util";
 // @ts-ignore
 import streamPromises from "readable-stream/lib/stream/promises.js";
+
+import { AsyncLocalStorage } from "node:async_hooks";
+
+// Completion may be emitted from a different scope than registration,
+// including a synchronous destroy() from outside an ALS run.
+function finished(stream: any, options: any, callback?: any) {
+  if (typeof options === "function") return endOfStream(stream, AsyncLocalStorage.bind(options));
+  if (typeof callback !== "function") {
+    throw Object.assign(new TypeError('The "callback" argument must be of type function'), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  return endOfStream(stream, options ?? {}, AsyncLocalStorage.bind(callback));
+}
 
 // readable-stream calls back when the pipeline has *requested* destruction.
 // An asynchronous _destroy may still own a file or socket at that point.
@@ -76,6 +91,7 @@ const promises = {
   },
 };
 const customPromisify = Symbol.for("nodejs.util.promisify.custom");
+Object.defineProperty(finished, customPromisify, { value: promises.finished });
 Object.defineProperty(pipeline, customPromisify, { value: promises.pipeline });
 
 const BufferCtor = (globalThis as any).Buffer;
@@ -89,10 +105,13 @@ const _uint8ArrayToBuffer = (chunk: Uint8Array) =>
 inherits(Stream, EE);
 // Native stdio exists before the JS stream module is loaded. Complete the
 // prototype chain here, retaining its synchronous write/end and event methods.
-Object.setPrototypeOf(TtyOutput.prototype, Writable.prototype);
-for (const output of [process.stdout, process.stderr]) {
-  if (output instanceof TtyOutput && !(output as any)._writableState)
-    Writable.call(output, { autoDestroy: false });
+const TtyOutput = process.getBuiltinModule("tty")?.WriteStream;
+if (TtyOutput) {
+  Object.setPrototypeOf(TtyOutput.prototype, Writable.prototype);
+  for (const output of [process.stdout, process.stderr]) {
+    if (output instanceof TtyOutput && !(output as any)._writableState)
+      Writable.call(output, { autoDestroy: false });
+  }
 }
 Stream.Readable = Readable;
 Stream.Writable = Writable;
@@ -107,24 +126,39 @@ Stream._isUint8Array = _isUint8Array;
 Stream._uint8ArrayToBuffer = _uint8ArrayToBuffer;
 Stream.Stream = Stream;
 
-// Lexe's native once() registers directly without going through Readable.on().
-// Start a non-consuming read or notify for data that is already buffered.
-const readableOnce = Readable.prototype.once;
-Readable.prototype.once = function (event: string | symbol, listener: Function) {
-  const result = readableOnce.call(this, event, listener);
-  if (event === "readable" && this.listenerCount(event) === 1) {
-    process.nextTick(() => {
-      const state = this._readableState;
-      if (this.destroyed || state.endEmitted || !this.listenerCount(event)) return;
-      if (state.length || state.ended) {
-        if (!state.emittedReadable) this.emit(event);
-      } else {
-        this.read(0);
-      }
+// Duplex inherits the readable destroy() implementation by default, which
+// leaves corked writes queued. The writable implementation drains callbacks
+// and uses the same shared destruction path for both sides.
+Duplex.prototype.destroy = Writable.prototype.destroy;
+
+function disposeStream(stream: any, readable: boolean) {
+  const done = readable ? stream.readableEnded : stream.writableFinished;
+  const abort = !stream.destroyed && !done ? new AbortError() : null;
+  if (!stream.destroyed) stream.destroy(abort);
+  return new Promise<void>((resolve, reject) => {
+    endOfStream(stream, (err?: Error) => {
+      if (err && (readable ? err !== abort : err.name !== "AbortError")) reject(err);
+      else resolve();
     });
-  }
-  return result;
+  });
+}
+Readable.prototype[Symbol.asyncDispose] = async function () {
+  return disposeStream(this, true);
 };
+Writable.prototype[Symbol.asyncDispose] = async function () {
+  return disposeStream(this, false);
+};
+
+// Node preallocates the common stream event slots. Native emitters only store
+// active listeners, so preserve that order without installing dummy listeners.
+function streamEventNames(this: any) {
+  const keys = EE.prototype.eventNames.call(this);
+  const order = ["close", "error"];
+  if (this._writableState) order.push("prefinish", "finish", "drain");
+  if (this._readableState) order.push("data", "end", "readable");
+  return [...order.filter(key => keys.includes(key)), ...keys.filter(key => !order.includes(key as string))];
+}
+Readable.prototype.eventNames = Writable.prototype.eventNames = streamEventNames;
 
 // Web stream adapters — bridge bundled Node.js streams to native web streams
 const enc = new TextEncoder();
@@ -277,15 +311,16 @@ Stream.prototype.pipe = function (dest: any, options: any) {
   }
 
   // don't leave dangling pipes when there are errors.
-  function onerror(er: any) {
+  function onerror(this: any, er: any) {
     cleanup();
-    if (source.listenerCount("error") === 0) {
-      throw er; // Unhandled stream error in pipe.
-    }
+    // Check the emitter that actually failed before a once-listener can
+    // remove itself. Legacy destinations need not implement listenerCount.
+    if (EE.prototype.listenerCount.call(this, "error") === 0) this.emit("error", er);
   }
 
-  source.on("error", onerror);
-  dest.on("error", onerror);
+  for (const stream of [source, dest]) {
+    (stream.prependListener ?? stream.on).call(stream, "error", onerror);
+  }
 
   // remove all the event listeners that were added.
   function cleanup() {
@@ -441,9 +476,9 @@ function isWritableEnded(stream: any): boolean | null {
 
 function destroy(stream: any, error?: any): any {
   if (isNodeStream(stream)) {
-    if (typeof stream.destroy === "function") {
-      stream.destroy(error);
-    }
+    // In particular, aborting a server request body must leave the
+    // connection available for its paired response.
+    destroyer(stream, error);
     return stream;
   }
   if (isReadableStream(stream)) {
@@ -453,32 +488,11 @@ function destroy(stream: any, error?: any): any {
   return stream;
 }
 
-const kHighWaterMark = Symbol.for("lexe.stream.defaultHighWaterMark");
-let defaultHighWaterMark: any = undefined;
-
-function getDefaultHighWaterMark(objectMode: boolean = false) {
-  if (defaultHighWaterMark === undefined) {
-    return objectMode ? 16 : 16 * 1024;
-  }
-  return objectMode ? defaultHighWaterMark.object : defaultHighWaterMark.bytes;
-}
-
-function setDefaultHighWaterMark(objectMode: boolean, value: number) {
-  if (typeof value !== "number" || value !== value || value < 0) {
-    throw new TypeError(
-      'The "value" argument must be of type number. Received ' + value
-    );
-  }
-  if (defaultHighWaterMark === undefined) {
-    defaultHighWaterMark = { object: 16, bytes: 16 * 1024 };
-  }
-  if (objectMode) {
-    defaultHighWaterMark.object = value;
-  } else {
-    defaultHighWaterMark.bytes = value;
-  }
-  return value;
-}
+// The byte/object defaults must be shared with the state constructors,
+// including streams created by net and TLS after setDefaultHighWaterMark().
+// @ts-ignore
+import { getDefaultHighWaterMark, setDefaultHighWaterMark } from "readable-stream/lib/internal/streams/state.js";
+setDefaultHighWaterMark(false, process.platform === "win32" ? 16 * 1024 : 64 * 1024);
 
 /** Abort every stream in `streams` when `signal` aborts. */
 function addAbortSignal(signal: AbortSignal, stream: any): any {
@@ -486,7 +500,9 @@ function addAbortSignal(signal: AbortSignal, stream: any): any {
     for (const child of stream) addAbortSignal(signal, child);
     return stream;
   }
-  if (isNodeStream(stream)) return attachAbortSignal(signal, stream);
+  if (isNodeStream(stream) || typeof stream?.[Symbol.for("nodejs.webstream.controllerErrorFunction")] === "function") {
+    return attachAbortSignal(signal, stream);
+  }
   const onAbort = () => {
     const err = new Error("The operation was aborted", { cause: signal.reason });
     err.name = "AbortError";

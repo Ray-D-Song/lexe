@@ -8,7 +8,6 @@ use std::rc::{Rc, Weak};
 use crate::error::{
     make_sqlite_error, throw_invalid_arg_type, throw_invalid_arg_value, throw_invalid_return_value,
     throw_invalid_state, throw_load_extension_error, throw_out_of_range, throw_sqlite_error,
-    throw_type_error,
 };
 use crate::ffi::{
     self, sqlite3, sqlite3_db_config_enable, SQLITE_DBCONFIG_DEFENSIVE, SQLITE_DBCONFIG_DQS_DDL,
@@ -565,14 +564,8 @@ impl<'js> DatabaseSync<'js> {
 #[rquickjs::methods(rename_all = "camelCase")]
 impl<'js> DatabaseSync<'js> {
     #[qjs(constructor)]
-    pub fn new(ctx: Ctx<'js>, path: Value<'js>, options: Opt<Value<'js>>) -> Result<Self> {
-        if path.is_undefined() {
-            return Err(throw_type_error(
-                &ctx,
-                "Cannot open database because no path was specified",
-            ));
-        }
-
+    pub fn new(ctx: Ctx<'js>, path: Opt<Value<'js>>, options: Opt<Value<'js>>) -> Result<Self> {
+        let path = path.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
         let location = parse_path(&ctx, path)?;
         let (config, open_immediately) = Self::parse_constructor_options(&ctx, options.0)?;
 
@@ -614,15 +607,12 @@ impl<'js> DatabaseSync<'js> {
         Ok(())
     }
 
-    pub fn exec(&self, ctx: Ctx<'js>, sql: Value<'js>) -> Result<()> {
+    pub fn exec(&self, ctx: Ctx<'js>, sql: Opt<Value<'js>>) -> Result<()> {
         self.inner.require_open(&ctx)?;
         self.inner.require_not_authorizing(&ctx)?;
         let _busy = BusyScope::new(&self.inner);
 
-        let sql = sql
-            .as_string()
-            .ok_or_else(|| throw_invalid_arg_type(&ctx, "sql", "string", &js_type_name(&sql)))?
-            .to_string()?;
+        let sql = required_string(&ctx, "sql", sql.0)?;
 
         let c_sql = CString::new(sql)
             .map_err(|_| throw_invalid_arg_type(&ctx, "sql", "string without NUL", "string"))?;
@@ -638,16 +628,13 @@ impl<'js> DatabaseSync<'js> {
     pub fn prepare(
         &self,
         ctx: Ctx<'js>,
-        sql: Value<'js>,
+        sql: Opt<Value<'js>>,
     ) -> Result<Class<'js, StatementSync<'js>>> {
         self.inner.require_open(&ctx)?;
         self.inner.require_not_authorizing(&ctx)?;
         let _busy = BusyScope::new(&self.inner);
 
-        let sql = sql
-            .as_string()
-            .ok_or_else(|| throw_invalid_arg_type(&ctx, "sql", "string", &js_type_name(&sql)))?
-            .to_string()?;
+        let sql = required_string(&ctx, "sql", sql.0)?;
 
         let stmt_inner = self.inner.prepare_statement(&ctx, &sql)?;
         Class::instance(ctx, StatementSync::from_inner(stmt_inner))
@@ -754,9 +741,12 @@ impl<'js> DatabaseSync<'js> {
         Ok(limits_obj)
     }
 
-    pub fn location(&self, ctx: Ctx<'js>, db_name: Opt<String>) -> Result<Value<'js>> {
+    pub fn location(&self, ctx: Ctx<'js>, db_name: Opt<Value<'js>>) -> Result<Value<'js>> {
         self.inner.require_open(&ctx)?;
-        let name = db_name.0.unwrap_or_else(|| "main".to_string());
+        let name = match db_name.0 {
+            None => "main".to_owned(),
+            value => required_string(&ctx, "dbName", value)?,
+        };
         if name.is_empty() {
             return Ok(Value::new_null(ctx));
         }
@@ -784,22 +774,36 @@ impl<'js> DatabaseSync<'js> {
     pub fn function(
         &self,
         ctx: Ctx<'js>,
-        name: String,
-        options: Opt<Object<'js>>,
-        func: Opt<Function<'js>>,
+        name: Opt<Value<'js>>,
+        options: Opt<Value<'js>>,
+        func: Opt<Value<'js>>,
     ) -> Result<()> {
         self.inner.require_open(&ctx)?;
         self.inner.require_not_authorizing(&ctx)?;
         let _busy = BusyScope::new(&self.inner);
 
-        let (options, func) = resolve_function_args(&ctx, options, func)?;
+        let name = required_string(&ctx, "name", name.0)?;
+        let (options, func) = match func.0 {
+            Some(func) => (required_options(&ctx, options.0)?, Some(func)),
+            None => (Object::new(ctx.clone())?, options.0),
+        };
+        let func = func
+            .and_then(Value::into_function)
+            .ok_or_else(|| throw_invalid_arg_type(&ctx, "function", "function", ""))?;
         register_scalar_function(&ctx, &self.inner, &name, options, func)
     }
 
-    pub fn aggregate(&self, ctx: Ctx<'js>, name: String, options: Object<'js>) -> Result<()> {
+    pub fn aggregate(
+        &self,
+        ctx: Ctx<'js>,
+        name: Opt<Value<'js>>,
+        options: Opt<Value<'js>>,
+    ) -> Result<()> {
         self.inner.require_open(&ctx)?;
         self.inner.require_not_authorizing(&ctx)?;
         let _busy = BusyScope::new(&self.inner);
+        let name = required_string(&ctx, "name", name.0)?;
+        let options = required_options(&ctx, options.0)?;
         register_aggregate(&ctx, &self.inner, &name, options)
     }
 
@@ -961,7 +965,14 @@ fn read_optional_bool<'js>(ctx: &Ctx<'js>, obj: &Object<'js>, key: &str) -> Resu
     let value: Value = obj.get(key)?;
     value
         .as_bool()
-        .ok_or_else(|| throw_invalid_arg_type(ctx, key, "boolean", &js_type_name(&value)))
+        .ok_or_else(|| {
+            throw_invalid_arg_type(
+                ctx,
+                &format!("options.{key}"),
+                "boolean",
+                &js_type_name(&value),
+            )
+        })
         .map(Some)
 }
 
@@ -1014,27 +1025,20 @@ fn read_timeout<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<i32> {
     ))
 }
 
-fn resolve_function_args<'js>(
+fn required_string<'js>(ctx: &Ctx<'js>, name: &str, value: Option<Value<'js>>) -> Result<String> {
+    value
+        .and_then(Value::into_string)
+        .ok_or_else(|| throw_invalid_arg_type(ctx, name, "string", ""))?
+        .to_string()
+}
+
+pub(crate) fn required_options<'js>(
     ctx: &Ctx<'js>,
-    options: Opt<Object<'js>>,
-    func: Opt<Function<'js>>,
-) -> Result<(Object<'js>, Function<'js>)> {
-    match (options.0, func.0) {
-        (Some(opts), Some(f)) => Ok((opts, f)),
-        (Some(val), None) => {
-            if let Some(f) = val.as_function().cloned() {
-                let empty = Object::new(ctx.clone())?;
-                Ok((empty, f))
-            } else {
-                Err(throw_invalid_arg_type(ctx, "fn", "function", "object"))
-            }
-        },
-        (None, Some(f)) => {
-            let empty = Object::new(ctx.clone())?;
-            Ok((empty, f))
-        },
-        (None, None) => Err(throw_type_error(ctx, "fn argument is required")),
-    }
+    value: Option<Value<'js>>,
+) -> Result<Object<'js>> {
+    value
+        .and_then(Value::into_object)
+        .ok_or_else(|| throw_invalid_arg_type(ctx, "options", "object", ""))
 }
 
 impl<'js> Drop for DatabaseSync<'js> {

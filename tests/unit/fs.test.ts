@@ -9,6 +9,11 @@ it("node:fs should be the same as fs", () => {
   expect(defaultImport).toStrictEqual(legacyImport);
 });
 
+it("exposes only enumerable fs properties as named ESM exports", async () => {
+  const namespace = await import("node:fs");
+  expect(Object.keys(namespace).sort()).toEqual([...Object.keys(defaultImport), "default"].sort());
+});
+
 const {
   constants,
   access: accessCb,

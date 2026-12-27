@@ -17,7 +17,7 @@ use std::{
 };
 
 use lexe_context::CtxExtension;
-use lexe_hooking::allocate_hook_resource_id;
+use lexe_hooking::{allocate_hook_resource_id, init_async_resource};
 pub use lexe_hooking::{invoke_async_hook, HookType};
 use lexe_utils::{
     event_loop::{self, EventLoopRef},
@@ -70,6 +70,13 @@ impl RuntimeTimerState {
 
 unsafe impl Send for RuntimeTimerState {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Pending,
+    Fired,
+    Cancelled,
+}
+
 struct Timeout {
     callback: Persistent<Function<'static>>,
     deadline: Instant,
@@ -79,7 +86,8 @@ struct Timeout {
     interval: u64,
     // Shared only within this runtime. Numeric clears must permanently
     // disable refresh even after the timer leaves the pending queue.
-    cancelled: Option<Rc<Cell<bool>>>,
+    status: Rc<Cell<Status>>,
+    immediate: bool,
     loop_ref: Arc<EventLoopRef>,
 }
 
@@ -95,7 +103,7 @@ pub struct TimerHandle<'js> {
     interval: u64,
     repeating: bool,
     referenced: bool,
-    cancelled: Rc<Cell<bool>>,
+    status: Rc<Cell<Status>>,
 }
 
 type RtKey = usize;
@@ -133,6 +141,11 @@ impl<'js> TimerHandle<'js> {
         this.0
     }
 
+    #[qjs(get, rename = "_destroyed")]
+    pub fn destroyed(&self) -> bool {
+        self.status.get() != Status::Pending
+    }
+
     #[qjs(rename = "hasRef")]
     pub fn has_ref(&self) -> bool {
         self.referenced
@@ -142,7 +155,7 @@ impl<'js> TimerHandle<'js> {
         this: rquickjs::prelude::This<Class<'js, Self>>,
         ctx: Ctx<'js>,
     ) -> Result<Class<'js, Self>> {
-        let (id, rt_key, interval, repeating, referenced, cancelled, callback, loop_ref) = {
+        let (id, rt_key, interval, repeating, referenced, status, callback, loop_ref) = {
             let h = this.borrow();
             (
                 h.id,
@@ -150,12 +163,12 @@ impl<'js> TimerHandle<'js> {
                 h.interval,
                 h.repeating,
                 h.referenced,
-                h.cancelled.clone(),
+                h.status.clone(),
                 h.callback.clone(),
                 h.loop_ref.clone(),
             )
         };
-        if cancelled.get() || loop_ref.is_stopping() {
+        if status.get() == Status::Cancelled || loop_ref.is_stopping() {
             return Ok(this.0);
         }
 
@@ -180,12 +193,6 @@ impl<'js> TimerHandle<'js> {
         };
 
         let hook_id = allocate_hook_resource_id();
-        let provider_type = if repeating {
-            ProviderType::Interval
-        } else {
-            ProviderType::Timeout
-        };
-        invoke_async_hook(&ctx, HookType::Init, provider_type, hook_id)?;
         let persistent_cb = Persistent::<Function>::save(&ctx, cb);
         if referenced {
             loop_ref.reference();
@@ -193,6 +200,7 @@ impl<'js> TimerHandle<'js> {
             loop_ref.unreference();
         }
 
+        status.set(Status::Pending);
         let timeout = Timeout {
             deadline: new_deadline,
             callback: persistent_cb,
@@ -200,7 +208,8 @@ impl<'js> TimerHandle<'js> {
             hook_id,
             repeating,
             interval,
-            cancelled: Some(cancelled),
+            status: status.clone(),
+            immediate: false,
             loop_ref,
         };
 
@@ -217,8 +226,11 @@ impl<'js> TimerHandle<'js> {
             let timer_abort = state.notify.clone();
             drop(rt_timer);
             create_spawn_loop(rt_ptr, &ctx, timer_abort, new_deadline)?;
+            init_async_resource(&ctx, "Timeout", hook_id, this.0.clone().into_value())?;
+            return Ok(this.0);
         }
-
+        drop(rt_timer);
+        init_async_resource(&ctx, "Timeout", hook_id, this.0.clone().into_value())?;
         Ok(this.0)
     }
 
@@ -227,7 +239,7 @@ impl<'js> TimerHandle<'js> {
         ctx: Ctx<'js>,
     ) -> Result<Class<'js, Self>> {
         let val = this.0.clone().into_value();
-        clear_timeout_interval(ctx, Opt(Some(val)))?;
+        clear_timeout_interval(ctx, Opt(Some(val)), false)?;
         Ok(this.0)
     }
 
@@ -241,6 +253,7 @@ impl<'js> TimerHandle<'js> {
 #[derive(rquickjs::JsLifetime)]
 #[rquickjs::class]
 pub struct ImmediateHandle {
+    status: Rc<Cell<Status>>,
     id: usize,
     rt: RtKey,
     loop_ref: Arc<EventLoopRef>,
@@ -263,6 +276,11 @@ impl ImmediateHandle {
     pub fn unref(this: rquickjs::prelude::This<Class<'_, Self>>) -> Class<'_, Self> {
         set_timer_referenced(this.borrow().rt, this.borrow().id, false);
         this.0
+    }
+
+    #[qjs(get, rename = "_destroyed")]
+    pub fn destroyed(&self) -> bool {
+        self.status.get() != Status::Pending
     }
 
     #[qjs(rename = "hasRef")]
@@ -289,7 +307,12 @@ fn set_timer_referenced(rt: RtKey, id: usize, referenced: bool) {
     }
 }
 
-fn timer_id_from_value<'js>(_ctx: &Ctx<'js>, value: Value<'js>) -> Option<usize> {
+fn timer_id_from_value(value: Value<'_>, immediate: bool) -> Option<usize> {
+    if immediate {
+        return Class::<ImmediateHandle>::from_value(&value)
+            .ok()
+            .map(|h| h.borrow().id);
+    }
     if let Some(n) = value.as_number() {
         return (n.is_finite() && n > 0.0 && n.fract() == 0.0).then_some(n as usize);
     }
@@ -300,12 +323,9 @@ fn timer_id_from_value<'js>(_ctx: &Ctx<'js>, value: Value<'js>) -> Option<usize>
     }
     if let Ok(handle) = Class::<TimerHandle>::from_value(&value) {
         let mut h = handle.borrow_mut();
-        h.cancelled.set(true);
+        h.status.set(Status::Cancelled);
         h.callback = None;
         return Some(h.id);
-    }
-    if let Ok(handle) = Class::<ImmediateHandle>::from_value(&value) {
-        return Some(handle.borrow().id);
     }
     None
 }
@@ -353,16 +373,22 @@ fn queue_microtask<'js>(ctx: Ctx<'js>, cb: Function<'js>) -> Result<()> {
         r#"(function (cb, uid) {
   return function () {
     var inv = globalThis.invokeAsyncHook;
-    if (typeof inv === "function") {
+    try {
+      if (typeof inv !== "function") return cb();
       inv("before", "", uid);
       try {
         return cb();
       } finally {
         inv("after", "", uid);
-        inv("destroy", "Microtask", uid);
       }
+    } catch (error) {
+      const proc = globalThis[Symbol.for("lexe.process")];
+      const fatal = proc?.[Symbol.for("lexe.fatalException")];
+      if (!fatal) throw error;
+      fatal(error, "uncaughtException");
+    } finally {
+      if (typeof inv === "function") inv("destroy", "Microtask", uid);
     }
-    return cb();
   };
 })"#,
     )?;
@@ -383,7 +409,7 @@ pub fn set_timeout_interval<'js>(
     // `setImmediate(fn) takes precedence in Node.js, regardless of their execution order.
     let is_immediate = matches!(provider_type, ProviderType::Immediate);
     let (repeating, deadline) = match provider_type {
-        ProviderType::Immediate => (false, Instant::now() - Duration::from_secs(600)),
+        ProviderType::Immediate => (false, Instant::now()),
         ProviderType::Timeout => (false, Instant::now() + Duration::from_millis(delay)),
         ProviderType::Interval => (true, Instant::now() + Duration::from_millis(delay)),
         _ => {
@@ -401,21 +427,25 @@ pub fn set_timeout_interval<'js>(
     let id = TIMER_ID.fetch_add(1, Ordering::Relaxed);
     let rt_ptr = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
     let rt_key = event_loop::rt_key_from_ptr(rt_ptr as *mut std::ffi::c_void);
+    let resource = if is_immediate { "Immediate" } else { "Timeout" };
     let loop_ref = if referenced {
-        EventLoopRef::new_referenced(rt_key)
+        EventLoopRef::new_referenced_named(rt_key, resource)
     } else {
-        EventLoopRef::new_unreferenced(rt_key)
+        EventLoopRef::new_unreferenced_named(rt_key, resource)
     };
 
     // Exit handlers and pending worker continuations can still run during
     // teardown. Return inert handles without retaining JS callbacks.
     let stopping = loop_ref.is_stopping();
-    let cancelled = (!is_immediate).then(|| Rc::new(Cell::new(stopping)));
+    let status = Rc::new(Cell::new(if stopping {
+        Status::Cancelled
+    } else {
+        Status::Pending
+    }));
+    let hook_id = allocate_hook_resource_id();
     if stopping {
         loop_ref.unreference();
     } else {
-        let hook_id = allocate_hook_resource_id();
-        invoke_async_hook(ctx, HookType::Init, provider_type, hook_id)?;
         let callback = Persistent::<Function>::save(ctx, cb.clone());
         let timeout = Timeout {
             deadline,
@@ -424,7 +454,8 @@ pub fn set_timeout_interval<'js>(
             hook_id,
             repeating,
             interval: delay,
-            cancelled: cancelled.clone(),
+            status: status.clone(),
+            immediate: is_immediate,
             loop_ref: loop_ref.clone(),
         };
 
@@ -448,10 +479,11 @@ pub fn set_timeout_interval<'js>(
         }
     }
 
-    if is_immediate {
+    let handle = if is_immediate {
         let handle = Class::instance(
             ctx.clone(),
             ImmediateHandle {
+                status,
                 id,
                 rt: rt_key,
                 loop_ref,
@@ -469,11 +501,17 @@ pub fn set_timeout_interval<'js>(
                 interval: delay,
                 repeating,
                 referenced,
-                cancelled: cancelled.expect("timeout cancellation state"),
+                status,
             },
         )?;
         handle.into_js(ctx)
+    }?;
+    if !stopping {
+        // The hook may cancel this handle or recursively create another timer.
+        // No timer-state lock can be held while invoking it.
+        init_async_resource(ctx, resource, hook_id, handle.clone())?;
     }
+    Ok(handle)
 }
 
 fn get_timer_state<'a>(
@@ -498,19 +536,24 @@ fn should_keep_timer_loop(state: &RuntimeTimerState, rt_key: RtKey) -> bool {
     event_loop::has_http_inflight(rt_key) || event_loop::has_refed_handles(rt_key)
 }
 
-fn clear_timeout_interval<'js>(ctx: Ctx<'js>, id: Opt<Value<'js>>) -> Result<()> {
+fn clear_timeout_interval<'js>(ctx: Ctx<'js>, id: Opt<Value<'js>>, immediate: bool) -> Result<()> {
     if let Some(id_val) = id.0 {
-        let Some(id) = timer_id_from_value(&ctx, id_val) else {
+        let Some(id) = timer_id_from_value(id_val, immediate) else {
             return Ok(());
         };
         let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
         let mut rt_timers = RT_TIMER_STATE.lock().unwrap();
 
         let state = get_timer_state(&mut rt_timers, rt);
+        if state
+            .timers
+            .get(&id)
+            .is_some_and(|t| t.immediate != immediate)
+        {
+            return Ok(());
+        }
         if let Some(timeout) = state.timers.remove(&id) {
-            if let Some(cancelled) = &timeout.cancelled {
-                cancelled.set(true);
-            }
+            timeout.status.set(Status::Cancelled);
             timeout.loop_ref.unreference();
             let hook_id = timeout.hook_id;
             let executing = state.executing_hook_id == hook_id;
@@ -529,71 +572,7 @@ fn clear_timeout_interval<'js>(ctx: Ctx<'js>, id: Opt<Value<'js>>) -> Result<()>
 
 /// Install public timer globals with Node-compatible rest-arg forwarding and
 /// `util.promisify.custom` on `setImmediate`.
-const INSTALL_TIMER_WRAPPERS_JS: &str = r#"(function (nativeSetTimeout, nativeSetInterval, nativeSetImmediate, nativeClear, queueMicrotask, getPromises) {
-  function setTimeout(callback, delay, ...args) {
-    if (typeof callback !== "function") {
-      throw new TypeError('The "callback" argument must be of type function. Received type ' + typeof callback);
-    }
-    const ms = delay === undefined || delay === null ? 0 : Number(delay);
-    const handle = nativeSetTimeout(function () {
-      callback.apply(handle, args);
-    }, ms);
-    return handle;
-  }
-
-  function setInterval(callback, delay, ...args) {
-    if (typeof callback !== "function") {
-      throw new TypeError('The "callback" argument must be of type function. Received type ' + typeof callback);
-    }
-    const ms = delay === undefined || delay === null ? 0 : Number(delay);
-    const handle = nativeSetInterval(function () {
-      callback.apply(handle, args);
-    }, ms);
-    return handle;
-  }
-
-  function setImmediate(callback, ...args) {
-    if (typeof callback !== "function") {
-      throw new TypeError('The "callback" argument must be of type function. Received type ' + typeof callback);
-    }
-    const handle = nativeSetImmediate(function () {
-      callback.apply(handle, args);
-    });
-    return handle;
-  }
-
-  const kCustom = Symbol.for("nodejs.util.promisify.custom");
-  // Load the promise API only when promisify is used, sharing cancellation,
-  // validation and unref behavior with node:timers/promises.
-  for (const fn of [setTimeout, setImmediate]) {
-    Object.defineProperty(fn, kCustom, {
-      configurable: true,
-      get() { return getPromises()[fn.name]; },
-    });
-  }
-
-  const clearTimeout = nativeClear;
-  const clearInterval = nativeClear;
-  const clearImmediate = nativeClear;
-
-  globalThis.setTimeout = setTimeout;
-  globalThis.setInterval = setInterval;
-  globalThis.setImmediate = setImmediate;
-  globalThis.clearTimeout = clearTimeout;
-  globalThis.clearInterval = clearInterval;
-  globalThis.clearImmediate = clearImmediate;
-  globalThis.queueMicrotask = queueMicrotask;
-
-  return {
-    setTimeout,
-    setInterval,
-    setImmediate,
-    clearTimeout,
-    clearInterval,
-    clearImmediate,
-    queueMicrotask,
-  };
-})"#;
+const INSTALL_TIMER_WRAPPERS_JS: &str = include_str!("timers.js");
 
 const TIMERS_PROMISES_FACTORY_JS: &str = r#"(function () {
   function invalidType(message) {
@@ -838,6 +817,10 @@ pub fn init<'js>(ctx: &Ctx<'js>) -> Result<()> {
     let native_queue_microtask = Function::new(ctx.clone(), queue_microtask)?;
 
     let install: Function = ctx.eval(INSTALL_TIMER_WRAPPERS_JS)?;
+    let options = Object::new(ctx.clone())?;
+    options.set("validators", lexe_utils::error::validators(ctx)?)?;
+    options.set("timeoutProto", Class::<TimerHandle>::prototype(ctx)?)?;
+    options.set("immediateProto", Class::<ImmediateHandle>::prototype(ctx)?)?;
     let _: Object = install.call((
         native_set_timeout,
         native_set_interval,
@@ -845,37 +828,13 @@ pub fn init<'js>(ctx: &Ctx<'js>) -> Result<()> {
         native_clear,
         native_queue_microtask,
         Func::from(|ctx: Ctx<'js>| get_or_create_timers_promises(&ctx)),
+        options,
     ))?;
 
     ctx.globals().set(
         "__lexeCreateLoopRefController",
         Func::from(create_loop_ref_controller),
     )?;
-
-    // Install Symbol.dispose / Symbol.toPrimitive on Timeout and Immediate prototypes.
-    if let Some(proto) = Class::<TimerHandle>::prototype(ctx)? {
-        let install_timeout_syms: Function = ctx.eval(
-            r#"(function (proto) {
-  proto[Symbol.dispose] = function () {
-    this.close();
-  };
-  proto[Symbol.toPrimitive] = function () {
-    return this.valueOf();
-  };
-})"#,
-        )?;
-        install_timeout_syms.call::<_, ()>((proto,))?;
-    }
-    if let Some(proto) = Class::<ImmediateHandle>::prototype(ctx)? {
-        let install_imm_syms: Function = ctx.eval(
-            r#"(function (proto) {
-  proto[Symbol.dispose] = function () {
-    globalThis.clearImmediate(this);
-  };
-})"#,
-        )?;
-        install_imm_syms.call::<_, ()>((proto,))?;
-    }
 
     Ok(())
 }
@@ -895,10 +854,15 @@ fn create_spawn_loop(
         let mut executing_timers: Vec<ExecutingTimer> = Default::default();
 
         loop {
-            select! {
-                _ = timer_abort.notified() => {},
-                _ = sleep.as_mut() => {}
-                _ = driver_wake.notified() => {}
+            // A new immediate is already due. Tokio rounds the first Sleep
+            // registration up to a millisecond, which can otherwise let a
+            // complete DNS + TCP handshake overtake the check phase.
+            if sleep.deadline() > Instant::now() {
+                select! {
+                    _ = timer_abort.notified() => {},
+                    _ = sleep.as_mut() => {}
+                    _ = driver_wake.notified() => {}
+                }
             }
 
             // A recursive setImmediate can leave both the sleep and
@@ -968,6 +932,15 @@ impl Drop for ExecutingGuard {
     }
 }
 
+// Node rearms intervals relative to the callback start on a millisecond
+// clock. Keep the original tick boundary: Tokio rounds Sleep deadlines up,
+// so adding a whole interval to the exact wake time loses a tick per wake.
+// Discard missed ticks after a slow callback instead of firing a burst.
+fn next_interval(previous: Instant, now: Instant, interval_ms: u64) -> Instant {
+    let elapsed_ms = now.saturating_duration_since(previous).as_millis() as u64;
+    previous + Duration::from_millis(elapsed_ms + interval_ms)
+}
+
 pub fn poll_timers(
     rt: *mut qjs::JSRuntime,
     call_vec: &mut Vec<ExecutingTimer>,
@@ -976,7 +949,6 @@ pub fn poll_timers(
 ) -> Result<bool> {
     lexe_utils::driver_poll::poll_native_drivers(rt);
 
-    static MIN_SLEEP: Duration = Duration::from_millis(4);
     static FAR_FUTURE: Duration = Duration::from_secs(84200 * 365 * 30);
 
     let mut rt_timers = RT_TIMER_STATE.lock().unwrap();
@@ -1006,7 +978,7 @@ pub fn poll_timers(
                 hook_id: timeout.hook_id,
             });
             if timeout.repeating {
-                lowest = lowest.min(now + Duration::from_millis(timeout.interval));
+                lowest = lowest.min(next_interval(timeout.deadline, now, timeout.interval));
             }
         } else {
             lowest = lowest.min(timeout.deadline);
@@ -1018,21 +990,15 @@ pub fn poll_timers(
         .map(|dl| dl.saturating_duration_since(std_now));
     if let Some(rem) = eld_next_delay {
         had_items = true;
-        let eld_dl = now + rem;
+        let eld_dl = now + rem.max(Duration::from_millis(1));
         if eld_dl < lowest {
             lowest = eld_dl;
         }
     }
 
     if had_items {
-        let min_sleep = if eld_next_delay.is_some() {
-            Duration::from_millis(1)
-        } else {
-            MIN_SLEEP
-        };
-        if lowest - now < min_sleep {
-            lowest = now + min_sleep;
-        }
+        // JS delays are already normalized when scheduled. A second minimum
+        // here would postpone short intervals and timers already nearly due.
         if let Some(sleep) = sleep {
             sleep.as_mut().reset(lowest);
         }
@@ -1056,7 +1022,7 @@ pub fn poll_timers(
         hook_id,
     } in call_vec.drain(..)
     {
-        let (raw, callback, repeating) = {
+        let (raw, callback, repeating, immediate) = {
             let mut timers = RT_TIMER_STATE.lock().unwrap();
             let state = get_timer_state(&mut timers, rt);
             let Some(timeout) = state.timers.get_mut(&id) else {
@@ -1066,13 +1032,24 @@ pub fn poll_timers(
                 continue;
             }
             state.executing_hook_id = hook_id;
-            if timeout.repeating {
-                timeout.deadline = now + Duration::from_millis(timeout.interval);
-                (timeout.raw_ctx, timeout.callback.clone(), true)
-            } else {
+            if timeout.immediate {
+                // An immediate has left the queue before its callback runs.
                 let timeout = state.timers.remove(&id).unwrap();
+                timeout.status.set(Status::Fired);
                 timeout.loop_ref.unreference();
-                (timeout.raw_ctx, timeout.callback, false)
+                (timeout.raw_ctx, timeout.callback, false, true)
+            } else {
+                // A Timeout remains active during the callback. Self-clear
+                // and refresh see the same timer and can change its lifetime.
+                if timeout.repeating {
+                    timeout.deadline = next_interval(deadline, Instant::now(), timeout.interval);
+                }
+                (
+                    timeout.raw_ctx,
+                    timeout.callback.clone(),
+                    timeout.repeating,
+                    false,
+                )
             }
         };
         let _guard = ExecutingGuard { rt };
@@ -1081,13 +1058,34 @@ pub fn poll_timers(
         lexe_utils::perf::add_events(rt_key, 1);
         invoke_async_hook(&ctx, HookType::Before, ProviderType::None, hook_id)?;
         let result = callback.call::<_, ()>(()).catch(&ctx);
-        invoke_async_hook(&ctx, HookType::After, ProviderType::None, hook_id)?;
+        let mut completed = !repeating;
+        if !repeating {
+            let mut timers = RT_TIMER_STATE.lock().unwrap();
+            let state = get_timer_state(&mut timers, rt);
+            if let Some(timeout) = state.timers.get(&id) {
+                if timeout.deadline == deadline && timeout.hook_id == hook_id {
+                    let timeout = state.timers.remove(&id).unwrap();
+                    timeout.status.set(Status::Fired);
+                    timeout.loop_ref.unreference();
+                    drop(timers);
+                    drop(timeout);
+                } else {
+                    completed = false;
+                }
+            }
+        }
+        let interrupted = immediate && result.is_err();
         if let Err(err) = result {
             lexe_context::report_callback_error(&ctx, err);
         }
-        while ctx.execute_pending_job() {}
+        invoke_async_hook(&ctx, HookType::After, ProviderType::None, hook_id)?;
+        // After a recovered throw, resume the outstanding immediate queue
+        // before draining ticks scheduled by the throwing callback.
+        if !interrupted {
+            while ctx.execute_pending_job() {}
+        }
         lexe_utils::perf::flush_pending_gc(&ctx);
-        let destroy = !repeating || {
+        let destroy = completed || {
             let mut timers = RT_TIMER_STATE.lock().unwrap();
             let state = get_timer_state(&mut timers, rt);
             !state.timers.contains_key(&id)
@@ -1184,6 +1182,37 @@ mod tests {
     use lexe_test::{call_test, test_async_with, ModuleEvaluator};
 
     use super::*;
+
+    #[test]
+    fn recurring_deadlines_keep_tick_boundaries_without_catching_up() {
+        let due = Instant::now();
+        let late = due + Duration::from_micros(800);
+        assert_eq!(next_interval(due, late, 1), due + Duration::from_millis(1));
+        let stalled = late + Duration::from_millis(15);
+        assert_eq!(
+            next_interval(due, stalled, 4),
+            due + Duration::from_millis(19)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polling_preserves_the_earliest_timer_deadline() {
+        test_async_with(|ctx| {
+            Box::pin(async move {
+                init(&ctx).unwrap();
+                let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+                let start = Instant::now();
+                let handle: Value = ctx.eval("setInterval(() => {}, 1)").unwrap();
+                let mut deadline = start;
+                let pending = poll_timers(rt, &mut Vec::new(), None, Some(&mut deadline)).unwrap();
+                let clear: Function = ctx.globals().get("clearInterval").unwrap();
+                clear.call::<_, ()>((handle,)).unwrap();
+                assert!(pending);
+                assert_eq!(deadline - start, Duration::from_millis(1));
+            })
+        })
+        .await;
+    }
 
     #[tokio::test]
     async fn test_timers() {

@@ -338,3 +338,96 @@ describe("module.syncBuiltinESMExports", () => {
     }
   });
 });
+
+describe("synchronous module hooks", () => {
+  it("merges hook context, accepts byte sources, caches the result and deregisters", () => {
+    const calls: string[] = [];
+    const first = Module.registerHooks({
+      resolve(name, context) {
+        calls.push("resolve:" + (context as any).key + ":" + context.conditions.includes("require"));
+        return { url: "memory://" + name, shortCircuit: true };
+      },
+      load(url, context) {
+        calls.push(url + ":" + (context as any).key);
+        return {
+          shortCircuit: true,
+          format: "commonjs",
+          source: new TextEncoder().encode("module.exports = { answer: 42 }"),
+        };
+      },
+    });
+    const second = Module.registerHooks({
+      resolve(name, _, next) { return next(name, { key: "specifier" } as any) },
+      load(url, _, next) { return next(url, { key: "source" } as any) },
+    });
+    try {
+      const value = requireHere("virtual:math");
+      expect(value.answer).toBe(42);
+      expect(requireHere("virtual:math")).toBe(value);
+      expect(calls.filter(call => call.startsWith("memory:"))).toEqual(["memory://virtual:math:source"]);
+      expect(calls[0]).toBe("resolve:specifier:true");
+    } finally {
+      second.deregister();
+      first.deregister();
+      delete requireHere.cache["memory://virtual:math"];
+    }
+    expect(codeOf(() => requireHere("virtual:math"))).toBe("MODULE_NOT_FOUND");
+  });
+
+  it("rejects a broken intermediate chain before the next hook can hide its result", () => {
+    const inner = Module.registerHooks({resolve: () => ({url:"memory://invalid"})});
+    const outer = Module.registerHooks({resolve: (id, ctx, next) => next(id, ctx)});
+    try {
+      expect(codeOf(() => requireHere("broken"))).toBe("ERR_INVALID_RETURN_PROPERTY_VALUE");
+    } finally {
+      outer.deregister();
+      inner.deregister();
+    }
+  });
+});
+
+it("keeps builtin sources null and respects builtin redirects in require and import", async () => {
+  const original = requireHere("node:querystring");
+  const loads: unknown[] = [];
+  const hook = Module.registerHooks({
+    resolve(name, context, next) {
+      if (name === "virtual:zlib") return { url: "node:zlib", shortCircuit: true };
+      return next(name, context);
+    },
+    load(url, context, next) {
+      const result = next(url, context);
+      if (url !== "node:zlib") return result;
+      loads.push(result.source);
+      return { format: "builtin", source: 'throw Error("builtin source must not run")' };
+    },
+  });
+  try {
+    const redirected = "virtual:zlib";
+    const loaded = requireHere(redirected);
+    expect(typeof loaded.createGzip).toBe("function");
+    expect((await import(redirected)).default).toBe(loaded);
+    expect(loads.length).toBeGreaterThan(0);
+    expect(loads.every(source => source === null)).toBe(true);
+  } finally {
+    hook.deregister();
+  }
+  expect(requireHere("node:querystring")).toBe(original);
+  expect(() => requireHere("virtual:zlib")).toThrow();
+});
+
+it("lowers namespace exports without changing strings and preserves nested generic type boundaries", () => {
+  const code = Module.stripTypeScriptTypes(`
+    namespace Space {
+      export const value: Array<Array<number>> = [[42]];
+      export let count = 0;
+      export namespace Nested { export const offset = 2; }
+      export function read() {
+        const shadow = (value: number) => value;
+        return [value[0][0], "value", "😀", shadow(Nested.offset), ++count];
+      }
+    }
+    Space.count = 3;
+    Space.read();
+  `, { mode: "transform" });
+  expect(require("node:vm").runInNewContext(code)).toEqual([42, "value", "😀", 2, 4]);
+});

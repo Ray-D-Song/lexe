@@ -1,8 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use rquickjs::{prelude::Opt, Ctx, Exception, Result, Value};
+use rquickjs::{Ctx, Exception, Result, Value};
 
-use crate::result::ResultExt;
 use std::io;
 
 #[cfg(unix)]
@@ -83,9 +82,10 @@ pub fn parse_signal(signal: Option<Value<'_>>) -> Result<i32> {
 
         return match mapped_sig {
             Some(sig) => Ok(sig),
-            None => Err(Exception::throw_type(
+            None => Err(crate::error::with_code(
                 val.ctx(),
-                &format!("Unknown signal: {}", s),
+                Exception::throw_type(val.ctx(), &format!("Unknown signal: {}", s)),
+                "ERR_UNKNOWN_SIGNAL",
             )),
         };
     }
@@ -139,30 +139,35 @@ pub fn kill_process_raw(_pid: u32, _signal: i32) -> io::Result<()> {
     ))
 }
 
-pub fn kill(ctx: &Ctx<'_>, pid: u32, signal: Opt<Value<'_>>) -> Result<bool> {
-    let signal = parse_signal(signal.0)?;
-
-    kill_process_raw(pid, signal)
+pub fn kill(ctx: &Ctx<'_>, pid: i32, signal: i32, missing_ok: bool) -> Result<bool> {
+    // Unix kill accepts negative process groups. Signal zero performs the
+    // same validation as delivery, including reporting ESRCH.
+    kill_process_raw(pid as u32, signal)
         .map(|_| true)
         .or_else(|e| {
-            // Handle "Process Not Found" / "Existence Check" logic
-            // If signal is 0 (check existence) and we hit a specific error, return Ok(false).
-
             #[cfg(unix)]
-            let is_not_found = e.raw_os_error() == Some(libc::ESRCH); // Error 3
-
-            #[cfg(windows)]
-            let is_not_found = true; // On Windows, any OpenProcess failure during check implies "not found" (or not accessible)
-
-            #[cfg(not(any(unix, windows)))]
-            let is_not_found =
-                e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::Unsupported;
-
-            if signal == 0 && is_not_found {
-                Ok(false)
-            } else {
-                Err(e)
+            if missing_ok && e.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(false);
             }
+            Err(e)
         })
-        .or_throw(ctx)
+        .map_err(|err| {
+            #[cfg(unix)]
+            if let Some(code) = match err.raw_os_error() {
+                Some(libc::ESRCH) => Some("ESRCH"),
+                Some(libc::EPERM) => Some("EPERM"),
+                Some(libc::EINVAL) => Some("EINVAL"),
+                _ => None,
+            } {
+                if let Ok(ex) = Exception::from_message(ctx.clone(), &format!("kill {code}")) {
+                    let _ = ex.as_object().set("code", code);
+                    let _ = ex.as_object().set("syscall", "kill");
+                    let _ = ex
+                        .as_object()
+                        .set("errno", -err.raw_os_error().unwrap_or(1));
+                    return ex.throw();
+                }
+            }
+            Exception::throw_message(ctx, &err.to_string())
+        })
 }

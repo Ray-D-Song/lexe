@@ -1,0 +1,51 @@
+requirement	frozen_group	outcome	upstream_file
+OpenSSL provider behavior	crypto.args	failed	test/parallel/test-crypto.js
+OpenSSL provider behavior	crypto.backend	failed	test/parallel/test-crypto-no-algorithm.js
+TLS renegotiation	tls.renegotiate	failed	test/parallel/test-https-client-renegotiation-limit.js
+TLS renegotiation	tls.renegotiate	failed	test/parallel/test-tls-disable-renegotiation.js
+TLS versions and cipher options	tls.cipher-option	failed	test/parallel/test-https-agent-additional-options.js
+TLS versions and cipher options	tls.cipher-option	failed	test/parallel/test-tls-client-getephemeralkeyinfo.js
+TLS versions and cipher options	tls.cipher-option	failed	test/parallel/test-tls-getcipher.js
+TLS versions and cipher options	tls.cipher-option	failed	test/parallel/test-tls-getprotocol.js
+TLS versions and cipher options	tls.cipher-option	failed	test/parallel/test-tls-honorcipherorder.js
+TLS versions and cipher options	tls.cipher-option	failed	test/parallel/test-tls-min-max-version.js
+TLS versions and cipher options	tls.cipher-option	failed	test/parallel/test-tls-no-cert-required.js
+TLS versions and cipher options	tls.cipher-option	failed	test/parallel/test-tls-psk-circuit.js
+TLS versions and cipher options	tls.cipher-option	failed	test/parallel/test-tls-psk-errors.js
+TLS versions and cipher options	tls.cipher-option	failed	test/parallel/test-tls-reduced-SECLEVEL-in-cipher.js
+TLS versions and cipher options	tls.cipher-option	failed	test/parallel/test-tls-set-ciphers.js
+TLS versions and cipher options	tls.cipher-option	failed	test/parallel/test-tls-write-error.js
+Triple DES	crypto.algorithms	failed	test/parallel/test-crypto-classes.js
+Triple DES	crypto.algorithms	failed	test/parallel/test-crypto-des3-wrap.js
+Triple DES	crypto.legacy	failed	test/parallel/test-crypto-cipheriv-decipheriv.js
+encrypted private key format	crypto.assertion	failed	test/parallel/test-crypto-keygen-empty-passphrase-no-prompt.js
+encrypted private key format	crypto.key-export	failed	test/parallel/test-crypto-keygen-async-explicit-elliptic-curve-encrypted.js.js
+encrypted private key format	crypto.key-export	failed	test/parallel/test-crypto-keygen-async-named-elliptic-curve-encrypted.js
+encrypted private key format	crypto.key-export	failed	test/parallel/test-crypto-publicDecrypt-fails-first-time.js
+global HTTPS verification setting	tls.issuer	failed	test/parallel/test-https-client-get-url.js
+global HTTPS verification setting	tls.issuer	failed	test/parallel/test-https-client-override-global-agent.js
+global HTTPS verification setting	tls.issuer	failed	test/parallel/test-https-strict.js
+key export and import restrictions	crypto.args	failed	test/parallel/test-crypto-key-objects.js
+key export and import restrictions	crypto.key-convert	failed	test/parallel/test-crypto-key-objects-messageport.js
+key logging	cli.tls	failed	test/parallel/test-tls-enable-keylog-cli.js
+key logging	https.peer-reset	failed	test/parallel/test-https-agent-keylog.js
+key logging	https.peer-reset	failed	test/parallel/test-tls-keylog-tlsv13.js
+restricted key size	crypto.key-input	failed	test/parallel/test-crypto-async-sign-verify.js
+restricted key size	crypto.key-limit	failed	test/parallel/test-crypto-keygen-async-encrypted-private-key-der.js
+restricted key size	crypto.key-limit	failed	test/parallel/test-crypto-keygen-async-encrypted-private-key.js
+restricted key size	crypto.key-limit	failed	test/parallel/test-crypto-keygen-async-rsa.js
+restricted key size	crypto.key-limit	failed	test/parallel/test-crypto-keygen-deprecation.js
+restricted key size	crypto.key-limit	failed	test/parallel/test-crypto-keygen-duplicate-deprecated-option.js
+restricted key size	crypto.key-limit	failed	test/parallel/test-crypto-keygen-key-objects.js
+restricted key size	crypto.key-limit	failed	test/parallel/test-crypto-keygen-no-rsassa-pss-params.js
+restricted key size	crypto.key-limit	failed	test/parallel/test-crypto-keygen-non-standard-public-exponent.js
+restricted key size	crypto.key-limit	failed	test/parallel/test-crypto-keygen-promisify.js
+restricted key size	crypto.key-limit	failed	test/parallel/test-crypto-keygen-rfc8017-9-1.js
+restricted key size	crypto.key-limit	failed	test/parallel/test-crypto-keygen-rfc8017-a-2-3.js
+restricted key size	crypto.key-limit	failed	test/parallel/test-crypto-keygen-rsa-pss.js
+restricted key size	crypto.key-limit	failed	test/parallel/test-crypto-keygen-sync.js
+restricted key size	crypto.key-limit	failed	test/parallel/test-crypto-private-decrypt-gh32240.js
+restricted key size	crypto.key-type	failed	test/parallel/test-crypto-keygen-bit-length.js
+runtime identity and startup	process.bootstrap	failed	test/parallel/test-bootstrap-modules.js
+runtime identity and startup	process.identity	failed	test/parallel/test-process-release.js
+runtime identity and startup	process.identity	failed	test/parallel/test-process-versions.js

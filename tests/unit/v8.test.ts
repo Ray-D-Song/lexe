@@ -94,15 +94,20 @@ it("counts a shared backing store once across cloned wrappers", () => {
   expect(new Uint8Array(clone)[0]).toBe(42);
 });
 
-it("getHeapSpaceStatistics returns a single quickjs space", () => {
+it("reports retained, newly allocated and code bytes without counting a second C++ heap", () => {
   const spaces = getHeapSpaceStatistics();
-  expect(Array.isArray(spaces)).toBeTruthy();
-  expect(spaces.length).toBe(1);
-  expect(spaces[0].space_name).toBe("quickjs");
-  assertSafeNumber(spaces[0].space_size, "space_size");
-  assertSafeNumber(spaces[0].space_used_size, "space_used_size");
-  assertSafeNumber(spaces[0].space_available_size, "space_available_size");
-  assertSafeNumber(spaces[0].physical_space_size, "physical_space_size");
+  expect(spaces.map(s => s.space_name)).toEqual(["new_space", "old_space", "code_space"]);
+  for (const space of spaces) {
+    assertSafeNumber(space.space_size, "space_size");
+    assertSafeNumber(space.space_used_size, "space_used_size");
+    assertSafeNumber(space.space_available_size, "space_available_size");
+    expect(space.physical_space_size).toBe(space.space_size);
+  }
+  expect(spaces[2].space_used_size).toBeGreaterThan(0);
+  const cpp = (v8 as any).getCppHeapStatistics("brief");
+  expect(cpp.detail_level).toBe("brief");
+  expect(cpp.used_size_bytes).toBe(0);
+  expect(() => (v8 as any).setHeapSnapshotNearHeapLimit(0)).toThrow(RangeError);
 });
 
 it("getHeapCodeStatistics returns four safe fields", () => {
@@ -216,4 +221,51 @@ it("Serializer/Deserializer and Default* support primitives, ArrayBuffer transfe
   const pt = cd.readValue() as Int16Array;
   expect(pt).toBeInstanceOf(Int16Array);
   expect([...pt]).toEqual([11, 29]);
+});
+
+it("shares promise hooks with async local storage and stops delivery synchronously", async () => {
+  const { AsyncLocalStorage } = await import("node:async_hooks");
+  const { promiseHooks } = await import("node:v8");
+  const storage = new AsyncLocalStorage<number>();
+  expect(() => promiseHooks.onBefore(async () => {})).toThrow(/beforeHook/);
+  await storage.run(9, async () => {
+    const parents = new Map<Promise<unknown>, Promise<unknown> | undefined>();
+    const events: string[] = [];
+    let child: Promise<void>;
+    const stop = promiseHooks.createHook({
+      init(promise, parent) { parents.set(promise, parent); },
+      before(promise) { if (promise === child) events.push("before"); },
+      after(promise) { if (promise === child) events.push("after"); },
+      settled(promise) { if (promise === child) events.push("settled"); },
+    });
+    try {
+      const parent = Promise.resolve();
+      child = parent.then(() => { events.push(String(storage.getStore())); });
+      await child;
+      expect(parents.get(child)).toBe(parent);
+      expect(events).toEqual(["before", "9", "settled", "after"]);
+    } finally {
+      stop();
+      stop();
+    }
+    expect(parents.has(Promise.resolve())).toBe(false);
+  });
+  storage.disable();
+});
+
+it("round-trips Buffer views and aliases without calling a user-supplied constructor", () => {
+  const source = Buffer.from([1, 2, 3, 4]);
+  const sub = new Uint16Array(source.buffer, source.byteOffset, 2);
+  Object.defineProperty(sub, "constructor", {
+    get() {
+      throw new Error("constructor must not be read");
+    },
+  });
+  const { copy, view } = deserialize(serialize({ copy: source, view: sub }));
+  expect(Buffer.isBuffer(copy)).toBe(true);
+  expect(view).toBeInstanceOf(Uint16Array);
+  expect(view.buffer).toBe(copy.buffer);
+  expect(view.byteOffset).toBe(copy.byteOffset);
+  expect(view.length).toBe(2);
+  expect(copy.equals(source)).toBe(true);
 });

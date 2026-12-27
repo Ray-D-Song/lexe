@@ -15,6 +15,8 @@ use std::{
 };
 
 #[cfg(unix)]
+use lexe_utils::result::ResultExt;
+#[cfg(unix)]
 use lexe_utils::signals::{kill_process_raw, signal_str_from_i32};
 use rquickjs::{
     prelude::{Opt, Rest},
@@ -111,11 +113,15 @@ fn spec_to_sync_stdio(ctx: &Ctx<'_>, spec: &StdioSpec, fallback_pipe: bool) -> R
             Stdio::inherit()
         }),
         StdioSpec::Fd(fd) => dup_fd_stdio(ctx, *fd),
+        #[cfg(unix)]
+        StdioSpec::Stream(lease) => Ok(lease.fd.try_clone().or_throw(ctx)?.into()),
     }
 }
 
 fn read_pipe_capped(
-    mut reader: impl Read,
+    #[cfg(unix)] mut reader: impl Read + std::os::fd::AsRawFd,
+    #[cfg(not(unix))] mut reader: impl Read,
+    cancelled: &AtomicBool,
     max_buffer: usize,
     overflow_flag: &AtomicBool,
     pid: Option<u32>,
@@ -124,6 +130,31 @@ fn read_pipe_capped(
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
+        // A shell grandchild can keep the pipe open after the shell is
+        // killed. A timed out execSync must not block on the reader join.
+        #[cfg(unix)]
+        {
+            let mut descriptor = libc::pollfd {
+                fd: reader.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: the single pollfd and its reader live through poll.
+            let ready = unsafe { libc::poll(&mut descriptor, 1, 25) };
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if cancelled.load(Ordering::Acquire) || overflow_flag.load(Ordering::Acquire) {
+                break;
+            }
+            if ready == 0 {
+                continue;
+            }
+        }
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -187,12 +218,7 @@ fn run_sync<'js>(
 
     let (mut command, exec_cmd, spawnargs) = build_command(raw_cmd.clone(), raw_args, &opts);
 
-    if opts.input.is_some()
-        || !matches!(
-            stdin_spec,
-            StdioSpec::Ignore | StdioSpec::Inherit | StdioSpec::Fd(_)
-        )
-    {
+    if opts.input.is_some() || matches!(stdin_spec, StdioSpec::Pipe | StdioSpec::Ipc) {
         command.stdin(Stdio::piped());
     } else {
         command.stdin(spec_to_sync_stdio(ctx, stdin_spec, false)?);
@@ -260,10 +286,14 @@ fn run_sync<'js>(
     let max_buffer = opts.max_buffer;
     let kill_signal = opts.kill_signal;
 
+    let cancelled = Arc::new(AtomicBool::new(false));
     let stdout_handle = if pipe_stdout {
         child.stdout.take().map(|r| {
             let ov = overflow.clone();
-            thread::spawn(move || read_pipe_capped(r, max_buffer, &ov, Some(pid), kill_signal))
+            let stop = cancelled.clone();
+            thread::spawn(move || {
+                read_pipe_capped(r, &stop, max_buffer, &ov, Some(pid), kill_signal)
+            })
         })
     } else {
         None
@@ -272,7 +302,10 @@ fn run_sync<'js>(
     let stderr_handle = if pipe_stderr {
         child.stderr.take().map(|r| {
             let ov = overflow.clone();
-            thread::spawn(move || read_pipe_capped(r, max_buffer, &ov, Some(pid), kill_signal))
+            let stop = cancelled.clone();
+            thread::spawn(move || {
+                read_pipe_capped(r, &stop, max_buffer, &ov, Some(pid), kill_signal)
+            })
         })
     } else {
         None
@@ -289,6 +322,7 @@ fn run_sync<'js>(
                 if let Some(dl) = deadline {
                     if Instant::now() >= dl {
                         timed_out = true;
+                        cancelled.store(true, Ordering::Release);
                         kill_child(&mut child, pid, kill_signal);
                         break child.wait().ok();
                     }
@@ -428,11 +462,17 @@ fn run_sync<'js>(
                 .as_deref()
                 .map(|b| String::from_utf8_lossy(b).into_owned())
                 .unwrap_or_default();
-            format!(
-                "Command failed: {}\n{}",
-                spawnargs.join(" "),
-                stderr_preview
-            )
+            let label = if matches!(mode, SyncMode::Exec) {
+                raw_cmd
+            } else {
+                spawnargs.join(" ")
+            };
+            let mut message = format!("Command failed: {label}");
+            if !stderr_preview.is_empty() {
+                message.push('\n');
+                message.push_str(&stderr_preview);
+            }
+            message
         };
 
         let ex = Exception::from_message(ctx.clone(), &err_text)?;

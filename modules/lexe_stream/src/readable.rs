@@ -63,6 +63,7 @@ pub enum ReadableState {
 
 #[allow(dead_code)]
 pub struct ReadableStreamInner<'js> {
+    pub read_resource: Option<lexe_async_hooks::NativeAsyncResource>,
     emitter: EventEmitter<'js>,
     destroy_tx: Sender<Option<Value<'js>>>,
     is_ended: bool,
@@ -125,6 +126,7 @@ impl<'js> ReadableStreamInner<'js> {
         let (listener_attached_tx, _) = broadcast::channel::<()>(1);
         let (handoff_notify, _) = broadcast::channel::<()>(1);
         Self {
+            read_resource: None,
             emitter,
             destroy_tx,
             is_ended: false,
@@ -235,6 +237,24 @@ where
 
     fn inner(&self) -> &ReadableStreamInner<'js>;
 
+    /// Deliver transport events produced by this read before user callbacks
+    /// can consume the corresponding bytes.
+    fn before_read(_this: &Class<'js, Self>, _ctx: &Ctx<'js>) -> Result<()> {
+        Ok(())
+    }
+
+    fn read_error(ctx: &Ctx<'js>, err: std::io::Error) -> Error {
+        match err.kind() {
+            std::io::ErrorKind::ConnectionReset => {
+                match lexe_utils::error::read_connection_reset(ctx, err.raw_os_error()) {
+                    Ok(error) => error.throw(),
+                    Err(error) => error,
+                }
+            },
+            _ => rquickjs::Exception::throw_message(ctx, &err.to_string()),
+        }
+    }
+
     fn add_readable_stream_prototype(ctx: &Ctx<'js>) -> Result<()> {
         let proto = Class::<Self>::prototype(ctx)?
             .or_throw_msg(ctx, &["Prototype for ", Self::NAME, " not found"].concat())?;
@@ -275,7 +295,10 @@ where
     if (!dest || typeof dest.write !== "function") {
       throw new TypeError("dest must be a writable stream");
     }
-    const endDest = !options || options.end !== false;
+    // Stdio is shared. Ending it on the first EOF would detach any other
+    // source still writing to it and leave that child's close pending.
+    const endDest = (!options || options.end !== false) &&
+      dest !== globalThis.process?.stdout && dest !== globalThis.process?.stderr;
     let list = src[kPipes];
     if (!list) {
       list = [];
@@ -399,6 +422,12 @@ where
     };
   }
 
+  Object.defineProperty(proto, "toArray", {
+    configurable: true, writable: true,
+    value: function toArray(options) {
+      return require("node:stream").Readable.prototype.toArray.call(this, options);
+    }
+  });
   proto[Symbol.asyncIterator] = async function* () {
     const queue = [];
     let ended = Boolean(this.readableEnded);
@@ -554,6 +583,10 @@ where
     }
 
     fn emit_data(this: Class<'js, Self>, ctx: &Ctx<'js>, bytes: Vec<u8>, eof: bool) -> Result<()> {
+        let resource = this.borrow().inner().read_resource;
+        let _scope = resource
+            .map(|r| r.enter(ctx, (*this).clone()))
+            .transpose()?;
         let chunk = this
             .borrow_mut()
             .inner_mut()
@@ -689,6 +722,7 @@ where
                         return Ok(());
                     }
 
+                    let mut delivered = false;
                     'read: loop {
                         if !event_loop::keeps_event_loop_alive(&io_loop_ref) {
                             break;
@@ -696,6 +730,7 @@ where
 
                         while paused.load(Ordering::Acquire) {
                             tokio::select! {
+                                _ = event_loop::wait_until_io_unref(io_loop_ref.clone()) => break 'read,
                                 error = destroy_rx.recv() => {
                                     set_destroyed_and_error(&mut is_destroyed, &mut error_value, error);
                                     break 'read;
@@ -727,6 +762,7 @@ where
                             // runs again. Do not turn that shutdown into a peer reset
                             // or deliver buffered data after cancellation.
                             biased;
+                            _ = event_loop::wait_until_io_unref(io_loop_ref.clone()) => break 'read,
                             error = destroy_rx.recv() => {
                                 set_destroyed_and_error(&mut is_destroyed, &mut error_value, error);
                                 break;
@@ -742,19 +778,31 @@ where
                                     return Ok(());
                                 }
                             }
-                            result = limited.read_buf(&mut buffer) => {
-                                let bytes_read = match result {
-                                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {
-                                        let error = lexe_utils::error::read_connection_reset(&ctx3, err.raw_os_error())?;
-                                        return Err(error.throw());
-                                    },
-                                    other => other.or_throw(&ctx3)?,
-                                };
+                            result = async {
+                                use std::future::{poll_fn, Future};
+                                let mut read = std::pin::pin!(limited.read_buf(&mut buffer));
+                                poll_fn(|cx| {
+                                    let result = read.as_mut().poll(cx);
+                                    if result.is_pending() {
+                                        delivered = false;
+                                    }
+                                    result
+                                }).await
+                            } => {
+                                let bytes_read = result.map_err(|err| Self::read_error(&ctx3, err))?;
+                                Self::before_read(&this2, &ctx3)?;
                                 if bytes_read == 0 {
+                                    // Flush a piped write before a FIN from the same turn.
+                                    // If the reader already suspended, delaying the FIN again
+                                    // can allow a response to finish after its peer has gone.
+                                    if delivered {
+                                        tokio::task::yield_now().await;
+                                    }
                                     reached_eof = true;
                                     break;
                                 }
 
+                                delivered = true;
                                 // Hand the chunk over. `false` means the Duplex
                                 // buffered it and is at its high-water mark:
                                 // accepted, but read no further until the
@@ -769,6 +817,7 @@ where
                                         // high-water mark. Park until
                                         // `_read`/`resume` says otherwise.
                                         tokio::select! {
+                                            _ = event_loop::wait_until_io_unref(io_loop_ref.clone()) => break 'read,
                                             error = destroy_rx.recv() => {
                                                 set_destroyed_and_error(&mut is_destroyed, &mut error_value, error);
                                                 break 'read;
@@ -793,7 +842,17 @@ where
                                         Self::emit_data(this2.clone(), &ctx3, buffer.clone(), false)?;
                                     }
                                 }
+                                // Grow only busy sockets to the platform's default stream
+                                // high-water mark, keeping small and idle connections lean.
+                                let full = buffer.len() == buffer.capacity();
                                 buffer.clear();
+                                if full && buffer.capacity() < crate::writable::DEFAULT_HIGH_WATER_MARK {
+                                    buffer.reserve_exact(crate::writable::DEFAULT_HIGH_WATER_MARK);
+                                }
+                                // Each read is a separate JS callback. A following FIN
+                                // must not run ahead of end/finish, nextTick or promises
+                                // scheduled while dispatching this chunk.
+                                while ctx3.execute_pending_job() {}
 
                                 if complete_readable_handoff(
                                     &mut reader,

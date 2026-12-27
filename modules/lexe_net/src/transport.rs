@@ -50,7 +50,10 @@ where
             .get::<_, Option<usize>>("readableLength")?
             .filter(|n| *n > 0)
         {
-            let read_js: Function = owner.get("read")?;
+            let read_js: Function = match owner.get::<_, Option<Function>>("_takeBufferedInput")? {
+                Some(take) => take,
+                None => owner.get("read")?,
+            };
             let chunk: Value = read_js.call((This(owner), len))?;
             if !chunk.is_null() && !chunk.is_undefined() {
                 let mut earlier = ObjectBytes::from(ctx, &chunk)?.into_bytes(ctx)?;
@@ -66,6 +69,9 @@ pub struct PrefixedTcpStream {
     prefix: io::Cursor<Vec<u8>>,
     read: ReadHalf,
     write: WriteHalf,
+    // A nested transport can outlive the initial TLS or HTTP handler.
+    // Count it as an open server connection until both halves are gone.
+    handoff: Option<std::sync::Arc<tokio::sync::watch::Sender<bool>>>,
 }
 
 impl PrefixedTcpStream {
@@ -74,7 +80,13 @@ impl PrefixedTcpStream {
             prefix: io::Cursor::new(prefix),
             read,
             write,
+            handoff: None,
         }
+    }
+
+    pub fn track_close(mut self, guard: std::sync::Arc<tokio::sync::watch::Sender<bool>>) -> Self {
+        self.handoff = Some(guard);
+        self
     }
 
     pub fn from_reunited(prefix: Vec<u8>, stream: TcpStream) -> Self {

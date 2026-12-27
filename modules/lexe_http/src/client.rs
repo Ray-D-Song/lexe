@@ -1,3 +1,6 @@
+mod proxy;
+pub use proxy::proxy_endpoint;
+
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
 use hyper_util::{
@@ -25,7 +28,7 @@ mod rustls_client {
     #[cfg(feature = "http2")]
     use crate::HttpVersion;
 
-    pub(crate) type RequestConnector = HttpsConnector<HttpConnector<CachedDnsResolver>>;
+    pub(crate) type RequestConnector = HttpsConnector<proxy::Transport>;
     pub type HyperClient = Client<RequestConnector, BoxBody<Bytes, HyperBodyError>>;
 
     pub static HTTP_CLIENT: Lazy<Result<HyperClient, Box<dyn std::error::Error + Send + Sync>>> =
@@ -76,6 +79,7 @@ mod rustls_client {
 
         let mut cache_dns_connector = CachedDnsResolver::new().into_http_connector();
         cache_dns_connector.enforce_http(false);
+        let cache_dns_connector = proxy::Transport(cache_dns_connector);
 
         let https = if allow_h2 {
             #[cfg(feature = "http2")]
@@ -104,7 +108,7 @@ mod openssl_client {
     use lexe_tls::TLS_CONFIG;
     use openssl::ssl::SslConnectorBuilder;
 
-    pub(crate) type RequestConnector = HttpsConnector<HttpConnector<CachedDnsResolver>>;
+    pub(crate) type RequestConnector = HttpsConnector<proxy::Transport>;
     pub type HyperClient = Client<RequestConnector, BoxBody<Bytes, HyperBodyError>>;
 
     pub static HTTP_CLIENT: Lazy<Result<HyperClient, Box<dyn std::error::Error + Send + Sync>>> =
@@ -145,6 +149,7 @@ mod openssl_client {
 
         let mut cache_dns_connector = CachedDnsResolver::new().into_http_connector();
         cache_dns_connector.enforce_http(false);
+        let cache_dns_connector = proxy::Transport(cache_dns_connector);
 
         let mut https = HttpsConnector::with_connector(cache_dns_connector, connector)?;
         https.set_callback(move |ssl, _| {
@@ -172,32 +177,4 @@ pub(crate) fn client_from_connector(connector: RequestConnector) -> HyperClient 
         .pool_idle_timeout(get_pool_idle_timeout())
         .pool_timer(TokioTimer::new())
         .build(connector)
-}
-
-pub(crate) static HTTPS_CONNECTOR: Lazy<Result<RequestConnector, HyperBodyError>> =
-    Lazy::new(|| build_connector(None, false));
-
-pub(crate) fn connector_for_request(
-    ctx: &rquickjs::Ctx<'_>,
-    options: crate::client_request::RequestTlsOptions,
-    allow_h2: bool,
-) -> rquickjs::Result<RequestConnector> {
-    let config = lexe_tls::build_client_config(lexe_tls::BuildClientConfigOptions {
-        reject_unauthorized: options.reject_unauthorized.unwrap_or(true),
-        ca: options.ca,
-        allow_partial_trust_chain: options.allow_partial_trust_chain,
-    })
-    .map_err(|err| rquickjs::Exception::throw_message(ctx, &err.to_string()))?;
-    build_connector(Some(config), allow_h2)
-        .map_err(|err| rquickjs::Exception::throw_message(ctx, &err.to_string()))
-}
-
-pub fn build_client_for_request(
-    ctx: &rquickjs::Ctx<'_>,
-    options: crate::client_request::RequestTlsOptions,
-) -> rquickjs::Result<HyperClient> {
-    let allow_h2 = matches!(crate::get_http_version(), crate::HttpVersion::Http2);
-    Ok(client_from_connector(connector_for_request(
-        ctx, options, allow_h2,
-    )?))
 }

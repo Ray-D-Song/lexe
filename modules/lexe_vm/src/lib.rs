@@ -14,6 +14,7 @@ mod errors;
 mod interrupt;
 mod module;
 mod script;
+pub mod shadow;
 
 pub use context::set_wasm_initializer;
 
@@ -63,7 +64,12 @@ impl ModuleDef for VmModule {
             default.set("SyntheticModule", syn_cls)?;
             default.set("compileFunction", Func::from(script::compile_function_js))?;
             default.set("constants", constants)?;
-            default.set("createContext", Func::from(context::create_context_js))?;
+            let create: rquickjs::Function = ctx.eval(
+                "(native => function createContext(context, options) { return native(context, options); })",
+            )?;
+            let create: rquickjs::Function =
+                create.call((Func::from(context::create_context_js),))?;
+            default.set("createContext", create)?;
             default.set("createScript", create_script)?;
             default.set("isContext", Func::from(context::is_context_js))?;
             default.set("measureMemory", Func::from(context::measure_memory_js))?;
@@ -80,9 +86,11 @@ impl ModuleDef for VmModule {
                 "runInThisContext",
                 Func::from(script::run_in_this_context_js),
             )?;
-            ctx.globals().set(
+            ctx.globals().prop(
                 "__lexeVmMovePort",
-                Func::from(context::move_port_to_context_js),
+                rquickjs::object::Property::from(Func::from(context::move_port_to_context_js))
+                    .configurable()
+                    .writable(),
             )?;
             Ok(())
         })

@@ -146,7 +146,9 @@ pub(crate) fn throw_coded(
         return Exception::throw_message(ctx, message);
     };
     let err: Object<'_> = err;
-    let _ = err.set("code", code);
+    if let Err(e) = lexe_utils::error::set_code(&err, code) {
+        return e;
+    }
     ctx.throw(err.into_value())
 }
 
@@ -370,7 +372,7 @@ impl BlockList {
         &mut self,
         ctx: Ctx<'_>,
         address: Value<'_>,
-        prefix: Value<'_>,
+        prefix: rquickjs::prelude::Opt<Value<'_>>,
         family: rquickjs::prelude::Opt<Value<'_>>,
     ) -> Result<()> {
         let family = parse_family(&ctx, family.0)?;
@@ -378,6 +380,17 @@ impl BlockList {
         let Some(addr) = require_addr_for_add(&ctx, address, family)? else {
             return Err(invalid_address(&ctx));
         };
+        let prefix = prefix
+            .0
+            .ok_or_else(|| lexe_utils::error::invalid_arg(&ctx, "prefix", "number", None))?;
+        if prefix.is_number() && prefix.as_int().is_none() {
+            return Err(throw_coded(
+                &ctx,
+                CodedError::Range,
+                "ERR_OUT_OF_RANGE",
+                "The value of \"prefix\" is out of range. It must be an integer.",
+            ));
+        }
         let Some(prefix) = prefix.as_int() else {
             return Err(throw_coded(
                 &ctx,
@@ -411,10 +424,14 @@ impl BlockList {
         &mut self,
         ctx: Ctx<'_>,
         start: Value<'_>,
-        end: Value<'_>,
+        end: rquickjs::prelude::Opt<Value<'_>>,
         family: rquickjs::prelude::Opt<Value<'_>>,
     ) -> Result<()> {
         let family = parse_family(&ctx, family.0)?;
+        reject_unknown_family(&ctx, family)?;
+        let end = end
+            .0
+            .ok_or_else(|| lexe_utils::error::invalid_arg(&ctx, "end", "string", None))?;
         let Some(start_addr) = require_addr_for_add(&ctx, start, family)? else {
             return Err(invalid_address(&ctx));
         };
@@ -451,11 +468,13 @@ impl BlockList {
         family: rquickjs::prelude::Opt<Value<'_>>,
     ) -> Result<bool> {
         let family = parse_family(&ctx, family.0)?;
-        let Some(text) = address.as_string().and_then(|s| s.to_string().ok()) else {
-            return Ok(false);
-        };
-        let Some(addr) = parse_addr_for_check(&text, family) else {
-            return Ok(false);
+        let addr = if let Some(text) = address.as_string() {
+            let Some(addr) = parse_addr_for_check(&text.to_string()?, family) else {
+                return Ok(false);
+            };
+            addr
+        } else {
+            require_addr_for_add(&ctx, address, family)?.ok_or_else(|| invalid_address(&ctx))?
         };
         let mapped = match addr {
             Addr::V4(ip) => Some(Addr::V6(ip.to_ipv6_mapped())),
@@ -478,6 +497,7 @@ impl BlockList {
             .read()
             .unwrap()
             .iter()
+            .rev()
             .map(Rule::describe)
             .collect();
         for (i, rule) in rules.into_iter().enumerate() {
@@ -507,8 +527,26 @@ fn require_addr_for_add(
     family: FamilyArg,
 ) -> Result<Option<Addr>> {
     let Some(text) = value.as_string().and_then(|s| s.to_string().ok()) else {
-        let _ = ctx;
-        return Ok(None);
+        if let Some(socket) = value
+            .as_object()
+            .and_then(|obj| obj.as_class::<SocketAddress>())
+        {
+            return Ok(socket
+                .borrow()
+                .address
+                .parse::<IpAddr>()
+                .ok()
+                .map(|ip| match ip {
+                    IpAddr::V4(a) => Addr::V4(a),
+                    IpAddr::V6(a) => Addr::V6(a),
+                }));
+        }
+        return Err(lexe_utils::error::invalid_arg(
+            ctx,
+            "address",
+            "string",
+            Some(&value),
+        ));
     };
     Ok(parse_addr_for_add(&text, family))
 }

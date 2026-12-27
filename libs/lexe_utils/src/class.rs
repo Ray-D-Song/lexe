@@ -72,3 +72,48 @@ where
         Ok(())
     }
 }
+
+/// Map QuickJS predefined `JSClassID` values (`quickjs.c`) to canonical internal tags.
+pub fn internal_tag_for_value(value: &Value<'_>) -> &'static str {
+    let class_id = unsafe { rquickjs::qjs::JS_GetClassID(value.as_raw()) };
+    match class_id {
+        4 => "Number",
+        5 => "String",
+        6 => "Boolean",
+        7 => "Symbol",
+        8 | 9 => "Arguments",
+        10 => "Date",
+        11 => "Module",
+        17 => "GeneratorFunction",
+        19 => "RegExp",
+        20 => "ArrayBuffer",
+        21 => "SharedArrayBuffer",
+        22 => "Uint8ClampedArray",
+        23 => "Int8Array",
+        24 => "Uint8Array",
+        25 => "Int16Array",
+        26 => "Uint16Array",
+        27 => "Int32Array",
+        28 => "Uint32Array",
+        29 => "BigInt64Array",
+        30 => "BigUint64Array",
+        31 => "Float16Array",
+        32 => "Float32Array",
+        33 => "Float64Array",
+        34 => "DataView",
+        35 => "BigInt",
+        36 => "Map",
+        37 => "Set",
+        38 => "WeakMap",
+        39 => "WeakSet",
+        44 => "Map Iterator",
+        45 => "Set Iterator",
+        49 => "Generator",
+        51 => "Proxy",
+        52 => "Promise",
+        55 => "AsyncFunction",
+        59 => "AsyncGeneratorFunction",
+        60 => "AsyncGenerator",
+        _ => "",
+    }
+}

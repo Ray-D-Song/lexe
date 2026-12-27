@@ -585,7 +585,7 @@ impl<'js> WebSocket<'js> {
         } else {
             // Buffer, TypedArray, DataView and ArrayBuffer all decode through
             // the same helper the HTTP client uses for request bodies.
-            Outgoing::Binary(crate::client_request::chunk_to_bytes(&ctx, value)?)
+            Outgoing::Binary(chunk_to_bytes(&ctx, value)?)
         };
         let sender = this.borrow().outgoing.clone();
         if let Some(sender) = sender {
@@ -695,4 +695,25 @@ fn parse_close(payload: &[u8]) -> (u16, String) {
     let code = u16::from_be_bytes([payload[0], payload[1]]);
     let reason = String::from_utf8_lossy(&payload[2..]).into_owned();
     (code, reason)
+}
+
+fn chunk_to_bytes<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    chunk: rquickjs::Value<'js>,
+) -> rquickjs::Result<Vec<u8>> {
+    if let Some(s) = chunk.as_string() {
+        return Ok(s.to_string()?.into_bytes());
+    }
+    if let Ok(buf) = rquickjs::TypedArray::<u8>::from_value(chunk.clone()) {
+        return Ok(buf.as_bytes().map(|b| b.to_vec()).unwrap_or_default());
+    }
+    if let Some(obj) = chunk.as_object() {
+        if let Some(ab) = obj.as_array_buffer() {
+            return Ok(ab.as_bytes().map(|b| b.to_vec()).unwrap_or_default());
+        }
+    }
+    Err(rquickjs::Exception::throw_type(
+        ctx,
+        "Chunk must be string or Buffer",
+    ))
 }

@@ -67,3 +67,9 @@ rm -f server.csr alt_server.csr wildcard_server.csr client.csr wrong_client.csr 
   root.srl wrong_root.srl intermediate.srl chain_leaf.srl \
   extensions.cnf alt_extensions.cnf wildcard_extensions.cnf intermediate_ext.cnf chain_leaf_ext.cnf client_ext.cnf \
   root.key wrong_root.key wrong_root.pem intermediate.key
+
+# Signed v1 leaf (no extensions). Only public certs are retained.
+openssl req -x509 -newkey rsa:2048 -keyout v1_root.key -out v1_root.pem -days 3650 -nodes -subj "/CN=Lexe Test V1 Issuer" -sha256
+openssl req -new -key server.key -out v1_leaf.csr -subj "/CN=legacy.localhost"
+openssl x509 -req -in v1_leaf.csr -CA v1_root.pem -CAkey v1_root.key -set_serial 2 -out v1_leaf.pem -days 3650 -sha256
+rm v1_leaf.csr v1_root.key

@@ -14,6 +14,7 @@ pub fn into_raw_value(val: Value<'_>) -> qjs::JSValue {
 #[derive(JsLifetime)]
 pub struct VmPrimordials<'js> {
     pub eval_error_ctor: Option<Function<'js>>,
+    pub format_script_error: Function<'js>,
 }
 
 impl<'js> VmPrimordials<'js> {
@@ -26,7 +27,11 @@ impl<'js> VmPrimordials<'js> {
             .get::<_, Value>("EvalError")
             .ok()
             .and_then(|v| v.into_function());
-        let _ = ctx.store_userdata(Self { eval_error_ctor });
+        let format_script_error = ctx.eval(include_str!("script_error.js"))?;
+        let _ = ctx.store_userdata(Self {
+            eval_error_ctor,
+            format_script_error,
+        });
         Ok(())
     }
 }
@@ -112,13 +117,22 @@ pub fn describe_received(val: &Value<'_>) -> String {
         format!("type number ({f})")
     } else if let Some(s) = val.as_string() {
         match s.to_string() {
-            Ok(text) => format!("type string ({text:?})"),
+            Ok(text) => {
+                let escaped = text.escape_debug().to_string();
+                format!("type string ('{escaped}')")
+            },
             Err(_) => "type string".to_string(),
         }
     } else if val.is_function() {
         "type function".to_string()
     } else if val.is_symbol() {
-        "type symbol".to_string()
+        val.as_symbol()
+            .and_then(|symbol| symbol.description().ok())
+            .and_then(|description| description.as_string()?.to_string().ok())
+            .map_or_else(
+                || "type symbol (Symbol())".to_string(),
+                |description| format!("type symbol (Symbol({description}))"),
+            )
     } else if val.is_big_int() {
         "type bigint".to_string()
     } else if val.is_array() {
@@ -182,8 +196,13 @@ pub fn throw_invalid_arg_type(
     expected: &str,
     actual: &Value<'_>,
 ) -> Error {
+    let label = if name.contains('.') {
+        "property"
+    } else {
+        "argument"
+    };
     let msg = format!(
-        "The \"{name}\" argument must be {expected}. Received {}",
+        "The \"{name}\" {label} must be {expected}. Received {}",
         describe_received(actual)
     );
     throw_coded(
@@ -274,13 +293,11 @@ pub fn throw_vm_module_cannot_create_cached_data(ctx: &Ctx<'_>) -> Error {
 /// # Safety
 /// `child_raw` and `parent_ctx` must belong to the same alive `JSRuntime`.
 pub unsafe fn transfer_exception(child_raw: *mut qjs::JSContext, parent_ctx: &Ctx<'_>) -> Error {
-    let exc = qjs::JS_GetException(child_raw);
-    if qjs::JS_VALUE_GET_NORM_TAG(exc) == qjs::JS_TAG_NULL
-        || qjs::JS_VALUE_GET_NORM_TAG(exc) == qjs::JS_TAG_UNDEFINED
-    {
-        qjs::JS_FreeValue(child_raw, exc);
+    if !qjs::JS_HasException(child_raw) {
         return Error::Unknown;
     }
+    // null and undefined are both valid thrown values.
+    let exc = qjs::JS_GetException(child_raw);
     qjs::JS_ResetUncatchableError(child_raw);
     qjs::JS_Throw(parent_ctx.as_raw().as_ptr(), exc);
     Error::Exception

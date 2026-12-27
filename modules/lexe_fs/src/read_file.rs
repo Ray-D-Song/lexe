@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::io::Read;
 
+use lexe_async_hooks::NativeRequest;
 use lexe_buffer::Buffer;
+use lexe_context::CtxExtension;
 use lexe_encoding::NodeEncoding;
 use lexe_utils::primordials::{BasePrimordials, Primordial};
 use rquickjs::{function::Opt, Class, Ctx, Error, FromJs, IntoJs, Object, Result, Value};
@@ -105,6 +107,16 @@ pub(crate) async fn read_to_end<'js>(
     path: &str,
     signal: Option<&Object<'js>>,
 ) -> Result<Vec<u8>> {
+    read_chunks(ctx, file, path, signal, &mut None).await
+}
+
+async fn read_chunks<'js>(
+    ctx: &Ctx<'js>,
+    file: &mut fs::File,
+    path: &str,
+    signal: Option<&Object<'js>>,
+    request: &mut Option<NativeRequest<'js>>,
+) -> Result<Vec<u8>> {
     const CHUNK: u64 = 512 * 1024;
     check_abort(ctx, signal)?;
     let size = file.metadata().await.map_or(0, |meta| meta.len());
@@ -113,6 +125,9 @@ pub(crate) async fn read_to_end<'js>(
     let mut bytes = Vec::with_capacity((size.min(8 * 1024 * 1024) + 1) as usize);
     loop {
         check_abort(ctx, signal)?;
+        if let Some(req) = request {
+            req.advance("FSREQCALLBACK")?;
+        }
         let n = (&mut *file)
             .take(CHUNK)
             .read_to_end(&mut bytes)
@@ -149,22 +164,43 @@ pub async fn read_file<'js>(
     }
     let options = parse_read_options(&ctx, options)?;
     let target = FileTarget::Path(path_from_value(&ctx, path)?);
-    execute_read(ctx, target, options).await
+    execute_read(ctx, target, options, &mut None).await
 }
 
 pub fn read_callback<'js>(
     ctx: Ctx<'js>,
     path: Value<'js>,
-    options: ReadOptions<'js>,
-) -> Result<rquickjs::Promise<'js>> {
+    options: Value<'js>,
+    callback: rquickjs::Function<'js>,
+) -> Result<()> {
+    let options = parse_read_options(&ctx, Opt(Some(options)))?;
     let target = parse_file_target(&ctx, path, "read")?;
-    rquickjs::Promise::wrap_future(&ctx, execute_read(ctx.clone(), target, options))
+    let mut request = Some(NativeRequest::new(&ctx, "FSREQCALLBACK")?);
+    ctx.clone().spawn_exit_simple(async move {
+        let result = execute_read(ctx.clone(), target, options, &mut request).await;
+        let error = match result {
+            Err(Error::Exception) => Some(ctx.catch()),
+            Err(err) => return Err(err),
+            Ok(_) => None,
+        };
+        let _scope = request.as_ref().map(NativeRequest::enter).transpose()?;
+        let completion = match result {
+            Ok(value) => callback.call::<_, ()>((rquickjs::Null, value)),
+            Err(_) => callback.call::<_, ()>((error,)),
+        };
+        if let Err(err) = completion {
+            lexe_context::report_callback_error(&ctx, rquickjs::CaughtError::from_error(&ctx, err));
+        }
+        Ok(())
+    });
+    Ok(())
 }
 
 async fn execute_read<'js>(
     ctx: Ctx<'js>,
     target: FileTarget,
     options: ReadOptions<'js>,
+    request: &mut Option<NativeRequest<'js>>,
 ) -> Result<Value<'js>> {
     let signal = read_signal(&options);
     check_abort(&ctx, signal)?;
@@ -183,7 +219,26 @@ async fn execute_read<'js>(
                 .open(&path)
                 .await
                 .map_err(|err| throw_fs_error(&ctx, err, "open", &path.to_string_lossy()))?;
-            read_to_end(&ctx, &mut file, &path.to_string_lossy(), signal).await?
+            // Opening, fstat, each bounded read, and closing are separate
+            // requests. A caller-owned descriptor is never closed here.
+            if let Some(req) = request.as_mut() {
+                req.advance("FSREQCALLBACK")?;
+            }
+            let result =
+                read_chunks(&ctx, &mut file, &path.to_string_lossy(), signal, request).await;
+            if let Some(req) = request.as_mut() {
+                let error = if matches!(result, Err(Error::Exception)) {
+                    Some(ctx.catch())
+                } else {
+                    None
+                };
+                req.advance("FSREQCALLBACK")?;
+                drop(file);
+                if let Some(error) = error {
+                    return Err(ctx.throw(error));
+                }
+            }
+            result?
         },
     };
 

@@ -5,6 +5,38 @@ import legacyImport from "net";
 import os from "node:os";
 import path from "node:path";
 
+it("keeps a reconnected socket open when the old transport finishes closing", async () => {
+  const remote: number[] = [];
+  const local: number[] = [];
+  const server = defaultImport.createServer((conn) => {
+    remote.push(conn.remotePort!);
+    conn.end("ok");
+  });
+  const client = new defaultImport.Socket();
+  const body: string[] = [];
+  client.on("data", (chunk) => body.push(chunk.toString()));
+  await new Promise<void>((resolve, reject) => {
+    server.on("error", reject).listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    const { port } = server.address() as import("node:net").AddressInfo;
+    await new Promise<void>((resolve, reject) => {
+      client.on("error", reject);
+      const connect = () => {
+        if (local.length === 3) return resolve();
+        client.once("close", connect);
+        client.connect(port, "127.0.0.1", () => local.push(client.localPort!));
+      };
+      connect();
+    });
+    expect(remote).toEqual(local);
+    expect(body.join("")).toBe("okokok");
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
 it("node:net should be the same as net", () => {
   expect(defaultImport).toStrictEqual(legacyImport);
 });
@@ -430,7 +462,7 @@ describe("net Happy-Eyeballs and Server options", () => {
       await new Promise<void>((resolve) => sock.once("connect", () => resolve()));
       sock.write("ping");
       const chunks: Buffer[] = [];
-      for await (const chunk of sock) {
+      for await (const chunk of sock.iterator({ destroyOnReturn: false })) {
         chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
         break;
       }
@@ -458,4 +490,62 @@ it("preserves the address brand and shares only the BlockList table across clone
   expect(SocketAddress.parse("127.1:80")?.address).toBe("127.0.0.1");
   expect(SocketAddress.parse("bad.example:443")).toBeUndefined();
   expect(() => SocketAddress.parse(42 as any)).toThrow(TypeError);
+});
+
+it("retains the original listening descriptor when a server is adopted", async () => {
+  if (process.platform === "win32") return;
+  const first = defaultImport.createServer();
+  await new Promise<void>(resolve => first.listen(0, "127.0.0.1", resolve));
+  const port = (first.address() as { port: number }).port;
+  const next = defaultImport.createServer(socket => socket.end("ok"));
+  const ready = new Promise<void>((resolve, reject) => {
+    next.once("error", reject);
+    next.listen({ fd: (first as any)._handle.fd }, resolve);
+  });
+  first.close();
+  await ready;
+  try {
+    const received = await new Promise<string>((resolve, reject) => {
+      const client = defaultImport.connect(port, "127.0.0.1");
+      client.on("error", reject);
+      client.on("data", chunk => resolve(chunk.toString()));
+    });
+    expect(received).toBe("ok");
+  } finally {
+    await new Promise<void>(resolve => next.close(() => resolve()));
+  }
+});
+
+it("tracks native handle identity across ref, unref and close", async () => {
+  const assert = require("node:assert/strict");
+  const handles = () => (process as any)._getActiveHandles();
+  assert.throws(() => (defaultImport.connect as any)({}), { code: "ERR_MISSING_ARGS" });
+  const server = defaultImport.createServer();
+  const incoming = new Promise<import("node:net").Socket>(resolve => server.once("connection", resolve));
+  await new Promise<void>((resolve, reject) => server.on("error", reject).listen(0, "127.0.0.1", resolve));
+  const client = defaultImport.connect((server.address() as import("node:net").AddressInfo).port, "127.0.0.1");
+  try {
+    const accepted = await incoming;
+    const active = handles();
+    for (const handle of [client, accepted, server]) {
+      expect(active.includes(handle)).toBe(true);
+      handle.unref();
+      expect(handles().includes(handle)).toBe(false);
+      handle.ref();
+      expect(handles().includes(handle)).toBe(true);
+    }
+    const native = (server as any)._handle;
+    const get = native.getsockname;
+    try {
+      native.getsockname = () => -1;
+      assert.throws(() => server.address(), { syscall: "address", errno: -1 });
+    } finally {
+      native.getsockname = get;
+      accepted.destroy();
+    }
+  } finally {
+    client.destroy();
+    await new Promise(resolve => server.close(resolve));
+  }
+  expect(handles().includes(server)).toBe(false);
 });

@@ -86,6 +86,7 @@ pub fn tee_readable_stream<'js>(
 #[rquickjs::class]
 #[derive(JsLifetime)]
 pub struct ReadableStream<'js> {
+    pub(crate) completion: Option<crate::utils::promise::ResolveablePromise<'js>>,
     pub controller: ReadableStreamControllerClass<'js>,
     pub disturbed: bool,
     pub state: ReadableStreamState<'js>,
@@ -99,6 +100,7 @@ pub struct ReadableStream<'js> {
 impl<'js> Trace<'js> for ReadableStream<'js> {
     fn trace<'a>(&self, tracer: rquickjs::class::Tracer<'a, 'js>) {
         self.controller.trace(tracer);
+        self.completion.trace(tracer);
         self.state.trace(tracer);
         self.reader.trace(tracer);
 
@@ -145,6 +147,7 @@ impl<'js> ReadableStream<'js> {
             ctx.clone(),
             Self {
                 // Set stream.[[state]] to "readable".
+                completion: None,
                 state: ReadableStreamState::Readable,
                 // Set stream.[[reader]] and stream.[[storedError]] to undefined.
                 reader: None,
@@ -462,6 +465,9 @@ impl<'js> ReadableStream<'js> {
         // Set stream.[[state]] to "errored".
         // Set stream.[[storedError]] to e.
         objects.stream.state = ReadableStreamState::Errored(e.clone());
+        if let Some(observer) = &objects.stream.completion {
+            observer.reject(e.clone())?;
+        }
 
         objects = objects.with_reader(
             // If reader implements ReadableStreamDefaultReader,
@@ -574,6 +580,9 @@ impl<'js> ReadableStream<'js> {
     ) -> Result<ReadableStreamObjects<'js, C, R>> {
         // Set stream.[[state]] to "closed".
         objects.stream.state = ReadableStreamState::Closed;
+        if let Some(observer) = &objects.stream.completion {
+            observer.resolve_undefined()?;
+        }
 
         objects.with_reader(
             |mut objects| {
@@ -725,6 +734,7 @@ impl<'js> ReadableStream<'js> {
             ctx.clone(),
             Self {
                 // Set stream.[[state]] to "readable".
+                completion: None,
                 state: ReadableStreamState::Readable,
                 // Set stream.[[reader]] and stream.[[storedError]] to undefined.
                 reader: None,
@@ -802,6 +812,7 @@ impl<'js> ReadableStream<'js> {
             ctx.clone(),
             Self {
                 // Set stream.[[state]] to "readable".
+                completion: None,
                 state: ReadableStreamState::Readable,
                 // Set stream.[[reader]] and stream.[[storedError]] to undefined.
                 reader: None,

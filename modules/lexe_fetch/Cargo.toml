@@ -65,6 +65,9 @@ tokio = { version = "1", features = [
 tracing = { version = "0.1", default-features = false }
 
 [dev-dependencies]
+lexe_net = { path = "../lexe_net" }
+lexe_test_net = { path = "../../libs/lexe_test_net" }
+lexe_tls = { path = "../lexe_tls", default-features = false }
 lexe_compression = { version = "0.1.19", path = "../../libs/lexe_compression" }
 lexe_test = { path = "../../libs/lexe_test" }
 lexe_test_tls = { path = "../../libs/lexe_test_tls", default-features = false }

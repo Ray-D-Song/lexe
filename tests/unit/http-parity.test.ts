@@ -1,3 +1,4 @@
+/// <reference lib="es2024.promise" />
 import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import http from "node:http";
@@ -874,6 +875,86 @@ describe("ClientRequest parity", () => {
 });
 
 describe("ServerResponse & http.Server parity", () => {
+  it("finishes the response before returning a socket that received a FIN with the last bytes", async () => {
+    const server = net.createServer((socket) => {
+      socket.once("data", () => {
+        socket.end("HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok");
+      });
+    });
+    const { port, close } = await listenServer(server);
+    const agent = new http.Agent({ keepAlive: true });
+    const events: string[] = [];
+    agent.on("free", () => events.push("free"));
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const request = http.get({ agent, port, host: "127.0.0.1" }, (response) => {
+          response.on("end", () => events.push("response end"));
+          response.resume();
+        });
+        request.once("socket", (socket) => {
+          socket.once("end", () => events.push("socket end"));
+          socket.once("close", () => resolve());
+        });
+        request.once("error", reject);
+      });
+      expect(events).toEqual(["response end", "free", "socket end"]);
+      expect(Object.keys(agent.freeSockets)).toEqual([]);
+    } finally {
+      agent.destroy();
+      await close();
+    }
+  });
+
+  it("preserves paused input already read by the handler and closes the response after finish", async () => {
+    const events: string[] = [];
+    const server = http.createServer((req, res) => {
+      req.once("data", () => {
+        req.pause();
+        res.removeHeader("connection");
+        res.removeHeader("transfer-encoding");
+        res.removeHeader("content-length");
+        res.on("finish", () => {
+          events.push(`finish:${res.destroyed}:${req.socket.writableEnded}:${(req as any)._dumped}`);
+        });
+        res.on("close", () => events.push(`close:${res.destroyed}`));
+        res.end("ok");
+      });
+    });
+    const { port, close } = await listenServer(server);
+    try {
+      const result = await rawHttpExchange(port, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nok");
+      expect(result.endsWith("\r\n\r\nok")).toBe(true);
+      expect(events).toEqual(["finish:false:true:false", "close:true"]);
+    } finally {
+      await close();
+    }
+  });
+
+  it("hands a successful CONNECT tunnel to a caller-owned Duplex with the exact unread head", async () => {
+    const { duplexPair } = require("node:stream");
+    const [client, peer] = duplexPair();
+    peer.once("data", () => {
+      peer.write("HTTP/1.1 200 Connection Established\r\nX-Hint: yes\r\n\r\nhead");
+    });
+    try {
+      const result = await new Promise<string>((resolve, reject) => {
+        const req = http.request({
+          host: "tunnel.local", path: "target.local:443", method: "CONNECT",
+          createConnection: () => client,
+        });
+        req.once("error", reject);
+        req.once("connect", (res, socket, head) => {
+          resolve(`${res.statusCode}:${socket === client}:${head.toString()}`);
+        });
+        req.end();
+      });
+      expect(result).toBe("200:true:head");
+    } finally {
+      client.destroy();
+      peer.destroy();
+    }
+  });
+
   it("feeds bytes already queued on a custom socket to the HTTP parser exactly once", async () => {
     const server = net.createServer((peer) => {
       peer.once("data", () =>
@@ -1170,7 +1251,7 @@ describe("node:https Server, Agent, and globalAgent parity", () => {
     expect((https.globalAgent as any).keepAlive).toBe(true);
     expect(
       (https.globalAgent as any).getName({ host: "example.com", port: 8443 })
-    ).toBe("example.com:8443:");
+    ).toBe("example.com:8443" + ":".repeat(21));
 
     const cert = fs.readFileSync(path.join(TLS_DATA_DIR, "server.pem"));
     const key = fs.readFileSync(path.join(TLS_DATA_DIR, "server.key"));
@@ -1389,4 +1470,36 @@ describe("node:https Server, Agent, and globalAgent parity", () => {
       await close();
     }
   });
+});
+
+it("closes an abandoned proxy response without reporting a successful finish", async () => {
+  const events: string[] = [];
+  let client: http.ClientRequest;
+  const upstream = await listenServer(http.createServer((_req, res) => {
+    setImmediate(() => {
+      client.abort();
+      res.end("late");
+    });
+  }));
+  let proxy: Awaited<ReturnType<typeof listenServer>> | undefined;
+  try {
+    const closed = Promise.withResolvers<void>();
+    proxy = await listenServer(http.createServer((_req, res) => {
+      res.on("finish", () => events.push("finish"));
+      res.on("close", () => {
+        events.push("close");
+        closed.resolve();
+      });
+      http.get({ host: "127.0.0.1", port: upstream.port }, inner => inner.pipe(res))
+        .on("error", closed.reject);
+    }));
+    client = http.get({ host: "127.0.0.1", port: proxy.port });
+    client.on("error", (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ECONNRESET") closed.reject(error);
+    });
+    await closed.promise;
+    expect(events).toEqual(["close"]);
+  } finally {
+    await Promise.all([upstream.close(), proxy?.close()]);
+  }
 });

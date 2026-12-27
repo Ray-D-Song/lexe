@@ -82,15 +82,36 @@ fn get_heap_space_statistics(ctx: Ctx<'_>) -> Result<Array<'_>> {
     let limit = heap_limit(&usage);
     let available = (limit - used).max(0.0);
 
-    let space = Object::new(ctx.clone())?;
-    space.set("space_name", "quickjs")?;
-    space.set("space_size", malloc_size)?;
-    space.set("space_used_size", used)?;
-    space.set("space_available_size", available)?;
-    space.set("physical_space_size", malloc_size)?;
-
-    let arr = Array::new(ctx)?;
-    arr.set(0, space)?;
+    // QuickJS has one heap. Split its real counters into disjoint estimates:
+    // bytecode and metadata, growth since the last collection, retained data.
+    // Do not traverse the JS heap or run user code inside a GC callback.
+    let last_gc = unsafe { qjs::JS_GetLastGCMallocSize(qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) };
+    let code = safe_number_i64(usage.js_func_size).min(used);
+    let code_size = code.min(malloc_size);
+    let growth = (malloc_size - last_gc as f64).clamp(0.0, malloc_size - code_size);
+    let new_used = growth.min(used - code);
+    let arr = Array::new(ctx.clone())?;
+    for (i, (name, size, live, free)) in [
+        ("new_space", growth, new_used, available),
+        (
+            "old_space",
+            malloc_size - code_size - growth,
+            used - code - new_used,
+            0.0,
+        ),
+        ("code_space", code_size, code, 0.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let space = Object::new(ctx.clone())?;
+        space.set("space_name", name)?;
+        space.set("space_size", size)?;
+        space.set("space_used_size", live)?;
+        space.set("space_available_size", free)?;
+        space.set("physical_space_size", size)?;
+        arr.set(i, space)?;
+    }
     Ok(arr)
 }
 
@@ -481,14 +502,33 @@ const V8_SERIALIZER_FACTORY_JS: &str = r#"(function(encodeValueWire, decodeValue
   };
 })"#;
 
+fn promise_hooks<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    let factory: Function = ctx.eval(include_str!("promise_hooks.js"))?;
+    let update = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, dispatcher: Option<Function<'js>>| {
+            if let Some(slot) = ctx.userdata::<lexe_hooking::PromiseObservers>() {
+                slot.0.replace(dispatcher);
+            }
+        },
+    )?;
+    let is_async = Function::new(ctx.clone(), |value: Value| unsafe {
+        qjs::JS_IsAsyncFunction(value.as_raw())
+    })?;
+    factory.call((update, is_async))
+}
+
 pub struct V8Module;
 
 impl ModuleDef for V8Module {
     fn declare(declare: &Declarations) -> Result<()> {
+        declare.declare("promiseHooks")?;
         declare.declare("cachedDataVersionTag")?;
         declare.declare("writeHeapSnapshot")?;
         declare.declare("getHeapSnapshot")?;
         declare.declare("getHeapStatistics")?;
+        declare.declare("getCppHeapStatistics")?;
+        declare.declare("setHeapSnapshotNearHeapLimit")?;
         declare.declare("getHeapSpaceStatistics")?;
         declare.declare("getHeapCodeStatistics")?;
         declare.declare("setFlagsFromString")?;
@@ -516,6 +556,7 @@ impl ModuleDef for V8Module {
         let deserialize_fn: Value = ser_api.get("deserialize")?;
 
         export_default(ctx, exports, |default| {
+            default.set("promiseHooks", promise_hooks(ctx)?)?;
             default.set("writeHeapSnapshot", Func::from(heap::write_heap_snapshot))?;
             default.set(
                 "getHeapSnapshot",
@@ -527,6 +568,27 @@ impl ModuleDef for V8Module {
             )?;
             default.set("cachedDataVersionTag", Func::from(cached_data_version_tag))?;
             default.set("getHeapStatistics", Func::from(get_heap_statistics))?;
+            // QuickJS does not own a separate managed C++ (cppgc) heap.
+            default.set("getCppHeapStatistics", ctx.eval::<Function, _>(r#"(function getCppHeapStatistics(type = "detailed") {
+                if (type !== "brief" && type !== "detailed") {
+                    throw Object.assign(new TypeError("The argument 'type' must be one of: 'brief', 'detailed'. Received " + require('node:util').inspect(type)), {
+                        code: "ERR_INVALID_ARG_VALUE",
+                    });
+                }
+                return { __proto__: null, committed_size_bytes: 0, resident_size_bytes: 0, used_size_bytes: 0,
+                    detail_level: type, space_statistics: [], type_names: [] };
+            })"#)?)?;
+            default.set("setHeapSnapshotNearHeapLimit", ctx.eval::<Function, _>(r#"(set => function setHeapSnapshotNearHeapLimit(limit) {
+                if (typeof limit !== "number") {
+                    const got = limit == null ? String(limit) : "type " + typeof limit + " (" + require("node:util").inspect(limit) + ")";
+                    throw Object.assign(new TypeError('The "limit" argument must be of type number. Received ' + got), { code: "ERR_INVALID_ARG_TYPE" });
+                }
+                if (!Number.isInteger(limit) || limit < 1 || limit > 0xffffffff) {
+                    const range = Number.isInteger(limit) ? ">= 1 && <= 4294967295" : "an integer";
+                    throw Object.assign(new RangeError('The value of "limit" is out of range. It must be ' + range + ". Received " + limit), { code: "ERR_OUT_OF_RANGE" });
+                }
+                set(limit);
+            })"#)?.call::<_, Function>((Func::from(heap::set_near_limit),))?)?;
             default.set(
                 "getHeapSpaceStatistics",
                 Func::from(get_heap_space_statistics),
@@ -619,19 +681,16 @@ mod tests {
                             throw new Error('total_available_size < 0');
                           }
 
-                          if (!Array.isArray(spaces) || spaces.length !== 1) {
-                            throw new Error('expected one heap space');
+                          if (!Array.isArray(spaces) || spaces.map(s => s.space_name).join() !== 'new_space,old_space,code_space') {
+                            throw new Error('unexpected heap spaces');
                           }
-                          if (spaces[0].space_name !== 'quickjs') {
-                            throw new Error('expected space_name quickjs');
-                          }
-                          for (const key of [
+                          for (const space of spaces) for (const key of [
                             'space_size',
                             'space_used_size',
                             'space_available_size',
                             'physical_space_size',
                           ]) {
-                            const v = spaces[0][key];
+                            const v = space[key];
                             if (!Number.isFinite(v) || v < 0 || v > Number.MAX_SAFE_INTEGER) {
                               throw new Error('bad space field ' + key + ': ' + v);
                             }

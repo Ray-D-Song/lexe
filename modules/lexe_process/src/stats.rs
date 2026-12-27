@@ -17,6 +17,7 @@ use rquickjs::{
 // Each Worker runs a dedicated OS thread. Keep its immutable launch options
 // separate from both process-wide defaults and JS-mutable process.execArgv.
 struct WorkerArgs {
+    thread_id: u64,
     argv: Vec<String>,
     exec_argv: Vec<String>,
     env_flags: Vec<String>,
@@ -25,10 +26,16 @@ thread_local! {
     static WORKER_ARGS: std::cell::OnceCell<WorkerArgs> = const { std::cell::OnceCell::new() };
 }
 
-pub fn set_worker_args(mut argv: Vec<String>, exec_argv: Vec<String>, env_flags: Vec<String>) {
+pub fn set_worker_args(
+    thread_id: u64,
+    mut argv: Vec<String>,
+    exec_argv: Vec<String>,
+    env_flags: Vec<String>,
+) {
     argv.insert(0, exec_path(""));
     WORKER_ARGS.with(|args| {
         let _ = args.set(WorkerArgs {
+            thread_id,
             argv,
             exec_argv,
             env_flags,
@@ -36,11 +43,66 @@ pub fn set_worker_args(mut argv: Vec<String>, exec_argv: Vec<String>, env_flags:
     });
 }
 
+pub(super) fn worker_thread_id() -> Option<u64> {
+    WORKER_ARGS.with(|args| args.get().map(|args| args.thread_id))
+}
+
 pub(super) fn worker_argv() -> Option<Vec<String>> {
     WORKER_ARGS.with(|args| args.get().map(|args| args.argv.clone()))
 }
 
-pub fn has_exec_flag(flag: &str) -> bool {
+pub fn needs_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--disable-warning"
+            | "-r"
+            | "--require"
+            | "--import"
+            | "--input-type"
+            | "--unhandled-rejections"
+            | "--security-revert"
+            | "--env-file"
+            | "--env-file-if-exists"
+            | "--redirect-warnings"
+            | "--allow-fs-read"
+            | "--allow-fs-write"
+            | "--max-http-header-size"
+            | "--stack-size"
+            | "--secure-heap"
+            | "--secure-heap-min"
+            | "--title"
+            | "--conditions"
+            | "-C"
+            | "--loader"
+            | "--experimental-loader"
+            | "--tls-cipher-list"
+            | "--experimental-sea-config"
+            | "--max-old-space-size"
+            | "--max-semi-space-size"
+            | "--v8-pool-size"
+            | "--perf-basic-prof-path"
+            | "--prof-sampling-interval"
+            | "--random-seed"
+            | "--snapshot-blob"
+            | "--trace-event-categories"
+            | "--trace-event-file-pattern"
+            | "--watch-path"
+            | "--test-concurrency"
+            | "--test-timeout"
+            | "--test-isolation"
+            | "--experimental-test-isolation"
+            | "--test-reporter"
+            | "--test-reporter-destination"
+            | "--tls-keylog"
+            | "--localstorage-file"
+            | "--stack-trace-limit"
+            | "--trace-require-module"
+    )
+}
+
+/// Visit parsed options without interpreting a filename or eval source as a flag.
+/// The CLI has priority over NODE_OPTIONS, including for boolean negations.
+pub fn visit_exec_options(mut visit: impl FnMut(&str, Option<&str>)) {
     WORKER_ARGS.with(|args| {
         let (exec, env) = match args.get() {
             Some(args) => (&args.exec_argv[..], &args.env_flags[..]),
@@ -49,20 +111,78 @@ pub fn has_exec_flag(flag: &str) -> bool {
                     .get()
                     .map(Vec::as_slice)
                     .unwrap_or_default(),
-                &[][..],
+                PROCESS_ENV_FLAGS
+                    .get()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
             ),
         };
-        let mut flags = exec.iter().chain(env);
-        while let Some(option) = flags.next() {
-            if option == flag {
-                return true;
-            }
-            if option == "--import" {
-                flags.next();
+        for argv in [env, exec] {
+            let mut args = argv.iter();
+            while let Some(arg) = args.next() {
+                let (name, value) = arg
+                    .split_once('=')
+                    .map_or((arg.as_str(), None), |(a, b)| (a, Some(b)));
+                let name = if name.contains('_') {
+                    std::borrow::Cow::Owned(name.replace('_', "-"))
+                } else {
+                    std::borrow::Cow::Borrowed(name)
+                };
+                let value = value.or_else(|| {
+                    if needs_value(&name)
+                        || matches!(name.as_ref(), "--eval" | "-e" | "-pe" | "-ep")
+                        || (matches!(name.as_ref(), "-p" | "--print")
+                            && args.as_slice().first().is_some_and(|v| !v.starts_with('-')))
+                    {
+                        args.next().map(String::as_str)
+                    } else {
+                        None
+                    }
+                });
+                visit(&name, value);
             }
         }
-        false
     })
+}
+
+pub fn has_exec_flag(flag: &str) -> bool {
+    let mut enabled = false;
+    visit_exec_options(|name, _| {
+        if name == flag {
+            enabled = true;
+        } else if name
+            .strip_prefix("--no-")
+            .is_some_and(|f| Some(f) == flag.strip_prefix("--"))
+            || flag
+                .strip_prefix("--no-")
+                .is_some_and(|f| Some(f) == name.strip_prefix("--"))
+        {
+            enabled = false;
+        }
+    });
+    enabled
+}
+
+pub fn exec_option(flag: &str) -> Option<String> {
+    let mut value = None;
+    visit_exec_options(|name, val| {
+        if name == flag {
+            value = val.map(str::to_owned)
+        }
+    });
+    value
+}
+
+static PROCESS_ENV_FLAGS: OnceLock<Vec<String>> = OnceLock::new();
+pub fn inherited_env_flags() -> Vec<String> {
+    WORKER_ARGS
+        .with(|slot| slot.get().map(|args| args.env_flags.clone()))
+        .or_else(|| PROCESS_ENV_FLAGS.get().cloned())
+        .unwrap_or_default()
+}
+
+pub fn set_env_flags(flags: Vec<String>) {
+    let _ = PROCESS_ENV_FLAGS.set(flags);
 }
 
 static PROCESS_EXEC_ARGV: OnceLock<Vec<String>> = OnceLock::new();
@@ -110,7 +230,15 @@ pub fn get_title() -> String {
         .unwrap_or_else(|| "lexe".to_string())
 }
 
+static TITLE_WRITER: OnceLock<fn(&str)> = OnceLock::new();
+pub fn set_title_writer(set: fn(&str)) {
+    let _ = TITLE_WRITER.set(set);
+}
+
 pub fn set_title(new_title: String) {
+    if let Some(set) = TITLE_WRITER.get() {
+        set(&new_title);
+    }
     let cell = PROCESS_TITLE.get_or_init(|| Mutex::new(String::new()));
     if let Ok(mut g) = cell.lock() {
         *g = new_title.clone();
@@ -280,58 +408,35 @@ fn build_cpu_usage<'js>(
     (mut user, mut system): (f64, f64),
     prev: Opt<Value<'js>>,
 ) -> Result<Object<'js>> {
-    if let Some(prev_val) = prev.0 {
-        if !prev_val.is_undefined() {
-            let Some(prev_obj) = prev_val.as_object() else {
-                return Err(throw_coded(
-                    ctx,
-                    true,
-                    "ERR_INVALID_ARG_TYPE",
-                    "The \"previousValue\" argument must be of type object",
-                ));
-            };
-            let prev_user: Value = prev_obj.get("user")?;
-            let Some(pu) = prev_user.as_number() else {
-                return Err(throw_coded(
-                    ctx,
-                    true,
-                    "ERR_INVALID_ARG_TYPE",
-                    "The \"previousValue.user\" property must be of type number",
-                ));
-            };
-            if !pu.is_finite() || pu < 0.0 {
+    if let Some(prev) = prev.0.filter(|v| !v.is_undefined()) {
+        use lexe_utils::error::invalid_arg;
+        let obj = prev
+            .as_object()
+            .filter(|_| !prev.is_array() && !prev.is_function())
+            .ok_or_else(|| invalid_arg(ctx, "prevValue", "object", Some(&prev)))?;
+        let component = |key: &str| -> Result<f64> {
+            let value: Value = obj.get(key)?;
+            let name = format!("prevValue.{key}");
+            let n = value
+                .as_number()
+                .ok_or_else(|| invalid_arg(ctx, &name, "number", Some(&value)))?;
+            if !(0.0..=9_007_199_254_740_991.0).contains(&n) {
+                let text = value.get::<rquickjs::convert::Coerced<String>>()?.0;
                 return Err(throw_coded(
                     ctx,
                     false,
                     "ERR_INVALID_ARG_VALUE",
-                    "The value of \"previousValue.user\" is out of range",
+                    &format!("The property '{name}' is invalid. Received {text}"),
                 ));
             }
-            let prev_sys: Value = prev_obj.get("system")?;
-            let Some(ps) = prev_sys.as_number() else {
-                return Err(throw_coded(
-                    ctx,
-                    true,
-                    "ERR_INVALID_ARG_TYPE",
-                    "The \"previousValue.system\" property must be of type number",
-                ));
-            };
-            if !ps.is_finite() || ps < 0.0 {
-                return Err(throw_coded(
-                    ctx,
-                    false,
-                    "ERR_INVALID_ARG_VALUE",
-                    "The value of \"previousValue.system\" is out of range",
-                ));
-            }
-            user = (user - pu).max(0.0);
-            system = (system - ps).max(0.0);
-        }
+            Ok(n)
+        };
+        user -= component("user")?;
+        system -= component("system")?;
     }
-
     let obj = Object::new(ctx.clone())?;
-    obj.set("user", user as u64 as f64)?;
-    obj.set("system", system as u64 as f64)?;
+    obj.set("user", user)?;
+    obj.set("system", system)?;
     Ok(obj)
 }
 
@@ -540,12 +645,21 @@ pub fn umask<'js>(ctx: Ctx<'js>, mask: Opt<Value<'js>>) -> Result<u32> {
     }
 }
 
+pub fn active_handle_ids(ctx: Ctx<'_>) -> Vec<u64> {
+    let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+    let key = lexe_utils::event_loop::rt_key_from_ptr(rt.cast());
+    lexe_utils::event_loop::active_resources(key)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
 pub fn get_active_resources_info<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
     let rt_ptr = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
     let rt_key = lexe_utils::event_loop::rt_key_from_ptr(rt_ptr as *mut std::ffi::c_void);
-    let names = lexe_utils::event_loop::active_resource_names(rt_key);
+    let names = lexe_utils::event_loop::active_resources(rt_key);
     let arr = Array::new(ctx)?;
-    for (i, name) in names.into_iter().enumerate() {
+    for (i, (_, name)) in names.into_iter().enumerate() {
         arr.set(i, name)?;
     }
     Ok(arr)
@@ -558,6 +672,16 @@ pub fn build_config_obj<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     variables.set("host_arch", ARCH)?;
     variables.set("target_arch", ARCH)?;
     variables.set("node_shared", false)?;
+    variables.set("node_builtin_shareable_builtins", Array::new(ctx.clone())?)?;
+    let intl = ctx.globals().contains_key("Intl")?;
+    variables.set("v8_enable_i18n_support", u8::from(intl))?;
+    if intl {
+        // Compatibility data level. The bundled CLDR 47 tables are
+        // generated using ICU 77.1 (lexe_intl/generate.mjs).
+        variables.set("icu_ver_major", "77")?;
+    }
+    // Node 24 addon ABI implemented by v8_compat::abi.
+    variables.set("node_module_version", super::NODE_MODULE_VERSION)?;
     config.set("target_defaults", target_defaults)?;
     config.set("variables", variables)?;
     Ok(config)
@@ -569,45 +693,48 @@ pub fn build_features_obj<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     features.set("debug", false)?;
     features.set("uv", false)?;
     features.set("ipv6", true)?;
+    features.set("openssl_is_boringssl", false)?;
     features.set("tls_alpn", true)?;
     features.set("tls_sni", true)?;
     features.set("tls_ocsp", false)?;
     features.set("tls", true)?;
     features.set("cached_builtins", true)?;
-    features.set("require_module", true)?;
-    features.set("typescript", "strip")?;
+    features.set(
+        "require_module",
+        !has_exec_flag("--no-experimental-require-module"),
+    )?;
+    if has_exec_flag("--experimental-transform-types") {
+        features.set("typescript", "transform")?;
+    } else if has_exec_flag("--no-experimental-strip-types") {
+        features.set("typescript", false)?;
+    } else {
+        features.set("typescript", "strip")?;
+    }
     Ok(features)
 }
 
+/// Node 24.3 environment option names, excluding inspector-only flags.
+/// This is the Node option allowlist. Dispatch still rejects unsupported
+/// runtime features rather than silently accepting ineffective options.
+pub fn allowed_env_flags() -> &'static [String] {
+    static FLAGS: OnceLock<Vec<String>> = OnceLock::new();
+    FLAGS.get_or_init(|| {
+        let mut names = Vec::new();
+        for name in include_str!("node_options.txt").split_ascii_whitespace() {
+            if let Some(option) = name.strip_prefix("--[no-]") {
+                names.push(format!("--{option}"));
+                names.push(format!("--no-{option}"));
+            } else {
+                names.push(name.to_owned());
+            }
+        }
+        names
+    })
+}
+
 pub fn build_allowed_env_flags<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
-    let ctor: Constructor = ctx.globals().get("Set")?;
-    let flags = [
-        "--no-warnings",
-        "--trace-warnings",
-        "--no-experimental-sqlite",
-        "--no-addons",
-        "--experimental-vm-modules",
-        "--enable-source-maps",
-        "--permission",
-        "--allow-fs-read",
-        "--allow-fs-write",
-        "--allow-child-process",
-        "--allow-worker",
-        "--allow-addons",
-        "--allow-wasi",
-        "-e",
-        "--eval",
-        "--import",
-        "-v",
-        "--version",
-        "-h",
-        "--help",
-    ];
-    let arr = Array::new(ctx.clone())?;
-    for (i, f) in flags.iter().enumerate() {
-        arr.set(i, *f)?;
-    }
-    ctor.construct((arr,))
+    let factory: Function = ctx.eval(include_str!("env_flags.js"))?;
+    factory.call((include_str!("node_options.txt"),))
 }
 
 pub fn build_permission_obj<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {

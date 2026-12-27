@@ -76,7 +76,11 @@ impl<'js> IteratorRecord<'js> {
                     // If syncMethod is undefined, throw a TypeError exception.
                     let sync_method = match sync_method {
                         None => {
-                            return Err(Exception::throw_type(ctx, "Object is not an iterator"));
+                            return Err(lexe_utils::error::with_code(
+                                ctx,
+                                Exception::throw_type(ctx, "Object is not an iterator"),
+                                "ERR_ARG_NOT_ITERABLE",
+                            ));
                         },
                         Some(sync_method) => sync_method,
                     };
@@ -95,7 +99,11 @@ impl<'js> IteratorRecord<'js> {
 
         // If method is undefined, throw a TypeError exception.
         match method {
-            None => Err(Exception::throw_type(ctx, "Object is not an iterator")),
+            None => Err(lexe_utils::error::with_code(
+                ctx,
+                Exception::throw_type(ctx, "Object is not an iterator"),
+                "ERR_ARG_NOT_ITERABLE",
+            )),
             Some(method) => {
                 // Return ? GetIteratorFromMethod(obj, method).
                 Self::get_iterator_from_method(ctx, &obj, method)

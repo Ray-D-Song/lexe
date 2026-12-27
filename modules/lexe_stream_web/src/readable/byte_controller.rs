@@ -1497,25 +1497,37 @@ impl<'js> ReadableByteStreamController<'js> {
 
             // If firstDescriptor’s byte offset + firstDescriptor’ bytes filled is not view.[[ByteOffset]], throw a RangeError exception.
             if first_descriptor.byte_offset + first_descriptor.bytes_filled != byte_offset {
-                return Err(Exception::throw_range(
+                return Err(lexe_utils::error::with_code(
                     &ctx,
-                    "The region specified by view does not match byobRequest",
+                    Exception::throw_range(
+                        &ctx,
+                        "The region specified by view does not match byobRequest",
+                    ),
+                    "ERR_INVALID_ARG_VALUE",
                 ));
             };
 
             // If firstDescriptor’s buffer byte length is not view.[[ViewedArrayBuffer]].[[ByteLength]], throw a RangeError exception.
             if first_descriptor.buffer_byte_length != buffer.len() {
-                return Err(Exception::throw_range(
+                return Err(lexe_utils::error::with_code(
                     &ctx,
-                    "The buffer of view has different capacity than byobRequest",
+                    Exception::throw_range(
+                        &ctx,
+                        "The buffer of view has different capacity than byobRequest",
+                    ),
+                    "ERR_INVALID_ARG_VALUE",
                 ));
             };
 
             // If firstDescriptor’s bytes filled + view.[[ByteLength]] > firstDescriptor’s byte length, throw a RangeError exception.
             if first_descriptor.bytes_filled + byte_length > first_descriptor.byte_length {
-                return Err(Exception::throw_range(
+                return Err(lexe_utils::error::with_code(
                     &ctx,
-                    "The region specified by view is larger than byobRequest",
+                    Exception::throw_range(
+                        &ctx,
+                        "The region specified by view is larger than byobRequest",
+                    ),
+                    "ERR_INVALID_ARG_VALUE",
                 ));
             }
 
@@ -1956,9 +1968,13 @@ impl<'js> ReadableStreamBYOBRequest<'js> {
 
         // If ! IsDetachedBuffer(view.[[ViewedArrayBuffer]]) is true, throw a TypeError exception.
         if buffer.as_bytes().is_none() {
-            return Err(Exception::throw_type(
+            return Err(lexe_utils::error::with_code(
                 &ctx,
-                "The given view's buffer has been detached and so cannot be used as a response",
+                Exception::throw_type(
+                    &ctx,
+                    "The given view's buffer has been detached and so cannot be used as a response",
+                ),
+                "ERR_INVALID_STATE",
             ));
         }
 

@@ -9,11 +9,45 @@ use lexe_utils::clone_wire::{
     register_native_codec, register_native_transfer_codec, throw_data_clone_error,
     NativeCloneCodec, NativeTransferCodec,
 };
-use rquickjs::{Class, Ctx, Result, Symbol, Value};
+use rquickjs::{Class, Ctx, Exception, Function, Result, Symbol, Value};
 
 use super::FileHandle;
 
 struct TransferredFile(Mutex<Option<FileHandle>>);
+
+#[derive(rquickjs::JsLifetime)]
+struct TransferHook<'js>(Function<'js>);
+
+/// Only the built-in operation can convey a real descriptor. In particular,
+/// never import a module or call a constructor named in JS transfer metadata.
+#[rquickjs::class]
+#[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
+struct RejectedFile {
+    message: String,
+}
+
+struct RejectedSpec(String);
+
+pub(super) fn install<'js>(ctx: &Ctx<'js>) -> Result<()> {
+    if ctx.userdata::<TransferHook>().is_some() {
+        return Ok(());
+    }
+    let install: Function = ctx.eval(r#"(prototype => {
+        const key = Symbol("messaging_transfer_symbol");
+        const { apply } = Reflect;
+        function transfer() {
+            return { data: this, deserializeInfo: "internal/fs/promises:FileHandle" };
+        }
+        Object.defineProperty(prototype, key, { value: transfer, writable: true, configurable: true });
+        return file => {
+            const fn = file[key];
+            if (fn !== transfer) return String(apply(fn, file, [])?.deserializeInfo);
+        };
+    })"#)?;
+    let hook: Function = install.call((Class::<FileHandle>::prototype(ctx)?,))?;
+    let _ = ctx.store_userdata(TransferHook(hook));
+    Ok(())
+}
 
 pub(super) fn register() {
     static ONCE: Once = Once::new();
@@ -47,17 +81,37 @@ fn ensure_idle<'js>(ctx: &Ctx<'js>, handle: &Class<'js, FileHandle>) -> Result<(
     Ok(())
 }
 
-fn prepare<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Option<Value<'js>>> {
+fn prepare<'js>(ctx: &Ctx<'js>, value: &Value<'js>, for_wire: bool) -> Result<Option<Value<'js>>> {
     let Ok(handle) = Class::<FileHandle>::from_value(value) else {
         return Ok(None);
     };
     ensure_idle(ctx, &handle)?;
+    let hook = ctx.userdata::<TransferHook>().map(|hook| hook.0.clone());
+    if let Some(hook) = hook {
+        if let Some(spec) = hook.call::<_, Option<String>>((value.clone(),))? {
+            let module = spec.rsplit_once(':').map_or(spec.as_str(), |(id, _)| id);
+            let message = if module.starts_with('.') || module.contains(['/', '\\']) {
+                format!("Missing internal module '{module}'")
+            } else {
+                format!("Unknown deserialize spec {spec}")
+            };
+            if !for_wire {
+                return Err(Exception::throw_message(ctx, &message));
+            }
+            return Ok(Some(
+                Class::instance(ctx.clone(), RejectedFile { message })?.into_value(),
+            ));
+        }
+    }
     Ok(Some(
         Class::instance(ctx.clone(), FileHandle::default())?.into_value(),
     ))
 }
 
 fn commit<'js>(ctx: &Ctx<'js>, source: &Value<'js>, target: &Value<'js>) -> Result<()> {
+    if Class::<RejectedFile>::from_value(target).is_ok() {
+        return Ok(());
+    }
     let source = Class::<FileHandle>::from_value(source)?;
     let target = Class::<FileHandle>::from_value(target)?;
     ensure_idle(ctx, &source)?;
@@ -70,6 +124,13 @@ fn extract<'js>(
     value: &Value<'js>,
     for_wire: bool,
 ) -> Result<Option<Arc<dyn Any + Send + Sync>>> {
+    if for_wire {
+        if let Ok(rejected) = Class::<RejectedFile>::from_value(value) {
+            return Ok(Some(Arc::new(RejectedSpec(
+                rejected.try_borrow()?.message.clone(),
+            ))));
+        }
+    }
     let Ok(handle) = Class::<FileHandle>::from_value(value) else {
         return Ok(None);
     };
@@ -86,6 +147,9 @@ fn extract<'js>(
 }
 
 fn rebuild<'js>(ctx: &Ctx<'js>, handle: &Arc<dyn Any + Send + Sync>) -> Result<Option<Value<'js>>> {
+    if let Some(rejected) = handle.downcast_ref::<RejectedSpec>() {
+        return Err(Exception::throw_message(ctx, &rejected.0));
+    }
     let Some(file) = handle.downcast_ref::<TransferredFile>() else {
         return Ok(None);
     };

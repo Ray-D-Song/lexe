@@ -6,15 +6,23 @@ use rquickjs::{Ctx, Exception, Object, Result, Value};
 
 use crate::error::{throw_invalid_arg_value, throw_option_not_supported};
 use crate::secure_context::SecureContext;
-use crate::version::{TlsVersion, DEFAULT_MAX_VERSION, DEFAULT_MIN_VERSION};
+use crate::version::{default_versions, TlsVersion};
 
 /// Parsed TLS options shared by connect/createServer/createSecureContext.
 #[derive(Debug, Clone)]
 pub struct TlsOptions {
     pub ca: Option<Vec<Vec<u8>>>,
+    pub additional_ca: Vec<Vec<u8>>,
+    pub crls: Vec<Vec<u8>>,
     pub allow_partial_trust_chain: bool,
     pub cert: Vec<Vec<u8>>,
     pub key: Option<Vec<u8>>,
+    pub additional_keys: Vec<Vec<u8>>,
+    pub ciphers: Option<String>,
+    pub sigalgs: Option<String>,
+    pub honor_cipher_order: bool,
+    pub no_ticket: bool,
+    pub request_ocsp: bool,
     pub passphrase: Option<String>,
     pub min_version: TlsVersion,
     pub max_version: TlsVersion,
@@ -31,14 +39,23 @@ pub struct TlsOptions {
 
 impl Default for TlsOptions {
     fn default() -> Self {
+        let (min_version, max_version) = default_versions();
         Self {
             ca: None,
+            additional_ca: Vec::new(),
+            crls: Vec::new(),
             allow_partial_trust_chain: false,
             cert: Vec::new(),
             key: None,
+            additional_keys: Vec::new(),
+            ciphers: None,
+            sigalgs: None,
+            honor_cipher_order: false,
+            no_ticket: false,
+            request_ocsp: false,
             passphrase: None,
-            min_version: DEFAULT_MIN_VERSION,
-            max_version: DEFAULT_MAX_VERSION,
+            min_version,
+            max_version,
             alpn_protocols: None,
             servername: None,
             host: None,
@@ -52,7 +69,7 @@ impl Default for TlsOptions {
     }
 }
 
-const UNSUPPORTED_OPTIONS: &[&str] = &["ciphers", "sigalgs", "dhparam", "crl", "psk", "ocsp"];
+const UNSUPPORTED_OPTIONS: &[&str] = &["dhparam", "psk", "ocsp"];
 
 pub fn parse_tls_options<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<TlsOptions> {
     if value.is_undefined() || value.is_null() {
@@ -68,28 +85,104 @@ pub fn parse_tls_options<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<TlsOp
     let mut options = TlsOptions::default();
 
     options.ca = get_optional_pem_list(ctx, obj, "ca")?;
+    if let Some(blocks) = get_optional_pem_list(ctx, obj, "crl")? {
+        #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
+        for pem in blocks {
+            let der =
+                crate::root_ca::parse_crl(&pem).map_err(|e| Exception::throw_message(ctx, &e))?;
+            options.crls.push(der);
+        }
+        #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola")))]
+        if !blocks.is_empty() {
+            return Err(throw_option_not_supported(ctx, "crl"));
+        }
+    }
     options.allow_partial_trust_chain = obj
         .get::<_, Option<bool>>("allowPartialTrustChain")?
         .unwrap_or(false);
     if let Some(cert) = get_optional_pem_list(ctx, obj, "cert")? {
         options.cert = cert;
     }
-    if let Some(key) = get_optional_pem_bytes(ctx, obj, "key")? {
-        options.key = Some(key);
-    }
+    options.sigalgs = obj.get("sigalgs")?;
+    options.ciphers = obj
+        .get::<_, Option<String>>("ciphers")?
+        .or_else(|| lexe_utils::crypto_constants::selected_ciphers().map(str::to_owned));
+    options.request_ocsp = obj.get::<_, Option<bool>>("requestOCSP")?.unwrap_or(false);
+    options.honor_cipher_order = obj
+        .get::<_, Option<bool>>("honorCipherOrder")?
+        .unwrap_or(true);
     options.passphrase = obj.get::<_, Option<String>>("passphrase")?;
-    if let Some(pfx) = get_optional_pem_bytes(ctx, obj, "pfx")? {
-        let (pfx_key, pfx_certs, pfx_ca) =
-            crate::pem::parse_pfx(&pfx, options.passphrase.as_deref())
-                .map_err(|e| Exception::throw_message(ctx, &e))?;
-        if options.key.is_none() {
-            options.key = pfx_key;
-        }
-        if options.cert.is_empty() && !pfx_certs.is_empty() {
-            options.cert = pfx_certs;
-        }
-        if !pfx_ca.is_empty() {
-            options.ca.get_or_insert_with(Vec::new).extend(pfx_ca);
+    // A caller supplying a context has already parsed and validated the
+    // potentially encrypted credentials. Do not decrypt them a second time.
+    if obj.get::<_, Option<Value>>("secureContext")?.is_none() {
+        for field in ["key", "pfx"] {
+            let Some(value) = obj.get::<_, Option<Value>>(field)? else {
+                continue;
+            };
+            let entries = match value.as_array() {
+                Some(a) => a.iter::<Value>().collect::<Result<Vec<_>>>()?,
+                None => vec![value],
+            };
+            for entry in entries {
+                let mut pass = options.passphrase.clone();
+                let mut data = entry.clone();
+                let property = if field == "key" { "pem" } else { "buf" };
+                if let Some(item) = entry.as_object() {
+                    if let Some(content) = item.get::<_, Option<Value>>(property)? {
+                        data = content;
+                        if let Some(password) = item.get::<_, Option<String>>("passphrase")? {
+                            pass = Some(password);
+                        }
+                    }
+                }
+                let key = if field == "key" {
+                    // EC files commonly have EC PARAMETERS, bag attributes or
+                    // a trailing blank line in addition to the actual key.
+                    let parts = parse_pem_value(ctx, data)?;
+                    let Some(key) = parts.iter().find(|k| crate::pem::is_key_pem(k)) else {
+                        return Err(Exception::throw_message(
+                            ctx,
+                            "failed to parse private key: no start line",
+                        ));
+                    };
+                    crate::pem::decrypt_private_key_pem_if_needed(key, pass.as_deref())
+                        .map_err(|e| Exception::throw_message(ctx, &e))?
+                } else {
+                    let pfx = lexe_utils::bytes::ObjectBytes::from(ctx, &data)?;
+                    let (key, certs, ca) = crate::pem::parse_pfx(
+                        pfx.as_bytes(ctx)?,
+                        pass.as_deref(),
+                    )
+                    .map_err(|e| {
+                        if e.contains("unexpected ASN.1 DER tag") || e.contains("unsupported") {
+                            crate::error::throw_tls_error(
+                                ctx,
+                                "ERR_CRYPTO_UNSUPPORTED_OPERATION",
+                                "Unsupported PKCS12 PFX data",
+                                &[],
+                            )
+                        } else {
+                            Exception::throw_message(ctx, &e)
+                        }
+                    })?;
+                    let key = key.ok_or_else(|| {
+                        Exception::throw_message(ctx, "Unable to load private key from PFX data")
+                    })?;
+                    options.cert.extend(certs);
+                    if !ca.is_empty() {
+                        #[cfg(feature = "tls-openssl")]
+                        options.ca.get_or_insert_with(Vec::new).extend(ca);
+                        #[cfg(not(feature = "tls-openssl"))]
+                        options.additional_ca.extend(ca);
+                    }
+                    key
+                };
+                if options.key.is_some() {
+                    options.additional_keys.push(key);
+                } else {
+                    options.key = Some(key);
+                }
+            }
         }
     }
     if let Some(sess_val) = obj.get::<_, Option<Value>>("session")? {
@@ -103,6 +196,16 @@ pub fn parse_tls_options<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<TlsOp
     }
     if let Some(max_version) = obj.get::<_, Option<String>>("maxVersion")? {
         options.max_version = TlsVersion::from_str(ctx, &max_version, "maximum")?;
+    }
+    if let Some(mask) = obj.get::<_, Option<u32>>("secureOptions")? {
+        apply_options(
+            ctx,
+            mask,
+            &mut options.min_version,
+            &mut options.max_version,
+            &mut options.honor_cipher_order,
+            &mut options.no_ticket,
+        )?;
     }
     if options.min_version > options.max_version {
         return Err(Exception::throw_range(
@@ -141,7 +244,15 @@ pub fn parse_tls_options<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<TlsOp
     }
     if let Some(ctx_val) = obj.get::<_, Option<Value>>("secureContext")? {
         if !ctx_val.is_undefined() && !ctx_val.is_null() {
-            options.secure_context = Some(SecureContext::from_js_value(ctx, ctx_val)?);
+            // ALPN belongs to the connection. Reusing a SecureContext must
+            // neither discard nor persist a per-connection protocol list.
+            let mut context = SecureContext::from_js_value(ctx, ctx_val)?;
+            if options.alpn_protocols.is_some() {
+                context.alpn_protocols.clone_from(&options.alpn_protocols);
+            }
+            context.no_ticket |= options.no_ticket;
+            context.request_ocsp = options.request_ocsp;
+            options.secure_context = Some(context);
         }
     }
 
@@ -154,6 +265,48 @@ pub fn parse_connect_options<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<T
 
 pub fn parse_server_options<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<TlsOptions> {
     parse_tls_options(ctx, value)
+}
+
+pub(crate) fn apply_options(
+    ctx: &Ctx<'_>,
+    flags: u32,
+    min: &mut TlsVersion,
+    max: &mut TlsVersion,
+    server_preference: &mut bool,
+    no_ticket: &mut bool,
+) -> Result<()> {
+    const NO_TICKET: u32 = 0x0000_4000;
+    const NO_TLS12: u32 = 0x0800_0000;
+    const NO_TLS13: u32 = 0x2000_0000;
+    const SERVER_PREFERENCE: u32 = 0x0040_0000;
+    // SSLv3, TLS 1.0 / 1.1, compression and renegotiation are already off.
+    const ALWAYS_DISABLED: u32 =
+        0x0200_0000 | 0x0400_0000 | 0x1000_0000 | 0x0002_0000 | 0x4000_0000;
+    if flags & !(NO_TLS12 | NO_TLS13 | NO_TICKET | SERVER_PREFERENCE | ALWAYS_DISABLED) != 0 {
+        return Err(throw_option_not_supported(ctx, "secureOptions"));
+    }
+    let low = if flags & NO_TLS12 != 0 {
+        TlsVersion::V1_3
+    } else {
+        *min
+    };
+    let high = if flags & NO_TLS13 != 0 {
+        TlsVersion::V1_2
+    } else {
+        *max
+    };
+    if low > high {
+        return Err(throw_invalid_arg_value(
+            ctx,
+            "secureOptions",
+            "all supported protocols disabled",
+        ));
+    }
+    *min = low;
+    *max = high;
+    *no_ticket |= flags & NO_TICKET != 0;
+    *server_preference |= flags & SERVER_PREFERENCE != 0;
+    Ok(())
 }
 
 fn reject_unsupported_options<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<()> {
@@ -178,32 +331,14 @@ fn get_optional_pem_list<'js>(
     if value.is_undefined() || value.is_null() {
         return Ok(None);
     }
-    Ok(Some(parse_pem_value(ctx, value)?))
-}
-
-fn get_optional_pem_bytes<'js>(
-    ctx: &Ctx<'js>,
-    obj: &Object<'js>,
-    key: &str,
-) -> Result<Option<Vec<u8>>> {
-    let Some(value) = obj.get::<_, Option<Value>>(key)? else {
-        return Ok(None);
-    };
-    if value.is_undefined() || value.is_null() {
-        return Ok(None);
+    let mut blocks = parse_pem_value(ctx, value)?;
+    if key == "ca" || key == "cert" {
+        for block in &mut blocks {
+            crate::pem::normalize_certificate(block)
+                .map_err(|e| Exception::throw_message(ctx, &e))?;
+        }
     }
-    let list = parse_pem_value(ctx, value)?;
-    if list.len() == 1 {
-        Ok(Some(list.into_iter().next().unwrap()))
-    } else if list.is_empty() {
-        Ok(None)
-    } else {
-        Err(throw_invalid_arg_value(
-            ctx,
-            key,
-            "must be a single PEM block",
-        ))
-    }
+    Ok(Some(blocks))
 }
 
 pub fn parse_pem_value<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Vec<Vec<u8>>> {

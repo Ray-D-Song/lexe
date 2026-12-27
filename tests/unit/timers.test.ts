@@ -194,3 +194,41 @@ it("util.promisify(setTimeout) resolves with value and supports options", async 
   setTimeout(() => ac.abort("stop"), 5);
   await expect(aborted).rejects.toMatchObject({ name: "AbortError", code: "ABORT_ERR", cause: "stop" });
 });
+
+it("counts a running Timeout until clear and removes an Immediate before its callback", async () => {
+  const active = (kind: string) => process.getActiveResourcesInfo().filter((value) => value === kind).length;
+  await new Promise<void>((resolve, reject) => {
+    const before = active("Timeout");
+    const handle = setTimeout(function (this: any) {
+      try {
+        expect(this.constructor.name).toBe("Timeout");
+        expect(this._destroyed).toBe(false);
+        expect(active("Timeout")).toBe(before + 1);
+        clearTimeout(handle);
+        expect(this._destroyed).toBe(true);
+        expect(active("Timeout")).toBe(before);
+        resolve();
+      } catch (err) { reject(err); }
+    }, 2);
+    clearImmediate(handle as any);
+    expect(active("Timeout")).toBe(before + 1);
+    handle.unref();
+    expect(active("Timeout")).toBe(before);
+    handle.ref();
+  });
+  await new Promise<void>((resolve, reject) => {
+    const before = active("Immediate");
+    const callback = function (this: any, data: number) {
+      try {
+        expect(data).toBe(42);
+        expect(this.constructor.name).toBe("Immediate");
+        expect(this._destroyed).toBe(true);
+        expect(active("Immediate")).toBe(before);
+        resolve();
+      } catch (err) { reject(err); }
+    };
+    Object.assign(callback, { call: null, apply: null });
+    setImmediate(callback, 42);
+    expect(active("Immediate")).toBe(before + 1);
+  });
+});

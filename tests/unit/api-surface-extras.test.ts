@@ -69,10 +69,15 @@ describe("API-surface parity extras", () => {
     expect(httpAny.MessageEvent).toBe((globalThis as Record<string, any>).MessageEvent);
     expect(typeof httpAny._connectionListener).toBe("function");
 
-    const fakeSocket: Record<string, any> = {};
-    const fakeServer = { timeout: 0 };
-    httpAny._connectionListener.call(fakeServer, fakeSocket);
-    expect(fakeSocket.server).toBe(fakeServer);
+    const server = httpMod.createServer();
+    const socket = new netMod.Socket();
+    try {
+      httpAny._connectionListener.call(server, socket);
+      expect((socket as any).server).toBe(server);
+      expect(socket.listenerCount("data")).toBeGreaterThan(0);
+    } finally {
+      socket.destroy();
+    }
   });
 
   it("exposes net.Stream and net._normalizeArgs", () => {

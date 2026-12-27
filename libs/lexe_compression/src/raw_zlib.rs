@@ -48,6 +48,7 @@ pub struct ZlibOptions {
     pub window_bits: i32,
     pub mem_level: i32,
     pub strategy: i32,
+    pub finish_flush: i32,
     pub dictionary: Option<Vec<u8>>,
 }
 
@@ -58,6 +59,7 @@ impl Default for ZlibOptions {
             window_bits: 15,
             mem_level: 8,
             strategy: 0,
+            finish_flush: 4,
             dictionary: None,
         }
     }
@@ -123,6 +125,7 @@ mod imp {
         input: &[u8],
         limit: usize,
     ) -> io::Result<(Vec<u8>, u64)> {
+        let finish_flush = opts.finish_flush;
         if matches!(
             mode,
             ZlibMode::Deflate | ZlibMode::DeflateRaw | ZlibMode::Gzip
@@ -131,14 +134,22 @@ mod imp {
             encoder.remaining = limit;
             let mut out = encoder.compress_chunk(input)?;
             let consumed = encoder.bytes_written();
-            out.extend(encoder.finish()?);
+            out.extend(if finish_flush == z::Z_FINISH {
+                encoder.finish()?
+            } else {
+                encoder.flush_kind(finish_flush)?
+            });
             Ok((out, consumed))
         } else {
             let mut decoder = RawZlibDecoder::new(mode, opts)?;
             decoder.remaining = limit;
             let mut out = decoder.decompress_chunk(input)?;
             let consumed = decoder.bytes_written();
-            out.extend(decoder.finish()?);
+            out.extend(if finish_flush == z::Z_FINISH {
+                decoder.finish()?
+            } else {
+                decoder.flush_kind(finish_flush)?
+            });
             Ok((out, consumed))
         }
     }

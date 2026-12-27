@@ -3,6 +3,13 @@
 
 //! Node-compatible `DiffieHellman`, `DiffieHellmanGroup`, `checkPrime*`, and `generatePrime*`.
 
+pub(crate) mod key;
+
+use crypto_bigint::{BoxedUint, Odd};
+use crypto_primes::{
+    hazmat::{MillerRabin, SetBits, SmallFactorsSieveFactory},
+    is_prime, Flavor,
+};
 use lexe_context::CtxExtension;
 use lexe_encoding::{bytes_to_hex_string, NodeEncoding};
 use lexe_utils::{bytes::ObjectBytes, error::ErrorExtensions, result::ResultExt};
@@ -32,12 +39,6 @@ const MODP16_HEX: &str = "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e
 const MODP17_HEX: &str = "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e208e24fa074e5ab3143db5bfce0fd108e4b82d120a92108011a723c12a787e6d788719a10bdba5b2699c327186af4e23c1a946834b6150bda2583e9ca2ad44ce8dbbbc2db04de8ef92e8efc141fbecaa6287c59474e6bc05d99b2964fa090c3a2233ba186515be7ed1f612970cee2d7afb81bdd762170481cd0069127d5b05aa993b4ea988d8fddc186ffb7dc90a6c08f4df435c93402849236c3fab4d27c7026c1d4dcb2602646dec9751e763dba37bdf8ff9406ad9e530ee5db382f413001aeb06a53ed9027d831179727b0865a8918da3edbebcf9b14ed44ce6cbaced4bb1bdb7f1447e6cc254b332051512bd7af426fb8f401378cd2bf5983ca01c64b92ecf032ea15d1721d03f482d7ce6e74fef6d55e702f46980c82b5a84031900b1c9e59e7c97fbec7e8f323a97a7e36cc88be0f1d45b7ff585ac54bd407b22b4154aacc8f6d7ebf48e1d814cc5ed20f8037e0a79715eef29be32806a1d58bb7c5da76f550aa3d8a1fbff0eb19ccb1a313d55cda56c9ec2ef29632387fe8d76e3c0468043e8f663f4860ee12bf2d5b0b7474d6e694f91e6dcc4024ffffffffffffffff";
 const MODP18_HEX: &str = "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e208e24fa074e5ab3143db5bfce0fd108e4b82d120a92108011a723c12a787e6d788719a10bdba5b2699c327186af4e23c1a946834b6150bda2583e9ca2ad44ce8dbbbc2db04de8ef92e8efc141fbecaa6287c59474e6bc05d99b2964fa090c3a2233ba186515be7ed1f612970cee2d7afb81bdd762170481cd0069127d5b05aa993b4ea988d8fddc186ffb7dc90a6c08f4df435c93402849236c3fab4d27c7026c1d4dcb2602646dec9751e763dba37bdf8ff9406ad9e530ee5db382f413001aeb06a53ed9027d831179727b0865a8918da3edbebcf9b14ed44ce6cbaced4bb1bdb7f1447e6cc254b332051512bd7af426fb8f401378cd2bf5983ca01c64b92ecf032ea15d1721d03f482d7ce6e74fef6d55e702f46980c82b5a84031900b1c9e59e7c97fbec7e8f323a97a7e36cc88be0f1d45b7ff585ac54bd407b22b4154aacc8f6d7ebf48e1d814cc5ed20f8037e0a79715eef29be32806a1d58bb7c5da76f550aa3d8a1fbff0eb19ccb1a313d55cda56c9ec2ef29632387fe8d76e3c0468043e8f663f4860ee12bf2d5b0b7474d6e694f91e6dbe115974a3926f12fee5e438777cb6a932df8cd8bec4d073b931ba3bc832b68d9dd300741fa7bf8afc47ed2576f6936ba424663aab639c5ae4f5683423b4742bf1c978238f16cbe39d652de3fdb8befc848ad922222e04a4037c0713eb57a81a23f0c73473fc646cea306b4bcbc8862f8385ddfa9d4b7fa2c087e879683303ed5bdd3a062b3cf5b3a278a66d2a13f83f44f82ddf310ee074ab6a364597e899a0255dc164f31cc50846851df9ab48195ded7ea1b1d510bd7ee74d73faf36bc31ecfa268359046f4eb879f924009438b481c6cd7889a002ed5ee382bc9190da6fc026e479558e4475677e9aa9e3050e2765694dfc81f56e880b96e7160c980dd98edd3dfffffffffffffffff";
 
-const SMALL_PRIMES: &[u32] = &[
-    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
-    101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193,
-    197, 199, 211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293,
-];
-
 fn random_biguint_below(bound: &BigUint) -> BigUint {
     let bits = bound.bits() as usize;
     if bits == 0 {
@@ -60,62 +61,22 @@ fn random_biguint_below(bound: &BigUint) -> BigUint {
 }
 
 fn is_probable_prime(n: &BigUint, rounds: usize) -> bool {
-    let one = BigUint::from(1u8);
-    let two = BigUint::from(2u8);
-    let three = BigUint::from(3u8);
-    if n < &two {
+    if n.bits() < 2 {
         return false;
     }
-    for &sp in SMALL_PRIMES {
-        let p = BigUint::from(sp);
-        if n == &p {
-            return true;
-        }
-        if n % &p == BigUint::from(0u8) {
-            return false;
-        }
+    let candidate = BoxedUint::from_be_slice_vartime(&n.to_bytes_be());
+    if !is_prime(Flavor::Any, &candidate) {
+        return false;
     }
-    if n < &BigUint::from(293u32 * 293u32) {
+    if rounds == 0 || n.bits() <= 2 {
         return true;
     }
-
-    let n_minus_one = n - &one;
-    let mut d = n_minus_one.clone();
-    let mut r = 0u32;
-    while !d.bit(0) {
-        d >>= 1usize;
-        r += 1;
-    }
-
-    let range = &n_minus_one - &two;
-    let mut rng = rand::rng();
-    'witness: for _ in 0..rounds {
-        let a = if range > one {
-            random_biguint_below(&range) + &two
-        } else {
-            let mut b = [0u8; 4];
-            rng.fill(&mut b);
-            (BigUint::from(u32::from_be_bytes(b)) % &range) + &two
-        };
-        if a >= n_minus_one || a < two {
-            continue;
-        }
-        let mut x = a.modpow(&d, n);
-        if x == one || x == n_minus_one {
-            continue 'witness;
-        }
-        for _ in 1..r {
-            x = (&x * &x) % n;
-            if x == n_minus_one {
-                continue 'witness;
-            }
-            if x == one || x == three && n == &three {
-                return false;
-            }
-        }
+    let Some(odd) = Option::from(Odd::new(candidate)) else {
         return false;
-    }
-    true
+    };
+    let test = MillerRabin::new(odd);
+    let mut rng = rand::rng();
+    (0..rounds).all(|_| !test.test_random_base(&mut rng).is_composite())
 }
 
 fn random_odd_nbit(bits: usize) -> BigUint {
@@ -136,72 +97,64 @@ fn generate_prime_internal(
     add: Option<&BigUint>,
     rem: Option<&BigUint>,
 ) -> std::result::Result<Vec<u8>, String> {
-    if bits < 2 {
-        return Err("Prime size must be at least 2 bits".into());
+    let flavor = if safe { Flavor::Safe } else { Flavor::Any };
+    if !(2..=16384).contains(&bits) || (safe && bits < 3) {
+        return Err("Invalid prime size".into());
     }
-    if safe && bits < 4 {
-        return Err("Safe prime size must be at least 4 bits".into());
+    let Some(add) = add else {
+        // The same RustCrypto generator used by the asymmetric providers.
+        // Match the public Node generator's two high bits for small primes.
+        let factory =
+            SmallFactorsSieveFactory::<BoxedUint>::new(flavor, bits as u32, SetBits::TwoMsb)
+                .map_err(|e| e.to_string())?;
+        let n =
+            crypto_primes::sieve_and_find(&mut rand::rng(), factory, |_, n| is_prime(flavor, n))
+                .map_err(|e| e.to_string())?
+                .ok_or("Prime generation failed")?;
+        return Ok(n.to_be_bytes_trimmed_vartime().into_vec());
+    };
+    if add.bits() == 0 || add.bits() > bits as u64 {
+        return Err("invalid options.add".into());
     }
-    let two = BigUint::from(2u8);
-    let one = BigUint::from(1u8);
-    let expected_bytes = bits.div_ceil(8);
-
-    loop {
-        let mut candidate = if safe {
-            let q = random_odd_nbit(bits - 1);
-            if !is_probable_prime(&q, 16) {
-                continue;
-            }
-            (&q * &two) + &one
-        } else {
-            random_odd_nbit(bits)
-        };
-
-        if let Some(a) = add {
-            let target_rem = rem.cloned().unwrap_or_else(|| one.clone()) % a;
-            let cur_rem = &candidate % a;
-            if cur_rem != target_rem {
-                let diff = if target_rem >= cur_rem {
-                    &target_rem - &cur_rem
-                } else {
-                    a - (&cur_rem - &target_rem)
-                };
-                candidate += diff;
-            }
-            if candidate.bits() as usize != bits {
-                continue;
-            }
-        }
-
-        if candidate.bits() as usize != bits || !candidate.bit(0) {
+    let default_rem = BigUint::from(if safe { 3u8 } else { 1u8 }) % add;
+    let rem = rem.unwrap_or(&default_rem);
+    if rem >= add {
+        return Err("invalid options.rem".into());
+    }
+    // Congruence constraints can be unsatisfiable. Never spin forever on
+    // user supplied options, including constraints loaded from a buffer.
+    for _ in 0..bits.saturating_mul(128) {
+        let mut candidate = random_odd_nbit(bits);
+        candidate -= &candidate % add;
+        candidate += rem;
+        if candidate.bits() != bits as u64 {
             continue;
         }
-        if safe {
-            let q = (&candidate - &one) >> 1usize;
-            if !is_probable_prime(&q, 32) {
-                continue;
-            }
-        }
-        if is_probable_prime(&candidate, 40) {
-            let mut be = candidate.to_bytes_be();
-            if be.len() < expected_bytes {
-                let mut padded = vec![0u8; expected_bytes - be.len()];
-                padded.extend_from_slice(&be);
-                be = padded;
-            }
-            return Ok(be);
+        let bytes = candidate.to_bytes_be();
+        if is_prime(flavor, &BoxedUint::from_be_slice_vartime(&bytes)) {
+            return Ok(bytes);
         }
     }
+    Err("Unable to generate prime with these constraints".into())
 }
 
 fn biguint_from_js<'js>(ctx: &Ctx<'js>, val: Value<'js>, arg_name: &str) -> Result<BigUint> {
     if let Some(obj) = val.as_object() {
         if let Some(bytes) = ObjectBytes::from_array_buffer(obj)? {
-            return Ok(BigUint::from_bytes_be(bytes.as_bytes(ctx)?));
+            let raw = bytes.as_bytes(ctx)?;
+            // Reject oversized bignums before copying or starting a worker.
+            if raw.len() >= 1 << 26 {
+                return throw_code_error(
+                    ctx,
+                    "Error",
+                    "ERR_OSSL_BN_BIGNUM_TOO_LONG",
+                    "bignum too long",
+                );
+            }
+            return Ok(BigUint::from_bytes_be(raw));
         }
     }
     if val.is_big_int() {
-        let global = ctx.globals();
         let to_hex: Function = ctx.eval("(v) => v < 0n ? null : v.toString(16)")?;
         let hex_val: Value = to_hex.call((val,))?;
         let Some(hex_js) = hex_val.as_string() else {
@@ -215,7 +168,7 @@ fn biguint_from_js<'js>(ctx: &Ctx<'js>, val: Value<'js>, arg_name: &str) -> Resu
             hex.insert(0, '0');
         }
         let bytes = lexe_encoding::bytes_from_hex(hex.as_bytes()).or_throw(ctx)?;
-        let _ = global;
+
         return Ok(BigUint::from_bytes_be(&bytes));
     }
     if let Some(n) = val.as_number() {
@@ -262,7 +215,7 @@ pub struct DiffieHellman {
     #[qjs(skip_trace)]
     generator: BigUint,
     #[qjs(skip_trace)]
-    private_key: Option<BigUint>,
+    private_key: Option<crate::secure_heap::SecretBytes>,
     #[qjs(skip_trace)]
     public_key: Option<BigUint>,
     verify_error: i32,
@@ -360,11 +313,18 @@ impl DiffieHellman {
                 "Invalid Diffie-Hellman prime",
             ));
         }
-        let bound = &self.prime - &two;
-        let priv_key = random_biguint_below(&bound) + BigUint::from(1u8);
+        let priv_key = if let Some(sk) = &self.private_key {
+            sk.read(BigUint::from_bytes_be)
+        } else {
+            let value = random_biguint_below(&(&self.prime - &two)) + BigUint::from(1u8);
+            self.private_key = Some(crate::secure_heap::SecretBytes::new(
+                &ctx,
+                value.to_bytes_be(),
+            )?);
+            value
+        };
         let pub_key = self.compute_pub(&priv_key);
         let pub_bytes = biguint_to_padded_bytes(&pub_key, self.prime_bytes_len);
-        self.private_key = Some(priv_key);
         self.public_key = Some(pub_key);
         format_dh_bytes(&ctx, pub_bytes, encoding)
     }
@@ -392,13 +352,23 @@ impl DiffieHellman {
         )?;
         let other = BigUint::from_bytes_be(&other_bytes);
         let one = BigUint::from(1u8);
-        if other <= one || other >= &self.prime - &one {
-            return Err(Exception::throw_message(
+        if other <= one {
+            return throw_code_error(
                 &ctx,
-                "Supplied key is invalid for Diffie-Hellman computation",
-            ));
+                "RangeError",
+                "ERR_CRYPTO_INVALID_KEYLEN",
+                "Supplied key is too small",
+            );
         }
-        let shared = other.modpow(priv_key, &self.prime);
+        if other >= &self.prime - &one {
+            return throw_code_error(
+                &ctx,
+                "RangeError",
+                "ERR_CRYPTO_INVALID_KEYLEN",
+                "Supplied key is too large",
+            );
+        }
+        let shared = other.modpow(&priv_key.read(BigUint::from_bytes_be), &self.prime);
         let shared_bytes = biguint_to_padded_bytes(&shared, self.prime_bytes_len);
         let out_enc = optional_encoding(&ctx, output_encoding.0)?;
         encode_bytes_to_output(&ctx, shared_bytes, out_enc.as_deref())
@@ -427,7 +397,12 @@ impl DiffieHellman {
         encoding: Opt<Value<'js>>,
     ) -> Result<Value<'js>> {
         let Some(ref pk) = self.public_key else {
-            return Err(Exception::throw_message(&ctx, "No public key has been set"));
+            return throw_code_error(
+                &ctx,
+                "Error",
+                "ERR_CRYPTO_INVALID_STATE",
+                "No public key has been set",
+            );
         };
         let bytes = biguint_to_padded_bytes(pk, self.prime_bytes_len);
         format_dh_bytes(&ctx, bytes, encoding)
@@ -440,12 +415,14 @@ impl DiffieHellman {
         encoding: Opt<Value<'js>>,
     ) -> Result<Value<'js>> {
         let Some(ref sk) = self.private_key else {
-            return Err(Exception::throw_message(
+            return throw_code_error(
                 &ctx,
+                "Error",
+                "ERR_CRYPTO_INVALID_STATE",
                 "No private key has been set",
-            ));
+            );
         };
-        let bytes = biguint_to_padded_bytes(sk, self.prime_bytes_len);
+        let bytes = sk.to_vec();
         format_dh_bytes(&ctx, bytes, encoding)
     }
 
@@ -471,11 +448,11 @@ impl DiffieHellman {
     ) -> Result<Class<'js, Self>> {
         let enc = optional_encoding(&ctx, encoding.0)?;
         let bytes = value_to_bytes_with_encoding(&ctx, &private_key, enc.as_deref(), "privateKey")?;
-        let sk = BigUint::from_bytes_be(&bytes);
+        let sk = crate::secure_heap::SecretBytes::new(
+            &ctx,
+            BigUint::from_bytes_be(&bytes).to_bytes_be(),
+        )?;
         let mut inner = this.0.borrow_mut();
-        if inner.public_key.is_none() {
-            inner.public_key = Some(inner.compute_pub(&sk));
-        }
         inner.private_key = Some(sk);
         drop(inner);
         Ok(this.0)
@@ -571,10 +548,12 @@ fn build_diffie_hellman_group(ctx: &Ctx<'_>, group_name: &str) -> Result<DiffieH
         "modp17" => MODP17_HEX,
         "modp18" => MODP18_HEX,
         _ => {
-            return Err(Exception::throw_message(
+            return throw_code_error(
                 ctx,
-                &format!("Unknown Diffie-Hellman group: {group_name}"),
-            ))
+                "Error",
+                "ERR_CRYPTO_UNKNOWN_DH_GROUP",
+                "Unknown DH group",
+            );
         },
     };
     let prime_bytes = lexe_encoding::bytes_from_hex(hex.as_bytes()).or_throw(ctx)?;
@@ -600,19 +579,32 @@ fn build_diffie_hellman<'js>(
     generator_encoding_arg: Opt<Value<'js>>,
 ) -> Result<DiffieHellman> {
     if let Some(prime_bits) = size_or_key.as_number() {
-        if !prime_bits.is_finite() || prime_bits < 2.0 || prime_bits.fract() != 0.0 {
+        if prime_bits < 4.0 {
             return throw_code_error(
                 &ctx,
-                "RangeError",
-                "ERR_OUT_OF_RANGE",
-                "primeLength must be an integer >= 2",
+                "Error",
+                "ERR_OSSL_DH_MODULUS_TOO_SMALL",
+                "modulus too small",
+            );
+        }
+        if prime_bits > 16384.0 {
+            return throw_code_error(
+                &ctx,
+                "Error",
+                "ERR_OSSL_DH_MODULUS_TOO_LARGE",
+                "modulus too large",
             );
         }
         let gen = match prime_encoding_or_gen.0 {
             Some(v) if !v.is_undefined() && !v.is_null() => {
                 if let Some(n) = v.as_number() {
                     if !n.is_finite() || n < 2.0 {
-                        return Err(Exception::throw_type(&ctx, "Invalid generator"));
+                        return throw_code_error(
+                            &ctx,
+                            "Error",
+                            "ERR_OSSL_DH_BAD_GENERATOR",
+                            "bad generator",
+                        );
                     }
                     BigUint::from(n as u64)
                 } else {
@@ -624,6 +616,9 @@ fn build_diffie_hellman<'js>(
             },
             _ => BigUint::from(2u8),
         };
+        if gen < BigUint::from(2u8) {
+            return throw_code_error(&ctx, "Error", "ERR_OSSL_DH_BAD_GENERATOR", "bad generator");
+        }
         let prime_bytes =
             generate_prime_internal(prime_bits as usize, true, None, None).or_throw(&ctx)?;
         let prime_len = prime_bytes.len();
@@ -672,6 +667,9 @@ fn build_diffie_hellman<'js>(
         _ => BigUint::from(2u8),
     };
 
+    if gen < BigUint::from(2u8) {
+        return throw_code_error(&ctx, "Error", "ERR_OSSL_DH_BAD_GENERATOR", "bad generator");
+    }
     Ok(DiffieHellman::from_prime_and_gen(
         prime, prime_len, gen, false,
     ))
@@ -760,10 +758,12 @@ pub fn check_prime<'js>(
         },
         _ => 64,
     };
+    let request = lexe_async_hooks::NativeRequest::new(&ctx, "CHECKPRIMEREQUEST")?;
     ctx.clone().spawn_exit(async move {
         let res = tokio::task::spawn_blocking(move || is_probable_prime(&n, checks))
             .await
             .map_err(|e| format!("checkPrime task panicked: {e}"));
+        let _scope = request.enter()?;
         match res {
             Ok(is_prime) => {
                 let _: () = callback.call((Null.into_js(&ctx), is_prime))?;
@@ -830,6 +830,14 @@ fn parse_generate_prime_args<'js>(
             }
         }
     }
+    if let Some(ref add) = add {
+        if add.bits() == 0 || add.bits() > size as u64 {
+            return throw_code_error(ctx, "RangeError", "ERR_OUT_OF_RANGE", "invalid options.add");
+        }
+        if rem.as_ref().is_some_and(|r| r >= add) {
+            return throw_code_error(ctx, "RangeError", "ERR_OUT_OF_RANGE", "invalid options.rem");
+        }
+    }
     Ok(GeneratePrimeOpts {
         bits: size as usize,
         safe,
@@ -875,6 +883,7 @@ pub fn generate_prime<'js>(
     };
     let opts = parse_generate_prime_args(&ctx, size, options)?;
     let as_bigint = opts.as_bigint;
+    let request = lexe_async_hooks::NativeRequest::new(&ctx, "RANDOMPRIMEREQUEST")?;
     ctx.clone().spawn_exit(async move {
         let res = tokio::task::spawn_blocking(move || {
             generate_prime_internal(opts.bits, opts.safe, opts.add.as_ref(), opts.rem.as_ref())
@@ -882,6 +891,7 @@ pub fn generate_prime<'js>(
         .await
         .map_err(|e| format!("generatePrime task panicked: {e}"))
         .and_then(|r| r);
+        let _scope = request.enter()?;
         match res {
             Ok(bytes) => {
                 let js_val = prime_bytes_to_js(&ctx, bytes, as_bigint)?;

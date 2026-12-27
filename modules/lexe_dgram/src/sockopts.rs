@@ -51,6 +51,7 @@ pub fn make_coded_exception<'js>(
 #[cfg(unix)]
 fn os_error_code(err: &io::Error) -> &'static str {
     match err.raw_os_error() {
+        Some(libc::EMSGSIZE) => "EMSGSIZE",
         Some(libc::EBADF) => "EBADF",
         Some(libc::EINVAL) => "EINVAL",
         Some(libc::EADDRINUSE) => "EADDRINUSE",
@@ -82,6 +83,24 @@ fn os_error_code(err: &io::Error) -> &'static str {
         ErrorKind::InvalidInput => "EINVAL",
         _ => "EINVAL",
     }
+}
+
+pub fn address_error<'js>(
+    ctx: &Ctx<'js>,
+    syscall: &str,
+    err: &io::Error,
+    address: &str,
+    port: u16,
+) -> Result<Value<'js>> {
+    Ok(lexe_utils::error::socket_error(
+        ctx,
+        syscall,
+        err,
+        address,
+        (port != 0).then_some(port),
+        None,
+    )?
+    .into_value())
 }
 
 pub fn throw_syscall_error<'js>(ctx: &Ctx<'js>, syscall: &str, err: &io::Error) -> Error {
@@ -306,6 +325,11 @@ fn parse_ipv6_interface(iface: &str) -> io::Result<u32> {
     ip_part
         .parse::<Ipv6Addr>()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "EINVAL"))?;
+    // libuv uses the default interface when an unspecified address
+    // carries a zone name that does not exist on this platform.
+    if ip_part == "::" && !zone.is_empty() {
+        return Ok(resolve_iface_name(zone).unwrap_or(0));
+    }
     resolve_iface_name(zone)
 }
 
@@ -353,6 +377,17 @@ pub fn sock_membership(
     } else {
         "dropMembership"
     };
+    if [multicast_addr]
+        .iter()
+        .any(|ip| ip.parse::<IpAddr>().is_err())
+    {
+        return Err(throw_coded(
+            ctx,
+            "Error",
+            "EINVAL",
+            format!("{syscall} EINVAL"),
+        ));
+    }
     let Some(sock) = socket else {
         return Err(throw_coded(
             ctx,
@@ -553,6 +588,17 @@ pub fn sock_source_membership(
     } else {
         "dropSourceSpecificMembership"
     };
+    if [source_addr, group_addr]
+        .iter()
+        .any(|ip| ip.parse::<IpAddr>().is_err())
+    {
+        return Err(throw_coded(
+            ctx,
+            "Error",
+            "EINVAL",
+            format!("{syscall} EINVAL"),
+        ));
+    }
     let Some(sock) = socket else {
         return Err(throw_coded(
             ctx,

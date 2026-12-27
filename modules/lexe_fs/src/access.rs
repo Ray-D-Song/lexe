@@ -4,11 +4,12 @@
 use std::ffi::CString;
 use std::io;
 
+use lexe_async_hooks::NativeRequest;
 use lexe_context::CtxExtension;
 use rquickjs::{function::Rest, prelude::Opt, Ctx, Exception, FromJs, Function, Result, Value};
 use tokio::task;
 
-use crate::errors::{create_fs_error, defer_fs_callback, throw_fs_error};
+use crate::errors::{create_fs_error, throw_fs_error};
 use crate::{CONSTANT_F_OK, CONSTANT_R_OK, CONSTANT_W_OK, CONSTANT_X_OK};
 
 const SYSCALL: &str = "access";
@@ -119,15 +120,16 @@ pub fn access_callback<'js>(ctx: Ctx<'js>, path: Value<'js>, args: Rest<Value<'j
         },
     };
 
+    let request = NativeRequest::new(&ctx, "FSREQCALLBACK")?;
     ctx.clone().spawn_exit_simple(async move {
-        match access_impl(&path, mode).await {
-            Ok(()) => {
-                defer_fs_callback(&ctx, callback, None, None)?;
-            },
-            Err(err) => {
-                let exception = create_fs_error(&ctx, err, SYSCALL, &path)?;
-                defer_fs_callback(&ctx, callback, Some(exception), None)?;
-            },
+        let result = access_impl(&path, mode).await;
+        let _scope = request.enter()?;
+        let error = match result {
+            Ok(()) => Value::new_null(ctx.clone()),
+            Err(err) => create_fs_error(&ctx, err, SYSCALL, &path)?.into_value(),
+        };
+        if let Err(err) = callback.call::<_, ()>((error,)) {
+            lexe_context::report_callback_error(&ctx, rquickjs::CaughtError::from_error(&ctx, err));
         }
         Ok(())
     });

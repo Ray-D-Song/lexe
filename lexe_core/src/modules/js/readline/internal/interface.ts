@@ -1556,7 +1556,9 @@ class Interface extends InterfaceConstructor {
         highWaterMark: 1024,
         lowWaterMark: 1,
       });
+      const watermark = Symbol.for("nodejs.watermarkData");
       this[kLineObjectStream] = {
+        [watermark]: source[watermark],
         [SymbolAsyncIterator]() {
           return this;
         },

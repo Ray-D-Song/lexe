@@ -1,6 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::{mem::MaybeUninit, slice};
+use std::slice;
 
 use crate::codec::{
     decode_to_js, is_falsy, resolve_encoding, string_units, throw_coded, unknown_encoding,
@@ -19,13 +19,16 @@ use rquickjs::{
     convert::Coerced,
     function::{Constructor, Opt},
     prelude::{Func, Rest, This},
-    qjs, Array, ArrayBuffer, BigInt, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Result,
-    Symbol, TypedArray, Value,
+    qjs, ArrayBuffer, BigInt, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Result, Symbol,
+    TypedArray, Value,
 };
 
 #[derive(JsLifetime)]
 pub struct BufferPrimordials<'js> {
     constructor: Constructor<'js>,
+    public: Constructor<'js>,
+    slab: Object<'js>,
+    array_buffer: Constructor<'js>,
 }
 
 impl<'js> Primordial<'js> for BufferPrimordials<'js> {
@@ -33,9 +36,13 @@ impl<'js> Primordial<'js> for BufferPrimordials<'js> {
     where
         Self: Sized,
     {
-        let constructor: Constructor = ctx.globals().get(stringify!(Buffer))?;
-
-        Ok(Self { constructor })
+        let public: Constructor = ctx.globals().get(stringify!(Buffer))?;
+        Ok(Self {
+            constructor: public.get(Symbol::species(ctx.clone()))?,
+            array_buffer: ctx.globals().get("ArrayBuffer")?,
+            public,
+            slab: Object::new(ctx.clone())?,
+        })
     }
 }
 
@@ -108,9 +115,9 @@ fn alloc_pooled<'js>(
     if size == 0 {
         return Ok(None);
     }
-    let ctor = BufferPrimordials::get(ctx)?.constructor.clone();
+    let ctor = BufferPrimordials::get(ctx)?.public.clone();
     let pool_size_f = ctor.get::<_, f64>("poolSize").unwrap_or(0.0);
-    if !pool_size_f.is_finite() || pool_size_f <= 1.0 {
+    if !pool_size_f.is_finite() || pool_size_f <= 1.0 || pool_size_f > super::MAX_LENGTH as f64 {
         return Ok(None);
     }
     let pool_size = pool_size_f.floor() as usize;
@@ -119,16 +126,7 @@ fn alloc_pooled<'js>(
         return Ok(None);
     }
 
-    let pool_sym = Symbol::new_global(ctx.clone(), "lexe.buffer.slabPool")?;
-    let pool_obj = match ctor.get::<_, Option<Object<'js>>>(pool_sym.clone())? {
-        Some(obj) => obj,
-        None => {
-            let obj = Object::new(ctx.clone())?;
-            ctor.set(pool_sym, obj.clone())?;
-            obj
-        },
-    };
-
+    let pool_obj = BufferPrimordials::get(ctx)?.slab.clone();
     let current_ab: Option<ArrayBuffer<'js>> = pool_obj.get("ab").unwrap_or(None);
     let current_offset: usize = pool_obj.get("offset").unwrap_or(0);
 
@@ -137,7 +135,10 @@ fn alloc_pooled<'js>(
             (existing, current_offset)
         },
         _ => {
-            let fresh = ArrayBuffer::new(ctx.clone(), vec![0u8; pool_size])?;
+            let fresh: ArrayBuffer = BufferPrimordials::get(ctx)?
+                .array_buffer
+                .construct((pool_size,))?;
+            lexe_utils::clone::mark(ctx.clone(), fresh.clone().into_value(), true)?;
             pool_obj.set("ab", fresh.clone())?;
             pool_obj.set("offset", 0usize)?;
             (fresh, 0usize)
@@ -162,107 +163,26 @@ fn alloc_pooled<'js>(
     Ok(Some(view))
 }
 
-// Static Methods
-fn alloc<'js>(
-    ctx: Ctx<'js>,
-    length: usize,
-    fill: Opt<Value<'js>>,
-    encoding: Opt<Value<'js>>,
-) -> Result<Value<'js>> {
-    if let Some(value) = fill.0 {
-        if let Some(value) = value.as_string() {
-            let units = string_units(value)?;
-            if units.is_empty() {
-                return Buffer(vec![0; length]).into_js(&ctx);
-            }
-            let node = match encoding.0.as_ref() {
-                Some(e) if is_falsy(e) => NodeEncoding::Utf8,
-                Some(e) => resolve_encoding(&ctx, e)?,
-                None => NodeEncoding::Utf8,
-            };
-            let bytes = node.encode_units(&units);
-            if bytes.is_empty() {
-                return Err(throw_coded(
-                    &ctx,
-                    false,
-                    "ERR_INVALID_ARG_VALUE",
-                    format!(
-                        "The argument 'value' is invalid. Received '{}'",
-                        String::from_utf16_lossy(&units)
-                    ),
-                ));
-            }
-            return alloc_byte_ref(&ctx, &bytes, length);
-        }
-        if let Some(value) = value.as_int() {
-            let bytes = vec![value as u8; length];
-            return Buffer(bytes).into_js(&ctx);
-        }
-        if let Some(obj) = value.as_object() {
-            if let Some(ob) = ObjectBytes::from_array_buffer(obj)? {
-                let bytes = ob.as_bytes(&ctx)?;
-                return alloc_byte_ref(&ctx, bytes, length);
-            }
-        }
-    }
-
-    Buffer(vec![0; length]).into_js(&ctx)
-}
-
-fn alloc_byte_ref<'js>(ctx: &Ctx<'js>, byte_ref: &[u8], length: usize) -> Result<Value<'js>> {
-    let mut bytes = vec![0; length];
-    let byte_ref_length = byte_ref.len();
-    if byte_ref_length == 0 {
-        return Buffer(bytes).into_js(ctx);
-    }
-    for i in 0..length {
-        bytes[i] = byte_ref[i % byte_ref_length];
-    }
-    Buffer(bytes).into_js(ctx)
-}
-
+// Pool small requests. Larger allocations use the VM's zero-initialized
+// backing store, so no uninitialized Rust memory is exposed to JS.
 fn alloc_unsafe(ctx: Ctx<'_>, size: usize) -> Result<Value<'_>> {
     if let Some(pooled) = alloc_pooled(&ctx, size, None)? {
         return Ok(pooled);
     }
-    let mut bytes: Vec<MaybeUninit<u8>> = Vec::with_capacity(size);
-    unsafe {
-        bytes.set_len(size);
-    }
-
-    Buffer(maybeuninit_to_u8(bytes)).into_js(&ctx)
+    BufferPrimordials::get(&ctx)?.constructor.construct((size,))
 }
 
-fn maybeuninit_to_u8(vec: Vec<MaybeUninit<u8>>) -> Vec<u8> {
-    let len = vec.len();
-    let capacity = vec.capacity();
-    let ptr = vec.as_ptr() as *mut u8;
-
-    std::mem::forget(vec);
-
-    // This conversion is safe because MaybeUninit has the same memory layout as u8, meaning the underlying bytes are identical.
-    // Since Vec<MaybeUninit> and Vec share the same memory representation, a simple reinterpretation of the pointer is valid.
-    // Additionally, Vec::from_raw_parts correctly reconstructs the vector using the original length and capacity, ensuring that memory ownership remains consistent.
-    // The call to std::mem::forget(vec) prevents the original Vec<MaybeUninit> from being dropped, avoiding double frees or memory corruption.
-    // However, this conversion is only safe if all elements of MaybeUninit are properly initialized.
-    // If any uninitialized values exist, reading them as u8 would lead to undefined behavior.
-    unsafe { Vec::from_raw_parts(ptr, len, capacity) }
+fn called_from_dependency(ctx: Ctx<'_>) -> bool {
+    ctx.script_or_module_name(1)
+        .and_then(|atom| atom.to_string().ok())
+        .is_some_and(|path| path.split(['/', '\\']).any(|part| part == "node_modules"))
 }
 
-fn alloc_unsafe_slow(ctx: Ctx<'_>, size: usize) -> Result<Value<'_>> {
-    let layout = std::alloc::Layout::array::<u8>(size).or_throw(&ctx)?;
-
-    let bytes = unsafe {
-        let ptr = std::alloc::alloc(layout);
-        if ptr.is_null() {
-            return Err(Exception::throw_internal(&ctx, "Memory allocation failed"));
-        }
-        Vec::from_raw_parts(ptr, size, size)
-    };
-    Buffer(bytes).into_js(&ctx)
-}
-
-fn byte_length<'js>(ctx: Ctx<'js>, value: Value<'js>, encoding: Opt<Value<'js>>) -> Result<usize> {
+fn byte_length<'js>(
+    ctx: Ctx<'js>,
+    value: Value<'js>,
+    encoding: Opt<Value<'js>>,
+) -> Result<Option<usize>> {
     if let Some(js) = value.as_string() {
         let units = string_units(js)?;
         let node = match encoding.0.as_ref().filter(|e| !is_falsy(e)) {
@@ -274,57 +194,16 @@ fn byte_length<'js>(ctx: Ctx<'js>, value: Value<'js>, encoding: Opt<Value<'js>>)
             },
             None => NodeEncoding::Utf8,
         };
-        return Ok(node.byte_length(&units));
-    }
-
-    if value.is_array() {
-        let array = value.as_array().unwrap();
-
-        for val in array.iter::<u8>() {
-            val.or_throw_msg(&ctx, "array value is not u8")?;
-        }
-
-        return Ok(array.len());
+        return Ok(Some(node.byte_length(&units)));
     }
 
     if let Some(obj) = value.as_object() {
         if let Some(ob) = ObjectBytes::from_array_buffer(obj)? {
-            return Ok(ob.as_bytes(&ctx)?.len());
+            return Ok(Some(ob.as_bytes(&ctx)?.len()));
         }
     }
 
-    Err(Exception::throw_message(
-        &ctx,
-        "value must be typed DataView, Buffer, ArrayBuffer, Uint8Array or string",
-    ))
-}
-
-fn concat<'js>(ctx: Ctx<'js>, list: Array<'js>, max_length: Opt<usize>) -> Result<Value<'js>> {
-    let mut bytes = Vec::new();
-    let mut total_length = 0;
-    let mut length;
-    for value in list.iter::<Object>() {
-        let typed_array = TypedArray::<u8>::from_object(value?)?;
-        let bytes_ref: &[u8] = typed_array.as_ref();
-
-        length = bytes_ref.len();
-
-        if length == 0 {
-            continue;
-        }
-
-        if let Some(max_length) = max_length.0 {
-            total_length += length;
-            if total_length > max_length {
-                let diff = max_length - (total_length - length);
-                bytes.extend_from_slice(&bytes_ref[0..diff]);
-                break;
-            }
-        }
-        bytes.extend_from_slice(bytes_ref);
-    }
-
-    Buffer(bytes).into_js(&ctx)
+    Ok(None)
 }
 
 fn from_buffer<'js>(
@@ -355,11 +234,13 @@ fn from_buffer<'js>(
         ));
     }
     let remaining = size - offset;
-    let len = length
-        .filter(|v| !v.is_undefined())
-        .map(number)
-        .transpose()?
-        .unwrap_or(remaining);
+    let Some(length) = length.filter(|v| !v.is_undefined()) else {
+        // Only the two-argument view tracks a resizable backing store.
+        return BufferPrimordials::get(ctx)?
+            .constructor
+            .construct((buffer, offset as usize));
+    };
+    let len = number(length)?;
     if len > remaining {
         return Err(bounds("length"));
     }
@@ -449,8 +330,8 @@ fn from<'js>(
         }
         break;
     }
-    Err(throw_coded(&ctx, false, "ERR_INVALID_ARG_TYPE",
-        "The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object".into()))
+    // The JS wrapper formats the diagnostic with the original value.
+    Ok(Value::new_undefined(ctx))
 }
 
 pub(crate) fn is_buffer<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<bool> {
@@ -656,42 +537,6 @@ fn copy<'js>(
     Ok(copyable)
 }
 
-fn equals<'js>(this: This<Object<'js>>, ctx: Ctx<'js>, other: Value<'js>) -> Result<bool> {
-    let this_view = TypedArray::<u8>::from_object(this.0.clone()).map_err(|_| {
-        Exception::throw_type(
-            &ctx,
-            "The receiver must be an instance of Buffer or Uint8Array",
-        )
-    })?;
-
-    if *this.0.as_value() == other {
-        return Ok(true);
-    }
-
-    let other_obj = other.as_object().ok_or_else(|| {
-        Exception::throw_type(
-            &ctx,
-            "The \"otherBuffer\" argument must be an instance of Buffer or Uint8Array",
-        )
-    })?;
-    let other_view = TypedArray::<u8>::from_object(other_obj.clone()).map_err(|_| {
-        Exception::throw_type(
-            &ctx,
-            "The \"otherBuffer\" argument must be an instance of Buffer or Uint8Array",
-        )
-    })?;
-
-    let this_bytes: &[u8] = this_view.as_ref();
-    let other_bytes: &[u8] = other_view.as_ref();
-    if this_bytes.len() != other_bytes.len() {
-        return Ok(false);
-    }
-    if this_bytes.is_empty() {
-        return Ok(true);
-    }
-    Ok(this_bytes == other_bytes)
-}
-
 fn subarray<'js>(
     this: This<Object<'js>>,
     ctx: Ctx<'js>,
@@ -748,7 +593,11 @@ fn to_string<'js>(
     ctx: Ctx<'js>,
     args: Rest<Value<'js>>,
 ) -> Result<Value<'js>> {
-    let len = TypedArray::<u8>::from_object(this.0.clone())?.len() as f64;
+    let view = TypedArray::<u8>::from_object(this.0)
+        .map_err(|_| Exception::throw_type(&ctx, "Expected a Uint8Array"))?;
+    // Read internal bounds. The JS length property may be shadowed or
+    // represented as a double for views larger than INT32_MAX.
+    let len = view.as_raw().map_or(0, |raw| raw.len) as f64;
 
     let number = |v: &Value<'js>| -> Result<f64> { Ok(v.get::<Coerced<f64>>()?.0) };
     let undefined = Value::new_undefined(ctx.clone());
@@ -799,8 +648,7 @@ fn to_string<'js>(
         resolve_encoding(&ctx, encoding)?
     };
 
-    let typed_array = TypedArray::<u8>::from_object(this.0)?;
-    let bytes: &[u8] = typed_array.as_ref();
+    let bytes = view.as_bytes().unwrap_or_default();
     let end = (end as usize).min(bytes.len());
     let start = (start as usize).min(end);
     decode_to_js(&ctx, node, &bytes[start..end])
@@ -813,6 +661,9 @@ fn write<'js>(this: This<Object<'js>>, ctx: Ctx<'js>, args: Rest<Value<'js>>) ->
     let length_arg = args.0.get(2).unwrap_or(&undefined);
     let encoding_arg = args.0.get(3).unwrap_or(&undefined);
 
+    if !this.0.is_typed_array::<u8>() {
+        return Err(Exception::throw_type(&ctx, "Expected a Uint8Array"));
+    }
     let target = ObjectBytes::from(&ctx, this.0.as_inner())?;
     let Some((array_buffer, view_len, view_offset)) = target.get_array_buffer()? else {
         return Ok(0);
@@ -1263,18 +1114,16 @@ fn load_methods<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
 }
 
 pub(crate) fn set_prototype<'js>(ctx: &Ctx<'js>, constructor: Object<'js>) -> Result<()> {
-    let _ = &constructor.set("alloc", Func::from(alloc))?;
-    let _ = &constructor.set("allocUnsafe", Func::from(alloc_unsafe))?;
-    let _ = &constructor.set("allocUnsafeSlow", Func::from(alloc_unsafe_slow))?;
-    let _ = &constructor.set("byteLength", Func::from(byte_length))?;
-    let _ = &constructor.set("concat", Func::from(concat))?;
-    let _ = &constructor.set(PredefinedAtom::From, Func::from(from))?;
-    let _ = &constructor.set("isBuffer", Func::from(is_buffer))?;
-    let _ = &constructor.set("isEncoding", Func::from(is_encoding))?;
+    let natives = crate::natives::natives(ctx)?;
+    natives.set("allocUnsafe", Func::from(alloc_unsafe))?;
+    natives.set("byteLength", Func::from(byte_length))?;
+    natives.set("from", Func::from(from))?;
+    natives.set("isBuffer", Func::from(is_buffer))?;
+    natives.set("isEncoding", Func::from(is_encoding))?;
+    natives.set("calledFromDependency", Func::from(called_from_dependency))?;
 
     let prototype: &Object = &constructor.get(PredefinedAtom::Prototype)?;
     prototype.set("copy", Func::from(copy))?;
-    prototype.set("equals", Func::from(equals))?;
     prototype.set("subarray", Func::from(subarray))?;
     prototype.set(PredefinedAtom::ToString, Func::from(to_string))?;
     prototype.set("write", Func::from(write))?;
@@ -1297,12 +1146,12 @@ pub(crate) fn set_prototype<'js>(ctx: &Ctx<'js>, constructor: Object<'js>) -> Re
     }
 
     let methods: Function = load_methods(ctx)?;
-    methods.call::<_, ()>((crate::natives::natives(ctx)?, constructor.clone()))?;
+    let public: Object = methods.call((natives, constructor.clone(), super::MAX_LENGTH))?;
 
     //not assessable from js
     prototype.prop(PredefinedAtom::Meta, stringify!(Buffer))?;
 
-    ctx.globals().set(stringify!(Buffer), constructor)?;
+    ctx.globals().set(stringify!(Buffer), public)?;
 
     Ok(())
 }

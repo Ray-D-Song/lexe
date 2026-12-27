@@ -15,6 +15,39 @@ describe("dgram module", () => {
     expect(typeof dgram.Socket).toBe("function");
   });
 
+  it("stops UDP reception during a message without closing the endpoint or losing sends", async () => {
+    const socket = dgram.createSocket("udp4") as dgram.Socket & {
+      _stopReceiving(): void;
+      readonly _receiving: boolean;
+    };
+    const peer = dgram.createSocket("udp4");
+    const seen: string[] = [];
+    try {
+      for (const s of [socket, peer]) await new Promise<void>((resolve) => s.bind(0, "127.0.0.1", resolve));
+      const { address, port } = socket.address();
+      expect(socket._receiving).toBe(true);
+      const source = await new Promise<number>((resolve, reject) => {
+        socket.on("error", reject);
+        peer.on("error", reject);
+        socket.on("message", (data) => {
+          seen.push(data.toString());
+          socket._stopReceiving();
+          socket.send("ack", peer.address().port, address);
+        });
+        peer.once("message", (_, info) => resolve(info.port));
+        peer.send("first", port, address);
+        peer.send("second", port, address);
+      });
+      expect(source).toBe(port);
+      expect(socket._receiving).toBe(false);
+      expect(socket.address().port).toBe(port);
+      expect(seen).toStrictEqual(["first"]);
+    } finally {
+      socket.close();
+      peer.close();
+    }
+  });
+
   it("checks live UDP send rules on both send and connect without connecting on rejection", async () => {
     const rules = new BlockList();
     const client = dgram.createSocket({ type: "udp4", sendBlockList: rules });
@@ -371,4 +404,57 @@ describe("dgram module", () => {
     await client[Symbol.asyncDispose]();
     await server[Symbol.asyncDispose]();
   });
+});
+
+it("queues implicit binds and preserves the order of datagrams across async lookup", async () => {
+  const receiver = dgram.createSocket("udp4");
+  const sender = dgram.createSocket({
+    type: "udp4",
+    lookup(host, _opts, done) {
+      process.nextTick(() => done(null, "127.0.0.1", 4));
+    },
+  });
+  try {
+    await new Promise<void>(resolve => receiver.bind(0, "127.0.0.1", resolve));
+    const received: string[] = [];
+    const complete = new Promise<void>((resolve, reject) => {
+      sender.once("error", reject);
+      receiver.on("message", data => {
+        received.push(data.toString());
+        if (received.length === 2) resolve();
+      });
+    });
+    sender.send("a", receiver.address().port, "loop.test");
+    sender.send("b", receiver.address().port, "loop.test");
+    await complete;
+    expect(received).toEqual(["a", "b"]);
+    expect(sender.address().port).toBeGreaterThan(0);
+  } finally {
+    sender.close();
+    receiver.close();
+  }
+});
+
+it("drops callbacks from failed UDP bindings before the socket is bound successfully", async () => {
+  const reserved = dgram.createSocket("udp4");
+  const socket = dgram.createSocket("udp4");
+  let stale = 0;
+  try {
+    await new Promise<void>((resolve) => reserved.bind(0, "127.0.0.1", resolve));
+    const { port, address } = reserved.address();
+    for (let i = 0; i < 2; i++) {
+      const error = await new Promise<NodeJS.ErrnoException>((resolve) => {
+        socket.once("error", resolve);
+        socket.bind(port, address, () => stale++);
+      });
+      expect(error.code).toBe("EADDRINUSE");
+      expect(socket.listenerCount("listening")).toBe(0);
+    }
+    await new Promise<void>((resolve) => socket.bind(0, address, resolve));
+    expect(stale).toBe(0);
+    expect(socket.listenerCount("error")).toBe(0);
+  } finally {
+    socket.close();
+    reserved.close();
+  }
 });

@@ -18,6 +18,33 @@ use tokio::time::{sleep, Duration};
 #[cfg(not(target_family = "wasm"))]
 use crate::signal_bridge;
 
+/// Await a preload's evaluation, without waiting for servers and timers
+/// it deliberately leaves running. Do not run main after unsettled TLA.
+pub async fn finish_preload(vm: &Vm) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let key = vm.js_runtime_key();
+    loop {
+        let pending = vm
+            .ctx
+            .with(|ctx| {
+                while ctx.execute_pending_job() {}
+                Vm::entry_pending(&ctx)
+            })
+            .await?;
+        if !pending {
+            return Ok(true);
+        }
+        if schedule_signals(vm).await? {
+            continue;
+        }
+        poll_drivers(vm).await;
+        if !stay_alive(vm, key).await {
+            idle_bounded(vm).await?;
+            return Ok(!vm.ctx.with(|ctx| Vm::entry_pending(&ctx)).await?);
+        }
+        idle_until_wake(vm, key).await?;
+    }
+}
+
 pub async fn run_until_process_exit(
     vm: &Vm,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -31,6 +58,8 @@ pub async fn run_until_process_exit(
 
         run_event_loop(vm, rt_key).await?;
 
+        #[cfg(unix)]
+        signal_bridge::finish_self_signals().await;
         if schedule_signals(vm).await? {
             continue;
         }
@@ -41,10 +70,21 @@ pub async fn run_until_process_exit(
 
         vm.ctx
             .with(|ctx| {
-                emit_before_exit(&ctx)?;
+                if let Err(err) = emit_before_exit(&ctx) {
+                    if !err.is_exception() {
+                        return Err(err);
+                    }
+                    let error = ctx.catch();
+                    if !lexe_process::dispatch_uncaught_exception(&ctx, error.clone()) {
+                        return Err(ctx.throw(error));
+                    }
+                }
                 // A tick or Promise reaction can schedule a referenced handle.
                 // A checkpoint alone must not emit beforeExit a second time.
                 while ctx.execute_pending_job() {}
+                if lexe_utils::event_loop::has_refed_handles(rt_key) {
+                    lexe_worker_threads::resume_workers(&ctx);
+                }
                 Ok::<_, rquickjs::Error>(())
             })
             .await
@@ -59,6 +99,8 @@ pub async fn run_until_process_exit(
 
         run_event_loop(vm, rt_key).await?;
 
+        #[cfg(unix)]
+        signal_bridge::finish_self_signals().await;
         if schedule_signals(vm).await? {
             continue;
         }
@@ -92,6 +134,9 @@ pub async fn run_until_process_exit(
                         .is_none()
                     {
                         process.set("exitCode", 13)?;
+                        if lexe_process::no_warnings() {
+                            return emit_process_exit(&ctx);
+                        }
                         let mut line = 0;
                         let ptr = ctx.as_raw().as_ptr();
                         let name = unsafe {
@@ -108,7 +153,29 @@ pub async fn run_until_process_exit(
                                     lexe_core::modules::module::resolver::path_or_url_to_file_url(
                                         &file,
                                     );
-                                format!(" at {url}:{line}")
+                                let source = if url.ends_with("/[eval1]") {
+                                    lexe_process::argv().get(2).cloned()
+                                } else {
+                                    let path = url::Url::parse(&url)
+                                        .ok()
+                                        .and_then(|url| url.to_file_path().ok());
+                                    path.filter(|p| {
+                                        lexe_utils::permissions::has(
+                                            "fs.read",
+                                            Some(&p.to_string_lossy()),
+                                        )
+                                    })
+                                    .and_then(|p| std::fs::read_to_string(p).ok())
+                                };
+                                let excerpt = source
+                                    .as_deref()
+                                    .and_then(|src| {
+                                        src.lines().nth(line.saturating_sub(1) as usize)
+                                    })
+                                    .map_or_else(String::new, |text| {
+                                        format!("\n{}", text.chars().take(256).collect::<String>())
+                                    });
+                                format!(" at {url}:{line}{excerpt}")
                             })
                             .unwrap_or_default();
                         eprintln!("Warning: Detected unsettled top-level await{location}");

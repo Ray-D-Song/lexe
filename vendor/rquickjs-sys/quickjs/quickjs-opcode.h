@@ -372,6 +372,7 @@ DEF(   is_undefined, 1, 1, 1, none)
 DEF(        is_null, 1, 1, 1, none)
 DEF(typeof_is_undefined, 1, 1, 1, none)
 DEF( typeof_is_function, 1, 1, 1, none)
+DEF(  import_source, 1, 2, 1, none)
 
 #undef DEF
 #undef def

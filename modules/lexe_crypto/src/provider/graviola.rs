@@ -6,10 +6,12 @@
 //! Supported: SHA256/384/512, HMAC, AES-GCM
 //! Not supported: Most other operations due to API limitations
 
+use ::hmac::KeyInit;
 use graviola::{
     aead::AesGcm,
     hashing::{hmac::Hmac, Hash, HashContext, Sha256, Sha384, Sha512},
 };
+use md5::Digest;
 
 use crate::hash::HashAlgorithm;
 use crate::provider::{AesMode, CryptoError, CryptoProvider, HmacProvider, SimpleDigest};
@@ -19,6 +21,8 @@ pub struct GraviolaProvider;
 
 #[derive(Clone)]
 pub enum GraviolaDigest {
+    Sha1(sha1::Sha1),
+    Md5(md5::Md5),
     Sha256(<Sha256 as Hash>::Context),
     Sha384(<Sha384 as Hash>::Context),
     Sha512(<Sha512 as Hash>::Context),
@@ -27,6 +31,8 @@ pub enum GraviolaDigest {
 impl SimpleDigest for GraviolaDigest {
     fn update(&mut self, data: &[u8]) {
         match self {
+            GraviolaDigest::Md5(h) => Digest::update(h, data),
+            GraviolaDigest::Sha1(h) => Digest::update(h, data),
             GraviolaDigest::Sha256(h) => h.update(data),
             GraviolaDigest::Sha384(h) => h.update(data),
             GraviolaDigest::Sha512(h) => h.update(data),
@@ -35,6 +41,8 @@ impl SimpleDigest for GraviolaDigest {
 
     fn finalize(self) -> Vec<u8> {
         match self {
+            GraviolaDigest::Md5(h) => Digest::finalize(h).to_vec(),
+            GraviolaDigest::Sha1(h) => Digest::finalize(h).to_vec(),
             GraviolaDigest::Sha256(h) => h.finish().as_ref().to_vec(),
             GraviolaDigest::Sha384(h) => h.finish().as_ref().to_vec(),
             GraviolaDigest::Sha512(h) => h.finish().as_ref().to_vec(),
@@ -43,6 +51,8 @@ impl SimpleDigest for GraviolaDigest {
 }
 
 pub enum GraviolaHmac {
+    Sha1(::hmac::Hmac<sha1::Sha1>),
+    Md5(::hmac::Hmac<md5::Md5>),
     Sha256(Hmac<Sha256>),
     Sha384(Hmac<Sha384>),
     Sha512(Hmac<Sha512>),
@@ -51,6 +61,8 @@ pub enum GraviolaHmac {
 impl HmacProvider for GraviolaHmac {
     fn update(&mut self, data: &[u8]) {
         match self {
+            GraviolaHmac::Md5(h) => ::hmac::Mac::update(h, data),
+            GraviolaHmac::Sha1(h) => ::hmac::Mac::update(h, data),
             GraviolaHmac::Sha256(h) => h.update(data),
             GraviolaHmac::Sha384(h) => h.update(data),
             GraviolaHmac::Sha512(h) => h.update(data),
@@ -59,6 +71,8 @@ impl HmacProvider for GraviolaHmac {
 
     fn finalize(self) -> Vec<u8> {
         match self {
+            GraviolaHmac::Md5(h) => ::hmac::Mac::finalize(h).into_bytes().to_vec(),
+            GraviolaHmac::Sha1(h) => ::hmac::Mac::finalize(h).into_bytes().to_vec(),
             GraviolaHmac::Sha256(h) => h.finish().as_ref().to_vec(),
             GraviolaHmac::Sha384(h) => h.finish().as_ref().to_vec(),
             GraviolaHmac::Sha512(h) => h.finish().as_ref().to_vec(),
@@ -72,19 +86,25 @@ impl CryptoProvider for GraviolaProvider {
 
     fn digest(&self, algorithm: HashAlgorithm) -> Self::Digest {
         match algorithm {
+            HashAlgorithm::Md5 => GraviolaDigest::Md5(md5::Md5::default()),
+            HashAlgorithm::Sha1 => GraviolaDigest::Sha1(sha1::Sha1::default()),
             HashAlgorithm::Sha256 => GraviolaDigest::Sha256(Sha256::new()),
             HashAlgorithm::Sha384 => GraviolaDigest::Sha384(Sha384::new()),
             HashAlgorithm::Sha512 => GraviolaDigest::Sha512(Sha512::new()),
-            _ => panic!("Unsupported digest algorithm for Graviola"),
         }
     }
 
     fn hmac(&self, algorithm: HashAlgorithm, key: &[u8]) -> Self::Hmac {
         match algorithm {
+            HashAlgorithm::Md5 => GraviolaHmac::Md5(
+                ::hmac::Hmac::new_from_slice(key).expect("HMAC accepts keys of any length"),
+            ),
+            HashAlgorithm::Sha1 => GraviolaHmac::Sha1(
+                ::hmac::Hmac::new_from_slice(key).expect("HMAC accepts keys of any length"),
+            ),
             HashAlgorithm::Sha256 => GraviolaHmac::Sha256(Hmac::<Sha256>::new(key)),
             HashAlgorithm::Sha384 => GraviolaHmac::Sha384(Hmac::<Sha384>::new(key)),
             HashAlgorithm::Sha512 => GraviolaHmac::Sha512(Hmac::<Sha512>::new(key)),
-            _ => panic!("Unsupported HMAC algorithm for Graviola"),
         }
     }
 

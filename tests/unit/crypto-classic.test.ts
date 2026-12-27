@@ -1,3 +1,7 @@
+import assert from "node:assert/strict";
+import { promisify } from "node:util";
+import { Worker } from "node:worker_threads";
+import { Transform } from "node:stream";
 import defaultCrypto, {
   DiffieHellman,
   DiffieHellmanGroup,
@@ -168,6 +172,98 @@ describe("crypto classic & KeyObject & X509", () => {
     }
     expect(thrown).toBeInstanceOf(RangeError);
     expect(thrown.code).toBe("ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH");
+  });
+
+  it("forks incremental digest state and keeps streams and direct calls consistent", async () => {
+    const root = createHash("sha256").update("prefix");
+    const fork = root.copy().update("A");
+    assert.equal(root.update("B").digest("hex"), hash("sha256", "prefixB"));
+    assert.equal(fork.digest("hex"), hash("sha256", "prefixA"));
+    assert.throws(() => fork.copy(), { code: "ERR_CRYPTO_HASH_FINALIZED" });
+    assert.equal(createHash("shake128", { outputLength: 18 }).update("abc").digest("hex"),
+      "5881092dd818bf5cf8a3ddb793fbcba74097");
+    const hmac = createHmac("md5", "secret");
+    assert.ok(hmac instanceof Transform);
+    const data = new Promise<Buffer>((resolve, reject) => hmac.once("data", resolve).once("error", reject));
+    hmac.write("a");
+    hmac.end("bc");
+    assert.equal((await data).toString("hex"), "d9bf7c3a63eae7031c4e6d7c9b78ba93");
+  });
+
+  it("validates key derivation inputs synchronously, before allocating or scheduling callbacks", () => {
+    const fail = () => assert.fail("invalid parameters must not schedule work");
+    assert.throws(() => hkdf("unknown", "", "", "", 16, fail), { code: "ERR_CRYPTO_INVALID_DIGEST" });
+    assert.throws(() => hkdfSync("sha256", "", "", "é".repeat(513), 8), { code: "ERR_OUT_OF_RANGE" });
+    assert.throws(() => pbkdf2("", "", 1.5, 16, "sha256", fail), { code: "ERR_OUT_OF_RANGE" });
+    assert.throws(() => scrypt("", "", 16, { N: 16, cost: 16 }, fail), { code: "ERR_INCOMPATIBLE_OPTION_PAIR" });
+    assert.throws(() => scryptSync("", "", 16, { N: 1024, r: 8, maxmem: 1024 * 1024 }),
+      { code: "ERR_CRYPTO_INVALID_SCRYPT_PARAMS" });
+    assert.equal(generateKeySync("hmac", { length: 123 }).symmetricKeySize, 15);
+    assert.throws(() => generatePrimeSync(32, { add: 0n }), { code: "ERR_OUT_OF_RANGE" });
+    assert.throws(() => generatePrimeSync(32, { add: 7n, rem: 7n }), { code: "ERR_OUT_OF_RANGE" });
+    assert.throws(() => checkPrimeSync(-1n), { code: "ERR_OUT_OF_RANGE" });
+  });
+
+  it("preserves the selected DH private key and exchanges PKCS8 and SPKI across callbacks", async () => {
+    const group = getDiffieHellman("modp14");
+    const dh = createDiffieHellman(group.getPrime(), group.getGenerator());
+    group.generateKeys();
+    const priv = group.getPrivateKey();
+    dh.setPrivateKey(priv);
+    assert.throws(() => dh.getPublicKey(), { code: "ERR_CRYPTO_INVALID_STATE" });
+    assert.deepEqual(dh.generateKeys(), group.getPublicKey());
+    assert.deepEqual(dh.generateKeys(), group.getPublicKey());
+    assert.deepEqual(dh.getPrivateKey(), priv);
+
+    // The Node 24 option is group, despite groupName in the declarations.
+    const makePair = generateKeyPairSync as (
+      type: "dh", options: { group: string }
+    ) => { privateKey: KeyObject; publicKey: KeyObject };
+    const a = makePair("dh", { group: "modp14" });
+    const b = makePair("dh", { group: "modp14" });
+    const privateKey = createPrivateKey({ key: a.privateKey.export({ type: "pkcs8", format: "der" }),
+      type: "pkcs8", format: "der" });
+    const publicKey = createPublicKey(b.publicKey.export({ type: "spki", format: "pem" }));
+    const result = await new Promise<Buffer>((resolve, reject) => {
+      diffieHellman({ privateKey, publicKey }, (err, bytes) => (err ? reject(err) : resolve(bytes)));
+    });
+    assert.deepEqual(result, diffieHellman({ privateKey: b.privateKey, publicKey: a.publicKey }));
+  });
+
+  it("matches Node authenticated cipher vectors and rejects altered tags", () => {
+    const msg = Buffer.from("hello, Lexe 🌊");
+    const key = Buffer.alloc(16, 7);
+    const nonce = Buffer.alloc(12, 1);
+    const aad = Buffer.from("header");
+    const opts: defaultCrypto.CipherCCMOptions = { authTagLength: 16 };
+    for (const [mode, ciphertext, tag] of [
+      ["aes-128-ccm", "dfaf5812c1981287dde867a13eb0c642", "e000989e071b4d964990ccff646c3875"],
+      ["aes-128-ocb", "178509a067b2e65bb9f6acbbf04dd362", "0edf574688f60d505ee8c6e24973425e"],
+    ] as const) {
+      const cipher = createCipheriv(mode, key, nonce, opts) as defaultCrypto.CipherCCM | defaultCrypto.CipherOCB;
+      cipher.setAAD(aad, { plaintextLength: msg.length });
+      const data = Buffer.concat([cipher.update(msg), cipher.final()]);
+      assert.equal(data.toString("hex"), ciphertext);
+      assert.equal(cipher.getAuthTag().toString("hex"), tag);
+      const bad = cipher.getAuthTag();
+      bad[0] ^= 1;
+      const decipher = createDecipheriv(mode, key, nonce, opts) as defaultCrypto.DecipherCCM | defaultCrypto.DecipherOCB;
+      decipher.setAuthTag(bad);
+      decipher.setAAD(aad, { plaintextLength: msg.length });
+      assert.throws(() => { decipher.update(data); decipher.final(); });
+    }
+  });
+
+  it("retains cipher output encoding state between chunks", () => {
+    const key = Buffer.alloc(32, 2);
+    const iv = Buffer.alloc(16, 3);
+    const cipher = createCipheriv("aes256", key, iv);
+    const encoded = cipher.update("abc".repeat(17), "utf8", "base64") + cipher.final("base64");
+    const decipher = createDecipheriv("aes-256-cbc", key, iv);
+    assert.equal(decipher.update(encoded, "base64", "utf8") + decipher.final("utf8"), "abc".repeat(17));
+    const next = createCipheriv("aes256", key, iv);
+    next.update("abc", "utf8", "base64");
+    assert.throws(() => next.final("hex"), /Cannot change encoding/);
   });
 
   it("supports hkdfSync and async hkdf matching Node output", async () => {
@@ -387,6 +483,19 @@ describe("crypto classic & KeyObject & X509", () => {
     expect(createHmac("sha256", "secret")).toBeInstanceOf(Hmac);
     expect(fips).toBe(0);
     expect(getFips()).toBe(0);
+    if (process.versions.lexe) {
+      if (!require("node:worker_threads").isMainThread) {
+        assert.throws(() => defaultCrypto.setFips(true), { code: "ERR_WORKER_UNSUPPORTED_OPERATION" });
+      }
+      const child = require("node:child_process").spawnSync(process.execPath, ["-e", `
+        const crypto = require("node:crypto");
+        const assert = require("node:assert/strict");
+        crypto.setFips(false);
+        assert.throws(() => crypto.setFips(true), { code: "ERR_CRYPTO_UNSUPPORTED_OPERATION" });
+        assert.equal(crypto.getFips(), 0);
+      `], { encoding: "utf8" });
+      assert.equal(child.status, 0, child.stderr);
+    }
     expect(pseudoRandomBytes(16).length).toBe(16);
     expect(prng(16).length).toBe(16);
     expect(rng(16).length).toBe(16);
@@ -423,6 +532,57 @@ describe("crypto classic & KeyObject & X509", () => {
       });
     });
     expect(asyncScrypt.length).toBe(16);
+  });
+
+  it("preserves key pair results and reports async encoding errors to the callback", async () => {
+    const generate = promisify(generateKeyPair);
+    const pair = await generate("ed25519");
+    const msg = Buffer.from("async");
+    assert(verify(null, msg, pair.publicKey, sign(null, msg, pair.privateKey)));
+    await assert.rejects(generate("ed25519", {
+      privateKeyEncoding: { format: "pem", type: "pkcs8", cipher: "unknown", passphrase: "x" },
+    }));
+  });
+
+  it("preserves RSA-PSS restrictions across DER, public derivation and worker cloning", async () => {
+    const options = {
+      modulusLength: 2048, hashAlgorithm: "sha256", mgf1HashAlgorithm: "sha256", saltLength: 24,
+    };
+    // Node validates saltLength as an integer. Some declarations use string.
+    const generate = generateKeyPairSync as (type: "rsa-pss", opts: typeof options) => {
+      privateKey: KeyObject; publicKey: KeyObject;
+    };
+    const { privateKey } = generate("rsa-pss", options);
+    const imported = createPrivateKey({ key: privateKey.export({ type: "pkcs8", format: "der" }), type: "pkcs8", format: "der" });
+    const pub = createPublicKey(imported);
+    assert.equal(pub.asymmetricKeyDetails?.saltLength, 24);
+    assert.equal(pub.asymmetricKeyType, "rsa-pss");
+    const data = Buffer.from("pss");
+    const signature = sign("sha256", data, { key: imported, saltLength: 32 });
+    assert(verify("sha256", data, { key: pub, saltLength: 32 }, signature));
+    assert.throws(() => sign("sha384", data, imported));
+    assert.throws(() => sign("sha256", data, { key: imported, saltLength: 16 }));
+    const keys = [pub, imported, generateKeySync("aes", { length: 256 })];
+    const roundTrip = await new Promise<KeyObject[]>((resolve, reject) => {
+      const worker = new Worker(`
+        const { parentPort } = require("node:worker_threads");
+        parentPort.once("message", keys => parentPort.postMessage(keys));
+      `, { eval: true });
+      worker.once("error", reject);
+      worker.once("message", resolve);
+      worker.postMessage(keys);
+    });
+    assert.equal(roundTrip.length, keys.length);
+    roundTrip.forEach((key, i) => assert(key instanceof KeyObject && key.equals(keys[i])));
+    assert.throws(() => sign("sha384", data, roundTrip[1]));
+  });
+
+  it("does not widen WebCrypto key permissions through KeyObject.from", () => {
+    const key = createSecretKey(Buffer.alloc(32, 1));
+    const limited = KeyObject.from(key.toCryptoKey("AES-CBC", false, ["encrypt"]));
+    assert.throws(() => limited.export());
+    assert.throws(() => limited.toCryptoKey("AES-CBC", true, ["encrypt"]));
+    assert.throws(() => limited.toCryptoKey("AES-CBC", false, ["decrypt"]));
   });
 
   it("supports generateKey*, generateKeyPair* (including Ed448/X448 & passphrase export)", async () => {
@@ -569,4 +729,22 @@ describe("crypto classic & KeyObject & X509", () => {
     expect(getCipherInfo("chacha20-poly1305")?.nid).toBe(1018);
     expect(getCipherInfo(901)?.name).toBe("id-aes256-gcm");
   });
+});
+
+it("matches Node AES wrap output and validates the supplied IV on unwrap", () => {
+  // The padded and unpadded vectors come from the pinned Node reference.
+  for (const [name, width, input, hex] of [
+    ["aes128-wrap", 8, "hello world here", "cf9592467c97f882cac3850f563c7f624392d9209554fd6f"],
+    ["id-aes128-wrap-pad", 4, "hello world here?", "c6e036ef800d08f6d8a4d6450a0a978a30eb2c623edc9a24d9eedbd4bc22db1e"],
+  ] as const) {
+    const key = Buffer.alloc(16, 1);
+    const iv = Buffer.alloc(width, 2);
+    const wrapped = createCipheriv(name, key, iv).update(input);
+    assert.equal(wrapped.toString("hex"), hex);
+    assert.equal(createDecipheriv(name, key, iv).update(wrapped).toString(), input);
+    assert.throws(() => createDecipheriv(name, key, Buffer.alloc(width, 3)).update(wrapped));
+    assert.throws(() => createCipheriv(name, key, iv.subarray(1)), { code: "ERR_CRYPTO_INVALID_IV" });
+    wrapped[0] ^= 1;
+    assert.throws(() => createDecipheriv(name, key, iv).update(wrapped));
+  }
 });

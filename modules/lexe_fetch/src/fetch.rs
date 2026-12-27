@@ -917,10 +917,10 @@ fn fetch_blob_url<'js>(
 
     let (raw_bytes, mime_type) = if let Ok(blob) = Class::<Blob>::from_value(&entry) {
         let b = blob.borrow();
-        (b.get_bytes(), b.mime_type())
+        (b.get_bytes(ctx)?, b.mime_type())
     } else if let Ok(file) = Class::<File>::from_value(&entry) {
         let f = file.borrow();
-        (f.get_blob().get_bytes(), f.mime_type())
+        (f.get_blob().get_bytes(ctx)?, f.mime_type())
     } else {
         return Err(Exception::throw_type(
             ctx,
@@ -1254,7 +1254,7 @@ fn get_fetch_options<'js>(
                         if !blob.mime_type().is_empty() {
                             inferred_content_type = Some(blob.mime_type());
                         }
-                        let typed_array = bytes_to_typed_array(ctx.clone(), &blob.get_bytes())?;
+                        let typed_array = bytes_to_typed_array(ctx.clone(), &blob.get_bytes(ctx)?)?;
                         ObjectBytes::from(ctx, &typed_array)?
                     } else if let Ok(file) = Class::<File>::from_value(&body_opt) {
                         let file = file.borrow();
@@ -1262,7 +1262,7 @@ fn get_fetch_options<'js>(
                             inferred_content_type = Some(file.mime_type());
                         }
                         let typed_array =
-                            bytes_to_typed_array(ctx.clone(), &file.get_blob().get_bytes())?;
+                            bytes_to_typed_array(ctx.clone(), &file.get_blob().get_bytes(ctx)?)?;
                         ObjectBytes::from(ctx, &typed_array)?
                     } else if let Ok(fd) = Class::<FormData>::from_value(&body_opt) {
                         let fd = fd.borrow();
@@ -1381,7 +1381,7 @@ mod tests {
         feature = "tls-aws-lc",
         all(feature = "tls-graviola", target_arch = "x86_64")
     ))]
-    use lexe_http::HttpsModule;
+    use lexe_http::{HttpModule, HttpsModule};
     use lexe_test::test_async_with;
     #[cfg(any(
         feature = "tls-ring",
@@ -1784,18 +1784,37 @@ mod tests {
         feature = "tls-aws-lc",
         all(feature = "tls-graviola", target_arch = "x86_64")
     ))]
+    fn register_https(m: lexe_test_net::ModuleBuilder) -> lexe_test_net::ModuleBuilder {
+        m.with_global(|ctx| {
+            // The workspace build already registers fetch via the default
+            // builder. The standalone test build enables fewer modules.
+            if !ctx
+                .globals()
+                .contains_key(crate::RESPONSE_BRAND_CHECK_KEY)?
+            {
+                crate::init(ctx)?;
+            }
+            Ok(())
+        })
+        .with_module(lexe_net::NetModule)
+        .with_module(lexe_tls::TlsModule)
+        .with_module(HttpModule)
+        .with_module(HttpsModule)
+    }
+
+    #[cfg(any(
+        feature = "tls-ring",
+        feature = "tls-aws-lc",
+        all(feature = "tls-graviola", target_arch = "x86_64")
+    ))]
     #[tokio::test]
     async fn test_fetch_tls() {
         let mock_server = lexe_test_tls::MockServer::start().await.unwrap();
         let addr = mock_server.address().to_string();
         let ca = mock_server.ca().to_string();
 
-        test_async_with(|ctx| {
+        lexe_test_net::test_with_net(register_https, |ctx| {
             Box::pin(async move {
-                crate::init(&ctx).unwrap();
-                ModuleEvaluator::eval_rust::<HttpsModule>(ctx.clone(), "https")
-                    .await
-                    .unwrap();
                 let module = ModuleEvaluator::eval_js(
                     ctx.clone(),
                     "test",
@@ -1836,12 +1855,8 @@ mod tests {
         let mock_server = lexe_test_tls::MockServer::start().await.unwrap();
         let addr = mock_server.address().to_string();
 
-        test_async_with(|ctx| {
+        lexe_test_net::test_with_net(register_https, |ctx| {
             Box::pin(async move {
-                crate::init(&ctx).unwrap();
-                ModuleEvaluator::eval_rust::<HttpsModule>(ctx.clone(), "https")
-                    .await
-                    .unwrap();
                 let module = ModuleEvaluator::eval_js(
                     ctx.clone(),
                     "test",

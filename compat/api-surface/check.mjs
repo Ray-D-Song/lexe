@@ -44,12 +44,14 @@ export function compareApiSurface(nodePayload, lexePayload, allowlist) {
       failures.push(`[${modName}] ESM import("node:${modName}") failed in Lexe: ${lm.esmError ?? "unknown error"}`);
     }
 
-    // Callable CJS modules have properties such as name and prototype that
-    // aren't named exports. Compare their public ESM names directly to Node.
-    if (nm.cjs?.kind === "function" && nm.esmLoaded && lm.esmLoaded) {
+    // Check Node's public ESM names directly, including object modules.
+    // A module cannot hide a missing name by changing CJS enumerability.
+    if (nm.esmLoaded && lm.esmLoaded) {
       const names = new Set(lm.esmKeys);
       for (const key of nm.esmKeys) {
-        if (!names.has(key)) failures.push(`[${modName}] missing Node ESM export "${key}"`);
+        const absentFromBoth = nm.cjs?.kind !== "function" &&
+          entry.missingExports?.includes(key) && !Object.hasOwn(lm.cjs?.keys ?? {}, key);
+        if (!names.has(key) && !absentFromBoth) failures.push(`[${modName}] missing Node ESM export "${key}"`);
       }
     }
 

@@ -1,0 +1,207 @@
+--- lib/internal/streams/end-of-stream.js
++++ lib/internal/streams/end-of-stream.js
+@@ -175,5 +175,6 @@
+     !readable &&
+     (!willEmitClose || isReadable(stream)) &&
+-    (writableFinished || isWritable(stream) === false)
++    (writableFinished || isWritable(stream) === false) &&
++    (wState?.pendingcb === undefined || wState.pendingcb === 0)
+   ) {
+     process.nextTick(onclosed)
+--- lib/internal/streams/readable.js
++++ lib/internal/streams/readable.js
+@@ -54,9 +54,11 @@
+ const BufferList = require('./buffer_list')
+ const destroyImpl = require('./destroy')
+-const { getHighWaterMark, getDefaultHighWaterMark } = require('./state')
++const { getHighWaterMark, getDefaultHighWaterMark, kPipelineSources } = require('./state')
++const kPendingFailure = Symbol('kPendingFailure')
+ const {
+   aggregateTwoErrors,
+   codes: {
+     ERR_INVALID_ARG_TYPE,
++    ERR_UNKNOWN_ENCODING,
+     ERR_METHOD_NOT_IMPLEMENTED,
+     ERR_OUT_OF_RANGE,
+@@ -191,4 +193,5 @@
+   // Everything else in the universe uses 'utf8', though.
+   this.defaultEncoding = (options && options.defaultEncoding) || 'utf8'
++  if (!Buffer.isEncoding(this.defaultEncoding)) throw new ERR_UNKNOWN_ENCODING(this.defaultEncoding)
+ 
+   // Ref the piped dest which we need a drain event on it
+@@ -270,9 +273,9 @@
+     } else if (chunk instanceof Buffer) {
+       encoding = ''
+-    } else if (Stream._isUint8Array(chunk)) {
++    } else if (ArrayBuffer.isView(chunk)) {
+       chunk = Stream._uint8ArrayToBuffer(chunk)
+       encoding = ''
+     } else if (chunk != null) {
+-      err = new ERR_INVALID_ARG_TYPE('chunk', ['string', 'Buffer', 'Uint8Array'], chunk)
++      err = new ERR_INVALID_ARG_TYPE('chunk', ['string', 'Buffer', 'TypedArray', 'DataView'], chunk)
+     }
+   }
+@@ -398,4 +401,5 @@
+   }
+   const state = this._readableState
++  if (state[kPendingFailure]) return null
+   const nOrig = n
+ 
+@@ -553,4 +557,7 @@
+   if (!state.destroyed && !state.errored && (state.length || state.ended)) {
+     stream.emit('readable')
++    if (state.readableListening && !stream.listenerCount('readable')) {
++      process.nextTick(updateReadableListening, stream)
++    }
+     state.emittedReadable = false
+   }
+@@ -705,8 +712,21 @@
+   function ondata(chunk) {
+     debug('ondata')
+-    const ret = dest.write(chunk)
+-    debug('dest.write', ret)
+-    if (ret === false) {
+-      pause()
++    try {
++      if (dest.write(chunk) === false) {
++        pause()
++        // A synchronous write error is reported on the next tick. Do not
++        // fill every upstream transform while that error waits for delivery.
++        // Ordinary pipe() and successful writes retain normal backpressure.
++        const inputs = pipeOpts && pipeOpts[kPipelineSources]
++        if (inputs && dest._writableState?.errored) {
++          for (const input of inputs) input[kPendingFailure] = true
++          process.nextTick(() => {
++            for (const input of inputs) delete input[kPendingFailure]
++          })
++        }
++      }
++    } catch (error) {
++      if (typeof dest.destroy !== 'function') throw error
++      dest.destroy(error)
+     }
+   }
+@@ -813,10 +833,16 @@
+ // Ensure readable listeners eventually get something.
+ Readable.prototype.on = function (ev, fn) {
+-  const res = Stream.prototype.on.call(this, ev, fn)
++  return afterAdd.call(this, ev, Stream.prototype.on.call(this, ev, fn))
++}
++// Lexe's native once registers directly instead of dispatching to .on().
++Readable.prototype.once = function (ev, fn) {
++  return afterAdd.call(this, ev, Stream.prototype.once.call(this, ev, fn))
++}
++function afterAdd(ev, res) {
+   const state = this._readableState
+   if (ev === 'data') {
+     // Update readableListening so that resume() may be a no-op
+     // a few lines down. This is needed to support once('readable').
+-    state.readableListening = this.listenerCount('readable') > 0
++    if (this.listenerCount('readable') > 0) state.readableListening = true
+ 
+     // Try start flowing on next tick if stream isn't explicitly paused.
+--- lib/internal/streams/writable.js
++++ lib/internal/streams/writable.js
+@@ -112,4 +112,5 @@
+   // Everything else in the universe uses 'utf8', though.
+   this.defaultEncoding = (options && options.defaultEncoding) || 'utf8'
++  if (!Buffer.isEncoding(this.defaultEncoding)) throw new ERR_UNKNOWN_ENCODING(this.defaultEncoding)
+ 
+   // Not an actual buffer we keep track of, but a measurement
+@@ -248,13 +249,12 @@
+   if (typeof encoding === 'function') {
+     cb = encoding
+-    encoding = state.defaultEncoding
+-  } else {
+-    if (!encoding) encoding = state.defaultEncoding
+-    else if (encoding !== 'buffer' && !Buffer.isEncoding(encoding)) throw new ERR_UNKNOWN_ENCODING(encoding)
+-    if (typeof cb !== 'function') cb = nop
+-  }
++    encoding = undefined
++  }
++  if (typeof cb !== 'function') cb = nop
+   if (chunk === null) {
+     throw new ERR_STREAM_NULL_VALUES()
+   } else if (!state.objectMode) {
++    if (!encoding) encoding = state.defaultEncoding
++    else if (encoding !== 'buffer' && !Buffer.isEncoding(encoding)) throw new ERR_UNKNOWN_ENCODING(encoding)
+     if (typeof chunk === 'string') {
+       if (state.decodeStrings !== false) {
+@@ -264,9 +264,9 @@
+     } else if (chunk instanceof Buffer) {
+       encoding = 'buffer'
+-    } else if (Stream._isUint8Array(chunk)) {
++    } else if (ArrayBuffer.isView(chunk)) {
+       chunk = Stream._uint8ArrayToBuffer(chunk)
+       encoding = 'buffer'
+     } else {
+-      throw new ERR_INVALID_ARG_TYPE('chunk', ['string', 'Buffer', 'Uint8Array'], chunk)
++      throw new ERR_INVALID_ARG_TYPE('chunk', ['string', 'Buffer', 'TypedArray', 'DataView'], chunk)
+     }
+   }
+@@ -430,5 +430,5 @@
+   while (count-- > 0) {
+     state.pendingcb--
+-    cb()
++    cb(null)
+   }
+   if (state.destroyed) {
+@@ -594,5 +594,5 @@
+   function onFinish(err) {
+     if (called) {
+-      errorOrDestroy(stream, err !== null && err !== undefined ? err : ERR_MULTIPLE_CALLBACK())
++      errorOrDestroy(stream, err !== null && err !== undefined ? err : new ERR_MULTIPLE_CALLBACK())
+       return
+     }
+@@ -664,5 +664,5 @@
+   const onfinishCallbacks = state[kOnFinished].splice(0)
+   for (let i = 0; i < onfinishCallbacks.length; i++) {
+-    onfinishCallbacks[i]()
++    onfinishCallbacks[i](null)
+   }
+   stream.emit('finish')
+--- lib/internal/streams/state.js
++++ lib/internal/streams/state.js
+@@ -34,4 +34,5 @@
+ }
+ module.exports = {
++  kPipelineSources: Symbol('kPipelineSources'),
+   getHighWaterMark,
+   getDefaultHighWaterMark,
+--- lib/internal/streams/pipeline.js
++++ lib/internal/streams/pipeline.js
+@@ -35,4 +35,5 @@
+   isReadableFinished
+ } = require('./utils')
++const { kPipelineSources } = require('./state')
+ const AbortController = globalThis.AbortController || require('abort-controller').AbortController
+ let PassThrough
+@@ -195,4 +196,5 @@
+   let value
+   const destroys = []
++  const inputs = []
+   let finishCount = 0
+   function finish(err) {
+@@ -336,7 +338,6 @@
+       if (isReadableNodeStream(ret)) {
+         finishCount += 2
+-        const cleanup = pipe(ret, stream, finish, {
+-          end
+-        })
++        if (ret._readableState) inputs.push(ret._readableState)
++        const cleanup = pipe(ret, stream, finish, { end, inputs })
+         if (isReadable(stream) && isLastStream) {
+           lastStreamCleanup.push(cleanup)
+@@ -397,5 +398,5 @@
+   return ret
+ }
+-function pipe(src, dst, finish, { end }) {
++function pipe(src, dst, finish, { end, inputs }) {
+   let ended = false
+   dst.on('close', () => {
+@@ -406,4 +407,5 @@
+   })
+   src.pipe(dst, {
++    [kPipelineSources]: inputs,
+     end: false
+   }) // If end is true we already will have a listener to end dst.

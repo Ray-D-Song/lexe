@@ -79,7 +79,8 @@ it("should handle cyclic requires", () => {
   const a = _require(`${CWD}/fixtures/a.js`);
   const b = _require(`${CWD}/fixtures/b.js`);
 
-  expect(a.done).toEqual(b.done);
+  expect(a.done).toBe(true);
+  expect(b.done).toBe(true);
 });
 
 it("should provide module-local __filename and __dirname for CommonJS modules", () => {
@@ -204,7 +205,7 @@ it("require `hono/utils/url` module element", () => {
 
 it("regression testing for issue #903", () => {
   expect(() => _require(`${CWD}/fixtures/test903/foo.mjs`)).toThrow(
-    /Error resolving module /
+    /Cannot find module .*bar\.mjs/
   );
 });
 

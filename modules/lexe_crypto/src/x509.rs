@@ -3,8 +3,6 @@
 
 //! Node-compatible `X509Certificate`.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
 use const_oid::db::{rfc5912, rfc8410};
 use der::{Decode, Encode};
 use lexe_buffer::Buffer;
@@ -15,12 +13,7 @@ use rquickjs::{
     function::{Constructor, Opt},
     Class, Ctx, Exception, JsLifetime, Object, Result, Value,
 };
-use x509_cert::{
-    ext::pkix::{name::GeneralName, BasicConstraints, SubjectAltName},
-    name::Name,
-    time::Time,
-    Certificate,
-};
+use x509_cert::{ext::pkix::BasicConstraints, time::Time, Certificate};
 
 use crate::{
     classic::{verify_material_bytes, DsaEncoding},
@@ -38,6 +31,8 @@ use crate::{
 pub struct X509Certificate {
     #[qjs(skip_trace)]
     cert: Certificate,
+    #[qjs(skip_trace)]
+    names: lexe_x509::CertificateNames,
     raw_der: Vec<u8>,
 }
 
@@ -51,18 +46,6 @@ fn format_colon_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02X}");
     }
     out
-}
-
-fn format_x509_name(name: &Name) -> String {
-    let mut parts = Vec::new();
-    for rdn in name.iter_rdn() {
-        let mut rdn_parts = Vec::new();
-        for atv in rdn.iter() {
-            rdn_parts.push(atv.to_string());
-        }
-        parts.push(rdn_parts.join("+"));
-    }
-    parts.join("\n")
 }
 
 fn month_abbr(m: u8) -> &'static str {
@@ -100,44 +83,6 @@ fn time_to_js_date<'js>(ctx: &Ctx<'js>, time: &Time) -> Result<Value<'js>> {
     let ms = time.to_unix_duration().as_millis() as f64;
     let date_ctor: Constructor = ctx.globals().get("Date")?;
     date_ctor.construct((ms,))
-}
-
-fn format_san_entries(cert: &Certificate) -> Option<Vec<(String, String)>> {
-    let Ok(Some((_, san))) = cert.tbs_certificate().get_extension::<SubjectAltName>() else {
-        return None;
-    };
-    let mut entries = Vec::new();
-    for name in &san.0 {
-        match name {
-            GeneralName::DnsName(s) => entries.push(("DNS".to_string(), s.as_str().to_string())),
-            GeneralName::Rfc822Name(s) => {
-                entries.push(("email".to_string(), s.as_str().to_string()))
-            },
-            GeneralName::UniformResourceIdentifier(s) => {
-                entries.push(("URI".to_string(), s.as_str().to_string()))
-            },
-            GeneralName::IpAddress(oct) => {
-                let b = oct.as_bytes();
-                let ip = if b.len() == 4 {
-                    IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3])).to_string()
-                } else if b.len() == 16 {
-                    let arr: [u8; 16] = b.try_into().unwrap();
-                    IpAddr::V6(Ipv6Addr::from(arr)).to_string()
-                } else {
-                    format_colon_hex(b)
-                };
-                entries.push(("IP Address".to_string(), ip));
-            },
-            GeneralName::DirectoryName(dn) => {
-                entries.push(("DirName".to_string(), dn.to_string()));
-            },
-            GeneralName::RegisteredId(oid) => {
-                entries.push(("Registered ID".to_string(), oid.to_string()));
-            },
-            _ => {},
-        }
-    }
-    Some(entries)
 }
 
 fn match_hostname(pattern: &str, host: &str, allow_wildcards: bool) -> bool {
@@ -184,7 +129,12 @@ impl X509Certificate {
         let raw_der = cert.to_der().map_err(|e| {
             Exception::throw_message(&ctx, &format!("Failed to encode certificate DER: {e}"))
         })?;
-        Ok(Self { cert, raw_der })
+        let names = lexe_x509::names(&raw_der).or_throw(&ctx)?;
+        Ok(Self {
+            cert,
+            raw_der,
+            names,
+        })
     }
 
     #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
@@ -199,12 +149,12 @@ impl X509Certificate {
 
     #[qjs(get)]
     pub fn subject(&self) -> String {
-        format_x509_name(self.cert.tbs_certificate().subject())
+        self.names.subject.clone()
     }
 
     #[qjs(get)]
     pub fn issuer(&self) -> String {
-        format_x509_name(self.cert.tbs_certificate().issuer())
+        self.names.issuer.clone()
     }
 
     #[qjs(get, rename = "serialNumber")]
@@ -288,18 +238,20 @@ impl X509Certificate {
     }
 
     #[qjs(get, rename = "subjectAltName")]
-    pub fn subject_alt_name<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        match format_san_entries(&self.cert) {
-            Some(entries) if !entries.is_empty() => {
-                let s = entries
-                    .into_iter()
-                    .map(|(k, v)| format!("{k}:{v}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                Ok(rquickjs::String::from_str(ctx, &s)?.into_value())
-            },
-            _ => Ok(Value::new_undefined(ctx)),
-        }
+    pub fn subject_alt_name(&self) -> Option<String> {
+        self.names.alt.clone()
+    }
+
+    #[qjs(get, rename = "infoAccess")]
+    pub fn info_access(&self) -> Option<String> {
+        self.names.info_access.clone()
+    }
+
+    #[qjs(rename = "toLegacyObject")]
+    pub fn to_legacy_object<'js>(&self, ctx: Ctx<'js>) -> Result<Object<'js>> {
+        lexe_x509::parse_cert_der(&self.raw_der)
+            .or_throw(&ctx)?
+            .to_js_object(&ctx)
     }
 
     #[qjs(rename = "checkHost")]
@@ -310,33 +262,27 @@ impl X509Certificate {
         options: Opt<Value<'js>>,
     ) -> Result<Value<'js>> {
         let mut allow_wildcards = true;
-        let mut use_subject_cn = true;
+        let mut use_subject_cn = self.names.dns.is_empty();
         if let Some(opt_val) = options.0 {
             if let Some(obj) = opt_val.as_object() {
                 if let Ok(Some(w)) = obj.get::<_, Option<bool>>("wildcards") {
                     allow_wildcards = w;
                 }
                 if let Ok(Some(s)) = obj.get::<_, Option<String>>("subject") {
-                    use_subject_cn = s != "never";
+                    use_subject_cn = match s.as_str() {
+                        "never" => false,
+                        "always" => true,
+                        _ => use_subject_cn,
+                    };
                 }
             }
         }
 
-        if let Some(entries) = format_san_entries(&self.cert) {
-            let mut has_dns_san = false;
-            for (kind, val) in &entries {
-                if kind == "DNS" {
-                    has_dns_san = true;
-                    if match_hostname(val, &name, allow_wildcards) {
-                        return Ok(rquickjs::String::from_str(ctx, val)?.into_value());
-                    }
-                }
-            }
-            if has_dns_san {
-                return Ok(Value::new_undefined(ctx));
+        for dns in &self.names.dns {
+            if match_hostname(dns, &name, allow_wildcards) {
+                return Ok(rquickjs::String::from_str(ctx, dns)?.into_value());
             }
         }
-
         if use_subject_cn {
             if let Ok(Some(cn)) = self.cert.tbs_certificate().subject().common_name() {
                 let cn_str = cn.value();

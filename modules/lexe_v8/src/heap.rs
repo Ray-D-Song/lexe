@@ -302,6 +302,24 @@ pub fn write_heap_snapshot(ctx: Ctx<'_>, filename: Opt<String>) -> Result<String
     result.map_err(|e| Exception::throw_message(&ctx, &format!("heap snapshot: {e}")))
 }
 
+/// Invoked synchronously by the owning interpreter with no pending exception.
+/// Snapshot failures must not replace the original allocation/termination error.
+unsafe extern "C" fn near_limit(raw: *mut qjs::JSContext) {
+    use rquickjs::CatchResultExt;
+    let ctx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+    match write_heap_snapshot(ctx.clone(), Opt(None)).catch(&ctx) {
+        Ok(path) => eprintln!("Wrote snapshot to {path}"),
+        Err(error) => eprintln!("Could not write near-limit heap snapshot: {error}"),
+    }
+}
+
+pub fn set_near_limit(ctx: Ctx<'_>, limit: u32) {
+    unsafe {
+        let rt = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+        qjs::JS_SetNearHeapLimitCallback(rt, limit, Some(near_limit));
+    }
+}
+
 pub const SNAPSHOT_STREAM_FACTORY: &str = r#"(write) => function getHeapSnapshot() {
   const fs = require('node:fs');
   const os = require('node:os');

@@ -164,7 +164,9 @@ pub(crate) const CREATE_WRITE_STREAM_IMPL_JS: &str = r#"(function createWriteStr
       emitClose,
       construct(cb) {
         // Finish opening before servicing reads, writes or a queued destroy.
-        if (signal?.aborted) return cb(makeAbortError(signal));
+        // Abort may already have queued destroy(err) before _construct.
+        // Do not turn that single cancellation into an AggregateError.
+        if (signal?.aborted) return cb(stream.destroyed ? undefined : makeAbortError(signal));
         ensureOpen().then(() => cb(), cb);
       },
       write(chunk, enc, cb) {

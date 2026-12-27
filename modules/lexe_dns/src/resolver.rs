@@ -9,10 +9,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV
 use std::rc::Rc;
 use std::result::Result as StdResult;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, RwLock};
 use std::task::{Poll, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use lexe_utils::{
+    perf::{self, PerfEntryKind},
+    time,
+};
 use rquickjs::function::Opt;
 use rquickjs::{Array, ArrayBuffer, Ctx, Exception, Object, Promise, Result, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -25,13 +29,6 @@ use crate::wire::{
 };
 
 static NEXT_TX_ID: AtomicU16 = AtomicU16::new(1);
-
-static DEFAULT_RESOLVER: LazyLock<Arc<ResolverState>> =
-    LazyLock::new(|| Arc::new(ResolverState::new(5000, 4)));
-
-pub fn default_resolver_state() -> Arc<ResolverState> {
-    Arc::clone(&DEFAULT_RESOLVER)
-}
 
 /// Throw a JS `TypeError` (or `RangeError` if specified) with a Node error `code`.
 pub(crate) fn throw_coded_error(
@@ -151,7 +148,7 @@ pub fn parse_server(s: &str) -> StdResult<SocketAddr, String> {
         if let Some((ip_part, rest)) = after_open.split_once(']') {
             let ip: Ipv6Addr = ip_part
                 .parse()
-                .map_err(|_| format!("Invalid IP address: '{s}'"))?;
+                .map_err(|_| format!("Invalid IP address: {s}"))?;
             if rest.is_empty() {
                 return Ok(SocketAddr::new(IpAddr::V6(ip), 53));
             }
@@ -160,11 +157,11 @@ pub fn parse_server(s: &str) -> StdResult<SocketAddr, String> {
                     .parse()
                     .ok()
                     .filter(|&p| p > 0)
-                    .ok_or_else(|| format!("Invalid IP address: '{s}'"))?;
+                    .ok_or_else(|| format!("Invalid IP address: {s}"))?;
                 return Ok(SocketAddr::new(IpAddr::V6(ip), port));
             }
         }
-        return Err(format!("Invalid IP address: '{s}'"));
+        return Err(format!("Invalid IP address: {s}"));
     }
 
     // IPv4:port
@@ -174,12 +171,12 @@ pub fn parse_server(s: &str) -> StdResult<SocketAddr, String> {
                 .parse()
                 .ok()
                 .filter(|&p| p > 0)
-                .ok_or_else(|| format!("Invalid IP address: '{s}'"))?;
+                .ok_or_else(|| format!("Invalid IP address: {s}"))?;
             return Ok(SocketAddr::new(IpAddr::V4(ip), port));
         }
     }
 
-    Err(format!("Invalid IP address: '{s}'"))
+    Err(format!("Invalid IP address: {s}"))
 }
 
 pub struct ResolverState {
@@ -241,6 +238,15 @@ impl ResolverState {
         hostname: &str,
         qtype: u16,
     ) -> StdResult<Vec<DnsRecord>, DnsWireError> {
+        // Never leak special-use onion names to configured DNS servers.
+        if hostname
+            .trim_end_matches('.')
+            .rsplit('.')
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("onion"))
+        {
+            return Err(DnsWireError::NotFound);
+        }
         let servers = {
             let guard = self.servers.read().unwrap_or_else(|e| e.into_inner());
             guard.clone()
@@ -407,6 +413,8 @@ pub fn rrtype_from_str(rrtype: &str) -> Option<(u16, &'static str)> {
 }
 
 /// Convert decoded DNS records to the exact JS shape expected by Node.js v24.
+// rquickjs 0.12 round-trips u32 through i32, which changes the sign of
+// large serials and TTLs. All 32-bit DNS fields fit exactly in a JS Number.
 pub fn records_to_js<'js>(
     ctx: &Ctx<'js>,
     records: Vec<DnsRecord>,
@@ -428,11 +436,11 @@ pub fn records_to_js<'js>(
                 let obj = Object::new(ctx.clone())?;
                 obj.set("nsname", nsname)?;
                 obj.set("hostmaster", hostmaster)?;
-                obj.set("serial", serial)?;
-                obj.set("refresh", refresh)?;
-                obj.set("retry", retry)?;
-                obj.set("expire", expire)?;
-                obj.set("minttl", minttl)?;
+                obj.set("serial", f64::from(serial))?;
+                obj.set("refresh", f64::from(refresh))?;
+                obj.set("retry", f64::from(retry))?;
+                obj.set("expire", f64::from(expire))?;
+                obj.set("minttl", f64::from(minttl))?;
                 return Ok(obj.into_value());
             }
         }
@@ -454,7 +462,7 @@ pub fn records_to_js<'js>(
                 if ttl {
                     let obj = Object::new(ctx.clone())?;
                     obj.set("address", address.to_string())?;
-                    obj.set("ttl", rttl)?;
+                    obj.set("ttl", f64::from(rttl))?;
                     arr.set(idx, obj)?;
                 } else {
                     arr.set(idx, address.to_string())?;
@@ -465,7 +473,7 @@ pub fn records_to_js<'js>(
                 if ttl {
                     let obj = Object::new(ctx.clone())?;
                     obj.set("address", address.to_string())?;
-                    obj.set("ttl", rttl)?;
+                    obj.set("ttl", f64::from(rttl))?;
                     arr.set(idx, obj)?;
                 } else {
                     arr.set(idx, address.to_string())?;
@@ -560,12 +568,12 @@ fn any_record_to_js<'js>(ctx: &Ctx<'js>, rec: DnsRecord) -> Result<Value<'js>> {
     match rec {
         DnsRecord::A { address, ttl } => {
             obj.set("address", address.to_string())?;
-            obj.set("ttl", ttl)?;
+            obj.set("ttl", f64::from(ttl))?;
             obj.set("type", "A")?;
         },
         DnsRecord::Aaaa { address, ttl } => {
             obj.set("address", address.to_string())?;
-            obj.set("ttl", ttl)?;
+            obj.set("ttl", f64::from(ttl))?;
             obj.set("type", "AAAA")?;
         },
         DnsRecord::Cname(v) => {
@@ -616,11 +624,11 @@ fn any_record_to_js<'js>(ctx: &Ctx<'js>, rec: DnsRecord) -> Result<Value<'js>> {
         } => {
             obj.set("nsname", nsname)?;
             obj.set("hostmaster", hostmaster)?;
-            obj.set("serial", serial)?;
-            obj.set("refresh", refresh)?;
-            obj.set("retry", retry)?;
-            obj.set("expire", expire)?;
-            obj.set("minttl", minttl)?;
+            obj.set("serial", f64::from(serial))?;
+            obj.set("refresh", f64::from(refresh))?;
+            obj.set("retry", f64::from(retry))?;
+            obj.set("expire", f64::from(expire))?;
+            obj.set("minttl", f64::from(minttl))?;
             obj.set("type", "SOA")?;
         },
         DnsRecord::Naptr {
@@ -683,6 +691,34 @@ impl PendingQueries {
     }
 }
 
+/// getHostByAddr consults the system hosts file before requesting PTR
+/// records. Do not use getnameinfo for a miss: that would bypass setServers.
+#[cfg(unix)]
+fn hosts_names(ip: IpAddr) -> Vec<DnsRecord> {
+    let mut names = Vec::new();
+    if let Ok(hosts) = std::fs::read_to_string("/etc/hosts") {
+        for line in hosts.lines() {
+            let mut fields = line
+                .split('#')
+                .next()
+                .unwrap_or_default()
+                .split_whitespace();
+            if fields.next().and_then(|text| text.parse::<IpAddr>().ok()) != Some(ip) {
+                continue;
+            }
+            for name in fields {
+                if !names
+                    .iter()
+                    .any(|item| matches!(item, DnsRecord::Ptr(n) if n.eq_ignore_ascii_case(name)))
+                {
+                    names.push(DnsRecord::Ptr(name.to_owned()));
+                }
+            }
+        }
+    }
+    names
+}
+
 struct Query {
     pending: Rc<RefCell<PendingQueries>>,
     id: u64,
@@ -691,11 +727,9 @@ struct Query {
 impl Query {
     async fn run(
         self,
-        state: &ResolverState,
-        name: &str,
-        qtype: u16,
+        query: impl Future<Output = StdResult<Vec<DnsRecord>, DnsWireError>>,
     ) -> StdResult<Vec<DnsRecord>, DnsWireError> {
-        let mut lookup = std::pin::pin!(state.query(name, qtype));
+        let mut lookup = std::pin::pin!(query);
         poll_fn(|cx| {
             let mut pending = self.pending.borrow_mut();
             let cancelled = self.id < pending.cancel_before;
@@ -733,6 +767,9 @@ pub struct NativeResolver {
     state: Arc<ResolverState>,
     #[qjs(skip_trace)]
     pending: Rc<RefCell<PendingQueries>>,
+    #[cfg(unix)]
+    #[qjs(skip_trace)]
+    custom_servers: std::cell::Cell<bool>,
 }
 
 impl NativeResolver {
@@ -741,6 +778,8 @@ impl NativeResolver {
         Self {
             state,
             pending: Rc::default(),
+            #[cfg(unix)]
+            custom_servers: std::cell::Cell::new(false),
         }
     }
 
@@ -795,6 +834,8 @@ impl NativeResolver {
         self.state
             .set_servers(&items)
             .map_err(|msg| throw_coded_error(&ctx, "TypeError", "ERR_INVALID_IP_ADDRESS", &msg))?;
+        #[cfg(unix)]
+        self.custom_servers.set(true);
         Ok(())
     }
 
@@ -890,9 +931,32 @@ impl NativeResolver {
         };
         let state = Arc::clone(&self.state);
         let request = self.register();
+        let start = perf::has_observers(perf::rt_key_for_ctx(&ctx), PerfEntryKind::Dns)
+            .then(time::monotonic_elapsed_ms);
+        let ttl = ttl.0.unwrap_or(false);
         Promise::wrap_future(&ctx.clone(), async move {
-            match request.run(&state, &host, qtype).await {
-                Ok(records) => records_to_js(&ctx, records, qtype, ttl.0.unwrap_or(false)),
+            match request.run(state.query(&host, qtype)).await {
+                Ok(records) => {
+                    let result = records_to_js(&ctx, records, qtype, ttl)?;
+                    if let Some(start) = start {
+                        let duration = (time::monotonic_elapsed_ms() - start).max(0.0);
+                        perf::emit_node_entry(
+                            &ctx,
+                            PerfEntryKind::Dns,
+                            syscall,
+                            start,
+                            duration,
+                            |ctx| {
+                                let detail = Object::new(ctx.clone())?;
+                                detail.set("host", host)?;
+                                detail.set("ttl", ttl)?;
+                                detail.set("result", result.clone())?;
+                                Ok(detail.into_value())
+                            },
+                        );
+                    }
+                    Ok(result)
+                },
                 Err(err) => Err(throw_dns_error(&ctx, err.code(), syscall, Some(&host))),
             }
         })
@@ -912,10 +976,24 @@ impl NativeResolver {
             .parse()
             .map_err(|_| throw_dns_error(&ctx, "EINVAL", "getHostByAddr", Some(&ip_raw)))?;
         let arpa = reverse_ip_to_arpa(parsed);
+        #[cfg(unix)]
+        let use_hosts = !self.custom_servers.get();
         let state = Arc::clone(&self.state);
         let request = self.register();
         Promise::wrap_future(&ctx.clone(), async move {
-            match request.run(&state, &arpa, TYPE_PTR).await {
+            let reverse = async {
+                #[cfg(unix)]
+                if use_hosts {
+                    let names = tokio::task::spawn_blocking(move || hosts_names(parsed))
+                        .await
+                        .unwrap_or_default();
+                    if !names.is_empty() {
+                        return Ok(names);
+                    }
+                }
+                state.query(&arpa, TYPE_PTR).await
+            };
+            match request.run(reverse).await {
                 Ok(records) => records_to_js(&ctx, records, TYPE_PTR, false),
                 Err(err) => Err(throw_dns_error(
                     &ctx,

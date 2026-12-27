@@ -3,15 +3,6 @@ use rquickjs::{Ctx, Error, Object, Result, Value};
 
 use crate::ffi::{self, sqlite3};
 
-pub fn throw_type_error(ctx: &Ctx<'_>, message: impl AsRef<str>) -> Error {
-    let primordials = BasePrimordials::get(ctx).expect("primordials");
-    let err: Object = primordials
-        .constructor_type_error
-        .construct((message.as_ref().to_string(),))
-        .expect("type error");
-    ctx.throw(err.into_value())
-}
-
 pub fn throw_type_error_code(ctx: &Ctx<'_>, code: &str, message: impl AsRef<str>) -> Error {
     let primordials = BasePrimordials::get(ctx).expect("primordials");
     let err: Object = primordials
@@ -23,10 +14,15 @@ pub fn throw_type_error_code(ctx: &Ctx<'_>, code: &str, message: impl AsRef<str>
 }
 
 pub fn throw_invalid_arg_type(ctx: &Ctx<'_>, name: &str, expected: &str, actual: &str) -> Error {
+    let description = match expected {
+        "integer" | "object" => format!("an {expected}"),
+        "function" | "boolean" | "string" => format!("a {expected}"),
+        _ => format!("of type {expected}. Received type {actual}"),
+    };
     throw_type_error_code(
         ctx,
         "ERR_INVALID_ARG_TYPE",
-        format!("The \"{name}\" argument must be of type {expected}. Received type {actual}"),
+        format!("The \"{name}\" argument must be {description}."),
     )
 }
 

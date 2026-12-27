@@ -344,3 +344,17 @@ describe("node:perf_hooks parity", () => {
     expect(seen[0][1]).toBe(4);
   });
 });
+
+it("timerify preserves construction and records a promise only when it settles", async () => {
+  const histogram = createHistogram();
+  class Box {
+    constructor(readonly n: number) {}
+  }
+  const Wrapped = timerify(Box as any, { histogram }) as any;
+  expect(new Wrapped(7)).toBeInstanceOf(Box);
+  const later = timerify(async (n: number) => n, { histogram });
+  const promise = later(3);
+  expect(histogram.count).toBe(1);
+  expect(await promise).toBe(3);
+  expect(histogram.count).toBe(2);
+});

@@ -27,6 +27,8 @@ mod classic;
 mod crc32;
 #[cfg(feature = "_rustcrypto")]
 mod dh;
+#[cfg(feature = "_rustcrypto")]
+mod extra_hash;
 mod hash;
 #[cfg(feature = "_rustcrypto")]
 mod kdf;
@@ -34,9 +36,15 @@ mod kdf;
 mod key_object;
 #[cfg(feature = "_rustcrypto")]
 mod keygen;
+#[cfg(feature = "_rustcrypto")]
+mod secure_heap;
+#[cfg(feature = "_rustcrypto")]
+pub use secure_heap::configure as configure_secure_heap;
 mod rsa;
 #[cfg(feature = "_rustcrypto")]
 mod sign_verify;
+#[cfg(feature = "_rustcrypto")]
+mod spkac;
 mod subtle;
 #[cfg(feature = "_rustcrypto")]
 mod x509;
@@ -112,9 +120,47 @@ pub fn random_byte_array(length: usize) -> Vec<u8> {
     vec
 }
 
-fn get_random_bytes(ctx: Ctx, length: usize) -> Result<Value> {
-    let random_bytes = random_byte_array(length);
-    Buffer(random_bytes).into_js(&ctx)
+fn get_random_bytes<'js>(
+    ctx: Ctx<'js>,
+    size: Opt<Value<'js>>,
+    callback: Opt<Value<'js>>,
+) -> Result<Value<'js>> {
+    let size = size
+        .0
+        .as_ref()
+        .and_then(Value::as_number)
+        .ok_or_else(|| invalid_arg(&ctx, "size", "number", size.0.as_ref()))?;
+    if !(0.0..=i32::MAX as f64).contains(&size) {
+        return Err(out_of_range(&ctx, &format!("The value of \"size\" is out of range. It must be >= 0 && <= 2147483647. Received {size}")));
+    }
+    let length = size as usize;
+    let Some(value) = callback.0.filter(|v| !v.is_undefined()) else {
+        return Buffer(random_byte_array(length)).into_js(&ctx);
+    };
+    let callback = value
+        .as_function()
+        .cloned()
+        .ok_or_else(|| invalid_arg(&ctx, "callback", "function", Some(&value)))?;
+    if length == 0 {
+        return callback.call((Null, Buffer(Vec::new())));
+    }
+    let request = lexe_async_hooks::NativeRequest::new(&ctx, "RANDOMBYTESREQUEST")?;
+    let result = Value::new_undefined(ctx.clone());
+    ctx.clone().spawn_exit_simple(async move {
+        let bytes = tokio::task::spawn_blocking(move || random_byte_array(length)).await;
+        let _scope = request.enter()?;
+        let completion = match bytes {
+            Ok(bytes) => callback.call::<_, ()>((Null, Buffer(bytes))),
+            Err(e) => {
+                callback.call::<_, ()>((Exception::from_message(ctx.clone(), &e.to_string())?,))
+            },
+        };
+        if let Err(err) = completion {
+            lexe_context::report_callback_error(&ctx, rquickjs::CaughtError::from_error(&ctx, err));
+        }
+        Ok(())
+    });
+    Ok(result)
 }
 
 fn get_random_int(first: i64, second: Opt<i64>) -> Result<i64> {
@@ -202,8 +248,11 @@ fn random_fill<'js>(ctx: Ctx<'js>, buf: Value<'js>, mut args: Rest<Value<'js>>) 
     if job.range.is_empty() {
         return callback.call((Null, buf));
     }
+    let request = lexe_async_hooks::NativeRequest::new(&ctx, "RANDOMBYTESREQUEST")?;
     ctx.clone().spawn_exit(async move {
-        match job.fill(&ctx) {
+        let result = job.fill(&ctx);
+        let _scope = request.enter()?;
+        match result {
             Ok(()) => callback.call::<_, ()>((Null, buf)),
             Err(err) => callback.call::<_, ()>((err.into_value(&ctx)?,)),
         }
@@ -436,15 +485,21 @@ fn extract_crypto_key_handle(
     let Ok(cls) = Class::<CryptoKey>::from_value(value) else {
         return Ok(None);
     };
-    let borrow = cls.borrow();
-    Ok(Some(std::sync::Arc::new(ClonedCryptoKey {
-        kind: borrow.kind,
-        extractable: borrow.extractable,
-        algorithm: ClonedKeyAlgorithm::from_alg(&borrow.algorithm),
-        name: borrow.name.to_string(),
-        usages: borrow.usages.clone(),
-        handle: std::sync::Arc::from(borrow.handle.as_ref()),
-    })))
+    let key = ClonedCryptoKey::from_key(&cls.borrow());
+    Ok(Some(std::sync::Arc::new(key)))
+}
+
+impl ClonedCryptoKey {
+    fn from_key(borrow: &CryptoKey<'_>) -> Self {
+        Self {
+            kind: borrow.kind,
+            extractable: borrow.extractable,
+            algorithm: ClonedKeyAlgorithm::from_alg(&borrow.algorithm),
+            name: borrow.name.to_string(),
+            usages: borrow.usages.clone(),
+            handle: std::sync::Arc::from(borrow.handle.as_ref()),
+        }
+    }
 }
 
 fn rebuild_crypto_key_value<'js>(
@@ -466,6 +521,23 @@ fn rebuild_crypto_key_value<'js>(
 }
 
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
+    #[cfg(feature = "_rustcrypto")]
+    lexe_utils::clone_wire::register_native_codec(lexe_utils::clone_wire::NativeCloneCodec {
+        name: "KeyObject",
+        transfer_only: false,
+        try_extract: |_, value, _| {
+            Ok(Class::<KeyObject>::from_value(value).ok().map(|key| {
+                std::sync::Arc::new(key.borrow().clone())
+                    as std::sync::Arc<dyn std::any::Any + Send + Sync>
+            }))
+        },
+        try_rebuild: |ctx, handle| {
+            handle
+                .downcast_ref::<KeyObject>()
+                .map(|key| Class::instance(ctx.clone(), key.clone()).map(|v| v.into_value()))
+                .transpose()
+        },
+    });
     lexe_utils::clone_wire::register_native_codec(lexe_utils::clone_wire::NativeCloneCodec {
         name: "CryptoKey",
         transfer_only: false,
@@ -548,30 +620,49 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
 
 fn str_list_to_array<'js>(ctx: Ctx<'js>, items: &[&str]) -> Result<Array<'js>> {
     let arr = Array::new(ctx)?;
-    for (idx, &item) in items.iter().enumerate() {
+    let mut names = items.to_vec();
+    names.sort_unstable();
+    names.dedup();
+    for (idx, item) in names.into_iter().enumerate() {
         arr.set(idx, item)?;
     }
     Ok(arr)
 }
 
 fn get_hashes<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
-    str_list_to_array(ctx, &["md5", "sha1", "sha256", "sha384", "sha512"])
+    str_list_to_array(
+        ctx,
+        &[
+            "md5",
+            "sha1",
+            "sha256",
+            "sha384",
+            "sha512",
+            #[cfg(feature = "_rustcrypto")]
+            "sha224",
+            #[cfg(feature = "_rustcrypto")]
+            "sha512-224",
+            #[cfg(feature = "_rustcrypto")]
+            "sha512-256",
+            #[cfg(feature = "_rustcrypto")]
+            "sha3-224",
+            #[cfg(feature = "_rustcrypto")]
+            "sha3-256",
+            #[cfg(feature = "_rustcrypto")]
+            "sha3-384",
+            #[cfg(feature = "_rustcrypto")]
+            "sha3-512",
+            #[cfg(feature = "_rustcrypto")]
+            "shake128",
+            #[cfg(feature = "_rustcrypto")]
+            "shake256",
+        ],
+    )
 }
 
 fn get_ciphers<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
     #[cfg(feature = "_rustcrypto")]
-    const CIPHERS: &[&str] = &[
-        "aes-128-cbc",
-        "aes-192-cbc",
-        "aes-256-cbc",
-        "aes-128-ctr",
-        "aes-192-ctr",
-        "aes-256-ctr",
-        "aes-128-gcm",
-        "aes-192-gcm",
-        "aes-256-gcm",
-        "chacha20-poly1305",
-    ];
+    use cipher::CIPHERS;
     #[cfg(not(feature = "_rustcrypto"))]
     const CIPHERS: &[&str] = &[];
     str_list_to_array(ctx, CIPHERS)
@@ -579,7 +670,7 @@ fn get_ciphers<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
 
 fn get_curves<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
     #[cfg(feature = "_rustcrypto")]
-    const CURVES: &[&str] = &["prime256v1", "secp384r1", "secp521r1"];
+    const CURVES: &[&str] = &["prime256v1", "secp384r1", "secp521r1", "secp256k1"];
     #[cfg(not(feature = "_rustcrypto"))]
     const CURVES: &[&str] = &[];
     str_list_to_array(ctx, CURVES)
@@ -611,6 +702,7 @@ impl ModuleDef for CryptoModule {
         declare.declare("getCurves")?;
         declare.declare("fips")?;
         declare.declare("getFips")?;
+        declare.declare("setFips")?;
         declare.declare("constants")?;
         declare.declare("subtle")?;
 
@@ -630,6 +722,7 @@ impl ModuleDef for CryptoModule {
             declare.declare("privateDecrypt")?;
             declare.declare("privateEncrypt")?;
             declare.declare("publicDecrypt")?;
+            declare.declare("secureHeapUsed")?;
             declare.declare("generateKey")?;
             declare.declare("generateKeySync")?;
             declare.declare("generateKeyPair")?;
@@ -658,6 +751,7 @@ impl ModuleDef for CryptoModule {
             declare.declare("sign")?;
             declare.declare("verify")?;
             declare.declare("X509Certificate")?;
+            declare.declare("Certificate")?;
         }
 
         for algorithm in HashAlgorithm::iter() {
@@ -697,7 +791,7 @@ impl ModuleDef for CryptoModule {
             Class::<Crc32>::define(default)?;
             Class::<Crc32c>::define(default)?;
 
-            default.set("createHash", Func::from(Hash::new))?;
+            default.set("createHash", Func::from(Hash::new_with_size))?;
             default.set("createHmac", Func::from(Hmac::new))?;
             default.set("hash", Func::from(hash::hash_oneshot))?;
             default.set("randomBytes", Func::from(get_random_bytes))?;
@@ -724,6 +818,7 @@ impl ModuleDef for CryptoModule {
                 Class::<Decipheriv>::define(default)?;
                 Class::<ECDH>::define(default)?;
                 Class::<X509Certificate>::define(default)?;
+                default.set("Certificate", Func::from(spkac::inspect))?;
                 Class::<sign_verify::Sign>::define(default)?;
                 Class::<sign_verify::Verify>::define(default)?;
                 Class::<dh::DiffieHellman>::define(default)?;
@@ -741,6 +836,7 @@ impl ModuleDef for CryptoModule {
                 default.set("privateDecrypt", Func::from(rsa::private_decrypt))?;
                 default.set("privateEncrypt", Func::from(rsa::private_encrypt))?;
                 default.set("publicDecrypt", Func::from(rsa::public_decrypt))?;
+                default.set("secureHeapUsed", Func::from(secure_heap::usage))?;
                 default.set("generateKey", Func::from(keygen::generate_key))?;
                 default.set("generateKeySync", Func::from(keygen::generate_key_sync))?;
                 default.set("generateKeyPair", Func::from(keygen::generate_key_pair))?;
@@ -776,6 +872,8 @@ impl ModuleDef for CryptoModule {
             default.set("subtle", subtle)?;
             default.set("crypto", crypto.clone())?;
             default.set("webcrypto", crypto)?;
+            let install: rquickjs::Function = ctx.eval(include_str!("classic.js"))?;
+            install.call::<_, ()>((default.clone(), lexe_utils::error::validators(ctx)?))?;
             Ok(())
         })?;
 

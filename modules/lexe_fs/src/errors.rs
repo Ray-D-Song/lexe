@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::io;
 
+use lexe_async_hooks::NativeRequest;
+
 use rquickjs::{function::Args, Ctx, Exception, Function, Null, Result, Value};
 
 pub fn io_error_code(err: &io::Error) -> &'static str {
@@ -81,6 +83,9 @@ pub fn create_fs_error<'js>(
     let message = format!("{code}: {description}, {syscall} '{path}'");
     let exception = lexe_utils::error::system_error(ctx, &message)?;
     exception.as_object().set("code", code)?;
+    if let Some(errno) = err.raw_os_error() {
+        exception.as_object().set("errno", -errno)?;
+    }
     exception.as_object().set("path", path)?;
     exception.as_object().set("syscall", syscall)?;
     Ok(exception)
@@ -90,6 +95,38 @@ pub fn throw_fs_error(ctx: &Ctx<'_>, err: io::Error, syscall: &str, path: &str) 
     match create_fs_error(ctx, err, syscall, path) {
         Ok(exception) => exception.throw(),
         Err(error) => error,
+    }
+}
+
+/// Keep the initiating async resource alive across native I/O. Completion
+/// is already asynchronous, so report a thrown callback in that same scope.
+pub(crate) struct FsCallback<'js> {
+    request: NativeRequest<'js>,
+    callback: Function<'js>,
+}
+
+impl<'js> FsCallback<'js> {
+    pub(crate) fn new(ctx: &Ctx<'js>, callback: Function<'js>) -> Result<Self> {
+        Ok(Self {
+            request: NativeRequest::new(ctx, "FSREQCALLBACK")?,
+            callback,
+        })
+    }
+
+    pub(crate) fn finish(
+        self,
+        ctx: &Ctx<'js>,
+        outcome: std::result::Result<Value<'js>, Exception<'js>>,
+    ) -> Result<()> {
+        let _scope = self.request.enter()?;
+        let result = match outcome {
+            Ok(value) => self.callback.call::<_, ()>((Null, value)),
+            Err(error) => self.callback.call::<_, ()>((error,)),
+        };
+        if let Err(err) = result {
+            lexe_context::report_callback_error(ctx, rquickjs::CaughtError::from_error(ctx, err));
+        }
+        Ok(())
     }
 }
 
@@ -141,7 +178,12 @@ pub fn defer_fs_callback_2<'js>(
     } else {
         let f: Function<'js> =
             ctx.eval("(function(cb, a, b) { queueMicrotask(() => cb(null, a, b)); })")?;
-        let _ = globals.set("__lexeFsDefer2", f.clone());
+        let _ = globals.prop(
+            "__lexeFsDefer2",
+            rquickjs::object::Property::from(f.clone())
+                .configurable()
+                .writable(),
+        );
         f
     };
     defer_fn.call::<_, ()>((callback, v1, v2))

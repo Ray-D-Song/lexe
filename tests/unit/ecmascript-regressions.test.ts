@@ -119,3 +119,63 @@ describe("ECMAScript runtime boundaries", () => {
     ).toThrow(/timed out/);
   });
 });
+
+it("awaits iterator close on abrupt completion and preserves an earlier throw", async () => {
+  const calls: string[] = [];
+  function iterator(fail = false) {
+    return {
+      [Symbol.asyncIterator]() { return this; },
+      async next() { return { value: 1, done: false }; },
+      async return() {
+        await Promise.resolve();
+        calls.push("return");
+        if (fail) throw new Error("cleanup");
+        return { done: true, value: 0 };
+      },
+    };
+  }
+  for await (const _ of iterator()) break;
+  calls.push("after break");
+  try {
+    for await (const _ of iterator(true)) throw new Error("body");
+  } catch (error) {
+    calls.push((error as Error).message);
+  }
+  async function leave() {
+    for await (const n of iterator(true)) return n;
+  }
+  await expect(leave()).rejects.toThrow("cleanup");
+  const bad = iterator();
+  bad.next = async () => { throw new Error("next"); };
+  try {
+    for await (const _ of bad) throw new Error("unreachable");
+  } catch (error) {
+    calls.push((error as Error).message);
+  }
+  expect(calls).toEqual(["return", "after break", "return", "body", "return", "next"]);
+});
+
+it("keeps a captured continuation alive while an async generator is suspended", async () => {
+  let wake!: () => void;
+  let ready!: () => void;
+  const waiting = new Promise<void>((resolve) => { ready = resolve; });
+  async function* source() {
+    let resume!: () => void;
+    wake = () => resume();
+    await new Promise<void>((resolve) => {
+      resume = resolve;
+      ready();
+    });
+    yield 1;
+  }
+  const received: number[] = [];
+  async function consume() {
+    for await (const n of source()) received.push(n);
+  }
+  const done = consume();
+  await waiting;
+  (globalThis as typeof globalThis & { __gc: () => void }).__gc();
+  wake();
+  await done;
+  expect(received).toEqual([1]);
+});

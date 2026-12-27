@@ -19,6 +19,15 @@ impl CtxExt for Ctx<'_> {
     }
 }
 
+/// QuickJS appends the receiver and the function to the job arguments.
+/// Reserve both slots up front, including for three or four arguments where
+/// rquickjs 0.12's Function::defer otherwise overflows its inline array.
+pub fn defer_call<'js>(callback: &Function<'js>, args: impl IntoArgs<'js>) -> Result<()> {
+    let mut call = Args::new(callback.ctx().clone(), args.num_args() + 2);
+    args.into_args(&mut call)?;
+    callback.defer_arg(call)
+}
+
 /// Schedule native API callbacks through process.nextTick so they inherit
 /// normal error reporting, async hooks and ordering ahead of I/O.
 pub fn next_tick<'js>(
@@ -35,7 +44,7 @@ pub fn next_tick<'js>(
         call.apply(&tick)
     } else {
         // A standalone module embedder may omit node:process.
-        Function::from_value(callback)?.defer(args)
+        defer_call(&Function::from_value(callback)?, args)
     }
 }
 
@@ -57,4 +66,23 @@ pub fn enqueue_host_job<'js>(
         return Err(rquickjs::Error::Exception);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_tick_without_process_preserves_four_arguments() {
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&runtime).unwrap();
+        ctx.with(|ctx| {
+            let callback: Value = ctx
+                .eval("((...args) => globalThis.result = args.join(','))")
+                .unwrap();
+            next_tick(&ctx, callback, (1, 2, 3, 4)).unwrap();
+            assert!(ctx.execute_pending_job());
+            assert_eq!(ctx.globals().get::<_, String>("result").unwrap(), "1,2,3,4");
+        });
+    }
 }

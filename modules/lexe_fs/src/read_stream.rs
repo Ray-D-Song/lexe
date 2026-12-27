@@ -4,7 +4,7 @@
 //!
 //! The shared factory validates and snapshots options before opening the path.
 
-pub(crate) const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function createReadStreamImpl(stream, path, opts, isFileHandle, openStream) {
+pub(crate) const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function createReadStreamImpl(stream, path, opts, isFileHandle, openStream, builtinRead, streamRead) {
     const fdOpt = opts.fd ?? null;
     const flags = opts.flags === undefined ? "r" : opts.flags;
     const mode = opts.mode === undefined ? 0o666 : opts.mode;
@@ -30,6 +30,9 @@ pub(crate) const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function createReadStrea
     const { Buffer } = require("buffer");
 
     let fileHandle = isFileHandle ? fdOpt : null;
+    // The stream reuses one native read handle. Each read still needs
+    // an independent async resource visible to hooks.
+    const readState = Object.create(null);
     let releaseHandle;
     let openPromise = null;
     let forceClose = false;
@@ -90,7 +93,9 @@ pub(crate) const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function createReadStrea
       emitClose,
       construct(cb) {
         // Finish opening before servicing reads, writes or a queued destroy.
-        if (signal?.aborted) return cb(makeAbortError(signal));
+        // Abort may already have queued destroy(err) before _construct.
+        // Do not turn that single cancellation into an AggregateError.
+        if (signal?.aborted) return cb(stream.destroyed ? undefined : makeAbortError(signal));
         ensureOpen().then(() => cb(), cb);
       },
       read(n) {
@@ -153,7 +158,11 @@ pub(crate) const CREATE_READ_STREAM_IMPL_JS: &str = r#"(function createReadStrea
               );
             } else {
               const readFn = customFs ? customFs.read : fs.read;
-              readFn.call(customFs || fs, stream.fd, buf, 0, toRead, position, onRead);
+              if (!customFs && readFn === builtinRead) {
+                streamRead(readState, stream.fd, buf, 0, toRead, position, onRead);
+              } else {
+                readFn.call(customFs || fs, stream.fd, buf, 0, toRead, position, onRead);
+              }
             }
           }
         ).catch(err => {

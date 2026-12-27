@@ -46,8 +46,6 @@ dependencies = [
 [[package]]
 name = "aes-kw"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40e4645e6ea320665abf87e13821f9a37ab204b34bcb18e34e7d1dcf2366516e"
 dependencies = [
  "aes",
  "const-oid",
@@ -429,6 +427,18 @@ dependencies = [
  "jobserver",
  "libc",
  "shlex",
+]
+
+[[package]]
+name = "ccm"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0be9b34d99d395af800e996c5784f810f8400ccd64202f91859dc677825b5378"
+dependencies = [
+ "aead",
+ "cipher",
+ "ctr",
+ "ctutils",
 ]
 
 [[package]]
@@ -847,6 +857,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a4ae5f15dda3c708c0ade84bfee31ccab44a3da4f88015ed22f63732abe300c8"
 
 [[package]]
+name = "dbl"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0d7a944e61df464668c5f51f56cc667396a8821434273112948ea0b66e405d7"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "deadpool"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -994,6 +1013,7 @@ dependencies = [
  "elliptic-curve",
  "rfc6979",
  "signature",
+ "spki",
  "zeroize",
 ]
 
@@ -1442,8 +1462,6 @@ dependencies = [
 [[package]]
 name = "h2"
 version = "0.4.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2059,6 +2077,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "k256"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
+dependencies = [
+ "cpubits",
+ "ecdsa",
+ "elliptic-curve",
+ "primeorder",
+ "sha2 0.11.0",
+ "wnaf",
+]
+
+[[package]]
 name = "keccak"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2107,8 +2139,11 @@ dependencies = [
  "bytes",
  "constcat",
  "crossterm",
+ "fastwebsockets",
+ "getrandom 0.4.2",
  "http-body-util",
  "hyper",
+ "hyper-util",
  "jiff",
  "lexe_child_process",
  "lexe_core",
@@ -2123,9 +2158,11 @@ dependencies = [
  "lexe_worker_threads",
  "libc",
  "libsui",
+ "notify",
  "rquickjs",
  "sha2 0.11.0",
  "shlex",
+ "serde_json",
  "simd-json",
  "tokio",
  "tracing",
@@ -2192,6 +2229,7 @@ name = "lexe_child_process"
 version = "0.1.19"
 dependencies = [
  "itoa",
+ "lexe_async_hooks",
  "lexe_buffer",
  "lexe_context",
  "lexe_events",
@@ -2221,6 +2259,7 @@ dependencies = [
  "lexe_logging",
  "lexe_utils",
  "rquickjs",
+ "unicode-width",
 ]
 
 [[package]]
@@ -2299,10 +2338,13 @@ dependencies = [
  "aes-kw",
  "argon2",
  "cbc",
+ "ccm",
  "chacha20poly1305",
  "const-oid",
  "crc32c",
  "crc32fast",
+ "crypto-bigint",
+ "crypto-primes",
  "ctr",
  "der",
  "dsa",
@@ -2314,14 +2356,19 @@ dependencies = [
  "graviola",
  "hkdf",
  "hmac",
+ "k256",
+ "lexe_async_hooks",
  "lexe_buffer",
  "lexe_context",
  "lexe_encoding",
  "lexe_json",
  "lexe_test",
  "lexe_utils",
+ "lexe_x509",
  "md-5",
+ "memmap2",
  "num-bigint",
+ "ocb3",
  "once_cell",
  "openssl",
  "openssl-sys",
@@ -2337,6 +2384,7 @@ dependencies = [
  "scrypt",
  "sec1",
  "sha1 0.11.0",
+ "sha3",
  "spki",
  "subtle",
  "tokio",
@@ -2351,6 +2399,7 @@ name = "lexe_dgram"
 version = "0.1.19"
 dependencies = [
  "itoa",
+ "lexe_async_hooks",
  "lexe_buffer",
  "lexe_context",
  "lexe_events",
@@ -2377,9 +2426,8 @@ dependencies = [
 name = "lexe_dns"
 version = "0.1.19"
 dependencies = [
- "either",
+ "lexe_async_hooks",
  "lexe_context",
- "lexe_hooking",
  "lexe_test",
  "lexe_utils",
  "libc",
@@ -2446,9 +2494,12 @@ dependencies = [
  "lexe_encoding",
  "lexe_http",
  "lexe_json",
+ "lexe_net",
  "lexe_stream_web",
  "lexe_test",
+ "lexe_test_net",
  "lexe_test_tls",
+ "lexe_tls",
  "lexe_url",
  "lexe_utils",
  "once_cell",
@@ -2482,6 +2533,7 @@ version = "0.1.19"
 dependencies = [
  "either",
  "junction",
+ "lexe_async_hooks",
  "lexe_buffer",
  "lexe_context",
  "lexe_encoding",
@@ -2512,6 +2564,7 @@ name = "lexe_http"
 version = "0.1.19"
 dependencies = [
  "bytes",
+ "cc",
  "fastwebsockets",
  "getrandom 0.4.2",
  "http-body-util",
@@ -2544,6 +2597,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "tower-service",
+ "url",
 ]
 
 [[package]]
@@ -2686,6 +2740,7 @@ dependencies = [
  "lexe_zlib",
  "once_cell",
  "openssl",
+ "percent-encoding",
  "rquickjs",
  "simd-json",
  "tokio",
@@ -2723,6 +2778,7 @@ name = "lexe_net"
 version = "0.1.19"
 dependencies = [
  "itoa",
+ "lexe_async_hooks",
  "lexe_buffer",
  "lexe_context",
  "lexe_events",
@@ -2755,6 +2811,7 @@ dependencies = [
 name = "lexe_os"
 version = "0.1.19"
 dependencies = [
+ "errno",
  "home",
  "lexe_test",
  "lexe_utils",
@@ -2851,6 +2908,7 @@ dependencies = [
 name = "lexe_stream"
 version = "0.1.19"
 dependencies = [
+ "lexe_async_hooks",
  "lexe_buffer",
  "lexe_context",
  "lexe_events",
@@ -2943,6 +3001,7 @@ name = "lexe_tls"
 version = "0.1.19"
 dependencies = [
  "idna",
+ "lexe_async_hooks",
  "lexe_buffer",
  "lexe_context",
  "lexe_encoding",
@@ -2953,6 +3012,7 @@ dependencies = [
  "lexe_test_net",
  "lexe_test_tls",
  "lexe_utils",
+ "lexe_x509",
  "once_cell",
  "openssl",
  "p12-keystore",
@@ -2962,12 +3022,13 @@ dependencies = [
  "rustls-graviola",
  "rustls-native-certs",
  "rustls-webpki",
- "sha1 0.11.0",
+ "serde_json",
  "sha2 0.11.0",
  "tokio",
  "tokio-openssl",
  "tokio-rustls",
  "tracing",
+ "webpki-root-certs",
  "webpki-roots",
  "x509-parser",
 ]
@@ -3031,6 +3092,7 @@ dependencies = [
 name = "lexe_v8"
 version = "0.1.19"
 dependencies = [
+ "lexe_hooking",
  "lexe_test",
  "lexe_utils",
  "rquickjs",
@@ -3044,10 +3106,12 @@ version = "0.1.19"
 dependencies = [
  "lexe_buffer",
  "lexe_intl",
+ "lexe_process",
  "lexe_test",
  "lexe_utils",
  "libc",
  "rquickjs",
+ "sha2 0.11.0",
  "tokio",
 ]
 
@@ -3067,13 +3131,33 @@ dependencies = [
 name = "lexe_worker_threads"
 version = "0.1.19"
 dependencies = [
+ "lexe_async_hooks",
  "lexe_context",
  "lexe_events",
  "lexe_exceptions",
+ "lexe_process",
  "lexe_utils",
  "rquickjs",
+ "shlex",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "lexe_x509"
+version = "0.1.19"
+dependencies = [
+ "aes",
+ "cbc",
+ "der",
+ "lexe_buffer",
+ "lexe_encoding",
+ "md-5",
+ "rquickjs",
+ "sha1 0.11.0",
+ "sha2 0.11.0",
+ "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -3392,6 +3476,18 @@ dependencies = [
  "hashbrown 0.14.5",
  "indexmap",
  "memchr",
+]
+
+[[package]]
+name = "ocb3"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "912ff80ac25d578d4c9e260650b9e6d65cea9f5b4a49ce9e88a2c5536e2326b2"
+dependencies = [
+ "aead",
+ "cipher",
+ "ctutils",
+ "dbl",
 ]
 
 [[package]]
@@ -3860,6 +3956,7 @@ checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
 dependencies = [
  "elliptic-curve",
  "primefield",
+ "serdect",
  "wnaf",
 ]
 
@@ -4182,8 +4279,6 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.23.40"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef86cd5876211988985292b91c96a8f2d298df24e75989a43a3c73f2d4d8168b"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
@@ -4228,8 +4323,6 @@ dependencies = [
 [[package]]
 name = "rustls-pki-types"
 version = "1.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be040f8b0a225e40375822a563fa9524378b9d63112f53e19ffff34df5d33fdd"
 dependencies = [
  "zeroize",
 ]
@@ -4237,8 +4330,6 @@ dependencies = [
 [[package]]
 name = "rustls-webpki"
 version = "0.103.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61c429a8649f110dddef65e2a5ad240f747e85f7758a6bccc7e5777bd33f756e"
 dependencies = [
  "aws-lc-rs",
  "ring",
@@ -4442,6 +4533,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
  "digest 0.11.2",
+]
+
+[[package]]
+name = "sha3"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be176f1a57ce4e3d31c1a166222d9768de5954f811601fb7ca06fc8203905ce1"
+dependencies = [
+ "digest 0.11.2",
+ "keccak",
 ]
 
 [[package]]
@@ -5214,10 +5315,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "webpki-roots"
-version = "1.0.7"
+name = "webpki-root-certs"
+version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52f5ee44c96cf55f1b349600768e3ece3a8f26010c05265ab73f945bb1a2eb9d"
+checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]

@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 
 use rquickjs::{
-    atom::PredefinedAtom,
     function::{Constructor, Opt, This},
     object::Property,
     qjs, Array, ArrayBuffer, Ctx, Function, Object, Result, Type, Value,
@@ -179,12 +178,22 @@ struct CloneGraph<'a, 'js> {
     copies: HashMap<Value<'js>, Value<'js>>,
     pending: Vec<Pending<'js>>,
     native_transfers: Vec<PendingTransfer<'js>>,
+    for_wire: bool,
 }
 
 pub fn structured_clone<'js>(
     ctx: &Ctx<'js>,
     value: Value<'js>,
     options: Opt<Object<'js>>,
+) -> Result<Value<'js>> {
+    clone_graph(ctx, value, options, false)
+}
+
+pub(crate) fn clone_graph<'js>(
+    ctx: &Ctx<'js>,
+    value: Value<'js>,
+    options: Opt<Object<'js>>,
+    for_wire: bool,
 ) -> Result<Value<'js>> {
     let primordials = BasePrimordials::get(ctx)?;
     let mut transfer = HashSet::new();
@@ -195,7 +204,7 @@ pub fn structured_clone<'js>(
             {
                 let error: Object = primordials
                     .constructor_type_error
-                    .construct(("The transfer list must be iterable",))?;
+                    .construct(("Failed to execute 'structuredClone': transfer in Options can not be converted to sequence.",))?;
                 error.set("code", "ERR_INVALID_ARG_TYPE")?;
                 return Err(ctx.throw(error.into_value()));
             }
@@ -221,6 +230,7 @@ pub fn structured_clone<'js>(
         copies: HashMap::new(),
         pending: Vec::new(),
         native_transfers: Vec::new(),
+        for_wire,
     };
     let result = graph.copy(value)?;
     graph.populate()?;
@@ -232,7 +242,7 @@ pub fn structured_clone<'js>(
         // Recheck before the first irreversible native transfer.
         validate_transfer(ctx, item)?;
         if !unsafe { qjs::JS_IsArrayBuffer(item.as_raw()) } && !graph.copies.contains_key(item) {
-            try_transfer_native(ctx, item, &mut graph.native_transfers)?;
+            try_transfer_native(ctx, item, for_wire, &mut graph.native_transfers)?;
         }
     }
     for transfer in graph.native_transfers {
@@ -253,12 +263,41 @@ impl<'js> CloneGraph<'_, 'js> {
     fn copy(&mut self, value: Value<'js>) -> Result<Value<'js>> {
         match value.type_of() {
             Type::Proxy => {
+                // process.env is a host environment backed by a Proxy. Clone
+                // its data, never invoking traps on arbitrary user proxies.
+                let key = rquickjs::Symbol::new_global(self.ctx.clone(), "lexe.envProxy")?;
+                if self.ctx.globals().get::<_, Value>(key)? == value {
+                    if let Some(existing) = self.copies.get(&value) {
+                        return Ok(existing.clone());
+                    }
+                    let env = Object::new(self.ctx.clone())?;
+                    for (key, entry) in crate::env_store::snapshot_env_map(self.ctx) {
+                        env.prop(
+                            key,
+                            Property::from(entry).writable().configurable().enumerable(),
+                        )?;
+                    }
+                    self.copies.insert(value, env.as_value().clone());
+                    return Ok(env.into_value());
+                }
                 return Err(throw_data_clone_error(
                     self.ctx,
                     "A Proxy value could not be cloned",
-                ))
+                ));
             },
-            Type::Function | Type::Constructor | Type::Promise | Type::Symbol => {
+            Type::Symbol => {
+                let description = value.as_symbol().unwrap().description()?;
+                let text = description
+                    .as_string()
+                    .map(|s| s.to_string())
+                    .transpose()?
+                    .unwrap_or_default();
+                return Err(throw_data_clone_error(
+                    self.ctx,
+                    &format!("Symbol({text}) could not be cloned."),
+                ));
+            },
+            Type::Function | Type::Constructor | Type::Promise => {
                 return Err(throw_data_clone_error(
                     self.ctx,
                     "The value could not be cloned.",
@@ -273,7 +312,7 @@ impl<'js> CloneGraph<'_, 'js> {
         let source = Object::from_value(value.clone())?;
         let result = if self.transfer.contains(&value) {
             if let Some(transferred) =
-                try_transfer_native(self.ctx, &value, &mut self.native_transfers)?
+                try_transfer_native(self.ctx, &value, self.for_wire, &mut self.native_transfers)?
             {
                 transferred
             } else {
@@ -325,23 +364,33 @@ impl<'js> CloneGraph<'_, 'js> {
         if p.function_array_buffer_is_view
             .call::<_, bool>((source.clone(),))?
         {
-            let ctor: Constructor = source.get(PredefinedAtom::Constructor)?;
-            let (buffer, offset, length): (Value, u32, u32) =
-                if source.is_instance_of(&p.constructor_data_view) {
-                    (
-                        p.data_view_get_buffer.call((This(source.clone()),))?,
-                        p.data_view_get_byte_offset.call((This(source.clone()),))?,
-                        p.data_view_get_byte_length.call((This(source.clone()),))?,
-                    )
-                } else {
-                    (
-                        p.typed_array_get_buffer.call((This(source.clone()),))?,
-                        p.typed_array_get_byte_offset
-                            .call((This(source.clone()),))?,
-                        source.get("length")?,
-                    )
-                };
-            return ctor.construct((self.copy(buffer)?, offset, length));
+            // Use the intrinsic view kind, offset and length. Looking up
+            // source.constructor runs user code and calls the deprecated
+            // public Buffer constructor even for internal v8 serialization.
+            let receiver = || This(source.clone());
+            if unsafe { qjs::JS_IsDataView(raw) } {
+                let buffer: Value = p.data_view_get_buffer.call((receiver(),))?;
+                let offset: u32 = p.data_view_get_byte_offset.call((receiver(),))?;
+                let length: u32 = p.data_view_get_byte_length.call((receiver(),))?;
+                return p
+                    .constructor_data_view
+                    .construct((self.copy(buffer)?, offset, length));
+            }
+            let buffer: Value = p.typed_array_get_buffer.call((receiver(),))?;
+            let offset: u32 = p.typed_array_get_byte_offset.call((receiver(),))?;
+            let length: u32 = p.typed_array_get_length.call((receiver(),))?;
+            let kind: String = p.typed_array_get_tag.call((receiver(),))?;
+            let copy = self.copy(buffer)?;
+            if kind == "Uint8Array" && self.for_wire {
+                if let Ok(class) = ctx.globals().get::<_, Function>("Buffer") {
+                    if source.is_instance_of(&class) {
+                        let from: Function = class.get("from")?;
+                        return from.call((This(class), copy, offset, length));
+                    }
+                }
+            }
+            let ctor: Constructor = ctx.globals().get(kind.as_str())?;
+            return ctor.construct((copy, offset, length));
         }
         if unsafe { qjs::JS_IsArrayBuffer(raw) } {
             let ab = ArrayBuffer::from_object(source.clone())

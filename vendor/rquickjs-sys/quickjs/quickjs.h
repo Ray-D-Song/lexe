@@ -494,17 +494,27 @@ JS_EXTERN JSRuntime *JS_NewRuntime(void);
 JS_EXTERN void JS_SetRuntimeInfo(JSRuntime *rt, const char *info);
 /* use 0 to disable memory limit */
 JS_EXTERN void JS_SetMemoryLimit(JSRuntime *rt, size_t limit);
+JS_EXTERN void JS_SetWorkerMemoryLimit(JSRuntime *rt, size_t limit, size_t interval);
+JS_EXTERN void JS_SetNearHeapLimitCallback(JSRuntime *rt, uint32_t count, void (*cb)(JSContext *));
+JS_EXTERN bool JS_WorkerHeapExhausted(JSRuntime *rt);
+JS_EXTERN size_t JS_GetLastGCMallocSize(JSRuntime *rt);
 JS_EXTERN void JS_SetDumpFlags(JSRuntime *rt, uint64_t flags);
 JS_EXTERN uint64_t JS_GetDumpFlags(JSRuntime *rt);
 JS_EXTERN size_t JS_GetGCThreshold(JSRuntime *rt);
 JS_EXTERN void JS_SetGCThreshold(JSRuntime *rt, size_t gc_threshold);
 /* use 0 to disable maximum stack size check */
 JS_EXTERN void JS_SetMaxStackSize(JSRuntime *rt, size_t stack_size);
+JS_EXTERN JSValue JS_PreviewCollection(JSContext *ctx, JSValueConst value, bool *pairs);
+JS_EXTERN bool JS_HasStackSpace(JSRuntime *rt, size_t reserve);
 /* should be called when changing thread to update the stack top value
    used to check stack overflow. */
 JS_EXTERN void JS_UpdateStackTop(JSRuntime *rt);
 JS_EXTERN JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque);
 JS_EXTERN void JS_FreeRuntime(JSRuntime *rt);
+typedef int JSTimeZoneOffset(JSContext *ctx, int64_t millis, bool local);
+JS_EXTERN void JS_SetTimeZoneOffsetHandler(JSRuntime *rt, JSTimeZoneOffset *fn);
+JS_EXTERN void JS_SetDefaultAtomHashSeed(uint32_t seed);
+JS_EXTERN uint32_t JS_GetAtomHashSeed(JSRuntime *rt);
 JS_EXTERN void *JS_GetRuntimeOpaque(JSRuntime *rt);
 JS_EXTERN void JS_SetRuntimeOpaque(JSRuntime *rt, void *opaque);
 JS_EXTERN int JS_AddRuntimeFinalizer(JSRuntime *rt,
@@ -592,6 +602,8 @@ typedef struct JSMemoryUsage {
     int64_t binary_object_count, binary_object_size;
 } JSMemoryUsage;
 
+JS_EXTERN bool JS_ComputeRealmSizes(JSRuntime *rt, JSContext *const *realms,
+                                    size_t count, int64_t *sizes);
 JS_EXTERN void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s);
 typedef void JSBufferVisitor(void *opaque, const uint8_t *data, int64_t length,
                              bool shared, bool managed);
@@ -828,6 +840,7 @@ JS_EXTERN JSValue JS_Throw(JSContext *ctx, JSValue obj);
 JS_EXTERN JSValue JS_GetException(JSContext *ctx);
 JS_EXTERN bool JS_HasException(JSContext *ctx);
 JS_EXTERN bool JS_IsError(JSValueConst val);
+JS_EXTERN JSValue JS_GetSavedErrorStack(JSValueConst val);
 JS_EXTERN bool JS_IsUncatchableError(JSValueConst val);
 JS_EXTERN void JS_SetUncatchableError(JSContext *ctx, JSValueConst val);
 JS_EXTERN void JS_ClearUncatchableError(JSContext *ctx, JSValueConst val);
@@ -1149,19 +1162,37 @@ typedef void JSPromiseHook(JSContext *ctx, JSPromiseHookType type,
 JS_EXTERN void JS_SetPromiseHook(JSRuntime *rt, JSPromiseHook promise_hook,
                                  void *opaque);
 
+/* Sampling runs at interpreter safe points. The UTF-8 strings are borrowed
+   until the callback returns. The callback must not re-enter QuickJS. */
+typedef void JSTickHandler(void *opaque, uint64_t elapsed_us, const char *name,
+                           const char *file, int line);
+typedef void JSFreeTickHandler(void *opaque);
+JS_EXTERN void JS_SetTickHandler(JSRuntime *rt, JSTickHandler *handler,
+                                 JSFreeTickHandler *release, void *opaque,
+                                 uint64_t interval_us);
+JS_EXTERN void JS_SetMathRandomSeed(JSContext *ctx, uint64_t seed);
 typedef void JSGCHook(JSRuntime *rt, int phase, int flags, void *opaque);
 JS_EXTERN void JS_SetGCHook(JSRuntime *rt, JSGCHook *gc_hook, void *opaque);
 
 /* binding is undefined outside vm, null for a missing loader, true for
    the main loader, or an opaque GC-managed object for a custom callback. */
 JS_EXTERN void JS_BindDynamicImport(JSValueConst func, JSValueConst binding);
+JS_EXTERN JSValue JS_CompileFunctionWrapper(JSContext *ctx, const char *input, size_t len,
+                                            const char *filename, size_t start,
+                                            size_t params_end, size_t body_end);
+JS_EXTERN void JS_SetVMFunctionLocation(JSValueConst func, int line_offset, int column_offset);
 typedef JSValue JSDynamicImportHook(JSContext *ctx, JSValueConst binding,
                                     JSValueConst specifier,
                                     JSValueConst attributes,
+                                    bool source_phase,
                                     JSContext **loader_ctx,
                                     void *opaque);
 JS_EXTERN void JS_SetDynamicImportHook(JSRuntime *rt, JSDynamicImportHook *cb, void *opaque);
+JS_EXTERN void JS_SetModuleSourceLoader(JSContext *ctx, JSValueConst loader);
+JS_EXTERN void JS_SetShadowRealm(JSContext *ctx);
+JS_EXTERN bool JS_IsShadowRealm(JSContext *ctx);
 JS_EXTERN void JS_SetCodegenFromStrings(JSContext *ctx, bool allow);
+JS_EXTERN JSValue JS_GetContextHostData(JSContext *ctx);
 JS_EXTERN void JS_SetGlobalObject(JSContext *ctx, JSValue global_obj);
 
 /* is_handled = true means that the rejection is handled */
@@ -1257,6 +1288,9 @@ JS_EXTERN JSValue JS_RequireModule(JSContext *ctx, const char *base,
 /* JS Job support */
 
 typedef JSValue JSJobFunc(JSContext *ctx, int argc, JSValueConst *argv);
+typedef void JSMultipleResolveHandler(JSContext *ctx, JSValueConst promise,
+                                      JSValueConst value, int is_reject);
+JS_EXTERN void JS_SetMultipleResolveHandler(JSContext *ctx, JSMultipleResolveHandler *cb);
 typedef void JSJobErrorHandler(JSContext *ctx);
 JS_EXTERN void JS_SetJobErrorHandler(JSContext *ctx, JSJobErrorHandler *cb);
 JS_EXTERN int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
@@ -1265,6 +1299,9 @@ JS_EXTERN int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
 JS_EXTERN JSValue JS_GetPendingModuleName(JSContext *ctx, int *line);
 JS_EXTERN int JS_EnqueueHostJob(JSContext *ctx, JSValueConst callback, bool checkpoint);
 JS_EXTERN void JS_EndHostCallback(JSContext *ctx);
+JS_EXTERN bool JS_IsUnsettledImport(JSContext *ctx, JSValueConst value);
+JS_EXTERN void JS_ThrowUnsettledImport(JSContext *ctx);
+JS_EXTERN void JS_SetNextModuleScope(JSContext *ctx, int scope);
 JS_EXTERN bool JS_IsJobPending(JSRuntime *rt);
 JS_EXTERN JSContext *JS_GetPendingJobContext(JSRuntime *rt);
 JS_EXTERN int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx);

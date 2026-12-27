@@ -99,7 +99,7 @@ impl File {
         self.blob.size()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn name(&self) -> String {
         self.filename.clone()
     }
@@ -109,7 +109,7 @@ impl File {
         self.blob.mime_type()
     }
 
-    #[qjs(get, rename = "lastModified")]
+    #[qjs(get, enumerable, configurable, rename = "lastModified")]
     pub fn last_modified(&self) -> i64 {
         self.last_modified
     }
@@ -128,8 +128,8 @@ impl File {
         self.blob.stream(ctx)
     }
 
-    pub async fn text(&self) -> String {
-        self.blob.text().await
+    pub async fn text<'js>(&self, ctx: Ctx<'js>) -> Result<String> {
+        self.blob.text(ctx).await
     }
 
     #[qjs(rename = "arrayBuffer")]
@@ -141,7 +141,7 @@ impl File {
         self.blob.bytes(ctx).await
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
+    #[qjs(get, configurable, rename = PredefinedAtom::SymbolToStringTag)]
     pub fn to_string_tag(&self) -> &'static str {
         stringify!(File)
     }

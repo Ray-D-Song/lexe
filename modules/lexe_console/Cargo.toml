@@ -14,3 +14,4 @@ path = "src/lib.rs"
 lexe_logging = { version = "0.1.19", path = "../../libs/lexe_logging" }
 lexe_utils = { version = "0.1.19", path = "../../libs/lexe_utils", default-features = false }
 rquickjs = { version = "=0.12.1", default-features = false }
+unicode-width = "0.2.2"

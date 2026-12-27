@@ -90,22 +90,6 @@ impl<'js> Console<'js> {
             .is_some_and(|w| w.is_function())
     }
 
-    fn describe_js_type(val: &Value<'js>) -> String {
-        if val.is_null() {
-            "null".to_string()
-        } else if val.is_undefined() {
-            "undefined".to_string()
-        } else if let Some(b) = val.as_bool() {
-            format!("{b}")
-        } else if let Some(s) = val.as_string() {
-            format!("'{}'", s.to_string().unwrap_or_default())
-        } else if let Some(n) = val.as_number() {
-            format!("{n}")
-        } else {
-            "object".to_string()
-        }
-    }
-
     fn parse_color_mode(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<ColorMode> {
         if val.is_undefined() {
             return Ok(ColorMode::Auto);
@@ -122,7 +106,11 @@ impl<'js> Console<'js> {
                 return Ok(ColorMode::Auto);
             }
         }
-        let received = Self::describe_js_type(val);
+        let received = format_inspect(
+            ctx,
+            val.clone(),
+            &mut FormatOptions::new(ctx, false, false)?,
+        )?;
         Err(Self::throw_coded(
             ctx,
             "TypeError",
@@ -145,7 +133,11 @@ impl<'js> Console<'js> {
                 "The \"groupIndentation\" argument must be of type number",
             ));
         };
-        if !num.is_finite() || num.fract() != 0.0 || !(0.0..=1000.0).contains(&num) {
+        if !num.is_finite() || num.fract() != 0.0 {
+            return Err(Self::throw_coded(ctx,"RangeError","ERR_OUT_OF_RANGE",
+                &format!("The value of \"groupIndentation\" is out of range. It must be an integer. Received {num}")));
+        }
+        if !(0.0..=1000.0).contains(&num) {
             return Err(Self::throw_coded(
                 ctx,
                 "RangeError",
@@ -166,12 +158,28 @@ impl<'js> Console<'js> {
         }
     }
 
-    fn target_stream(&self, use_stderr: bool) -> Option<&Object<'js>> {
-        if use_stderr {
-            self.stderr.as_ref()
-        } else {
-            self.stdout.as_ref()
+    fn emit_warning(ctx: &Ctx<'js>, message: String) -> Result<()> {
+        let key = rquickjs::Symbol::new_global(ctx.clone(), "lexe.process")?;
+        if let Some(proc) = ctx.globals().get::<_, Option<Object>>(key)? {
+            let emit: Function = proc.get("emitWarning")?;
+            emit.call::<_, ()>((This(proc), message))?;
         }
+        Ok(())
+    }
+
+    fn target_stream(&self, ctx: &Ctx<'js>, use_stderr: bool) -> Option<Object<'js>> {
+        let configured = if use_stderr {
+            &self.stderr
+        } else {
+            &self.stdout
+        };
+        if let Some(stream) = configured {
+            return Some(stream.clone());
+        }
+        // Global console methods must observe changes to process.std*.write.
+        let key = rquickjs::Symbol::new_global(ctx.clone(), "lexe.process").ok()?;
+        let proc = ctx.globals().get::<_, Object>(key).ok()?;
+        proc.get(if use_stderr { "stderr" } else { "stdout" }).ok()
     }
 
     fn resolve_colors(&self, ctx: &Ctx<'js>, use_stderr: bool) -> bool {
@@ -179,7 +187,7 @@ impl<'js> Console<'js> {
             ColorMode::Always => true,
             ColorMode::Never => false,
             ColorMode::Auto => {
-                if let Some(stream) = self.target_stream(use_stderr) {
+                if let Some(stream) = self.target_stream(ctx, use_stderr) {
                     if let Ok(has_colors) = stream.get::<_, Function>("hasColors") {
                         match has_colors.call::<_, bool>((This(stream.clone()),)) {
                             Ok(enabled) => return enabled,
@@ -232,7 +240,7 @@ impl<'js> Console<'js> {
     }
 
     fn write_raw(&self, ctx: &Ctx<'js>, use_stderr: bool, text: &str) -> Result<()> {
-        if let Some(stream) = self.target_stream(use_stderr) {
+        if let Some(stream) = self.target_stream(ctx, use_stderr) {
             let write_fn: Function = stream.get("write").map_err(|_| {
                 Self::throw_coded(
                     ctx,
@@ -244,8 +252,18 @@ impl<'js> Console<'js> {
             match write_fn.call::<_, Value>((This(stream.clone()), text)) {
                 Ok(_) => Ok(()),
                 Err(err) => {
-                    if self.ignore_errors {
-                        let _ = ctx.catch();
+                    if self.ignore_errors && err.is_exception() {
+                        let cause = ctx.catch();
+                        if cause.as_object().is_some_and(|o| {
+                            o.get::<_, String>("name")
+                                .as_deref()
+                                .is_ok_and(|n| n == "RangeError")
+                                && o.get::<_, String>("message")
+                                    .as_deref()
+                                    .is_ok_and(|m| m == "Maximum call stack size exceeded")
+                        }) {
+                            return Err(ctx.throw(cause));
+                        }
                         Ok(())
                     } else {
                         Err(err)
@@ -273,7 +291,7 @@ impl<'js> Console<'js> {
         use_stderr: bool,
         args: Rest<Value<'js>>,
     ) -> Result<String> {
-        let mut opts = self.build_format_options(ctx, use_stderr, true, None)?;
+        let mut opts = self.build_format_options(ctx, use_stderr, false, None)?;
         format_values_with_options(ctx, args, &mut opts)
     }
 
@@ -286,14 +304,31 @@ impl<'js> Console<'js> {
         Ok(())
     }
 
-    fn render_cell(&self, ctx: &Ctx<'js>, value: &Value<'js>) -> Result<String> {
-        if let Some(s) = value.as_string() {
-            return s.to_string();
+    fn render_cell(&self, ctx: &Ctx<'js>, value: Value<'js>) -> Result<String> {
+        if value.is_function() {
+            let name: String = value.as_function().unwrap().get("name").unwrap_or_default();
+            return Ok(if name.is_empty() {
+                "[Function (anonymous)]".to_owned()
+            } else {
+                format!("[Function: {name}]")
+            });
         }
         let mut opts = self.build_format_options(ctx, false, false, None)?;
         opts.color = false;
-        let out = format_values_with_options(ctx, Rest(vec![value.clone()]), &mut opts)?;
-        Ok(out.trim_end_matches(NEWLINE).to_string())
+        opts.max_depth = Some(
+            if !value.is_array()
+                && value
+                    .as_object()
+                    .is_some_and(|o| o.keys::<String>().len() > 2)
+            {
+                -1
+            } else {
+                0
+            },
+        );
+        opts.max_array_length = Some(3);
+        opts.compact = Some(true);
+        format_inspect(ctx, value, &mut opts)
     }
 
     fn build_table(
@@ -302,118 +337,77 @@ impl<'js> Console<'js> {
         data: Option<Value<'js>>,
         columns: Option<Value<'js>>,
     ) -> Result<String> {
-        enum Rows<'js> {
-            Positional(Vec<Value<'js>>),
-            Keyed(Vec<(String, Value<'js>)>),
+        let data = data.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+        if data.is_function() {
+            return self.render_cell(ctx, data);
         }
-        let rows = match data {
-            Some(value) => {
-                let Some(obj) = value.as_object() else {
-                    let mut opts = self.build_format_options(ctx, false, false, None)?;
-                    opts.color = false;
-                    let out = format_values_with_options(ctx, Rest(vec![value]), &mut opts)?;
-                    return Ok(out.trim_end_matches(NEWLINE).to_string());
-                };
-                if let Some(arr) = obj.as_array() {
-                    let mut items = Vec::new();
-                    for item in arr.iter::<Value>() {
-                        items.push(item?);
-                    }
-                    Rows::Positional(items)
-                } else {
-                    let mut entries = Vec::new();
-                    for entry in obj.props::<String, Value>() {
-                        let (key, value) = entry?;
-                        entries.push((key, value));
-                    }
-                    Rows::Keyed(entries)
-                }
-            },
-            None => return Ok(String::new()),
+        let Some(obj) = data.as_object() else {
+            return self.format_args(ctx, false, Rest(vec![data]));
         };
-
-        let filter: Option<Vec<String>> = match columns {
-            Some(value) => match value.as_array() {
-                Some(arr) => {
-                    let mut out = Vec::new();
-                    for item in arr.iter::<Value>() {
-                        out.push(item?.get::<Coerced<String>>()?.0);
-                    }
-                    Some(out)
-                },
-                None => None,
-            },
-            None => None,
+        let mut indices = Vec::new();
+        let mut rows = Vec::new();
+        let mut pairs = false;
+        let preview = unsafe {
+            let raw = qjs::JS_PreviewCollection(ctx.as_raw().as_ptr(), data.as_raw(), &mut pairs);
+            if qjs::JS_IsException(raw) {
+                return Err(Error::Exception);
+            }
+            Value::from_raw(ctx.clone(), raw)
         };
-
-        let mut index_cells: Vec<String> = Vec::new();
-        let mut row_cells: Vec<Vec<(String, String)>> = Vec::new();
-        let mut column_order: Vec<String> = Vec::new();
-        let mut primitive_rows = false;
-
-        let keep = |filter: &Option<Vec<String>>, key: &str| match filter {
-            Some(list) => list.iter().any(|f| f == key),
-            None => true,
-        };
-
-        match &rows {
-            Rows::Positional(items) => {
-                for (i, item) in items.iter().enumerate() {
-                    index_cells.push(i.to_string());
-                    if item.is_string()
-                        || item.is_number()
-                        || item.is_bool()
-                        || item.is_null()
-                        || item.is_undefined()
-                    {
-                        primitive_rows = true;
-                        row_cells.push(Vec::new());
-                        continue;
-                    }
-                    let mut cells = Vec::new();
-                    if let Some(obj) = item.as_object() {
-                        for entry in obj.props::<String, Value>() {
-                            let (key, value) = entry?;
-                            if !keep(&filter, &key) {
-                                continue;
-                            }
-                            if !column_order.iter().any(|c| c == &key) {
-                                column_order.push(key.clone());
-                            }
-                            cells.push((key, self.render_cell(ctx, &value)?));
-                        }
-                    }
-                    row_cells.push(cells);
+        if let Some(array) = preview.as_array() {
+            let mut cols = vec![];
+            if pairs {
+                cols.push("Key".to_owned());
+            }
+            cols.push("Values".to_owned());
+            let mut items = array.iter::<Value>();
+            while let Some(value) = items.next() {
+                let mut row = Vec::with_capacity(cols.len());
+                let mut val = value?;
+                if pairs {
+                    row.push(("Key".into(), self.render_cell(ctx, val)?));
+                    val = items.next().ok_or(Error::Unknown)??;
                 }
-                if primitive_rows && column_order.is_empty() {
-                    column_order.push("Values".to_string());
-                    for (i, item) in items.iter().enumerate() {
-                        row_cells[i] = vec![("Values".to_string(), self.render_cell(ctx, item)?)];
-                    }
-                }
-            },
-            Rows::Keyed(entries) => {
-                for (key, value) in entries {
-                    index_cells.push(key.clone());
-                    let mut cells = Vec::new();
-                    if let Some(obj) = value.as_object() {
-                        for entry in obj.props::<String, Value>() {
-                            let (k, v) = entry?;
-                            if !keep(&filter, &k) {
-                                continue;
-                            }
-                            if !column_order.iter().any(|c| c == &k) {
-                                column_order.push(k.clone());
-                            }
-                            cells.push((k, self.render_cell(ctx, &v)?));
-                        }
-                    }
-                    row_cells.push(cells);
-                }
-            },
+                row.push(("Values".into(), self.render_cell(ctx, val)?));
+                indices.push(rows.len().to_string());
+                rows.push(row);
+            }
+            return Ok(render_table("(iteration index)", &indices, &cols, &rows));
         }
-
-        Ok(render_table(&index_cells, &column_order, &row_cells))
+        let filter = columns.as_ref().and_then(Value::as_array);
+        let mut cols = Vec::new();
+        if let Some(array) = filter {
+            for key in array.iter::<Coerced<String>>() {
+                cols.push(key?.0);
+            }
+        }
+        let mut primitive = false;
+        for entry in obj.props::<String, Value>() {
+            let (index, item) = entry?;
+            indices.push(index);
+            let mut row = Vec::new();
+            if let Some(child) = item.as_object().filter(|_| !item.is_function()) {
+                for key in child.keys::<String>() {
+                    let key = key?;
+                    if !cols.contains(&key) {
+                        if filter.is_some() {
+                            continue;
+                        }
+                        cols.push(key.clone());
+                    }
+                    let value = child.get::<_, Value>(&key)?;
+                    row.push((key, self.render_cell(ctx, value)?));
+                }
+            } else if filter.is_none() {
+                primitive = true;
+                row.push(("Values".into(), self.render_cell(ctx, item)?));
+            }
+            rows.push(row);
+        }
+        if primitive {
+            cols.push("Values".to_string());
+        }
+        Ok(render_table("(index)", &indices, &cols, &rows))
     }
 }
 
@@ -532,13 +526,21 @@ impl<'js> Console<'js> {
         let inspect_options = if inspect_val.is_undefined() {
             None
         } else if let Some(obj) = inspect_val.as_object().filter(|o| !o.is_array()) {
+            if !color_val.is_undefined() && !obj.get::<_, Value>("colors")?.is_undefined() {
+                return Err(Self::throw_coded(
+                    &ctx,
+                    "TypeError",
+                    "ERR_INCOMPATIBLE_OPTION_PAIR",
+                    r#"Option "options.inspectOptions.color" cannot be used in combination with option "colorMode""#,
+                ));
+            }
             Some(obj.clone())
         } else {
-            return Err(Self::throw_coded(
+            return Err(lexe_utils::error::invalid_arg(
                 &ctx,
-                "TypeError",
-                "ERR_INVALID_ARG_TYPE",
-                "The \"inspectOptions\" argument must be of type Object",
+                "options.inspectOptions",
+                "object",
+                Some(&inspect_val),
             ));
         };
 
@@ -560,10 +562,18 @@ impl<'js> Console<'js> {
         self.write_line(&ctx, false, &line)
     }
 
-    pub fn clear(&self) {
-        if self.stdout.is_none() {
-            clear();
+    pub fn clear(&self, ctx: Ctx<'js>) -> Result<()> {
+        let Some(stream) = self.target_stream(&ctx, false) else {
+            return Ok(());
+        };
+        if stream.get::<_, Value>("isTTY")?.as_bool() != Some(true) {
+            return Ok(());
         }
+        let dumb: bool = ctx.eval("globalThis.process?.env?.TERM === 'dumb'")?;
+        if !dumb {
+            self.write_raw(&ctx, false, "\x1b[1;1H\x1b[0J")?;
+        }
+        Ok(())
     }
 
     pub fn debug(&self, ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
@@ -661,13 +671,22 @@ impl<'js> Console<'js> {
 
     pub fn count_reset(&mut self, ctx: Ctx<'js>, label: Opt<Value<'js>>) -> Result<()> {
         let label = Self::label_string(&ctx, label)?;
-        self.counts.remove(&label);
+        if self.counts.remove(&label).is_none() {
+            Self::emit_warning(&ctx, format!("Count for '{label}' does not exist"))?;
+        }
         Ok(())
     }
 
     pub fn time(&mut self, ctx: Ctx<'js>, label: Opt<Value<'js>>) -> Result<()> {
         let label = Self::label_string(&ctx, label)?;
-        self.timers.entry(label).or_insert_with(Instant::now);
+        if self.timers.contains_key(&label) {
+            Self::emit_warning(
+                &ctx,
+                format!("Label '{label}' already exists for console.time()"),
+            )?;
+        } else {
+            self.timers.insert(label, Instant::now());
+        }
         Ok(())
     }
 
@@ -687,6 +706,11 @@ impl<'js> Console<'js> {
                 let rest = self.format_args(&ctx, false, args)?;
                 self.write_line(&ctx, false, &format!("{prefix} {rest}"))?;
             }
+        } else {
+            Self::emit_warning(
+                &ctx,
+                format!("No such label '{label}' for console.timeLog()"),
+            )?;
         }
         Ok(())
     }
@@ -696,6 +720,11 @@ impl<'js> Console<'js> {
         if let Some(start) = self.timers.remove(&label) {
             let elapsed = start.elapsed().as_millis();
             self.write_line(&ctx, false, &format!("{label}: {elapsed}ms"))?;
+        } else {
+            Self::emit_warning(
+                &ctx,
+                format!("No such label '{label}' for console.timeEnd()"),
+            )?;
         }
         Ok(())
     }
@@ -703,6 +732,10 @@ impl<'js> Console<'js> {
     pub fn dir(&self, ctx: Ctx<'js>, value: Value<'js>, options: Opt<Value<'js>>) -> Result<()> {
         let override_opts = options.0.as_ref().and_then(|v| v.as_object());
         let mut opts = self.build_format_options(&ctx, false, false, override_opts)?;
+        // console.dir bypasses custom inspect functions by default.
+        if !override_opts.is_some_and(|o| o.contains_key("customInspect").unwrap_or(false)) {
+            opts.custom_inspect = false;
+        }
         let line = format_inspect(&ctx, value, &mut opts)?;
         self.write_line(&ctx, false, &line)
     }
@@ -728,6 +761,18 @@ impl<'js> Console<'js> {
         data: Opt<Value<'js>>,
         columns: Opt<Value<'js>>,
     ) -> Result<()> {
+        if columns
+            .0
+            .as_ref()
+            .is_some_and(|value| !value.is_undefined() && !value.is_array())
+        {
+            return Err(Self::throw_coded(
+                &ctx,
+                "TypeError",
+                "ERR_INVALID_ARG_TYPE",
+                "The \"properties\" argument must be an instance of Array",
+            ));
+        }
         let text = self.build_table(&ctx, data.0, columns.0)?;
         self.write_line(&ctx, false, &text)
     }
@@ -782,7 +827,7 @@ where
     T: Write + IsTerminal,
 {
     let is_tty = output.is_terminal();
-    let mut options = FormatOptions::new(ctx, force_colors || is_tty, true)?;
+    let mut options = FormatOptions::new(ctx, force_colors || is_tty, false)?;
     let mut result = format_values_with_options(ctx, args, &mut options)?;
     result.push(NEWLINE);
     let _ = output.write_all(result.as_bytes());
@@ -808,19 +853,21 @@ fn indent_lines(text: &str, spaces: usize) -> String {
 
 /// Draw the box table, padding each column to its widest cell.
 fn render_table(
+    label: &str,
     index_cells: &[String],
     columns: &[String],
     rows: &[Vec<(String, String)>],
 ) -> String {
-    let mut headers: Vec<String> = vec!["(index)".to_string()];
+    use unicode_width::UnicodeWidthStr;
+    let mut headers: Vec<String> = vec![label.to_string()];
     headers.extend(columns.iter().cloned());
 
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.width()).collect();
     for (i, index) in index_cells.iter().enumerate() {
-        widths[0] = widths[0].max(index.chars().count());
+        widths[0] = widths[0].max(index.width());
         for (col, cell) in rows.get(i).map(|r| r.as_slice()).unwrap_or(&[]) {
             if let Some(pos) = columns.iter().position(|c| c == col) {
-                widths[pos + 1] = widths[pos + 1].max(cell.chars().count());
+                widths[pos + 1] = widths[pos + 1].max(cell.width());
             }
         }
     }
@@ -843,7 +890,7 @@ fn render_table(
             let text = cells.get(i).map(|s| s.as_str()).unwrap_or("");
             line.push(' ');
             line.push_str(text);
-            line.push_str(&" ".repeat(w.saturating_sub(text.chars().count()) + 1));
+            line.push_str(&" ".repeat(w.saturating_sub(text.width()) + 1));
             line.push('│');
         }
         line
@@ -871,10 +918,6 @@ fn render_table(
     }
     out.push_str(&border("└", "┴", "┘"));
     out
-}
-
-fn clear() {
-    let _ = stdout().write_all(b"\x1b[1;1H\x1b[0J");
 }
 
 const CONSOLE_METHOD_NAMES: &[&str] = &[
@@ -1006,7 +1049,18 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
 
   const apply = Reflect.apply;
   for (const name of methodNames) {
-    const fn = (...args) => apply(implObj[name], implObj, args);
+    const channel = ["log", "info", "debug", "warn", "error"].includes(name)
+      ? "console." + name : null;
+    const fn = (...args) => {
+      if (channel) globalThis.__diagnosticsChannelState?.publish(channel, args);
+      if (name === "time" || name === "timeEnd") {
+        const label = args[0] === undefined ? "default" : `${args[0]}`;
+        args[0] = label;
+        if (name === "timeEnd") sharedTimes.delete(label);
+        else if (!sharedTimes.has(label)) sharedTimes.set(label, process.hrtime());
+      }
+      return apply(implObj[name], implObj, args);
+    };
     Object.defineProperty(fn, "name", {
       value: name,
       writable: false,
@@ -1089,20 +1143,35 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     },
   });
 
+  // Console is callable with or without new. Bind after selecting the
+  // subclass prototype so destructured methods and overrides both work.
+  function Console(...args) {
+    const receiver = new ConsoleCtor(...args);
+    if (new.target && new.target !== Console)
+      Object.setPrototypeOf(receiver, new.target.prototype);
+    for (const name of methodNames) {
+      const method = receiver[name];
+      if (typeof method === "function")
+        Object.defineProperty(receiver, name, { value: method.bind(receiver), enumerable: true, configurable: true, writable: true });
+    }
+    return receiver;
+  }
+  Console.prototype = ConsoleProto;
+  Object.defineProperty(ConsoleProto, "constructor", { value: Console, writable: true, configurable: true });
   Object.defineProperty(globalConsole, "Console", {
-    value: ConsoleCtor,
+    value: Console,
     writable: true,
     enumerable: true,
     configurable: true,
   });
 
-  Object.defineProperty(ConsoleCtor, Symbol.hasInstance, {
+  Object.defineProperty(Console, Symbol.hasInstance, {
     value(instance) {
       return (
-        instance === globalConsole ||
+        (instance === globalConsole && this === Console) ||
         (typeof instance === "object" &&
           instance !== null &&
-          ConsoleProto.isPrototypeOf(instance))
+          this.prototype.isPrototypeOf(instance))
       );
     },
     writable: true,

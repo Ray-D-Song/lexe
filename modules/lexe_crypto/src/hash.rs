@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use lexe_buffer::Buffer;
 use lexe_encoding::NodeEncoding;
-use lexe_utils::{bytes::ObjectBytes, iterable_enum, result::ResultExt};
+use lexe_utils::{bytes::ObjectBytes, iterable_enum};
 use rquickjs::{
     class::Trace, function::Opt, prelude::This, Class, Ctx, IntoJs, JsLifetime, Result, Value,
 };
@@ -11,7 +11,7 @@ use super::encoded_bytes;
 use crate::provider::{CryptoProvider, HmacProvider, SimpleDigest};
 use crate::CRYPTO_PROVIDER;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashAlgorithm {
     Md5,
     Sha1,
@@ -96,13 +96,19 @@ impl HashAlgorithm {
 type ProviderDigest = <crate::provider::DefaultProvider as CryptoProvider>::Digest;
 type ProviderHmac = <crate::provider::DefaultProvider as CryptoProvider>::Hmac;
 
-#[derive(Trace, JsLifetime)]
+#[derive(Default, Trace, JsLifetime)]
 #[rquickjs::class]
 pub struct Hash {
     #[qjs(skip_trace)]
     digest: Option<ProviderDigest>,
     #[qjs(skip_trace)]
     hmac: Option<ProviderHmac>,
+    #[cfg(feature = "_rustcrypto")]
+    #[qjs(skip_trace)]
+    extended: Option<Box<crate::extra_hash::ExtraHash>>,
+    #[cfg(feature = "_rustcrypto")]
+    #[qjs(skip_trace)]
+    extended_mac: Option<Box<crate::extra_hash::ExtraHmac>>,
 }
 
 // BufferSource input is already bytes. Keep its borrowed view on this
@@ -157,10 +163,24 @@ fn update_input<'js>(
 
 impl Hash {
     pub fn new(ctx: Ctx<'_>, algorithm: String) -> Result<Self> {
-        let algorithm = HashAlgorithm::try_from(algorithm.as_str()).or_throw(&ctx)?;
+        Self::new_with_size(ctx, algorithm, Opt(None))
+    }
+
+    pub fn new_with_size(ctx: Ctx<'_>, algorithm: String, _length: Opt<u32>) -> Result<Self> {
+        #[cfg(feature = "_rustcrypto")]
+        if let Some(d) =
+            crate::extra_hash::ExtraHash::new(&algorithm.to_ascii_lowercase(), _length.0)
+        {
+            return Ok(Self {
+                extended: Some(Box::new(d)),
+                ..Self::default()
+            });
+        }
+        let algorithm = HashAlgorithm::try_from(algorithm.as_str())
+            .map_err(|_| rquickjs::Exception::throw_message(&ctx, "Digest method not supported"))?;
         Ok(Self {
             digest: Some(CRYPTO_PROVIDER.digest(algorithm)),
-            hmac: None,
+            ..Self::default()
         })
     }
 
@@ -169,15 +189,36 @@ impl Hash {
         algorithm: String,
         secret: ObjectBytes<'js>,
     ) -> Result<Self> {
-        let algorithm = HashAlgorithm::try_from(algorithm.as_str()).or_throw(&ctx)?;
         let key = secret.as_bytes(&ctx)?;
+        #[cfg(feature = "_rustcrypto")]
+        if let Some(h) = crate::extra_hash::ExtraHmac::new(&algorithm.to_ascii_lowercase(), key) {
+            return Ok(Self {
+                extended_mac: Some(Box::new(h)),
+                ..Self::default()
+            });
+        }
+        let algorithm = HashAlgorithm::try_from(algorithm.as_str()).map_err(|_| {
+            lexe_utils::error::with_code(
+                &ctx,
+                rquickjs::Exception::throw_type(&ctx, "Invalid digest"),
+                "ERR_CRYPTO_INVALID_DIGEST",
+            )
+        })?;
         Ok(Self {
-            digest: None,
             hmac: Some(CRYPTO_PROVIDER.hmac(algorithm, key)),
+            ..Self::default()
         })
     }
 
     fn do_update(&mut self, data: &[u8]) {
+        #[cfg(feature = "_rustcrypto")]
+        if let Some(d) = self.extended.as_mut() {
+            return d.update(data);
+        }
+        #[cfg(feature = "_rustcrypto")]
+        if let Some(h) = self.extended_mac.as_mut() {
+            return h.update(data);
+        }
         if let Some(ref mut d) = self.digest {
             d.update(data);
         } else if let Some(ref mut h) = self.hmac {
@@ -186,6 +227,14 @@ impl Hash {
     }
 
     fn do_finalize(&mut self) -> Option<Vec<u8>> {
+        #[cfg(feature = "_rustcrypto")]
+        if let Some(d) = self.extended.take() {
+            return Some(d.finish());
+        }
+        #[cfg(feature = "_rustcrypto")]
+        if let Some(h) = self.extended_mac.take() {
+            return Some(h.finish());
+        }
         if let Some(d) = self.digest.take() {
             Some(d.finalize())
         } else {
@@ -231,7 +280,14 @@ impl Hash {
     }
 
     #[qjs(rename = "copy")]
-    fn hash_copy<'js>(&self, ctx: Ctx<'js>, _options: Opt<Value<'js>>) -> Result<Self> {
+    fn hash_copy<'js>(&self, ctx: Ctx<'js>, _length: Opt<u32>) -> Result<Self> {
+        #[cfg(feature = "_rustcrypto")]
+        if let Some(d) = &self.extended {
+            return Ok(Self {
+                extended: Some(Box::new(d.copy(_length.0))),
+                ..Self::default()
+            });
+        }
         let Some(ref digest) = self.digest else {
             return Err(rquickjs::Exception::throw_message(
                 &ctx,
@@ -240,7 +296,7 @@ impl Hash {
         };
         Ok(Self {
             digest: Some(digest.clone()),
-            hmac: None,
+            ..Self::default()
         })
     }
 }
@@ -295,11 +351,9 @@ pub fn hash_oneshot<'js>(
     data: ObjectBytes<'js>,
     output_encoding: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
-    let alg = HashAlgorithm::try_from(algorithm.as_str()).or_throw(&ctx)?;
-    let bytes = data.as_bytes(&ctx)?;
-    let mut hasher = CRYPTO_PROVIDER.digest(alg);
-    hasher.update(bytes);
-    let digest = hasher.finalize();
+    let mut hasher = Hash::new(ctx.clone(), algorithm)?;
+    hasher.do_update(data.as_bytes(&ctx)?);
+    let digest = hasher.do_finalize().expect("newly initialized digest");
 
     let enc = match output_encoding.0 {
         None => Some("hex".to_string()),

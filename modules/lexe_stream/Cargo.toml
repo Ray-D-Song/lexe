@@ -11,6 +11,7 @@ name = "lexe_stream"
 path = "src/lib.rs"
 
 [dependencies]
+lexe_async_hooks = { version = "0.1.19", path = "../lexe_async_hooks" }
 lexe_buffer = { version = "0.1.19", path = "../lexe_buffer" }
 lexe_context = { version = "0.1.19", path = "../../libs/lexe_context" }
 lexe_events = { version = "0.1.19", path = "../lexe_events" }

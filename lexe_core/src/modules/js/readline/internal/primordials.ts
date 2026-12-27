@@ -1,24 +1,27 @@
-// Primordials shim — Node uses primordials for integrity; we map to standard builtins.
-export function ArrayFrom(...args) { return Array.from(...args); }
-export function ArrayPrototypeFilter(a, ...args) { return a.filter(...args); }
-export function ArrayPrototypeJoin(a, ...args) { return a.join(...args); }
-export function ArrayPrototypeMap(a, ...args) { return a.map(...args); }
-export function ArrayPrototypePop(a) { return a.pop(); }
-export function ArrayPrototypePush(a, ...items) { return a.push(...items); }
-export function ArrayPrototypeReverse(a) { return a.reverse(); }
-export function ArrayPrototypeShift(a) { return a.shift(); }
-export function ArrayPrototypeUnshift(a, ...items) { return a.unshift(...items); }
-export function ArrayPrototypeIndexOf(a, ...args) { return a.indexOf(...args); }
-export function ArrayPrototypeSplice(a, ...args) { return a.splice(...args); }
-export function ArrayPrototypeToSorted(a, ...args) { return a.toSorted ? a.toSorted(...args) : [...a].sort(...args); }
-export function ArrayPrototypeSome(a, ...args) { return a.some(...args); }
+// Capture intrinsic methods before user code runs. Using call.bind also
+// avoids spreading rest parameters through a user-modified array iterator.
+type Method = (...args: any[]) => any;
+const uncurry = (method: Method): Method => Function.call.bind(method);
+export const ArrayFrom = Array.from.bind(Array);
+export const ArrayPrototypeFilter = uncurry(Array.prototype.filter);
+export const ArrayPrototypeJoin = uncurry(Array.prototype.join);
+export const ArrayPrototypeMap = uncurry(Array.prototype.map);
+export const ArrayPrototypePop = uncurry(Array.prototype.pop);
+export const ArrayPrototypePush = uncurry(Array.prototype.push);
+export const ArrayPrototypeReverse = uncurry(Array.prototype.reverse);
+export const ArrayPrototypeShift = uncurry(Array.prototype.shift);
+export const ArrayPrototypeUnshift = uncurry(Array.prototype.unshift);
+export const ArrayPrototypeIndexOf = uncurry(Array.prototype.indexOf);
+export const ArrayPrototypeSplice = uncurry(Array.prototype.splice);
+export const ArrayPrototypeToSorted = uncurry(Array.prototype.toSorted);
+export const ArrayPrototypeSome = uncurry(Array.prototype.some);
 export const Boolean = globalThis.Boolean;
 export function DateNow() { return Date.now(); }
-export function FunctionPrototypeBind(fn, thisArg, ...args) { return fn.bind(thisArg, ...args); }
-export function FunctionPrototypeCall(fn, thisArg, ...args) { return fn.call(thisArg, ...args); }
+export const FunctionPrototypeBind = uncurry(Function.prototype.bind);
+export const FunctionPrototypeCall = uncurry(Function.prototype.call);
 export function MathCeil(n) { return Math.ceil(n); }
 export function MathFloor(n) { return Math.floor(n); }
-export function MathMax(...args) { return Math.max(...args); }
+export const MathMax = Math.max;
 export function MathMaxApply(arr) { return Math.max.apply(null, arr); }
 export function NumberIsFinite(n) { return Number.isFinite(n); }
 export function NumberIsInteger(n) { return Number.isInteger(n); }
@@ -54,19 +57,19 @@ export function SafeStringIterator(s: string) {
   return { value: ch, done: false };
 };
 export function SafeMap(entries) { return new Map(entries); }
-export function StringFromCharCode(...args) { return String.fromCharCode(...args); }
-export function StringPrototypeCharCodeAt(s, i) { return s.charCodeAt(i); }
-export function StringPrototypeCodePointAt(s, i) { return s.codePointAt(i); }
-export function StringPrototypeEndsWith(s, ...args) { return s.endsWith(...args); }
-export function StringPrototypeIncludes(s, ...args) { return s.includes(...args); }
-export function StringPrototypeRepeat(s, n) { return s.repeat(n); }
-export function StringPrototypeReplaceAll(s, ...args) { return s.replaceAll(...args); }
-export function StringPrototypeSlice(s, ...args) { return s.slice(...args); }
-export function StringPrototypeSplit(s, ...args) { return s.split(...args); }
-export function StringPrototypeStartsWith(s, ...args) { return s.startsWith(...args); }
-export function StringPrototypeToLowerCase(s) { return s.toLowerCase(); }
-export function StringPrototypeTrim(s) { return s.trim(); }
-export function StringPrototypeNormalize(s, form) { return s.normalize(form); }
+export const StringFromCharCode = String.fromCharCode;
+export const StringPrototypeCharCodeAt = uncurry(String.prototype.charCodeAt);
+export const StringPrototypeCodePointAt = uncurry(String.prototype.codePointAt);
+export const StringPrototypeEndsWith = uncurry(String.prototype.endsWith);
+export const StringPrototypeIncludes = uncurry(String.prototype.includes);
+export const StringPrototypeRepeat = uncurry(String.prototype.repeat);
+export const StringPrototypeReplaceAll = uncurry(String.prototype.replaceAll);
+export const StringPrototypeSlice = uncurry(String.prototype.slice);
+export const StringPrototypeSplit = uncurry(String.prototype.split);
+export const StringPrototypeStartsWith = uncurry(String.prototype.startsWith);
+export const StringPrototypeToLowerCase = uncurry(String.prototype.toLowerCase);
+export const StringPrototypeTrim = uncurry(String.prototype.trim);
+export const StringPrototypeNormalize = uncurry(String.prototype.normalize);
 export const Symbol = globalThis.Symbol;
 export const SymbolAsyncIterator = Symbol.asyncIterator;
 export const SymbolDispose = Symbol.dispose || Symbol.for('nodejs.dispose');

@@ -8,6 +8,11 @@ use std::{
 
 use rquickjs::{Ctx, JsLifetime};
 
+/// Optional Intl hook for a main-thread process.env.TZ change. The engine's
+/// local dates must follow that change without mutating libc's environment.
+#[derive(JsLifetime)]
+pub struct TimeZoneChange(pub fn(&Ctx<'_>, Option<&str>));
+
 pub type EnvMap = Arc<RwLock<HashMap<String, String>>>;
 
 #[derive(Clone)]

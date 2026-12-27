@@ -1,4 +1,4 @@
 const b = {};
-export default b;
+module.exports = b;
 require("./a.js");
 b.done = true;

@@ -54,6 +54,8 @@ pub fn build_client_config(
         builder.set_min_proto_version(Some(version))?;
     }
 
+    builder.set_max_proto_version(Some(crate::version::default_versions().1.to_openssl()))?;
+
     // Certificate verification
     if !options.reject_unauthorized {
         builder.set_verify(SslVerifyMode::NONE);

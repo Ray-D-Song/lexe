@@ -38,6 +38,11 @@ pub use verify::subtle_verify;
 pub use wrapping::subtle_unwrap_key;
 #[cfg(feature = "_subtle-full")]
 pub use wrapping::subtle_wrap_key;
+#[cfg(feature = "_rustcrypto")]
+pub(crate) use {
+    export_key::{export_key, ExportOutput},
+    import_key::import_key,
+};
 
 // Stub implementations for limited crypto providers (no _subtle-full)
 #[cfg(not(feature = "_subtle-full"))]

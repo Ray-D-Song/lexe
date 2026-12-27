@@ -122,6 +122,7 @@ pub fn send_to_peer_js<'js>(
 ) -> Result<()> {
     let port_id = id_f as u64;
     let mut transfers_target = None;
+    let ports = Array::new(ctx.clone())?;
     let transfer_obj = if let Some(options) = transfer.0.and_then(Value::into_object) {
         // Materialize a user iterable only once. Never call JS with the hub
         // locked, and do not detach anything while checking the endpoints.
@@ -137,10 +138,11 @@ pub fn send_to_peer_js<'js>(
                     "Transfer list contains source port",
                 ));
             }
-            if let Some(peer) = peer {
-                if port_info(&ctx, &item)?.is_some_and(|(id, _)| id == peer) {
-                    transfers_target = Some(peer);
+            if let Some((id, _)) = port_info(&ctx, &item)? {
+                if Some(id) == peer {
+                    transfers_target = peer;
                 }
+                ports.set(ports.len(), item)?;
             }
         }
         let opts = Object::new(ctx.clone())?;
@@ -149,7 +151,12 @@ pub fn send_to_peer_js<'js>(
     } else {
         Opt(None)
     };
-    let payload = serialize(&ctx, data, transfer_obj)?;
+    // Serialize data and the transferred ports in the same graph. A port
+    // reachable through both places must have exactly one receiving wrapper.
+    let event = Array::new(ctx.clone())?;
+    event.set(0, data)?;
+    event.set(1, ports)?;
+    let payload = serialize(&ctx, event.into_value(), transfer_obj)?;
     if let Some(target) = transfers_target {
         close_port(target);
         let process: Object = ctx.globals().get("process")?;
@@ -183,11 +190,19 @@ pub fn receive_message(ctx: Ctx<'_>, id: f64) -> Result<Value<'_>> {
         return Ok(Value::new_undefined(ctx));
     };
     let result = Object::new(ctx.clone())?;
-    result.set("message", deserialize(&ctx, &wire)?)?;
+    let event = deserialize(&ctx, &wire)?
+        .into_array()
+        .ok_or_else(|| throw_data_clone_error(&ctx, "Invalid message envelope"))?;
+    result.set("message", event.get::<Value>(0)?)?;
     Ok(result.into_value())
 }
 
-pub fn attach_port_js<'js>(ctx: Ctx<'js>, id: f64, on_message: Function<'js>) -> Result<()> {
+pub fn attach_port_js<'js>(
+    ctx: Ctx<'js>,
+    id: f64,
+    on_message: Function<'js>,
+    close_only: Opt<bool>,
+) -> Result<()> {
     let port_id = id as u64;
     let (tx, mut rx) = channel::<()>(1);
     let generation = {
@@ -226,7 +241,19 @@ pub fn attach_port_js<'js>(ctx: Ctx<'js>, id: f64, on_message: Function<'js>) ->
             };
             // Never hold the hub lock during deserialization or a JS callback.
             // Either can detach the endpoint and attach it to another isolate.
-            for _ in 0..ready {
+            if close_only.0.unwrap_or(false) {
+                let closed = hub()
+                    .lock()
+                    .unwrap()
+                    .get(&port_id)
+                    .is_some_and(|ep| ep.generation == generation && ep.peer.is_none());
+                if closed {
+                    let _ = on_message.call::<_, ()>((rquickjs::Undefined, true));
+                    return;
+                }
+                continue;
+            }
+            for index in 0..ready {
                 if loop_ref.is_stopping() {
                     return;
                 }
@@ -247,9 +274,32 @@ pub fn attach_port_js<'js>(ctx: Ctx<'js>, id: f64, on_message: Function<'js>) ->
                     let _ = on_message.call::<_, ()>((rquickjs::Undefined, true));
                     return;
                 };
-                if let Ok(val) = deserialize(&ctx_clone, &wire) {
-                    let _ = on_message.call::<_, ()>((val, false));
+                let remaining = ready - index - 1;
+                match deserialize(&ctx_clone, &wire) {
+                    Ok(event) => {
+                        if let Some(event) = event.as_array() {
+                            if let (Ok(data), Ok(ports)) =
+                                (event.get::<Value>(0), event.get::<Value>(1))
+                            {
+                                let _ = on_message
+                                    .call::<_, ()>((data, false, ports, remaining, false));
+                            }
+                        }
+                    },
+                    Err(_) => {
+                        let error = ctx_clone.catch();
+                        let _ = on_message.call::<_, ()>((
+                            error,
+                            false,
+                            rquickjs::Undefined,
+                            remaining,
+                            true,
+                        ));
+                    },
                 }
+                // The listener may unref until a promise continuation starts
+                // the next operation. Checkpoint before deciding the sink is idle.
+                while !loop_ref.is_stopping() && ctx_clone.execute_pending_job() {}
             }
             if !rx.is_empty() {
                 tokio::task::yield_now().await;
@@ -286,12 +336,33 @@ pub fn install_codec<'js>(
     ctx: Ctx<'js>,
     lookup: Function<'js>,
     rebuild: Function<'js>,
-) -> Result<()> {
+) -> Result<Function<'js>> {
+    lexe_events::MessageEvent::register_port_brand(|ctx, value| {
+        Ok(port_info(ctx, value)?.is_some())
+    });
     PortSlot::get(&ctx)?
         .0
         .borrow_mut()
         .get_or_insert(PortCodec { lookup, rebuild });
-    Ok(())
+    Function::new(ctx, init_port_resource)
+}
+
+// Keep the async identity on the JS wrapper. The global hub can outlive
+// this context or transfer ownership to a completely different runtime.
+fn init_port_resource<'js>(ctx: Ctx<'js>, port: Object<'js>) -> Result<Function<'js>> {
+    let resource = lexe_async_hooks::NativeAsyncResource::new(&ctx, port, "MESSAGEPORT")?;
+    Function::new(
+        ctx,
+        move |ctx: Ctx<'js>, port: Object<'js>, callback: Opt<Function<'js>>| -> Result<()> {
+            if let Some(callback) = callback.0 {
+                let _scope = resource.enter(&ctx, port)?;
+                callback.call(())
+            } else {
+                resource.destroy(&ctx);
+                Ok(())
+            }
+        },
+    )
 }
 
 fn port_info<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Option<(u64, Function<'js>)>> {
@@ -322,7 +393,7 @@ fn build_port_in_ctx<'js>(ctx: &Ctx<'js>, port_id: u64) -> Result<Value<'js>> {
             factory().ok_or_else(|| throw_data_clone_error(ctx, "MessagePort is unavailable"))?
         },
     };
-    let port = factory.call((port_id as f64,))?;
+    let port = factory.call((port_id as f64, ctx.globals()))?;
     let owner = port_owner(ctx);
     if let Some(endpoint) = hub().lock().unwrap().get_mut(&port_id) {
         endpoint.owner = Some(owner);
@@ -365,7 +436,11 @@ fn rebuild_port_value<'js>(
     Ok(Some(build_port_in_ctx(ctx, port.port_id)?))
 }
 
-fn transfer_port<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Option<Value<'js>>> {
+fn transfer_port<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    _for_wire: bool,
+) -> Result<Option<Value<'js>>> {
     let Some((port_id, _)) = port_info(ctx, value)? else {
         return Ok(None);
     };

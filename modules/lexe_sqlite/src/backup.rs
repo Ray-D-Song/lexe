@@ -32,10 +32,14 @@ impl<'js> BackupState<'js> {
 
 pub fn backup<'js>(
     ctx: Ctx<'js>,
-    source_db: Object<'js>,
-    path: Value<'js>,
-    options: Opt<Object<'js>>,
+    source_db: Opt<Value<'js>>,
+    path: Opt<Value<'js>>,
+    options: Opt<Value<'js>>,
 ) -> Result<Promise<'js>> {
+    let source_db = source_db
+        .0
+        .and_then(Value::into_object)
+        .ok_or_else(|| throw_invalid_arg_type(&ctx, "sourceDb", "object", ""))?;
     let db_class = Class::<DatabaseSync>::from_object(&source_db)
         .ok_or_else(|| throw_invalid_arg_type(&ctx, "sourceDb", "DatabaseSync", "object"))?;
     let db = db_class.borrow();
@@ -45,13 +49,17 @@ pub fn backup<'js>(
         return Err(throw_invalid_state(&ctx, "database is not open"));
     }
 
-    let dest_path = parse_path(&ctx, path)?;
+    let dest_path = parse_path(
+        &ctx,
+        path.0.unwrap_or_else(|| Value::new_undefined(ctx.clone())),
+    )?;
     let mut rate = 100;
     let mut source_name = "main".to_string();
     let mut dest_name = "main".to_string();
     let mut progress_fn: Option<Function<'js>> = None;
 
-    if let Some(opts) = options.0 {
+    if let Some(options) = options.0 {
+        let opts = crate::database::required_options(&ctx, Some(options))?;
         let v: Value = opts.get("rate")?;
         if !v.is_undefined() {
             if let Some(n) = v.as_int() {

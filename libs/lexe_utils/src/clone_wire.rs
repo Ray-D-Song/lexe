@@ -16,7 +16,7 @@ use rquickjs::{
     Value,
 };
 
-use crate::clone::{structured_clone, ErrorData};
+use crate::clone::{clone_graph, ErrorData};
 use crate::primordials::{BasePrimordials, Primordial};
 use crate::shared_array_buffer;
 
@@ -90,7 +90,8 @@ pub(crate) struct PendingTransfer<'js> {
 #[derive(Clone, Copy)]
 pub struct NativeTransferCodec {
     pub name: &'static str,
-    pub try_transfer: for<'js> fn(&Ctx<'js>, &Value<'js>) -> Result<Option<Value<'js>>>,
+    /// The last argument distinguishes wire delivery (errors on receipt) from local cloning.
+    pub try_transfer: for<'js> fn(&Ctx<'js>, &Value<'js>, bool) -> Result<Option<Value<'js>>>,
     /// Resource owners can return an empty destination from try_transfer and
     /// move ownership only after the rest of the graph was cloned successfully.
     pub commit: Option<TransferCommit>,
@@ -123,15 +124,10 @@ fn clone_codecs_snapshot() -> Vec<NativeCloneCodec> {
 }
 
 pub fn throw_data_clone_error<'js>(ctx: &Ctx<'js>, msg: &str) -> rquickjs::Error {
-    if let Ok(dom_ctor) = ctx
-        .globals()
-        .get::<_, rquickjs::function::Constructor>("DOMException")
-    {
-        if let Ok(obj) = dom_ctor.construct::<_, Object<'js>>((msg, "DataCloneError")) {
-            return ctx.throw(obj.into_value());
-        }
+    match crate::error::new_dom_exception(ctx, msg, "DataCloneError") {
+        Ok(error) => ctx.throw(error),
+        Err(error) => error,
     }
-    Exception::throw_type(ctx, msg)
 }
 
 pub(crate) fn native_transfer_type<'js>(
@@ -155,7 +151,7 @@ pub(crate) fn try_clone_native<'js>(
             if codec.transfer_only {
                 return Err(throw_data_clone_error(
                     ctx,
-                    &format!("{} could not be cloned.", codec.name),
+                    "Object that needs transfer was found in message but not listed in transferList",
                 ));
             }
             if let Some(rebuilt) = (codec.try_rebuild)(ctx, &handle)? {
@@ -169,6 +165,7 @@ pub(crate) fn try_clone_native<'js>(
 pub(crate) fn try_transfer_native<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
+    for_wire: bool,
     pending: &mut Vec<PendingTransfer<'js>>,
 ) -> Result<Option<Value<'js>>> {
     let codecs = NATIVE_TRANSFER_CODECS
@@ -176,7 +173,7 @@ pub(crate) fn try_transfer_native<'js>(
         .map(|lock| lock.lock().unwrap().clone())
         .unwrap_or_default();
     for codec in codecs {
-        if let Some(transferred) = (codec.try_transfer)(ctx, value)? {
+        if let Some(transferred) = (codec.try_transfer)(ctx, value, for_wire)? {
             if let Some(commit) = codec.commit {
                 pending.push(PendingTransfer {
                     commit,
@@ -212,7 +209,7 @@ pub fn serialize<'js>(
     value: Value<'js>,
     transfer: Opt<Object<'js>>,
 ) -> Result<CloneWirePayload> {
-    let cloned = structured_clone(ctx, value, transfer)?;
+    let cloned = clone_graph(ctx, value, transfer, true)?;
     let mut nodes = Vec::new();
     let mut memo: HashMap<usize, u32> = HashMap::new();
     let mut handles = Vec::new();

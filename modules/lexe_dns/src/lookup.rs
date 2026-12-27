@@ -2,20 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::net::{IpAddr, SocketAddr};
 use std::result::Result as StdResult;
-use std::sync::atomic::{AtomicU8, Ordering};
 
-use either::Either;
+use lexe_async_hooks::NativeRequest;
 use lexe_context::CtxExtension;
-use lexe_hooking::{invoke_async_hook, register_finalization_registry, HookType};
 use lexe_utils::{
     perf::{self, PerfEntryKind},
-    provider::ProviderType,
-    result::ResultExt,
     time,
 };
-use rquickjs::{
-    prelude::Opt, qjs, Ctx, Error, Exception, FromJs, Function, IntoJs, Null, Object, Result, Value,
-};
+use rquickjs::{Ctx, Error, Exception, FromJs, Function, IntoJs, Null, Object, Result, Value};
 
 use crate::resolver::{create_dns_error, throw_coded_error};
 
@@ -37,19 +31,14 @@ pub const DNS_V4MAPPED: i32 = 0x0800;
 #[cfg(not(unix))]
 pub const DNS_ALL: i32 = 0x0100;
 
-/// Process-wide default address result order (`0 = verbatim`, `1 = ipv4first`, `2 = ipv6first`).
-static DEFAULT_RESULT_ORDER: AtomicU8 = AtomicU8::new(0);
-
-fn current_default_result_order() -> LookupOrder {
-    match DEFAULT_RESULT_ORDER.load(Ordering::Acquire) {
-        1 => LookupOrder::Ipv4First,
-        2 => LookupOrder::Ipv6First,
-        _ => LookupOrder::Verbatim,
-    }
+// dns and dns/promises share one order per runtime, isolated from workers.
+fn current_default_result_order(ctx: &Ctx<'_>) -> LookupOrder {
+    ctx.userdata::<LookupOrder>()
+        .map_or(LookupOrder::Verbatim, |order| *order)
 }
 
-pub fn get_default_result_order() -> &'static str {
-    match current_default_result_order() {
+pub fn get_default_result_order(ctx: Ctx<'_>) -> &'static str {
+    match current_default_result_order(&ctx) {
         LookupOrder::Verbatim => "verbatim",
         LookupOrder::Ipv4First => "ipv4first",
         LookupOrder::Ipv6First => "ipv6first",
@@ -67,9 +56,9 @@ pub fn set_default_result_order(ctx: Ctx<'_>, order: Value<'_>) -> Result<()> {
     };
     let text = s.to_string()?;
     let code = match text.as_str() {
-        "verbatim" => 0,
-        "ipv4first" => 1,
-        "ipv6first" => 2,
+        "verbatim" => LookupOrder::Verbatim,
+        "ipv4first" => LookupOrder::Ipv4First,
+        "ipv6first" => LookupOrder::Ipv6First,
         _ => {
             return Err(throw_coded_error(
                 &ctx,
@@ -79,7 +68,7 @@ pub fn set_default_result_order(ctx: Ctx<'_>, order: Value<'_>) -> Result<()> {
             ));
         },
     };
-    DEFAULT_RESULT_ORDER.store(code, Ordering::Release);
+    let _ = ctx.store_userdata(code);
     Ok(())
 }
 
@@ -126,33 +115,39 @@ fn emit_dns_perf_entry(
 pub fn lookup<'js>(
     ctx: Ctx<'js>,
     hostname: String,
-    options_or_callback: Either<Function<'js>, LookupOptions>,
-    callback: Opt<Function<'js>>,
+    options: LookupOptions,
+    cb: Function<'js>,
 ) -> Result<()> {
-    let (cb, options) = match options_or_callback {
-        Either::Left(cb) => (cb, LookupOptions::default()),
-        Either::Right(options) => {
-            let cb = callback
-                .0
-                .or_throw_msg(&ctx, "Callback parameter is missing")?;
-            (cb, options)
-        },
-    };
+    if hostname.is_empty() {
+        return if options.all {
+            lexe_utils::ctx::next_tick(
+                &ctx,
+                cb.into_value(),
+                (Null, rquickjs::Array::new(ctx.clone())?),
+            )
+        } else {
+            lexe_utils::ctx::next_tick(
+                &ctx,
+                cb.into_value(),
+                (Null, Null, if options.family == 6 { 6 } else { 4 }),
+            )
+        };
+    }
 
-    // SAFETY: Since it checks in advance whether it is a Function type, we can always get a pointer to the Function.
-    let uid = unsafe { qjs::JS_VALUE_GET_PTR(cb.as_raw()) } as usize;
-    register_finalization_registry(&ctx, cb.clone().into_value(), uid, None)?;
-    invoke_async_hook(&ctx, HookType::Init, ProviderType::GetAddrInfoReqWrap, uid)?;
+    // One JS callback may be shared by concurrent requests. Each lookup
+    // has its own lifetime, independent of callback identity and GC.
+    let request = NativeRequest::new(&ctx, "GETADDRINFOREQWRAP")?;
     let perf_start_ms = perf::has_observers(perf::rt_key_for_ctx(&ctx), PerfEntryKind::Dns)
         .then(time::monotonic_elapsed_ms);
 
     ctx.clone().spawn_exit(async move {
-        match lookup_records(&hostname, options).await {
+        let result = lookup_records(&hostname, options).await;
+        let _scope = request.enter()?;
+        match result {
             Ok(addrs) => {
                 if let Some(start_ms) = perf_start_ms {
                     emit_dns_perf_entry(&ctx, start_ms, &hostname, options, &addrs);
                 }
-                invoke_async_hook(&ctx, HookType::Before, ProviderType::None, uid)?;
                 if options.all {
                     () = cb.call((Null.into_js(&ctx), addrs))?;
                 } else {
@@ -164,14 +159,11 @@ pub fn lookup<'js>(
                         () = cb.call((exc,))?;
                     }
                 }
-                invoke_async_hook(&ctx, HookType::After, ProviderType::None, uid)?;
                 Ok::<_, Error>(())
             },
             Err(err) => {
-                invoke_async_hook(&ctx, HookType::Before, ProviderType::None, uid)?;
                 let exc = create_lookup_error(&ctx, &err.to_string(), &hostname)?;
                 () = cb.call((exc,))?;
-                invoke_async_hook(&ctx, HookType::After, ProviderType::None, uid)?;
                 Ok(())
             },
         }
@@ -183,12 +175,17 @@ pub fn lookup<'js>(
 pub async fn lookup_promise<'js>(
     ctx: Ctx<'js>,
     hostname: String,
-    options: Opt<Value<'js>>,
+    options: LookupOptions,
 ) -> Result<Value<'js>> {
-    let options = match options.0 {
-        Some(value) => LookupOptions::from_js(&ctx, value)?,
-        None => LookupOptions::default(),
-    };
+    if hostname.is_empty() {
+        if options.all {
+            return Ok(rquickjs::Array::new(ctx)?.into_value());
+        }
+        let entry = Object::new(ctx)?;
+        entry.set("address", Null)?;
+        entry.set("family", if options.family == 6 { 6 } else { 4 })?;
+        return Ok(entry.into_value());
+    }
     let perf_start_ms = perf::has_observers(perf::rt_key_for_ctx(&ctx), PerfEntryKind::Dns)
         .then(time::monotonic_elapsed_ms);
 
@@ -535,9 +532,15 @@ pub fn lookup_service_callback<'js>(
     let (ip, port_num) = validate_lookup_service_args(&ctx, address, port)?;
     let ip_str = ip.to_string();
 
+    let request = NativeRequest::new(&ctx, "GETNAMEINFOREQWRAP")?;
+    let start = perf::has_observers(perf::rt_key_for_ctx(&ctx), PerfEntryKind::Dns)
+        .then(time::monotonic_elapsed_ms);
     ctx.clone().spawn_exit(async move {
-        match resolve_service_os(ip, port_num).await {
+        let result = resolve_service_os(ip, port_num).await;
+        let _scope = request.enter()?;
+        match result {
             Ok((host, serv)) => {
+                emit_service_entry(&ctx, start, &ip_str, port_num, &host, &serv);
                 () = cb.call((Null.into_js(&ctx), host, serv))?;
             },
             Err(code) => {
@@ -551,22 +554,54 @@ pub fn lookup_service_callback<'js>(
 }
 
 /// Promise-style `dns.promises.lookupService(address, port)`.
-pub async fn lookup_service_promise<'js>(
+pub fn lookup_service_promise<'js>(
     ctx: Ctx<'js>,
     address: Value<'js>,
     port: Value<'js>,
-) -> Result<Object<'js>> {
+) -> Result<rquickjs::Promise<'js>> {
     let (ip, port_num) = validate_lookup_service_args(&ctx, address, port)?;
     let ip_str = ip.to_string();
-    match resolve_service_os(ip, port_num).await {
-        Ok((host, serv)) => {
-            let obj = Object::new(ctx.clone())?;
-            obj.set("hostname", host)?;
-            obj.set("service", serv)?;
-            Ok(obj)
+    let start = perf::has_observers(perf::rt_key_for_ctx(&ctx), PerfEntryKind::Dns)
+        .then(time::monotonic_elapsed_ms);
+    rquickjs::Promise::wrap_future(&ctx.clone(), async move {
+        match resolve_service_os(ip, port_num).await {
+            Ok((host, serv)) => {
+                emit_service_entry(&ctx, start, &ip_str, port_num, &host, &serv);
+                let obj = Object::new(ctx.clone())?;
+                obj.set("hostname", host)?;
+                obj.set("service", serv)?;
+                Ok(obj)
+            },
+            Err(code) => Err(create_dns_error(&ctx, code, "getnameinfo", Some(&ip_str))?.throw()),
+        }
+    })
+}
+
+fn emit_service_entry(
+    ctx: &Ctx<'_>,
+    start: Option<f64>,
+    ip: &str,
+    port: u16,
+    host: &str,
+    service: &str,
+) {
+    let Some(start) = start else { return };
+    let duration = (time::monotonic_elapsed_ms() - start).max(0.0);
+    perf::emit_node_entry(
+        ctx,
+        PerfEntryKind::Dns,
+        "lookupService",
+        start,
+        duration,
+        |ctx| {
+            let detail = Object::new(ctx.clone())?;
+            detail.set("host", ip)?;
+            detail.set("port", port)?;
+            detail.set("hostname", host)?;
+            detail.set("service", service)?;
+            Ok(detail.into_value())
         },
-        Err(code) => Err(create_dns_error(&ctx, code, "getnameinfo", Some(&ip_str))?.throw()),
-    }
+    );
 }
 
 pub struct LookupValue {
@@ -583,7 +618,7 @@ impl<'js> IntoJs<'js> for LookupValue {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rquickjs::JsLifetime)]
 pub enum LookupOrder {
     Verbatim,
     Ipv4First,
@@ -598,22 +633,11 @@ pub struct LookupOptions {
     pub hints: i32,
 }
 
-impl Default for LookupOptions {
-    fn default() -> Self {
-        Self {
-            family: 0,
-            all: false,
-            order: current_default_result_order(),
-            hints: 0,
-        }
-    }
-}
-
 impl<'js> FromJs<'js> for LookupOptions {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
         let mut family = 0;
         let mut all = false;
-        let mut order = current_default_result_order();
+        let mut order = current_default_result_order(ctx);
         let mut hints = 0;
 
         if let Some(v) = value.as_int() {
@@ -684,7 +708,7 @@ impl<'js> FromJs<'js> for LookupOptions {
                                 ctx,
                                 "TypeError",
                                 "ERR_INVALID_ARG_VALUE",
-                                "The argument 'options.hints' is invalid",
+                                "The argument 'hints' is invalid",
                             ));
                         }
                         let mask = n as i64;
@@ -694,9 +718,7 @@ impl<'js> FromJs<'js> for LookupOptions {
                                 ctx,
                                 "TypeError",
                                 "ERR_INVALID_ARG_VALUE",
-                                &format!(
-                                    "The argument 'options.hints' is invalid. Received {mask}"
-                                ),
+                                &format!("The argument 'hints' is invalid. Received {mask}"),
                             ));
                         }
                         hints = mask as i32;
@@ -723,29 +745,6 @@ impl<'js> FromJs<'js> for LookupOptions {
             hints,
         })
     }
-}
-
-/// Shared promise `lookup` function so `dns.promises.lookup` and `dns/promises`
-/// export the same Function reference, stored in private ctx userdata.
-pub fn shared_promises_lookup<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
-    if let Some(cached) = ctx.userdata::<DnsPromisesLookupCache>() {
-        return Ok(cached.lookup.clone());
-    }
-
-    let lookup = Function::new(ctx.clone(), rquickjs::prelude::Async(lookup_promise))?;
-    let cache = DnsPromisesLookupCache {
-        lookup: lookup.clone(),
-    };
-    let _ = ctx.store_userdata(cache);
-    if let Some(cached) = ctx.userdata::<DnsPromisesLookupCache>() {
-        return Ok(cached.lookup.clone());
-    }
-    Ok(lookup)
-}
-
-#[derive(rquickjs::JsLifetime)]
-struct DnsPromisesLookupCache<'js> {
-    lookup: Function<'js>,
 }
 
 #[cfg(test)]

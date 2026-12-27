@@ -38,9 +38,9 @@ pub(crate) fn create_body_value_stream<'js>(
                     value
                 } else {
                     let bytes = if let Ok(blob) = Class::<Blob>::from_value(&value) {
-                        blob.borrow().get_bytes()
+                        blob.borrow().get_bytes(&ctx)?
                     } else if let Ok(file) = Class::<File>::from_value(&value) {
-                        file.borrow().get_blob().get_bytes()
+                        file.borrow().get_blob().get_bytes(&ctx)?
                     } else {
                         ObjectBytes::from(&ctx, &value)?.as_bytes(&ctx)?.to_vec()
                     };

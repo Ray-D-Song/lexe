@@ -12,6 +12,7 @@ members = [
   "libs/lexe_test_net",
   "libs/lexe_test_tls",
   "libs/lexe_utils",
+  "libs/lexe_x509",
   "v8_compat",
   "modules/lexe_abort",
   "modules/lexe_async_hooks",
@@ -85,6 +86,12 @@ opt-level = 3
 [profile.dev.package.num-bigint]
 opt-level = 3
 
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.crypto-primes]
+opt-level = 3
+
 [profile.dev.package.scrypt]
 opt-level = 3
 
@@ -99,5 +106,10 @@ strip = false
 opt-level = 3
 
 [patch.crates-io]
+aes-kw = { path = "vendor/aes-kw" }
+h2 = { path = "vendor/h2" }
+rustls = { path = "vendor/rustls" }
+rustls-pki-types = { path = "vendor/rustls-pki-types" }
+rustls-webpki = { path = "vendor/rustls-webpki" }
 url = { path = "vendor/url" }
 rquickjs-sys = { path = "vendor/rquickjs-sys" }

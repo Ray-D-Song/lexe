@@ -224,3 +224,165 @@ it("marks node:test children and prevents a child runner from spawning a nested 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it("restores mocked properties and virtual time after a test", async () => {
+  __resetTestPlanForTests();
+  const original = Date;
+  const object = { x: 1 };
+  test("clock", async (t: nodeTest.TestContext) => {
+    const timers = await import("node:timers/promises");
+    const prop = t.mock.property(object, "x", 2);
+    prop.mock.mockImplementationOnce(3);
+    t.assert.equal(object.x, 3);
+    t.assert.equal(object.x, 2);
+    t.mock.timers.enable({ now: 100 } as nodeTest.MockTimersOptions);
+    const wait = timers.scheduler.wait(20);
+    const marks: number[] = [];
+    setTimeout(() => marks.push(Date.now()), 12);
+    t.mock.timers.tick(12);
+    t.mock.timers.tick(8);
+    await wait;
+    t.assert.deepStrictEqual(marks, [112]);
+    t.assert.equal(Date.now(), 120);
+  });
+  expect(await run()).toMatchObject({ fail: 0 });
+  expect(Date).toBe(original);
+  expect(object.x).toBe(1);
+});
+
+it("keeps dynamic test imports in their run scope and reports a single plan", async () => {
+  const fs = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tap } = await import("node:test/reporters");
+  const dir = fs.mkdtempSync(join(require("node:os").tmpdir(), "lexe-run-"));
+  const marker = join(dir, "order");
+  try {
+    fs.writeFileSync(join(dir, "hooks.ts"), `
+      import * as fs from "node:fs";
+      export function globalSetup(): void { fs.writeFileSync(${JSON.stringify(marker)}, "start"); }
+      export function globalTeardown(): void { fs.appendFileSync(${JSON.stringify(marker)}, "end"); }
+    `);
+    fs.writeFileSync(join(dir, "scope.test.mjs"), `
+      import { test, before } from "node:test";
+      import { appendFileSync } from "node:fs";
+      const record = value => appendFileSync(${JSON.stringify(marker)}, value);
+      before(() => record("-before"));
+      test("skipped", () => record("unexpected"));
+      test("kept", () => record("-test-"));
+    `);
+    const options = {
+      cwd: dir, globalSetupPath: "./hooks.ts", isolation: "none", testNamePatterns: /kept/,
+    } as const;
+    const output = await run(options).compose(tap).toArray();
+    expect(output.join("")).toContain("ok 1 - kept\n");
+    expect(output.join("")).toContain("# tests 1\n");
+    expect(fs.readFileSync(marker, "utf8")).toBe("start-before-test-end");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("can mock a non-configurable getter inherited by a stream without modifying its prototype", () => {
+  const prototype = Object.defineProperty({}, "destroyed", { get: () => false });
+  const target = Object.create(prototype);
+  const getter = mock.getter(target, "destroyed", () => true);
+  expect(target.destroyed).toBe(true);
+  expect(Object.create(prototype).destroyed).toBe(false);
+  getter.mock.restore();
+  expect(Object.getOwnPropertyDescriptor(target, "destroyed")).toEqual(Object.getOwnPropertyDescriptor(prototype, "destroyed"));
+  expect(target.destroyed).toBe(false);
+});
+
+it("keeps one builtin instance across hooks, restores module mocks, and flushes all reporters before exit", () => {
+  const fs = require("node:fs");
+  const { join } = require("node:path");
+  const { spawnSync } = require("node:child_process");
+  const dir = fs.mkdtempSync(join(require("node:os").tmpdir(), "lexe-module-mock-"));
+  try {
+    fs.writeFileSync(join(dir, "dep.cjs"), "module.exports = { read() { return 1 } };");
+    fs.writeFileSync(join(dir, "entry.mjs"), `
+      import runner, { mock, test } from "node:test";
+      import assert from "node:assert/strict";
+      import { createRequire, registerHooks } from "node:module";
+      const load = createRequire(import.meta.url);
+      const source = load("./dep.cjs");
+      test("mock", async () => {
+        const read = () => 42;
+        const context = mock.module("./dep.cjs", { cache: true, namedExports: { read, ["__proto__"]: "data" } });
+        const copy = load("./dep.cjs");
+        assert.equal(copy.read, read);
+        assert.equal(copy.__proto__, "data");
+        assert.equal(Object.getPrototypeOf(copy), Object.prototype);
+        assert.equal((await import("./dep.cjs")).read, read);
+        assert.equal((await import("node:test")).default, runner);
+        context.restore();
+        assert.equal(load("./dep.cjs"), source);
+        const hooks = registerHooks({ resolve() { throw Error("user hook"); } });
+        try { assert.equal(process.getBuiltinModule("node:test"), runner); }
+        finally { hooks.deregister(); }
+      });
+    `);
+    const result = spawnSync(process.execPath, [
+      "--test", "--test-force-exit", "--no-warnings", "--experimental-test-module-mocks",
+      "--test-reporter=tap", "--test-reporter-destination=stdout",
+      "--test-reporter=junit", "--test-reporter-destination=report.xml", "entry.mjs",
+    ], { cwd: dir, timeout: 5000, encoding: "utf8" });
+    assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /# pass 1/);
+    assert.match(fs.readFileSync(join(dir, "report.xml"), "utf8"), /<!-- pass 1 -->[\s\S]*<\/testsuites>\s*$/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("runs isolated files in parallel, bounds suite concurrency and orders file results", () => {
+  const fs = require("node:fs");
+  const { join } = require("node:path");
+  const { spawnSync } = require("node:child_process");
+  const dir = fs.mkdtempSync(join(require("node:os").tmpdir(), "lexe-parallel-"));
+  try {
+    fs.writeFileSync(join(dir, "first.cjs"), `
+      const { describe, it } = require("node:test");
+      const assert = require("node:assert/strict");
+      const { existsSync } = require("node:fs");
+      describe("bounded", { concurrency: 2 }, () => {
+        let running = 0;
+        let release;
+        const gate = new Promise(resolve => { release = resolve; });
+        it("first visitor", async t => {
+          running++;
+          await gate;
+          await t.waitFor(() => assert.ok(existsSync("marker")), { timeout: 3000, interval: 10 });
+          running--;
+        });
+        it("second visitor", async () => {
+          assert.equal(++running, 2);
+          release();
+          await new Promise(resolve => setImmediate(resolve));
+          running--;
+        });
+        it("queued visitor", () => assert.ok(running < 2));
+      });
+    `);
+    fs.writeFileSync(join(dir, "second.cjs"), `
+      require("node:test").test("other file", () => require("node:fs").writeFileSync("marker", "ready"));
+    `);
+    const result = spawnSync(process.execPath, [
+      "--test", "--test-concurrency", "2", "--test-timeout=5000", "first.cjs", "second.cjs",
+    ], { cwd: dir, timeout: 7000, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /queued visitor[\s\S]*other file[\s\S]*# pass 4/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("counts each aborted file without executing queued files", async () => {
+  const events = await run({
+    files: ["absent-a.cjs", "absent-b.cjs"],
+    concurrency: 1,
+    signal: AbortSignal.abort(new Error("cancel test run")),
+  }).toArray();
+  const failures = events.filter(event => event.type === "test:fail");
+  expect(failures.map(event => event.data.details.error.failureType)).toEqual(["testAborted", "testAborted"]);
+});

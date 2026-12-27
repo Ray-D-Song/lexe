@@ -8,6 +8,7 @@ mod buffer_source;
 mod descriptor;
 mod engine;
 mod errors;
+pub mod esm;
 mod func_wrapper;
 mod global;
 mod host_state;
@@ -100,6 +101,12 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         transfer_only: false,
         try_extract: extract_wasm_module_handle,
         try_rebuild: rebuild_wasm_module_value,
+    });
+    lexe_utils::clone_wire::register_native_codec(lexe_utils::clone_wire::NativeCloneCodec {
+        name: "WasmSharedMemory",
+        transfer_only: false,
+        try_extract: memory::extract_shared_memory,
+        try_rebuild: memory::rebuild_shared_memory,
     });
 
     let namespace = Object::new(ctx.clone())?;

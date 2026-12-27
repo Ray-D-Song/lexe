@@ -35,16 +35,10 @@ pub const RSA_NO_PADDING: i32 = 3;
 pub const RSA_PKCS1_OAEP_PADDING: i32 = 4;
 pub const RSA_PKCS1_PSS_PADDING: i32 = 6;
 pub const RSA_PSS_SALTLEN_DIGEST: i32 = -1;
-pub const RSA_PSS_SALTLEN_MAX_SIGN: i32 = -2;
-pub const RSA_PSS_SALTLEN_AUTO: i32 = -2;
-pub const POINT_CONVERSION_COMPRESSED: i32 = 2;
-pub const POINT_CONVERSION_UNCOMPRESSED: i32 = 4;
-pub const POINT_CONVERSION_HYBRID: i32 = 6;
 pub const DH_CHECK_P_NOT_PRIME: i32 = 1;
 pub const DH_CHECK_P_NOT_SAFE_PRIME: i32 = 2;
 pub const DH_UNABLE_TO_CHECK_GENERATOR: i32 = 4;
 pub const DH_NOT_SUITABLE_GENERATOR: i32 = 8;
-pub const OPENSSL_VERSION_NUMBER: u32 = 805_306_624;
 
 #[cfg(any(not(feature = "_rustcrypto"), test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -401,7 +395,14 @@ fn parse_rsa_key_and_opts<'js>(
         parse_public_key_value(ctx, key_or_options)?
     };
     let pkcs1_der = match ko.material {
-        KeyMaterial::RsaPrivate { pkcs1_der, .. } | KeyMaterial::RsaPublic { pkcs1_der, .. } => {
+        KeyMaterial::RsaPrivate { pkcs1_der, kind }
+        | KeyMaterial::RsaPublic { pkcs1_der, kind } => {
+            if kind.is_pss() {
+                return Err(Exception::throw_message(
+                    ctx,
+                    "operation not supported for this keytype",
+                ));
+            }
             pkcs1_der
         },
         _ => return Err(Exception::throw_type(ctx, "Expected an RSA key")),
@@ -708,27 +709,20 @@ pub fn public_decrypt<'js>(
     Buffer(out).into_js(&ctx)
 }
 
-/// Build the `crypto.constants` object with the supported padding constant.
+/// Keep `crypto.constants` in sync with `node:constants`.
 pub fn create_constants_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let constants = Object::new(ctx.clone())?;
-    constants.set("RSA_PKCS1_PADDING", RSA_PKCS1_PADDING)?;
-    constants.set("RSA_NO_PADDING", RSA_NO_PADDING)?;
-    constants.set("RSA_PKCS1_OAEP_PADDING", RSA_PKCS1_OAEP_PADDING)?;
-    constants.set("RSA_PKCS1_PSS_PADDING", RSA_PKCS1_PSS_PADDING)?;
-    constants.set("RSA_PSS_SALTLEN_DIGEST", RSA_PSS_SALTLEN_DIGEST)?;
-    constants.set("RSA_PSS_SALTLEN_MAX_SIGN", RSA_PSS_SALTLEN_MAX_SIGN)?;
-    constants.set("RSA_PSS_SALTLEN_AUTO", RSA_PSS_SALTLEN_AUTO)?;
-    constants.set("POINT_CONVERSION_COMPRESSED", POINT_CONVERSION_COMPRESSED)?;
-    constants.set(
-        "POINT_CONVERSION_UNCOMPRESSED",
-        POINT_CONVERSION_UNCOMPRESSED,
+    lexe_utils::crypto_constants::visit_crypto_constants(
+        |name, value| constants.set(name, value),
+        |name, value| constants.set(name, value),
+        |name, value| constants.set(name, value),
     )?;
-    constants.set("POINT_CONVERSION_HYBRID", POINT_CONVERSION_HYBRID)?;
-    constants.set("DH_CHECK_P_NOT_PRIME", DH_CHECK_P_NOT_PRIME)?;
-    constants.set("DH_CHECK_P_NOT_SAFE_PRIME", DH_CHECK_P_NOT_SAFE_PRIME)?;
-    constants.set("DH_UNABLE_TO_CHECK_GENERATOR", DH_UNABLE_TO_CHECK_GENERATOR)?;
-    constants.set("DH_NOT_SUITABLE_GENERATOR", DH_NOT_SUITABLE_GENERATOR)?;
-    constants.set("OPENSSL_VERSION_NUMBER", OPENSSL_VERSION_NUMBER)?;
+    // Only crypto.constants exposes the effective command-line override.
+    use lexe_utils::crypto_constants::{core_ciphers, selected_ciphers};
+    constants.set(
+        "defaultCipherList",
+        selected_ciphers().unwrap_or_else(core_ciphers),
+    )?;
     Ok(constants)
 }
 

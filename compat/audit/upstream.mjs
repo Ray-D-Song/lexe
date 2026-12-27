@@ -1,9 +1,9 @@
-import { readFile, readdir } from "node:fs/promises";
+import { copyFile, cp, mkdir, readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { brief, execute, outcome } from "./process.mjs";
 
-const harness = fileURLToPath(new URL("../node-upstream/harness.mjs", import.meta.url));
+const harness = fileURLToPath(new URL("../node-upstream/harness.cjs", import.meta.url));
 const suites = ["parallel", "async-hooks", "es-module", "module-hooks", "sequential"];
 
 // The conditional grammar in the pinned suites is intentionally small.
@@ -130,6 +130,15 @@ export function privateDependency(id, source, actual) {
   )?.[0];
 }
 
+export function relaunchesWithCrypto(source) {
+  // A test that relaunches itself also evaluates common.hasCrypto in
+  // its descendants. Carry the same test-only capability marker through
+  // NODE_OPTIONS there, without preloading the full test harness.
+  return /\bhasCrypto\b/.test(source) &&
+    /\b(?:__filename\b|import\.meta\.filename\b|process\.argv\s*\[\s*1\s*\]|cluster\.fork\s*\()/.test(source) &&
+    /\b(?:child_process|worker_threads|cluster)\b/.test(source);
+}
+
 export async function runUpstream(test, opts) {
   const { id, tags } = test;
   const { tree, lexe } = opts;
@@ -140,22 +149,41 @@ export async function runUpstream(test, opts) {
   if (tags.includes("SKIP")) return { ...row, status: "platform-skip" };
   const timeout = opts.timeout * (tags.includes("SLOW") ? 3 : 1);
   const common = { tree, timeout, cwd: opts.checkoutCwd ? tree : undefined, fileStdio: opts.fileStdio };
-  const node = details(await execute(process.execPath, [...flags, file], { ...common, env }), tree);
+  // These tests open history fixtures for writing and create a device
+  // symlink beside them. Both engines need a private, writable copy, even
+  // when the pinned checkout itself is read-only in the container.
+  const history = /^test\/parallel\/test-repl-programmatic-history(?:-setup-history)?\.js$/.test(id);
+  const run = (exe, args, env) => {
+    const setup = history ? async (dir) => {
+      const root = path.join(dir, "checkout");
+      const tests = path.join(root, "test");
+      await mkdir(path.join(tests, "parallel"), { recursive: true });
+      await mkdir(path.join(tests, "fixtures"));
+      await cp(path.join(tree, "test/common"), path.join(tests, "common"), { recursive: true });
+      for (const name of [".node_repl_history", ".empty-hidden-repl-history-file"]) {
+        await copyFile(path.join(tree, "test/fixtures", name), path.join(tests, "fixtures", name));
+      }
+      const copy = path.join(root, id);
+      await copyFile(file, copy);
+      args[args.length - 1] = copy;
+    } : undefined;
+    return execute(exe, args, { ...common, env, setup });
+  };
+  const node = details(await run(process.execPath, [...flags, file], env), tree);
   if (node.status !== "pass") return { ...row, node, status: "baseline-" + node.status };
   const equivalent = supports(flags);
   const args = equivalent ? [...flags] : [];
   if (!opts.direct) args.push(harness);
   args.push(file);
   const collect = node.tests > 0 && !opts.direct && equivalent;
+  const childTLS = !opts.direct && !env.NODE_OPTIONS && relaunchesWithCrypto(source);
+  const marker = path.join(path.dirname(harness), "assume-tls.cjs");
   const actual = details(
-    await execute(lexe, args, {
-      ...common,
-      env: {
-        ...env,
-        NODE_SKIP_FLAG_CHECK: "1",
-        NODE_TEST_KNOWN_GLOBALS: "0",
-        ...(collect ? { LEXE_AUDIT_TEST_COUNT: "1" } : {}),
-      },
+    await run(lexe, args, {
+      ...env,
+      ...(childTLS ? { NODE_OPTIONS: "--require " + JSON.stringify(marker) } : {}),
+      NODE_SKIP_FLAG_CHECK: "1",
+      ...(collect ? { LEXE_AUDIT_TEST_COUNT: "1" } : {}),
     }),
     tree
   );

@@ -186,31 +186,16 @@ impl<'js> ReadableStreamBYOBReader<'js> {
 
             let (buffer, byte_length, _) = view.get_array_buffer()?;
 
-            // If view.[[ByteLength]] is 0, return a promise rejected with a TypeError exception.
-            if byte_length == 0 {
-                return promise_rejected_with_constructor(
-                    &reader.generic.constructor_type_error,
+            if byte_length == 0 || buffer.is_empty() || buffer.as_bytes().is_none() {
+                let error: Object = reader.generic.constructor_type_error.call((
+                    "Invalid state: View or Viewed ArrayBuffer is zero-length or detached",
+                ))?;
+                error.set("code", "ERR_INVALID_STATE")?;
+                return crate::utils::promise::promise_rejected_with(
                     &reader.generic.promise_primordials,
-                    "view must have non-zero byteLength",
-                );
-            }
-
-            // If view.[[ViewedArrayBuffer]].[[ArrayBufferByteLength]] is 0, return a promise rejected with a TypeError exception.
-            if buffer.is_empty() {
-                return promise_rejected_with_constructor(
-                    &reader.generic.constructor_type_error,
-                    &reader.generic.promise_primordials,
-                    "view's buffer must have non-zero byteLength",
-                );
-            }
-
-            // If ! IsDetachedBuffer(view.[[ViewedArrayBuffer]]) is true, return a promise rejected with a TypeError exception.
-            if buffer.as_bytes().is_none() {
-                return promise_rejected_with_constructor(
-                    &reader.generic.constructor_type_error,
-                    &reader.generic.promise_primordials,
-                    "view's buffer has been detached",
-                );
+                    error.into_value(),
+                )
+                .map_err(Into::into);
             }
 
             // If options["min"] is 0, return a promise rejected with a TypeError exception.
@@ -453,7 +438,10 @@ impl<'js> ViewBytes<'js> {
     ) -> Result<Self> {
         if function_array_buffer_is_view.call::<_, bool>((object.clone(),))? {
             if let Some(view) = ObjectBytes::from_array_buffer(object)? {
-                if let Some((buffer, _, _)) = view.get_array_buffer()? {
+                if let Some((buffer, _, _)) = view
+                    .get_array_buffer()
+                    .map_err(|err| lexe_utils::error::with_code(ctx, err, "ERR_INVALID_STATE"))?
+                {
                     if unsafe { rquickjs::qjs::JS_IsSharedArrayBuffer(buffer.as_value().as_raw()) }
                     {
                         return Err(Exception::throw_type(

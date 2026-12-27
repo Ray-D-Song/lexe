@@ -3,7 +3,7 @@
 
 use lexe_timers::IdleTimeout;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     future::poll_fn,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -40,14 +40,15 @@ struct WriteCallbacks<'js> {
 }
 
 #[derive(Default)]
-struct PendingWrites {
+pub struct PendingWrites {
+    session: Option<Arc<AtomicUsize>>,
     bytes: AtomicUsize,
     failed: AtomicBool,
     empty: Notify,
 }
 
 impl PendingWrites {
-    async fn wait_empty(&self) {
+    pub async fn wait_empty(&self) {
         loop {
             // Subscribe before checking: the network thread may finish between
             // the check and the await. Both finish and drain can be waiting.
@@ -113,6 +114,9 @@ impl Drop for WriteChunk {
             }
         }
         let size = self.bytes.len();
+        if let Some(total) = &self.pending.session {
+            total.fetch_sub(size, Ordering::AcqRel);
+        }
         if self.pending.bytes.fetch_sub(size, Ordering::AcqRel) == size {
             self.pending.empty.notify_waiters();
         }
@@ -138,7 +142,8 @@ pub enum ServerStreamMsg {
     Informational(http::Response<()>),
     Head {
         status: u16,
-        headers: Vec<(String, String)>,
+        headers: HeaderMap,
+        order: Option<h2::ext::FieldOrder>,
         end_stream: bool,
     },
     Data(WriteChunk),
@@ -151,7 +156,7 @@ pub enum ServerStreamMsg {
         header_pairs: Vec<(String, String)>,
         reply_tx: PushPromiseReplyTx,
     },
-    ResetAfterWrite(Bytes),
+    ResetAfterWrite(Bytes, u32, Arc<PendingWrites>),
     Reset(u32),
 }
 
@@ -189,10 +194,15 @@ pub struct Http2Stream<'js> {
     server_response_headers: Option<Object<'js>>,
     pub(crate) status_code: u16,
     server_head_sent: bool,
+    block_limit: usize,
+    data_sent: Option<std::rc::Rc<std::cell::Cell<u64>>>,
+    oversized_head: bool,
+    user_destroy_error: bool,
     response_announced: bool,
     server_trailers: HeaderMap,
     trailer_state: TrailerState,
     pub(crate) closed: bool,
+    pending_close: Option<u32>,
     awaiting_end: bool,
     pub(crate) destroyed: bool,
     rst_code: u32,
@@ -203,11 +213,13 @@ pub struct Http2Stream<'js> {
     callbacks: Option<Box<WriteCallbacks<'js>>>,
     need_drain: bool,
     writable_ended: bool,
+    writable_disabled: bool,
     writable_finished: bool,
     close_after_finish: bool,
     write_tx: Option<mpsc::UnboundedSender<ClientStreamMsg>>,
     server_tx: Option<mpsc::UnboundedSender<ServerStreamMsg>>,
     flush_scheduled: bool,
+    corked: usize,
     buffered_write: Option<WriteChunk>,
     server_end: Option<WriteChunk>,
 }
@@ -248,6 +260,22 @@ impl<'js> Http2Stream<'js> {
         let resource = NativeAsyncResource::new(ctx, this.clone().into_inner(), "HTTP2STREAM")?;
         this.borrow_mut().resource = Some(resource);
         let server = this.borrow().role == StreamRole::Response;
+        let limits = session
+            .as_class::<crate::server::ServerHttp2Session>()
+            .and_then(|s| s.borrow().limits.clone())
+            .or_else(|| {
+                session
+                    .as_class::<crate::client::ClientHttp2Session>()
+                    .and_then(|s| s.borrow().limits.clone())
+            });
+        if let Some(limits) = limits {
+            let mut stream = this.borrow_mut();
+            stream.block_limit = limits.block;
+            stream.data_sent = Some(limits.data_sent);
+            if let Some(pending) = Arc::get_mut(&mut stream.pending) {
+                pending.session = Some(limits.buffered);
+            }
+        }
         let init: Function = this.get(rquickjs::Symbol::new_global(
             ctx.clone(),
             "lexe.http2.init",
@@ -298,10 +326,22 @@ impl<'js> Http2Stream<'js> {
         )
     }
 
+    pub(crate) fn needs_open_notification(&self) -> bool {
+        self.pending_close.is_some() || self.has_listener_str("ready")
+    }
+
     pub(crate) fn ready(this: &Class<'js, Self>, ctx: &Ctx<'js>, id: u32) -> Result<()> {
-        this.set("id", id)?;
-        Self::publish(this, ctx, "start", None, None)?;
-        Self::emit_in_scope(this.clone(), ctx, "ready", vec![])
+        if this.get::<_, Option<u32>>("id")?.is_none() {
+            this.set("id", id)?;
+            Self::publish(this, ctx, "start", None, None)?;
+        }
+        Self::emit_in_scope(this.clone(), ctx, "ready", vec![])?;
+        let requested = this.borrow_mut().pending_close.take();
+        if let Some(code) = requested {
+            Self::end_readable(this, ctx)?;
+            return Self::terminate(this, ctx, code, reset_error(ctx, code)?, false, true);
+        }
+        Ok(())
     }
 
     fn publish(
@@ -338,6 +378,7 @@ impl<'js> Http2Stream<'js> {
         headers: &Object<'js>,
         flags: u32,
     ) -> Result<()> {
+        this.set("endAfterHeaders", flags & 1 != 0)?;
         Self::publish(this, ctx, "finish", Some((headers.clone(), flags)), None)
     }
 
@@ -412,9 +453,46 @@ impl<'js> Http2Stream<'js> {
         )
     }
 
+    pub(crate) fn reject_headers(this: &Class<'js, Self>, ctx: &Ctx<'js>) -> Result<()> {
+        let code = h2::Reason::ENHANCE_YOUR_CALM.into();
+        Self::terminate(this, ctx, code, reset_error(ctx, code)?, false, true)
+    }
+
+    pub(crate) fn header_error(
+        this: &Class<'js, Self>,
+        ctx: &Ctx<'js>,
+        reason: h2::Reason,
+    ) -> Result<()> {
+        let session: Object = this.get("session")?;
+        let id: Value = this.get("id")?;
+        let frame_code = u32::from(h2::Reason::FRAME_SIZE_ERROR);
+        Self::emit_in_scope(
+            this.clone(),
+            ctx,
+            "frameError",
+            vec![1.into_js(ctx)?, frame_code.into_js(ctx)?, id],
+        )?;
+        let code = reason.into();
+        Self::terminate(this, ctx, code, reset_error(ctx, code)?, false, true)?;
+        if this.borrow().role == StreamRole::Response {
+            let close: Function = session.get("close")?;
+            close.call::<_, ()>((This(session),))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn out_of_streams(this: &Class<'js, Self>, ctx: &Ctx<'js>) -> Result<()> {
+        let err = lexe_utils::error::system_error(
+            ctx,
+            "No stream ID is available because maximum stream ID has been reached",
+        )?;
+        err.set("code", "ERR_HTTP2_OUT_OF_STREAMS")?;
+        Self::terminate(this, ctx, 0, Some(err.into_value()), false, false)
+    }
+
     pub(crate) fn reject_pending(this: &Class<'js, Self>, ctx: &Ctx<'js>) -> Result<()> {
-        let err = Exception::from_message(
-            ctx.clone(),
+        let err = lexe_utils::error::system_error(
+            ctx,
             "New streams cannot be created after receiving a GOAWAY",
         )?;
         err.set("code", "ERR_HTTP2_GOAWAY_SESSION")?;
@@ -436,7 +514,41 @@ impl<'js> Http2Stream<'js> {
                 .unwrap_or(false))
     }
 
-    pub(crate) fn close_reader(this: Class<'js, Self>, ctx: Ctx<'js>) -> Result<()> {
+    pub(crate) fn session_error(this: &Class<'js, Self>, ctx: &Ctx<'js>, code: u32) -> Result<()> {
+        let err = lexe_utils::error::system_error(
+            ctx,
+            &format!("Session closed with error code {code}"),
+        )?;
+        err.set("code", "ERR_HTTP2_SESSION_ERROR")?;
+        Self::terminate(this, ctx, code, Some(err.into_value()), false, false)
+    }
+
+    pub(crate) fn close_reader(
+        this: Class<'js, Self>,
+        ctx: Ctx<'js>,
+        shutdown: Opt<Value<'js>>,
+    ) -> Result<()> {
+        if let Some(info) = shutdown.0.as_ref().and_then(|v| v.as_object()) {
+            let code = info.get::<_, u32>("code")?;
+            let error = info.get::<_, Option<Value>>("error")?;
+            if error.is_none()
+                && this.borrow().role == StreamRole::Request
+                && this.get::<_, bool>("pending")?
+            {
+                let err =
+                    lexe_utils::error::system_error(&ctx, "The pending stream has been canceled")?;
+                err.set("code", "ERR_HTTP2_STREAM_CANCEL")?;
+                return Self::terminate(&this, &ctx, 0, Some(err.into_value()), false, false);
+            }
+            if error.is_none() && !this.borrow().closed {
+                Self::end_readable(&this, &ctx)?;
+            }
+            this.borrow_mut().writable_ended = true;
+            let send_reset = code == 0 && this.borrow().role == StreamRole::Response;
+            Self::terminate(&this, &ctx, code, error, false, send_reset)?;
+            this.set("session", rquickjs::Undefined)?;
+            return Ok(());
+        }
         if this.borrow().read_blocked
             || this.borrow().awaiting_end
             || (this.borrow().close_after_finish && !this.borrow().writable_ended)
@@ -474,6 +586,9 @@ impl<'js> Http2Stream<'js> {
             state.aborted |= aborted;
             state.destroyed = code != 0 || state.aborted || error.is_some();
             state.rst_code = code;
+            if reset && state.role == StreamRole::Response && code != 8 {
+                state.flush_write();
+            }
             state.buffered_write.take();
             state.idle.cancel();
             state.read_blocked = false;
@@ -485,7 +600,15 @@ impl<'js> Http2Stream<'js> {
             }
             if let Some(tx) = state.server_tx.take() {
                 if reset {
-                    let _ = tx.send(ServerStreamMsg::Reset(code));
+                    let _ = if code != 8 && state.pending.bytes.load(Ordering::Acquire) > 0 {
+                        tx.send(ServerStreamMsg::ResetAfterWrite(
+                            Bytes::new(),
+                            code,
+                            state.pending.clone(),
+                        ))
+                    } else {
+                        tx.send(ServerStreamMsg::Reset(code))
+                    };
                 }
             }
             notify_abort
@@ -522,6 +645,9 @@ impl<'js> Http2Stream<'js> {
             Self::publish(&stream, &js, "error", None, Some(error.clone()))?;
             if stream.borrow().has_listener_str("error") {
                 Self::emit_in_scope(stream.clone(), &js, "error", vec![error.clone()])?;
+            } else if stream.borrow().user_destroy_error {
+                let err = rquickjs::CaughtError::from_error(&js, js.throw(error.clone()));
+                lexe_context::report_callback_error(&js, err);
             }
         }
         // Normal close diagnostics observe a closed, still live stream.
@@ -554,18 +680,26 @@ impl<'js> Http2Stream<'js> {
         // request can receive an error on its response without being aborted.
         let aborted = !this.borrow().writable_ended;
         let error = reset_error(ctx, code)?;
+        if error.is_none() && this.borrow().role == StreamRole::Request && !this.borrow().closed() {
+            Self::end_readable(this, ctx)?;
+        }
         Self::terminate(this, ctx, code, error, aborted, false)
+    }
+
+    fn high_water_mark(this: &Class<'js, Self>) -> usize {
+        this.get::<_, Object>("_writableState")
+            .ok()
+            .and_then(|state| state.get::<_, usize>("highWaterMark").ok())
+            .unwrap_or(HIGH_WATER_MARK)
     }
 
     fn track_write(this: &Class<'js, Self>, ctx: &Ctx<'js>, size: usize) -> Arc<PendingWrites> {
         let pending = this.borrow().pending.clone();
+        if let Some(total) = &pending.session {
+            total.fetch_add(size, Ordering::AcqRel);
+        }
         let queued = pending.bytes.fetch_add(size, Ordering::AcqRel) + size;
-        let limit = this
-            .get::<_, Object>("_writableState")
-            .ok()
-            .and_then(|state| state.get::<_, usize>("highWaterMark").ok())
-            .unwrap_or(HIGH_WATER_MARK);
-        if queued >= limit && !this.borrow().need_drain {
+        if queued >= Self::high_water_mark(this) && !this.borrow().need_drain {
             this.borrow_mut().need_drain = true;
             let stream = this.clone();
             let context = ctx.clone();
@@ -702,6 +836,20 @@ impl<'js> Http2Stream<'js> {
         });
     }
 
+    fn end_readable(stream: &Class<'js, Self>, ctx: &Ctx<'js>) -> Result<()> {
+        Http2Stream::push_readable(stream, ctx, Null.into_js(ctx)?)?;
+        // Empty requests and HEAD responses need a read checkpoint even if
+        // nobody installed a data listener. Buffered bytes stay with Duplex.
+        if stream.get::<_, Option<usize>>("readableLength")? == Some(0) {
+            let _scope = Http2Stream::enter(stream, ctx)?;
+            stream
+                .get::<_, Function>("read")?
+                .call::<_, ()>((This(stream.clone()), 0))?;
+        }
+        while ctx.execute_pending_job() {}
+        Ok(())
+    }
+
     fn push_readable(this: &Class<'js, Self>, ctx: &Ctx<'js>, value: Value<'js>) -> Result<bool> {
         let _scope = Self::enter(this, ctx)?;
         if let Some(push) = this.get::<_, Option<Function>>("push")? {
@@ -727,14 +875,9 @@ impl<'js> Http2Stream<'js> {
         path: String,
         scheme: String,
         authority: String,
-        header_map: &HeaderMap,
+        headers: Object<'js>,
         server_tx: mpsc::UnboundedSender<ServerStreamMsg>,
     ) -> Result<Class<'js, Self>> {
-        let headers = headers_to_js_object_no_status(ctx, header_map)?;
-        let _ = headers.set(":method", method.as_str());
-        let _ = headers.set(":path", path.as_str());
-        let _ = headers.set(":scheme", scheme.as_str());
-        let _ = headers.set(":authority", authority.as_str());
         let instance = Class::instance(
             ctx.clone(),
             Self {
@@ -751,10 +894,15 @@ impl<'js> Http2Stream<'js> {
                 server_response_headers: None,
                 status_code: 200,
                 server_head_sent: false,
+                block_limit: 65536,
+                data_sent: None,
+                oversized_head: false,
+                user_destroy_error: false,
                 response_announced: false,
                 server_trailers: HeaderMap::new(),
                 trailer_state: TrailerState::Disabled,
                 closed: false,
+                pending_close: None,
                 awaiting_end: false,
                 destroyed: false,
                 rst_code: 0,
@@ -764,10 +912,12 @@ impl<'js> Http2Stream<'js> {
                 pending: Arc::default(),
                 callbacks: None,
                 need_drain: false,
+                writable_disabled: false,
                 writable_ended: false,
                 writable_finished: false,
                 close_after_finish: false,
                 flush_scheduled: false,
+                corked: 0,
                 buffered_write: None,
                 server_end: None,
                 write_tx: None,
@@ -801,10 +951,15 @@ impl<'js> Http2Stream<'js> {
                 server_response_headers: None,
                 status_code: 200,
                 server_head_sent: false,
+                block_limit: 65536,
+                data_sent: None,
+                oversized_head: false,
+                user_destroy_error: false,
                 response_announced: false,
                 server_trailers: HeaderMap::new(),
                 trailer_state: TrailerState::Disabled,
                 closed: false,
+                pending_close: None,
                 awaiting_end: false,
                 destroyed: false,
                 rst_code: 0,
@@ -814,10 +969,12 @@ impl<'js> Http2Stream<'js> {
                 pending: Arc::default(),
                 callbacks: None,
                 need_drain: false,
+                writable_disabled: false,
                 writable_ended: false,
                 writable_finished: false,
                 close_after_finish: false,
                 flush_scheduled: false,
+                corked: 0,
                 buffered_write: None,
                 server_end: None,
                 write_tx: Some(write_tx),
@@ -856,10 +1013,15 @@ impl<'js> Http2Stream<'js> {
                 server_response_headers: None,
                 status_code: 200,
                 server_head_sent: false,
+                block_limit: 65536,
+                data_sent: None,
+                oversized_head: false,
+                user_destroy_error: false,
                 response_announced: false,
                 server_trailers: HeaderMap::new(),
                 trailer_state: TrailerState::Disabled,
                 closed: false,
+                pending_close: None,
                 awaiting_end: false,
                 destroyed: false,
                 rst_code: 0,
@@ -869,10 +1031,12 @@ impl<'js> Http2Stream<'js> {
                 pending: Arc::default(),
                 callbacks: None,
                 need_drain: false,
+                writable_disabled: false,
                 writable_ended: false,
                 writable_finished: false,
                 close_after_finish: false,
                 flush_scheduled: false,
+                corked: 0,
                 buffered_write: None,
                 server_end: None,
                 write_tx: None,
@@ -882,26 +1046,31 @@ impl<'js> Http2Stream<'js> {
         Ok((instance, headers))
     }
 
-    fn collect_server_headers(&self) -> Result<Vec<(String, String)>> {
-        let Some(ref target) = self.server_response_headers else {
-            return Ok(Vec::new());
+    fn collect_server_headers(&self) -> Result<HeaderMap> {
+        let Some(target) = &self.server_response_headers else {
+            return Ok(HeaderMap::new());
         };
-        let mut out = Vec::new();
+        let never = crate::headers::sensitivity(target)?;
+        let mut out = HeaderMap::new();
         for entry in target.props::<String, Value>() {
             let (key, val) = entry?;
-            let lower = key.to_ascii_lowercase();
-            if lower.starts_with(':') {
+            if key.starts_with(':') {
                 continue;
             }
-            if let Some(arr) = val.as_array() {
-                for item in arr.iter::<Value>() {
-                    let v = item?;
-                    if let Some(s) = v.as_string() {
-                        out.push((lower.clone(), s.to_string()?));
-                    }
+            let Ok(name) = HeaderName::from_bytes(key.as_bytes()) else {
+                continue;
+            };
+            let mut add = |text: String| {
+                if let Some(value) = crate::headers::wire_value(name.as_str(), &text, &never) {
+                    out.append(name.clone(), value);
                 }
-            } else if let Some(s) = val.as_string() {
-                out.push((lower, s.to_string()?));
+            };
+            if let Some(arr) = val.as_array() {
+                for item in arr.iter::<String>() {
+                    add(item?);
+                }
+            } else if let Some(text) = val.as_string() {
+                add(text.to_string()?);
             }
         }
         Ok(out)
@@ -913,6 +1082,10 @@ impl<'js> Http2Stream<'js> {
             return Ok(());
         }
         state.response_announced = true;
+        if state.oversized_head {
+            drop(state);
+            return Self::header_error(this, ctx, h2::Reason::FRAME_SIZE_ERROR);
+        }
         let headers = state.server_response_headers.clone();
         let status = state.status_code;
         drop(state);
@@ -923,7 +1096,7 @@ impl<'js> Http2Stream<'js> {
         headers.set(":status", status)?;
         this.set("sentHeaders", headers.clone())?;
         if lexe_utils::diagnostics::has_subscribers(ctx, "http2.server.stream.finish") {
-            Self::received_headers(this, ctx, &headers, 5)?;
+            Self::publish(this, ctx, "finish", Some((headers, 5)), None)?;
         }
         Ok(())
     }
@@ -944,11 +1117,24 @@ impl<'js> Http2Stream<'js> {
             }
         }
         let headers = self.collect_server_headers()?;
+        let order = self
+            .server_response_headers
+            .as_ref()
+            .map(crate::headers::field_order)
+            .transpose()?
+            .flatten();
         self.server_head_sent = true;
+        if crate::headers::block_bound(headers.len() + 1, crate::headers::list_bytes(&headers) + 10)
+            > self.block_limit
+        {
+            self.oversized_head = true;
+            return Ok(());
+        }
         if let Some(ref tx) = self.server_tx {
             let _ = tx.send(ServerStreamMsg::Head {
                 status: self.status_code,
                 headers,
+                order,
                 end_stream,
             });
         }
@@ -1007,30 +1193,7 @@ pub fn headers_to_js_object<'js>(
 }
 
 pub fn headers_to_js_object_no_status<'js>(ctx: &Ctx<'js>, map: &HeaderMap) -> Result<Object<'js>> {
-    let obj = Object::new(ctx.clone())?;
-    let mut grouped: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (name, value) in map.iter() {
-        grouped
-            .entry(name.as_str())
-            .or_default()
-            .push(value.to_str().unwrap_or(""));
-    }
-    for (key, vals) in grouped {
-        if vals.len() == 1 {
-            obj.set(key, vals[0])?;
-        } else if key == "cookie" {
-            obj.set(key, vals.join("; "))?;
-        } else if key == "set-cookie" {
-            let arr = Array::new(ctx.clone())?;
-            for (i, val) in vals.iter().enumerate() {
-                arr.set(i, *val)?;
-            }
-            obj.set(key, arr)?;
-        } else {
-            obj.set(key, vals.join(", "))?;
-        }
-    }
-    Ok(obj)
+    crate::headers::decode(ctx, map, false, Vec::new(), None).map(|(obj, _)| obj)
 }
 
 pub async fn send_h2_bytes(
@@ -1078,7 +1241,7 @@ fn reset_error<'js>(ctx: &Ctx<'js>, code: u32) -> Result<Option<Value<'js>>> {
         "Stream closed with error code NGHTTP2_{:?}",
         h2::Reason::from(code)
     );
-    let err = Exception::from_message(ctx.clone(), &message)?;
+    let err = lexe_utils::error::system_error(ctx, &message)?;
     err.set("code", "ERR_HTTP2_STREAM_ERROR")?;
     Ok(Some(err.into_value()))
 }
@@ -1092,7 +1255,7 @@ pub fn emit_stream_error_and_close<'js>(
     if stream.borrow().closed {
         return Ok(());
     }
-    let err = Exception::from_message(ctx.clone(), message)?;
+    let err = lexe_utils::error::system_error(ctx, message)?;
     err.set("code", "ERR_HTTP2_STREAM_ERROR")?;
     Http2Stream::terminate(stream, ctx, 2, Some(err.into_value()), emit_aborted, false)
 }
@@ -1142,7 +1305,7 @@ pub(super) async fn pump_h2_recv_stream<'js>(
                         if let Some(response) = &mut client {
                             let shutdown = &mut response.shutdown;
                             if *shutdown.borrow() {
-                                Http2Stream::close_reader(stream.clone(), ctx.clone())?;
+                                Http2Stream::close_reader(stream.clone(), ctx.clone(), Opt(None))?;
                                 return Ok((bytes_read, false));
                             }
                             tokio::select! {
@@ -1205,12 +1368,9 @@ pub(super) async fn pump_h2_recv_stream<'js>(
     if !stream.borrow().destroyed && !stream.borrow().closed {
         stream.borrow().activity();
         if let Ok(Some(trailers)) = body.trailers().await {
-            let trailer_obj = headers_to_js_object_no_status(ctx, &trailers)?;
-            let mut raw = Vec::with_capacity(2 * trailers.len());
-            for (key, value) in &trailers {
-                raw.push(key.as_str());
-                raw.push(value.to_str().unwrap_or(""));
-            }
+            let strict = crate::headers::strict(&stream.get::<_, Object>("session")?)?;
+            let (trailer_obj, raw) =
+                crate::headers::decode(ctx, &trailers, strict, Vec::new(), None)?;
             Http2Stream::emit_in_scope(
                 stream.clone(),
                 ctx,
@@ -1218,16 +1378,7 @@ pub(super) async fn pump_h2_recv_stream<'js>(
                 vec![trailer_obj.into_value(), 5.into_js(ctx)?, raw.into_js(ctx)?],
             )?;
         }
-        Http2Stream::push_readable(stream, ctx, Null.into_js(ctx)?)?;
-        // Empty requests and HEAD responses need a read checkpoint even if
-        // nobody installed a data listener. Buffered bytes stay with Duplex.
-        if stream.get::<_, Option<usize>>("readableLength")? == Some(0) {
-            let _scope = Http2Stream::enter(stream, ctx)?;
-            stream
-                .get::<_, Function>("read")?
-                .call::<_, ()>((This(stream.clone()), 0))?;
-        }
-        while ctx.execute_pending_job() {}
+        Http2Stream::end_readable(stream, ctx)?;
     }
     if let Some(reason) = reset_after_end {
         let aborted = !stream.borrow().writable_ended;
@@ -1271,12 +1422,17 @@ impl<'js> Http2Stream<'js> {
 
     #[qjs(get, enumerable)]
     fn closed(&self) -> bool {
-        self.closed || self.awaiting_end
+        self.closed || self.awaiting_end || self.pending_close.is_some()
     }
 
     #[qjs(get, enumerable)]
     fn destroyed(&self) -> bool {
         self.destroyed
+    }
+
+    #[qjs(set, rename = "destroyed")]
+    fn set_destroyed(&mut self, destroyed: bool) {
+        self.destroyed = destroyed;
     }
 
     #[qjs(get, enumerable)]
@@ -1322,7 +1478,11 @@ impl<'js> Http2Stream<'js> {
     ) -> Result<Class<'js, Self>> {
         let idle = this.borrow().idle.clone();
         if !this.borrow().closed() {
-            crate::timeout::set(&idle, &ctx, this.0.clone(), msecs.0, cb.0)?;
+            let pending = this.borrow().pending.clone();
+            let progress = crate::timeout::progress(this.borrow().data_sent.clone(), move || {
+                pending.bytes.load(Ordering::Acquire) > 0
+            });
+            crate::timeout::set(&idle, progress, &ctx, this.0.clone(), msecs.0, cb.0)?;
         }
         Ok(this.0)
     }
@@ -1429,6 +1589,7 @@ impl<'js> Http2Stream<'js> {
 
         let mut stream = this.borrow_mut();
         let resp_headers = Object::new(ctx.clone())?;
+        resp_headers.set_prototype(None)?;
         if let Some(hdrs) = headers.0 {
             if let Some(obj) = hdrs.as_object() {
                 if let Ok(Some(status)) = obj.get::<_, Option<i32>>(":status") {
@@ -1479,7 +1640,33 @@ impl<'js> Http2Stream<'js> {
 
     #[qjs(get, enumerable)]
     fn writable(&self) -> bool {
-        !self.closed() && !self.destroyed && !self.writable_ended
+        !self.closed() && !self.destroyed && !self.writable_ended && !self.writable_disabled
+    }
+
+    #[qjs(set, rename = "writable")]
+    fn set_writable(&mut self, writable: bool) {
+        self.writable_disabled = !writable;
+    }
+
+    #[qjs(get, enumerable)]
+    fn writable_corked(&self) -> usize {
+        self.corked
+    }
+
+    pub fn cork(&mut self) {
+        if self.corked == 0 {
+            self.flush_write();
+        }
+        self.corked += 1;
+    }
+
+    pub fn uncork(&mut self) {
+        if self.corked != 0 {
+            self.corked -= 1;
+            if self.corked == 0 {
+                self.flush_write();
+            }
+        }
     }
 
     pub fn write(
@@ -1500,7 +1687,7 @@ impl<'js> Http2Stream<'js> {
         });
         if !this.borrow().writable() {
             if this.borrow().writable_ended {
-                let err = Exception::from_message(ctx.clone(), "write after end")?;
+                let err = lexe_utils::error::system_error(&ctx, "write after end")?;
                 err.set("code", "ERR_STREAM_WRITE_AFTER_END")?;
                 let err = err.into_value();
                 if let Some(cb) = callback {
@@ -1515,6 +1702,8 @@ impl<'js> Http2Stream<'js> {
                 if let Some(tx) = tx {
                     let _ = tx.send(ServerStreamMsg::ResetAfterWrite(
                         data.map(WriteChunk::into_bytes).unwrap_or_default(),
+                        h2::Reason::INTERNAL_ERROR.into(),
+                        this.borrow().pending.clone(),
                     ));
                 }
                 Self::terminate(
@@ -1530,12 +1719,15 @@ impl<'js> Http2Stream<'js> {
         }
         let bytes = value_to_bytes(&ctx, chunk, encoding)?;
         if !bytes.is_empty() {
-            // Send the first write immediately, as Node does before queueing
-            // further writes from the same turn. Coalesce that queue so a
-            // burst of tiny writes does not trip the peer's DATA frame limit.
+            // Coalesce writes from one JS turn. An immediate end() can
+            // attach END_STREAM to the last non-empty DATA frame.
             const FRAME_SIZE: usize = 16 * 1024;
-            let large = bytes.len() >= FRAME_SIZE;
-            if large && !this.borrow_mut().flush_write() {
+            // Keep the write that crosses the backpressure boundary separate.
+            let crosses_limit = !this.borrow().need_drain
+                && this.borrow().pending.bytes.load(Ordering::Acquire) + bytes.len()
+                    >= Self::high_water_mark(&this);
+            let flush = this.borrow().corked == 0 && (bytes.len() >= FRAME_SIZE || crosses_limit);
+            if flush && !this.borrow_mut().flush_write() {
                 return Ok(false);
             }
             let buffered = this.borrow_mut().buffered_write.take();
@@ -1579,16 +1771,18 @@ impl<'js> Http2Stream<'js> {
             }
             let full = data.len() >= FRAME_SIZE;
             stream.buffered_write = Some(data);
-            if (full || !stream.flush_scheduled) && !stream.flush_write() {
+            if full && stream.corked == 0 && !stream.flush_write() {
                 return Ok(false);
             }
-            if !stream.flush_scheduled {
+            if stream.corked == 0 && !stream.flush_scheduled {
                 stream.flush_scheduled = true;
                 let stream = this.0.clone();
                 ctx.spawn_exit_simple(async move {
                     let mut state = stream.borrow_mut();
                     state.flush_scheduled = false;
-                    state.flush_write();
+                    if state.corked == 0 {
+                        state.flush_write();
+                    }
                     Ok(())
                 });
             }
@@ -1617,12 +1811,17 @@ impl<'js> Http2Stream<'js> {
         let code = status.as_int().unwrap_or(stream.status_code as i32) as u16;
         stream.status_code = code;
         let resp_headers = Object::new(ctx.clone())?;
+        resp_headers.set_prototype(None)?;
         if let Some(extra) = headers.0 {
             apply_header_value(&ctx, &resp_headers, extra)?;
         }
         stream.server_response_headers = Some(resp_headers);
-        stream.send_server_head(false, send_date.0.unwrap_or(true))?;
+        let end = stream.method == "HEAD" || matches!(stream.status_code, 204 | 205 | 304);
+        stream.send_server_head(end, send_date.0.unwrap_or(true))?;
         drop(stream);
+        if end {
+            Self::finish(&this, &ctx);
+        }
         Self::announce_headers(&this, &ctx)
     }
 
@@ -1674,6 +1873,11 @@ impl<'js> Http2Stream<'js> {
             lexe_utils::error::invalid_arg(&ctx, "headers", "object", Some(&headers))
         })?;
         let fields = field_map(&ctx, obj, false)?;
+        if crate::headers::block_bound(fields.len(), crate::headers::list_bytes(&fields))
+            > this.borrow().block_limit
+        {
+            return Self::header_error(&this, &ctx, h2::Reason::FRAME_SIZE_ERROR);
+        }
         this.set(
             "sentTrailers",
             headers_to_js_object_no_status(&ctx, &fields)?,
@@ -1732,12 +1936,16 @@ impl<'js> Http2Stream<'js> {
             Self::finish(&this, &ctx);
             return Ok(this.0);
         }
-        this.borrow_mut().flush_write();
+        this.borrow_mut().corked = 0;
+        if data_val.is_some() {
+            this.borrow_mut().flush_write();
+        }
         let body = data_val
             .map(|v| value_to_bytes(&ctx, v.clone(), encoding))
             .transpose()?
             .filter(|bytes| !bytes.is_empty())
-            .map(|bytes| Self::enqueue(&this, &ctx, bytes));
+            .map(|bytes| Self::enqueue(&this, &ctx, bytes))
+            .or_else(|| this.borrow_mut().buffered_write.take());
         Self::finish(&this, &ctx);
 
         if this.borrow().role == StreamRole::Response {
@@ -1867,14 +2075,13 @@ impl<'js> Http2Stream<'js> {
         ctx.spawn_exit_simple(async move {
             match reply_rx.await {
                 Ok(Ok((push_tx, done_rx, id))) => {
+                    let headers = headers_to_js_object_no_status(&ctx2, &header_map)?;
+                    headers.set(":path", path.as_str())?;
+                    headers.set(":method", method.as_str())?;
+                    headers.set(":scheme", scheme.as_str())?;
+                    headers.set(":authority", authority.as_str())?;
                     let push_stream = Http2Stream::new_server_stream(
-                        &ctx2,
-                        method,
-                        path,
-                        scheme,
-                        authority,
-                        &header_map,
-                        push_tx,
+                        &ctx2, method, path, scheme, authority, headers, push_tx,
                     )?;
                     push_stream.borrow_mut().session_idle = session_idle;
                     Self::initialize(&push_stream, &ctx2, session, Some(id), None)?;
@@ -1923,21 +2130,54 @@ impl<'js> Http2Stream<'js> {
         if let Some(first) = code_or_cb.0 {
             if first.is_function() {
                 callback = first.into_function();
-            } else if let Some(n) = first.as_int() {
-                code = n.max(0) as u32;
+            } else if let Some(n) = first.as_number() {
+                code = n as u32;
             }
         }
         if let Some(cb) = callback {
             if this.borrow().closed {
                 cb.defer(())?;
             } else {
-                Self::add_event_listener_str(this.0.clone(), &ctx, "close", cb, true, false)?;
+                Self::add_event_listener_str(this.0.clone(), &ctx, "close", cb, false, true)?;
             }
+        }
+        if this.borrow().closed() {
+            return Ok(());
+        }
+        if code == 0
+            && this.borrow().role == StreamRole::Request
+            && this.borrow().writable_ended
+            && this.borrow().writable_length() > 0
+        {
+            // A NO_ERROR close following end() must not discard the upload.
+            let stream = this.0.clone();
+            ctx.clone().spawn_exit_simple(async move {
+                Self::wait_for_finish(&stream).await;
+                if !stream.borrow().closed {
+                    Self::end_readable(&stream, &ctx)?;
+                    Self::terminate(&stream, &ctx, 0, None, false, true)?;
+                }
+                Ok(())
+            });
+            return Ok(());
+        }
+        if this.borrow().role == StreamRole::Request && this.get::<_, bool>("pending")? {
+            // RST_STREAM is not legal on an idle stream. Keep the opener
+            // until HEADERS is on the wire, then close the readable side.
+            this.borrow_mut().pending_close = Some(code);
+            return Ok(());
         }
         // end() schedules END_STREAM after this JS turn. A NO_ERROR reset
         // here would discard queued DATA and the deferred last chunk. The
         // server pump owns normal completion and waits for both directions.
-        if code == 0 && this.borrow().role == StreamRole::Response && this.borrow().writable_ended {
+        if code == 0
+            && this.borrow().role == StreamRole::Response
+            && this.borrow().writable_ended
+            && !matches!(
+                this.borrow().trailer_state,
+                TrailerState::Waiting | TrailerState::Ready
+            )
+        {
             return Ok(());
         }
         let error = reset_error(&ctx, code)?;
@@ -1951,19 +2191,29 @@ impl<'js> Http2Stream<'js> {
         err: Opt<Value<'js>>,
     ) -> Result<Class<'js, Self>> {
         let error = err.0.filter(|e| !e.is_null() && !e.is_undefined());
-        let cancel = error.as_ref().is_none_or(|e| {
-            e.as_object()
-                .is_some_and(|o| o.get::<_, String>("code").is_ok_and(|s| s == "ABORT_ERR"))
-        });
-        let code = if cancel { 8 } else { 2 };
+        let code = match error.as_ref() {
+            None => h2::Reason::NO_ERROR,
+            Some(e)
+                if e.as_object().is_some_and(|o| {
+                    o.get::<_, String>("code").is_ok_and(|s| s == "ABORT_ERR")
+                }) =>
+            {
+                h2::Reason::CANCEL
+            },
+            Some(_) => h2::Reason::INTERNAL_ERROR,
+        };
+        if !this.borrow().closed && code == h2::Reason::INTERNAL_ERROR {
+            this.borrow_mut().user_destroy_error = true;
+        }
         let aborted = !this.borrow().writable_ended;
-        Self::terminate(&this, &ctx, code, error, aborted, true)?;
+        Self::terminate(&this, &ctx, code.into(), error, aborted, true)?;
         Ok(this.0)
     }
 }
 
 fn apply_header_value<'js>(ctx: &Ctx<'js>, target: &Object<'js>, value: Value<'js>) -> Result<()> {
     if let Some(obj) = value.as_object() {
+        crate::headers::copy_sensitivity(obj, target)?;
         for entry in obj.props::<String, Value>() {
             let (key, val) = entry?;
             set_header_field(ctx, target, key, val)?;

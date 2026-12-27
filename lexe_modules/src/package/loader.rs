@@ -38,76 +38,11 @@ pub(crate) fn get_live_cached_module<'js>(
     }
 }
 
-fn is_valid_export_ident(s: &str) -> bool {
-    if s.is_empty() || s == "default" {
-        return false;
-    }
-    if matches!(
-        s,
-        "await"
-            | "break"
-            | "case"
-            | "catch"
-            | "class"
-            | "const"
-            | "continue"
-            | "debugger"
-            | "delete"
-            | "do"
-            | "else"
-            | "enum"
-            | "export"
-            | "extends"
-            | "false"
-            | "finally"
-            | "for"
-            | "function"
-            | "if"
-            | "import"
-            | "in"
-            | "instanceof"
-            | "new"
-            | "null"
-            | "return"
-            | "super"
-            | "switch"
-            | "this"
-            | "throw"
-            | "true"
-            | "try"
-            | "typeof"
-            | "var"
-            | "void"
-            | "while"
-            | "with"
-            | "yield"
-            | "let"
-            | "static"
-            | "implements"
-            | "interface"
-            | "package"
-            | "private"
-            | "protected"
-            | "public"
-            | "arguments"
-            | "eval"
-    ) {
-        return false;
-    }
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
-        return false;
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-}
 use tracing::trace;
 
 use crate::module::{
     compile_cache::declare_esm_with_cache,
-    ts_strip::{is_typescript_filename, strip_ts, StripOptions},
+    ts_strip::{is_typescript_filename, strip_file},
     ModuleCache,
 };
 use crate::modules::path::{self, replace_backslash};
@@ -176,28 +111,14 @@ impl PackageLoader {
             return Ok(module);
         }
 
-        let mut module = String::with_capacity(name.len() + 512);
-        module.push_str("const value = require(\"");
-        escape_json_string(&mut module, name.as_bytes());
-        module.push_str("\");export default value?.default ?? value;");
-        if let Some(obj) = export_object.as_object() {
-            let keys: Result<Vec<String>> = obj.keys().collect();
-            let keys = keys?;
-            let valid_keys: Vec<&str> = keys
-                .iter()
-                .map(String::as_str)
-                .filter(|k| is_valid_export_ident(k))
-                .collect();
-
-            if !valid_keys.is_empty() {
-                module.push_str("const{");
-                module.push_str(&valid_keys.join(","));
-                module.push_str("}=value;export{");
-                module.push_str(&valid_keys.join(","));
-                module.push_str("};");
-            }
-        }
-        let module = Module::declare(ctx.clone(), name, module)?;
+        // The CLI entry has already run. Nested CommonJS imports are
+        // handled by the static namespace builder before reaching this path.
+        let module = Module::declare(
+            ctx.clone(),
+            name,
+            "const v=import.meta.value;export {v as default,v as \"module.exports\"};",
+        )?;
+        module.meta()?.set("value", export_object)?;
         if let Some(binding) = ctx.userdata::<RefCell<ModuleCache>>() {
             binding.borrow_mut().esm.insert(name.into(), module.clone());
         }
@@ -243,8 +164,17 @@ impl PackageLoader {
             None => raw_path,
         };
 
+        lexe_utils::permissions::ensure_fs_read(&ctx, path)?;
         //json files can never be from CJS imports as they are handled by require
         if !from_cjs_import {
+            #[cfg(all(feature = "webassembly", feature = "process"))]
+            if path.ends_with(".wasm") && lexe_process::has_exec_flag("--experimental-wasm-modules")
+            {
+                crate::module::resolver::validate_import_attributes(&ctx, path, attr.as_ref())?;
+                let url = crate::module::resolver::path_or_url_to_file_url(raw_path);
+                let wasm = crate::webassembly::esm::declare(&ctx, normalized_name, &url, path)?;
+                return Ok((wasm, Some(url)));
+            }
             if path.ends_with(".json") {
                 crate::module::resolver::validate_import_attributes(&ctx, path, attr.as_ref())?;
                 let mut json = String::new();
@@ -280,7 +210,43 @@ impl PackageLoader {
                     crate::module::resolver::path_or_url_to_file_url(path)
                 };
                 trace!("+- Loading cjs module: {}\n", normalized_name);
-                return Ok((Self::load_cjs_module(path, ctx)?, Some(url)));
+                let entry = ctx
+                    .userdata::<crate::module::extensions::EntryPath>()
+                    .is_some_and(|p| p.0 == path || p.0 == url);
+                if entry || path.ends_with(".node") {
+                    return Ok((Self::load_cjs_module(path, ctx)?, Some(url)));
+                }
+                if let Some(module) = get_live_cached_module(&ctx, path, path) {
+                    return Ok((module, Some(url)));
+                }
+                lexe_utils::permissions::ensure_fs_read(&ctx, path)?;
+                let raw = std::fs::read_to_string(path)?;
+                let source = if is_typescript_filename(path) {
+                    strip_file(&ctx, path, &raw)?
+                } else {
+                    raw
+                };
+                let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
+                let source = if source.starts_with("#!") {
+                    source.find('\n').map_or("", |idx| &source[idx..])
+                } else {
+                    source
+                };
+                let esm = format.allow_esm_loader_fallback()
+                    && ["import", "export", "await"]
+                        .iter()
+                        .any(|token| source.contains(token))
+                    && !crate::module::extensions::can_parse_commonjs(&ctx, path, source)?;
+                let module = if esm {
+                    let module = declare_esm_with_cache(&ctx, path, source.as_bytes())?;
+                    crate::module::extensions::warn_typeless(&ctx, path)?;
+                    module
+                } else {
+                    super::cjs::declare(&ctx, path, source)?
+                };
+                let state = ctx.userdata::<RefCell<ModuleCache>>().or_throw(&ctx)?;
+                state.borrow_mut().esm.insert(path.into(), module.clone());
+                return Ok((module, Some(url)));
             }
         }
 
@@ -308,9 +274,7 @@ impl PackageLoader {
                             "invalid UTF-8 in TypeScript module",
                         )
                     })?;
-                    strip_ts(s, &StripOptions::default())
-                        .map_err(|e| e.throw(&ctx))?
-                        .into_bytes()
+                    strip_file(&ctx, &resolved_fs, s)?.into_bytes()
                 } else {
                     bytes
                 };
@@ -331,9 +295,7 @@ impl PackageLoader {
                             "invalid UTF-8 in TypeScript module",
                         )
                     })?;
-                    stripped_bytes = strip_ts(s, &StripOptions::default())
-                        .map_err(|e| e.throw(&ctx))?
-                        .into_bytes();
+                    stripped_bytes = strip_file(&ctx, &resolved_fs, s)?.into_bytes();
                     source = &stripped_bytes;
                 }
 
@@ -365,7 +327,33 @@ impl Loader for PackageLoader {
         attr: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js>> {
         trace!("Try load '{}'", name);
-        let (module, url) = Self::load_module(ctx, name, &attr)?;
+        if let Some(error) = ctx
+            .userdata::<RefCell<ModuleCache>>()
+            .and_then(|cache| cache.borrow().load_errors.get(name).cloned())
+        {
+            return Err(ctx.throw(error));
+        }
+        let (module, url) = match Self::load_module(ctx, name, &attr) {
+            Ok(value) => value,
+            Err(e) if e.is_exception() => {
+                let error = ctx.catch();
+                // ESM memoizes a failed parse by URL. A resolver miss is not
+                // cached, so imports can see files created after the miss.
+                if error
+                    .as_object()
+                    .is_some_and(|o| o.get::<_, String>("name").is_ok_and(|v| v == "SyntaxError"))
+                {
+                    if let Some(cache) = ctx.userdata::<RefCell<ModuleCache>>() {
+                        cache
+                            .borrow_mut()
+                            .load_errors
+                            .insert(name.into(), error.clone());
+                    }
+                }
+                return Err(ctx.throw(error));
+            },
+            Err(e) => return Err(e),
+        };
         if let Some(url) = url {
             let meta: Object = module.meta()?;
             crate::module::resolver::populate_import_meta(ctx, &meta, &url)?;

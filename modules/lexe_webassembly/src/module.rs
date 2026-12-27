@@ -71,6 +71,7 @@ pub struct ImportDescriptor {
     pub module: String,
     pub name: String,
     pub kind: ExternKind,
+    pub global_type: Option<(ModuleValType, bool)>,
     pub func_sig: Option<FuncSigMeta>,
 }
 
@@ -371,6 +372,7 @@ fn extract_module_metadata(bytes: &[u8]) -> std::result::Result<ModuleMetadata, 
                     let module = sec.read_name()?;
                     let name = sec.read_name()?;
                     let mut func_sig = None;
+                    let mut global_type = None;
                     let kind = match sec.read_byte()? {
                         0x00 => {
                             let type_idx = sec.read_u32()? as usize;
@@ -393,6 +395,7 @@ fn extract_module_metadata(bytes: &[u8]) -> std::result::Result<ModuleMetadata, 
                         0x03 => {
                             let val_ty = sec.read_val_type()?;
                             let mutable = sec.read_byte()? != 0;
+                            global_type = Some((val_ty, mutable));
                             metadata.global_types.push((val_ty, mutable));
                             ExternKind::Global
                         },
@@ -407,6 +410,7 @@ fn extract_module_metadata(bytes: &[u8]) -> std::result::Result<ModuleMetadata, 
                         module,
                         name,
                         kind,
+                        global_type,
                         func_sig,
                     });
                 }
@@ -512,11 +516,26 @@ pub fn compile_module<'js>(
     source: &Value<'js>,
 ) -> Result<WasmModule> {
     let bytes = crate::buffer_source::extract_buffer_source(ctx, host, source)?;
+    compile_bytes(ctx, host, bytes)
+}
+
+pub(crate) fn compile_bytes(ctx: &Ctx<'_>, host: &HostState, bytes: Vec<u8>) -> Result<WasmModule> {
     let realm = crate::realm::realm(ctx)?;
     // wasmz validates in Module::compile. A separate validate call would
     // compile and discard an identical module before this one.
-    let inner = wasmz::Module::compile(&realm.engine, &bytes)
-        .map_err(|err| host.throw_compile_error(ctx, err.to_string()))?;
+    let inner = wasmz::Module::compile(&realm.engine, &bytes).map_err(|err| {
+        let message = err.to_string();
+        // Wasmz's constant expression evaluator handles scalar and
+        // reference globals but cannot initialize a SIMD global.
+        if message.ends_with("UnsupportedGlobalType") {
+            host.throw_compile_error(
+                ctx,
+                format!("{message} (SIMD unsupported for global initializers)"),
+            )
+        } else {
+            host.throw_compile_error(ctx, message)
+        }
+    })?;
     let metadata = extract_module_metadata(&bytes)
         .map_err(|message| host.throw_compile_error(ctx, message))?;
     Ok(WasmModule {

@@ -1,7 +1,8 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
+use lexe_utils::error::new_dom_exception;
 use lexe_utils::primordials::{BasePrimordials, Primordial};
-use rquickjs::{atom::PredefinedAtom, object::Property, qjs, Ctx, Error, IntoJs, Result, Value};
+use rquickjs::{atom::PredefinedAtom, object::Property, qjs, Ctx, Error, Result, Value};
 
 /// Use the engine's intrinsic class, including for exceptions created by
 /// native APIs. Looking up a writable global here would change the brand
@@ -16,18 +17,6 @@ impl DOMException {
     ) -> Result<Value<'js>> {
         new_dom_exception(ctx, &message, name.as_str())
     }
-}
-
-fn new_dom_exception<'js>(ctx: &Ctx<'js>, message: &str, name: &str) -> Result<Value<'js>> {
-    let message = message.into_js(ctx)?;
-    let name = name.into_js(ctx)?;
-    let raw =
-        unsafe { qjs::JS_NewDOMException(ctx.as_raw().as_ptr(), message.as_raw(), name.as_raw()) };
-    let value = unsafe { Value::from_raw(ctx.clone(), raw) };
-    if value.is_exception() {
-        return Err(Error::Exception);
-    }
-    Ok(value)
 }
 
 macro_rules! create_dom_exception {

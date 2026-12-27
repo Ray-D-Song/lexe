@@ -25,10 +25,12 @@ const DATA: u8 = 0;
 const HEADERS: u8 = 1;
 const SETTINGS: u8 = 4;
 const PUSH_PROMISE: u8 = 5;
-const PING: u8 = 6;
+pub(super) const PING: u8 = 6;
 const GOAWAY: u8 = 7;
 const WINDOW_UPDATE: u8 = 8;
 const CONTINUATION: u8 = 9;
+pub(super) const ALTSVC: u8 = 10;
+pub(super) const ORIGIN: u8 = 12;
 const ACK: u8 = 1;
 const END_HEADERS: u8 = 4;
 const END_STREAM: u8 = 1;
@@ -38,11 +40,21 @@ pub struct Link {
     pub ready: Notify,
     pub events: RefCell<VecDeque<(&'static str, Vec<u8>)>>,
     pub settings: RefCell<Option<Vec<u8>>>,
-    pub pings: RefCell<BytesMut>,
-    pub next_stream: Cell<u32>,
+    pub frames: RefCell<BytesMut>,
+    pub frame_count: Cell<usize>,
+    pub goaway: RefCell<Option<Vec<u8>>>,
+    pub next_stream: Rc<Cell<u32>>,
     pub last_stream: Cell<u32>,
     received_goaway: Cell<bool>,
+    internal_ping: RefCell<Option<Vec<u8>>>,
+    flooded: Cell<bool>,
+    pub bytes_sent: Cell<u64>,
+    pub data_sent: Rc<Cell<u64>>,
+    pub bytes_received: Cell<u64>,
+    pub frames_sent: Cell<u64>,
+    pub frames_received: Cell<u64>,
     pub target_window: Cell<Option<u32>>,
+    pub window_pending: Cell<bool>,
     pub local_window: Cell<i64>,
     pub remote_window: Cell<i64>,
 }
@@ -50,22 +62,38 @@ pub struct Link {
 impl Link {
     pub fn new(server: bool) -> Rc<Self> {
         Rc::new(Self {
-            next_stream: Cell::new(if server { 2 } else { 1 }),
+            next_stream: Rc::new(Cell::new(if server { 2 } else { 1 })),
             local_window: Cell::new(65535),
             remote_window: Cell::new(65535),
             ..Default::default()
         })
     }
 
-    pub fn ping(&self, payload: &[u8]) {
-        let mut queue = self.pings.borrow_mut();
-        queue.extend_from_slice(&[0, 0, 8, PING, 0, 0, 0, 0, 0]);
+    pub fn send_frame(&self, kind: u8, id: u32, payload: &[u8]) {
+        let mut queue = self.frames.borrow_mut();
+        self.frame_count.set(self.frame_count.get() + 1);
+        queue.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+        queue.extend_from_slice(&[kind, 0]);
+        queue.extend_from_slice(&id.to_be_bytes());
         queue.extend_from_slice(payload);
         self.ready.notify_one();
     }
 
     fn event(&self, kind: &'static str, data: Vec<u8>) {
-        self.events.borrow_mut().push_back((kind, data));
+        // Bound the number of pending control notifications. A peer can
+        // otherwise keep the connection poll busy before JS gets a turn.
+        const MAX_PENDING_EVENTS: usize = 1000;
+        if self.flooded.get() {
+            return;
+        }
+        let mut events = self.events.borrow_mut();
+        if events.len() >= MAX_PENDING_EVENTS {
+            events.clear();
+            self.flooded.set(true);
+            events.push_back(("flood", Vec::new()));
+        } else {
+            events.push_back((kind, data));
+        }
         self.ready.notify_one();
     }
 }
@@ -73,9 +101,11 @@ impl Link {
 // h2 exposes only the reset when END_STREAM and RST_STREAM arrive in one
 // read. Remember the frame boundary for live uploads, without copying data
 // or retaining IDs after a request is cancelled.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct ResponseEnds {
     streams: Rc<RefCell<HashMap<u32, bool>>>,
+    opened: Rc<tokio::sync::watch::Sender<u32>>,
+    pub goaway: Rc<Cell<Option<u32>>>,
 }
 
 pub(super) struct ResponseEnd {
@@ -83,7 +113,21 @@ pub(super) struct ResponseEnd {
     id: u32,
 }
 
+impl Default for ResponseEnds {
+    fn default() -> Self {
+        Self {
+            streams: Default::default(),
+            goaway: Default::default(),
+            opened: Rc::new(tokio::sync::watch::Sender::new(0)),
+        }
+    }
+}
+
 impl ResponseEnds {
+    pub fn openings(&self) -> tokio::sync::watch::Receiver<u32> {
+        self.opened.subscribe()
+    }
+
     pub fn track(&self, id: u32) -> ResponseEnd {
         self.streams.borrow_mut().insert(id, false);
         ResponseEnd {
@@ -159,15 +203,21 @@ impl Cursor {
                 let id = self.id();
                 // Decide once at the header. Never mistake the tail of an
                 // oversized or malformed frame for a separate control event.
-                self.capture = id == 0
-                    && match self.kind() {
-                        SETTINGS if incoming && self.flags() & ACK != 0 => self.remaining == 0,
-                        SETTINGS if incoming => self.remaining <= 16_384 && self.remaining % 6 == 0,
-                        PING if incoming => self.remaining == 8,
-                        GOAWAY if incoming => (8..=16_384).contains(&self.remaining),
-                        WINDOW_UPDATE => self.remaining == 4,
-                        _ => false,
-                    };
+                self.capture = (incoming
+                    && self.kind() == ALTSVC
+                    && (2..=16384).contains(&self.remaining))
+                    || id == 0
+                        && match self.kind() {
+                            SETTINGS if incoming && self.flags() & ACK != 0 => self.remaining == 0,
+                            SETTINGS if incoming => {
+                                self.remaining <= 16_384 && self.remaining % 6 == 0
+                            },
+                            PING => self.remaining == 8,
+                            ORIGIN if incoming && self.flags() == 0 => self.remaining <= 16384,
+                            GOAWAY if incoming => (8..=16_384).contains(&self.remaining),
+                            WINDOW_UPDATE => self.remaining == 4,
+                            _ => false,
+                        };
                 match self.kind() {
                     HEADERS | PUSH_PROMISE | CONTINUATION => {
                         self.continuation = self.flags() & END_HEADERS == 0;
@@ -180,6 +230,21 @@ impl Cursor {
                         }
                     },
                     DATA => {
+                        if incoming && self.remaining == 0 && self.flags() & END_STREAM == 0 {
+                            link.event("emptyData", Vec::new());
+                        }
+                        // Start at the protocol default. A busy stream needs
+                        // connection credit beyond its own receive window so
+                        // a paused reader cannot stall another request.
+                        if incoming
+                            && self.remaining > 0
+                            && link.target_window.get().is_none()
+                            && link.local_window.get() - self.remaining as i64 <= 32768
+                        {
+                            link.target_window
+                                .set(Some(crate::session::CONNECTION_WINDOW));
+                            link.ready.notify_one();
+                        }
                         let window = if incoming {
                             &link.local_window
                         } else {
@@ -191,18 +256,47 @@ impl Cursor {
                 }
             }
             let n = self.remaining.min(data.len());
+            if !incoming && !self.preface && self.kind() == DATA && n != 0 {
+                link.data_sent
+                    .set(link.data_sent.get().wrapping_add(n as u64));
+            }
             if self.capture {
                 self.body.extend_from_slice(&data[..n]);
             }
             self.remaining -= n;
             data = &data[n..];
             if self.remaining == 0 {
+                if !self.preface && !self.goaway_only {
+                    let count = if incoming {
+                        &link.frames_received
+                    } else {
+                        &link.frames_sent
+                    };
+                    count.set(count.get() + 1);
+                }
                 if self.preface {
                     self.preface = false;
                 } else if self.capture {
                     self.finish(link, incoming);
                     self.capture = false;
-                } else if self.flags() & END_STREAM != 0 && matches!(self.kind(), DATA | HEADERS) {
+                } else if !incoming
+                    && matches!(self.kind(), HEADERS | CONTINUATION)
+                    && self.flags() & END_HEADERS != 0
+                {
+                    if let Some(ends) = &self.uploads {
+                        let id = self.id();
+                        ends.opened.send_if_modified(|last| {
+                            if *last >= id {
+                                return false;
+                            }
+                            *last = id;
+                            true
+                        });
+                    }
+                } else if incoming
+                    && self.flags() & END_STREAM != 0
+                    && matches!(self.kind(), DATA | HEADERS)
+                {
                     if let Some(ends) = &self.uploads {
                         if let Some(ended) = ends.streams.borrow_mut().get_mut(&self.id()) {
                             *ended = true;
@@ -223,13 +317,32 @@ impl Cursor {
             SETTINGS if incoming && data.len() % 6 == 0 => {
                 link.event(if ack { "ack" } else { "settings" }, data)
             },
+            // Application pings are queued separately by send_frame().
+            // Only h2's own shutdown probe is written through this cursor.
+            PING if !incoming && !ack => {
+                link.internal_ping.replace(Some(data));
+            },
             PING if incoming && data.len() == 8 => {
-                link.event(if ack { "pong" } else { "ping" }, data)
+                if ack && link.internal_ping.borrow().as_ref() == Some(&data) {
+                    link.internal_ping.take();
+                } else {
+                    link.event(if ack { "pong" } else { "ping" }, data);
+                }
             },
             GOAWAY if incoming && data.len() >= 8 => {
                 link.received_goaway.set(true);
+                if let Some(ends) = &self.uploads {
+                    ends.goaway
+                        .set(Some(u32::from_be_bytes(data[4..8].try_into().unwrap())));
+                }
                 link.event("goaway", data);
             },
+            ALTSVC if incoming => {
+                let mut frame = self.id().to_be_bytes().to_vec();
+                frame.extend_from_slice(&data);
+                link.event("altsvc", frame);
+            },
+            ORIGIN if incoming => link.event("origin", data),
             WINDOW_UPDATE if data.len() == 4 => {
                 let delta = u32::from_be_bytes(data.try_into().unwrap()) & 0x7fff_ffff;
                 let window = if incoming {
@@ -253,6 +366,8 @@ pub struct SessionIo<T> {
     staging_header: bool,
     replaced: bool,
     flush: bool,
+    pub split_frames: bool,
+    padding_left: usize,
 }
 
 impl<T: AsyncWrite + Unpin> SessionIo<T> {
@@ -266,19 +381,26 @@ impl<T: AsyncWrite + Unpin> SessionIo<T> {
             staging_header: false,
             replaced: false,
             flush: false,
+            split_frames: false,
+            padding_left: 0,
         }
     }
 
     pub(super) fn observe_responses(&mut self, uploads: ResponseEnds) {
+        self.tx.uploads = Some(uploads.clone());
         self.rx.uploads = Some(uploads);
     }
 
     fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             if self.pending.is_empty() && self.tx.boundary() {
-                let mut pings = self.link.pings.borrow_mut();
-                if !pings.is_empty() {
-                    std::mem::swap(&mut self.pending, &mut pings);
+                let mut frames = self.link.frames.borrow_mut();
+                if !frames.is_empty() {
+                    std::mem::swap(&mut self.pending, &mut frames);
+                    let count = self.link.frame_count.replace(0);
+                    self.link
+                        .frames_sent
+                        .set(self.link.frames_sent.get() + count as u64);
                     self.flush = true;
                 }
             }
@@ -289,6 +411,9 @@ impl<T: AsyncWrite + Unpin> SessionIo<T> {
             if n == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
+            self.link
+                .bytes_sent
+                .set(self.link.bytes_sent.get() + n as u64);
             self.pending.advance(n);
         }
         if self.flush {
@@ -348,6 +473,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for SessionIo<T> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let io = &mut *self;
+        if io.link.flooded.get() {
+            // Give the session task a chance to deliver the failure before
+            // accepting any more input. The write half can still send GOAWAY.
+            return Poll::Pending;
+        }
         // A ping may be the only work queued on an otherwise idle session.
         // A blocked write must never prevent reads (including window updates).
         if let Poll::Ready(result) = io.poll_pending(cx) {
@@ -355,6 +485,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for SessionIo<T> {
         }
         let start = buf.filled().len();
         ready!(Pin::new(&mut io.inner).poll_read(cx, buf))?;
+        io.link
+            .bytes_received
+            .set(io.link.bytes_received.get() + (buf.filled().len() - start) as u64);
         io.rx.observe(&buf.filled()[start..], &io.link, true);
         Poll::Ready(Ok(()))
     }
@@ -378,6 +511,31 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for SessionIo<T> {
             tx.observe(&data[..n], &io.link, false);
             io.replaced = tx.remaining != 0;
             return Poll::Ready(Ok(n));
+        }
+        // JS Duplex transports expose each write to data listeners. Keep
+        // frame boundaries, and pass a padded DATA frame as header, pad
+        // length, unmodified user bytes, then trailing padding.
+        if io.split_frames {
+            if tx.remaining == 0 && tx.used == 0 && data.len() >= HEADER {
+                let size = u32::from_be_bytes([0, data[0], data[1], data[2]]) as usize;
+                n = n.min(if data[3] == DATA {
+                    HEADER
+                } else {
+                    HEADER + size
+                });
+            } else if tx.remaining != 0 {
+                n = n.min(tx.remaining);
+                if !tx.preface && tx.kind() == DATA && tx.flags() & 8 != 0 {
+                    let [a, b, c, ..] = tx.header;
+                    let size = u32::from_be_bytes([0, a, b, c]) as usize;
+                    if tx.remaining == size {
+                        io.padding_left = data[0] as usize;
+                        n = 1;
+                    } else if tx.remaining > io.padding_left {
+                        n = n.min(tx.remaining - io.padding_left);
+                    }
+                }
+            }
         }
         // Only stage a header while adding settings h2 cannot encode. Never
         // rewrite ACKs or split a HEADERS/CONTINUATION sequence with a PING.
@@ -407,6 +565,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for SessionIo<T> {
             }
         }
         let written = ready!(Pin::new(&mut io.inner).poll_write(cx, &data[..n]))?;
+        io.link
+            .bytes_sent
+            .set(io.link.bytes_sent.get() + written as u64);
         tx.observe(&data[..written], &io.link, false);
         Poll::Ready(Ok(written))
     }
@@ -533,7 +694,7 @@ mod tests {
                 ] {
                     io.write_u8(b).await.unwrap();
                 }
-                link.ping(b"abcdefgh");
+                link.send_frame(PING, 0, b"abcdefgh");
                 io.write_all(&[0, 0, 1, CONTINUATION, END_HEADERS, 0, 0, 0, 1, 1])
                     .await
                     .unwrap();

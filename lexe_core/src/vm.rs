@@ -99,7 +99,7 @@ impl Vm {
         // builtins so require() uses load_via_import instead of disk paths.
         // Keep lexe:* private and out of Module.builtinModules.
         for &name in BYTECODE_CACHE.keys() {
-            if name == "test" {
+            if name == "test" || name == "test/reporters" {
                 global_attachment = global_attachment.add_node_only_name(name);
             } else if !name.starts_with("lexe:") {
                 global_attachment = global_attachment.add_name(name);
@@ -139,6 +139,10 @@ impl Vm {
                     self::init(&ctx)?;
                     #[cfg(feature = "process")]
                     unsafe {
+                        rquickjs::qjs::JS_SetMultipleResolveHandler(
+                            ctx.as_raw().as_ptr(),
+                            Some(multiple_resolve),
+                        );
                         rquickjs::qjs::JS_SetJobErrorHandler(
                             ctx.as_raw().as_ptr(),
                             Some(job_error),
@@ -188,7 +192,30 @@ impl Vm {
         runtime
             .set_host_promise_rejection_tracker(Some(Box::new(
                 |ctx, promise, reason, is_handled| {
-                    let _ = track_promise_rejection(ctx, promise, reason, is_handled);
+                    // Leave room for a Rust -> JS -> Rust round trip, even when
+                    // the rejection itself was caused by JS stack exhaustion.
+                    let rt = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+                    if !unsafe { rquickjs::qjs::JS_HasStackSpace(rt, 16 * 1024) } {
+                        if !is_handled {
+                            eprintln!("Exception in PromiseRejectCallback:\nRangeError: Maximum call stack size exceeded");
+                        }
+                        return;
+                    }
+                    if let Err(err) = track_promise_rejection(ctx.clone(), promise, reason, is_handled) {
+                        // A deeply recursive async call can exhaust the stack in the
+                        // tracker. Consume only its failure, leaving the rejected
+                        // promise and its reason intact for the caller.
+                        if err.is_exception() {
+                            let thrown = ctx.catch();
+                            let message = thrown.as_exception().and_then(|e| e.message());
+                            if ctx.has_exception() {
+                                ctx.catch();
+                            }
+                            eprintln!("Exception in PromiseRejectCallback:\n{}", message.as_deref().unwrap_or("unknown exception"));
+                        } else {
+                            eprintln!("Exception in PromiseRejectCallback:\n{err}");
+                        }
+                    }
                 },
             )))
             .await;
@@ -239,12 +266,98 @@ impl Vm {
         .await;
     }
 
-    pub async fn run_file(&self, filename: impl AsRef<str>, strict: bool, global: bool) {
+    /// Determine the grammar without executing user code. Explicit input
+    /// types win even when the other grammar would parse successfully.
+    pub async fn eval_input(&self, source: &str, mode: Option<&str>, print: bool, stdin: bool) {
+        fn evaluate<'js>(ctx: Ctx<'js>, source: String, stdin: bool) -> Result<Value<'js>> {
+            let mut options = EvalOptions::default();
+            options.filename = Some(if stdin { "[stdin]" } else { "[eval]" }.to_owned());
+            options.global = true;
+            options.strict = false;
+            #[cfg(feature = "process")]
+            {
+                options.strict = crate::modules::process::has_exec_flag("--use-strict");
+            }
+            ctx.eval_with_options(source, options)
+        }
+        self.run_with(|ctx| {
+            let filename = if stdin { "[stdin]" } else { "[eval]" };
+            let (prepared, esm) =
+                lexe_modules::module::ts_strip::prepare_eval(ctx, filename, source, mode)?;
+            let source = prepared.as_ref();
+            if esm {
+                if print {
+                    let err = rquickjs::Exception::from_message(
+                        ctx.clone(),
+                        "--print cannot be used with ESM input",
+                    )?;
+                    err.set("code", "ERR_EVAL_ESM_CANNOT_PRINT")?;
+                    return Err(ctx.throw(err.into_value()));
+                }
+                if !stdin {
+                    let install: Function = ctx.eval(include_str!("eval_globals.js"))?;
+                    install.call::<_, ()>((rquickjs::Null, source, print))?;
+                }
+                let path = std::env::current_dir()
+                    .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                    .join("[eval1]");
+                let url = lexe_modules::module::resolver::path_or_url_to_file_url(
+                    &path.to_string_lossy(),
+                );
+                let module = lexe_modules::module::compile_cache::declare_user_esm(
+                    ctx,
+                    &url,
+                    source.as_bytes(),
+                )?;
+                let meta = module.meta()?;
+                lexe_modules::module::resolver::populate_import_meta(ctx, &meta, &url)?;
+                meta.set("main", true)?;
+                let (_, promise) = module.eval()?;
+                Self::track_entry(ctx, promise)
+            } else if stdin && !print {
+                evaluate(ctx.clone(), source.to_owned(), true)?;
+                Ok(())
+            } else {
+                // Keep the bootstrap separate to preserve source positions.
+                let mut options = EvalOptions::default();
+                options.filename = Some("lexe:eval".to_owned());
+                let run: Function =
+                    ctx.eval_with_options(include_str!("eval_globals.js"), options)?;
+                run.call((Func::from(evaluate), source, print, stdin))
+            }
+        })
+        .await
+    }
+
+    pub async fn eval_script(&self, source: &str, print: bool) {
+        self.eval_input(source, None, print, false).await;
+    }
+
+    pub async fn eval_module(&self, source: &str) {
+        self.eval_input(source, Some("module"), false, false).await;
+    }
+
+    pub async fn preload(&self, specifier: &str) {
+        let mut code = String::from("await import(\"");
+        json::escape::escape_json_string(&mut code, specifier.as_bytes());
+        code.push_str("\")");
+        self.run(code, true, true).await;
+    }
+
+    pub async fn run_file(&self, filename: impl AsRef<str>, _strict: bool, _global: bool) {
         // Canonicalize symlinked entry scripts (realpath) per Node ESM default
         // behavior so isolated node_modules layouts (Bun/pnpm) resolve
         // transitive dependencies from the real store path.
         let raw = filename.as_ref();
-        let resolved_entry = if !raw.starts_with("file://") && !raw.starts_with("data:") {
+        #[cfg(feature = "process")]
+        let preserve = crate::modules::process::has_exec_flag("--preserve-symlinks-main");
+        #[cfg(not(feature = "process"))]
+        let preserve = false;
+        let resolved_entry = if preserve && !raw.contains(':') {
+            std::path::absolute(raw)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| raw.to_owned())
+        } else if !raw.starts_with("file://") && !raw.starts_with("data:") {
             std::fs::canonicalize(raw)
                 .map(|p| {
                     let s = p.to_string_lossy().into_owned();
@@ -257,16 +370,16 @@ impl Vm {
             raw.to_string()
         };
         let resolved_entry = resolved_entry.replace('\\', "/");
-        let mut source = String::from("await import(\"");
-        json::escape::escape_json_string(&mut source, resolved_entry.as_bytes());
-        source.push_str("\")");
-        self.ctx
-            .with(|ctx| {
-                let _ =
-                    ctx.store_userdata(lexe_modules::module::extensions::EntryPath(resolved_entry));
-            })
-            .await;
-        self.run(source, strict, global).await;
+        self.run_with(|ctx| {
+            let result = lexe_modules::module::facade::run_entry(ctx, &resolved_entry)?;
+            if result.is_promise() {
+                rejection_tracker_cache(ctx)?
+                    .entry
+                    .call::<_, ()>((result,))?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub async fn run_bytecode(&self, bytecode: &[u8], entry_path: Option<&std::path::Path>) {
@@ -289,6 +402,12 @@ impl Vm {
                 .call::<_, ()>((promise,))
         })
         .await;
+    }
+
+    /// Register an entry promise while letting the event loop service its
+    /// timers, IPC and beforeExit listeners. A promise alone cannot keep it alive.
+    pub fn track_entry<'js>(ctx: &Ctx<'js>, promise: rquickjs::Promise<'js>) -> Result<()> {
+        rejection_tracker_cache(ctx)?.entry.call((promise,))
     }
 
     /// Check entry evaluation only after beforeExit has had a chance to
@@ -416,6 +535,7 @@ fn track_promise_rejection<'js>(
 #[derive(Clone, rquickjs::JsLifetime)]
 struct RejectionTrackerCache<'js> {
     track: Function<'js>,
+    multiple: Function<'js>,
     entry: Function<'js>,
     entry_pending: Function<'js>,
 }
@@ -425,10 +545,19 @@ fn rejection_tracker_cache<'js>(ctx: &Ctx<'js>) -> Result<RejectionTrackerCache<
         return Ok(cached.clone());
     }
 
-    let factory: Function = ctx.eval(include_str!("rejections.js"))?;
-    let obj: rquickjs::Object = factory.call((Func::from(queue_rejection_check),))?;
+    let factory: Function = crate::startup::run(ctx, crate::startup::Script::Rejections)?;
+    let unsettled = Func::from(|value: Value<'_>| unsafe {
+        rquickjs::qjs::JS_IsUnsettledImport(value.ctx().as_raw().as_ptr(), value.as_raw())
+    });
+    #[cfg(feature = "async-hooks")]
+    let in_context = Func::from(crate::modules::async_hooks::in_rejection_context);
+    #[cfg(not(feature = "async-hooks"))]
+    let in_context = ctx.eval::<Function, _>("((promise, emit) => emit())")?;
+    let obj: rquickjs::Object =
+        factory.call((Func::from(queue_rejection_check), unsettled, in_context))?;
     let cache = RejectionTrackerCache {
         track: obj.get("track")?,
+        multiple: obj.get("multiple")?,
         entry: obj.get("entry")?,
         entry_pending: obj.get("entryPending")?,
     };
@@ -437,6 +566,32 @@ fn rejection_tracker_cache<'js>(ctx: &Ctx<'js>) -> Result<RejectionTrackerCache<
         return Ok(cached.clone());
     }
     Ok(cache)
+}
+
+// QuickJS calls this only for a second settlement attempt. Borrowed
+// arguments must be duplicated before the deferred event can retain them.
+#[cfg(feature = "process")]
+unsafe extern "C" fn multiple_resolve(
+    raw: *mut rquickjs::qjs::JSContext,
+    promise: rquickjs::qjs::JSValue,
+    value: rquickjs::qjs::JSValue,
+    reject: i32,
+) {
+    unsafe {
+        let ctx = Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw));
+        let Some(cache) = ctx
+            .userdata::<RejectionTrackerCache>()
+            .map(|c| c.multiple.clone())
+        else {
+            return;
+        };
+        let dup = |v| Value::from_raw(ctx.clone(), rquickjs::qjs::JS_DupValue(raw, v));
+        if let Err(err) = cache.call::<_, ()>((dup(promise), dup(value), reject != 0)) {
+            if err.is_exception() {
+                ctx.catch();
+            }
+        }
+    }
 }
 
 // AsyncRuntime::idle otherwise logs exceptions thrown by deferred callbacks
@@ -501,6 +656,7 @@ fn init(ctx: &Ctx<'_>) -> Result<()> {
     )?;
 
     json::redefine_static_methods(ctx)?;
+    crate::startup::run::<()>(ctx, crate::startup::Script::Globals)?;
 
     Ok(())
 }

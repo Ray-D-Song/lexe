@@ -7,9 +7,15 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { assert, assertions, snapshot } from "./@lexe/test/node-assert";
 import {
   child,
+  localRun,
+  cliOptions,
+  reportToDestinations,
+  compilePatterns,
+  type Report,
   failure,
   filePath,
   runFiles,
+  taskQueue,
   send,
 } from "./@lexe/test/node-files";
 import { MockTracker } from "./@lexe/test/node-mock";
@@ -18,7 +24,7 @@ export { assert, snapshot };
 export const mock = new MockTracker();
 
 export type TestOptions = {
-  concurrency?: boolean;
+  concurrency?: boolean | number;
   only?: boolean;
   skip?: boolean | string;
   todo?: boolean | string;
@@ -28,8 +34,19 @@ export type TestOptions = {
 };
 
 export type RunOptions = {
+  concurrency?: boolean | number;
   timeout?: number;
   files?: string[];
+  globPatterns?: string[];
+  execArgv?: string[];
+  argv?: string[];
+  isolation?: "none" | "process";
+  setup?: (stream: any) => unknown;
+  globalSetupPath?: string;
+  testNamePatterns?: string | RegExp | (string | RegExp)[];
+  forceExit?: boolean;
+  watch?: boolean;
+  shard?: { index: number; total: number };
   cwd?: string;
   signal?: AbortSignal;
   only?: boolean;
@@ -71,7 +88,9 @@ type Suite = TestOptions & {
 };
 
 type Scope = {
+  concurrency?: number;
   result?: RunResult;
+  patterns?: RegExp[];
   nesting: number;
   fullName: string;
   timeout: number;
@@ -84,7 +103,14 @@ function argType(message: string): never {
   throw Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
 }
 
+function childLimit(setting: TestOptions["concurrency"], scope: Scope) {
+  if (setting === true) return Infinity;
+  if (setting === false) return 1;
+  return setting ?? scope.concurrency ?? 1;
+}
+
 export class TestContext {
+  #schedule?: ReturnType<typeof taskQueue>;
   readonly name: string;
   readonly fullName: string;
   readonly filePath = filePath;
@@ -130,6 +156,7 @@ export class TestContext {
     send("test:diagnostic", {
       nesting: this.#scope.nesting,
       message: String(message),
+      level: "info",
     });
   }
 
@@ -232,7 +259,10 @@ export class TestContext {
     if (this.#only && !options.only) return Promise.resolve();
     this.#increment();
     const number = this.#children.length + 1;
-    const pending = Promise.all(this.#before).then(async () => {
+    const before = Promise.all(this.#before);
+    const schedule = (this.#schedule ??= taskQueue(this.#scope.concurrency ?? 1));
+    const pending = schedule(async () => {
+      await before;
       const scope = {
         ...this.#scope,
         nesting: this.#scope.nesting + 1,
@@ -295,7 +325,7 @@ export class TestContext {
 
 const DEFAULT_TIMEOUT_MS =
   parseInt((process.env as { TEST_TIMEOUT?: string }).TEST_TIMEOUT || "", 10) ||
-  5000;
+  Infinity;
 
 let root: Suite = createSuite("root", "suite");
 const collecting = new AsyncLocalStorage<Suite>();
@@ -305,7 +335,7 @@ function rootScope(timeout = child?.timeout ?? DEFAULT_TIMEOUT_MS): Scope {
 }
 // During "lexe test" collection use the worker's existing suite tree so
 // imports from node:test and globals share counts, timeouts and failures.
-const collector = () => (globalThis as any)[Symbol.for("lexe.test.collector")];
+const collector = () => !localRun.getStore() && (globalThis as any)[Symbol.for("lexe.test.collector")];
 let scheduled:
   | {
       timer: ReturnType<typeof setImmediate>;
@@ -324,10 +354,33 @@ function schedule(): Promise<void> {
     });
     const timer = setImmediate(async () => {
       try {
+        if (!child && process.execArgv.some(arg => arg === "--test-force-exit" || arg.startsWith("--test-reporter"))) {
+          const { options, reporters } = cliOptions();
+          const stream = runFiles({ isolation: "none", files: [] }, async (_, __, report) => {
+            await localRun.run({ report, file: filePath }, () => runPlan());
+          });
+          await reportToDestinations(stream, reporters);
+          if (options.forceExit) process.exit(process.exitCode || 0);
+          return;
+        }
         const result = await run();
-        if (!child)
-          for (const { name, error } of result.failed)
-            console.error(name, error);
+        if (child?.forceExit) process.exit(process.exitCode || 0);
+        if (!child) {
+          for (const { name, error } of result.failed) {
+            if (error instanceof Error && Object.keys(error).length) {
+              const head = error.name + ": " + error.message;
+              console.log("not ok -", name, error.stack?.startsWith("    at ") ? head + "\n" + error.stack : error.stack || head);
+              console.log({ ...error });
+            } else {
+              console.log("not ok -", name, error);
+            }
+          }
+          console.log("# tests", result.pass + result.fail + result.skip + result.todo);
+          console.log("# pass", result.pass);
+          console.log("# fail", result.fail);
+          console.log("# skipped", result.skip);
+          console.log("# todo", result.todo);
+        }
       } catch (error) {
         process.exitCode = 1;
         console.error(error);
@@ -381,6 +434,17 @@ function parseTestArgs(
       : typeof second === "object"
         ? second
         : undefined) ?? {};
+  const { timeout, concurrency } = options;
+  if (timeout != null && timeout !== Infinity) {
+    if (typeof timeout !== "number") argType('The "options.timeout" property must be of type number');
+    if (!(timeout >= 0 && timeout <= 0x7fffffff))
+      throw Object.assign(new RangeError('The value of "options.timeout" is out of range'), { code: "ERR_OUT_OF_RANGE" });
+  }
+  if (concurrency != null && typeof concurrency !== "boolean") {
+    if (typeof concurrency !== "number") argType('The "options.concurrency" property must be one of type boolean or number');
+    if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 0xffffffff)
+      throw Object.assign(new RangeError('The value of "options.concurrency" is out of range'), { code: "ERR_OUT_OF_RANGE" });
+  }
   return {
     name: typeof name === "string" ? name : fn?.name || "<anonymous>",
     fn,
@@ -502,6 +566,16 @@ async function runHooks(hooks: HookFn[], timeout: number, ctx: TestContext) {
   for (const hook of hooks) await runFn(hook, timeout, ctx);
 }
 
+// A never-settling test without a deadline must not succeed just because
+// there is no work left to keep the event loop alive.
+const pendingTests = new Set<(reason: Error) => void>();
+function cancelPending() {
+  for (const reject of pendingTests)
+    reject(new Error("Promise resolution is still pending but the event loop has already resolved"));
+}
+const deadline = setTimeout;
+const cancelDeadline = clearTimeout;
+
 async function runFn(
   fn: TestFn,
   timeout: number,
@@ -511,13 +585,17 @@ async function runFn(
   if (signal?.aborted) throw signal.reason;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let abort: (() => void) | undefined;
+  let pending: ((reason: Error) => void) | undefined;
   try {
     const cancelled = new Promise<never>((_, reject) => {
       if (Number.isFinite(timeout)) {
-        timer = setTimeout(
+        timer = deadline(
           () => reject(new Error(`Timeout after ${timeout}ms`)),
           timeout
         );
+      } else {
+        if (!pendingTests.size) process.on("beforeExit", cancelPending);
+        pendingTests.add(pending = reject);
       }
       if (signal) {
         abort = () => reject(signal.reason);
@@ -542,7 +620,9 @@ async function runFn(
           });
     await Promise.race([result, cancelled]);
   } finally {
-    if (timer !== undefined) clearTimeout(timer);
+    if (timer !== undefined) cancelDeadline(timer);
+    if (pending && pendingTests.delete(pending) && !pendingTests.size)
+      process.off("beforeExit", cancelPending);
     if (abort) signal?.removeEventListener("abort", abort);
   }
 }
@@ -554,6 +634,9 @@ function start(
   type: "suite" | "test"
 ) {
   const nesting = scope.nesting;
+  const data = { name, nesting, type };
+  send("test:enqueue", data);
+  send("test:dequeue", data);
   send("test:start", { name, nesting });
   const started = performance.now();
   return (
@@ -593,7 +676,7 @@ async function runTestCase(
   if (entry.kind === "skip" || entry.skip)
     return report({ status: "skip" }, entry.skip || true);
   const timeout = entry.timeout ?? scope.timeout;
-  const ctx = new TestContext(entry.name, { ...scope, timeout });
+  const ctx = new TestContext(entry.name, { ...scope, timeout, concurrency: childLimit(entry.concurrency, scope) });
   if (entry.todo || entry.kind === "todo") ctx.markedTodo = entry.todo || true;
   try {
     try {
@@ -639,8 +722,10 @@ async function runSuite(
   }
   const timeout = suite.timeout ?? scope.timeout;
   const ctx = suite.context ?? new TestContext(suite.name, scope);
-  const nested = {
+  const nested: Scope = {
     result,
+    patterns: scope.patterns,
+    concurrency: childLimit(suite.concurrency, scope),
     timeout,
     nesting: scope.nesting + (number ? 1 : 0),
     fullName: number ? ctx.fullName : "",
@@ -653,23 +738,34 @@ async function runSuite(
     try {
       if (suite.buildError !== undefined) throw suite.buildError;
       await runHooks(suite.before, timeout, ctx);
+      const schedule = taskQueue(nested.concurrency!);
+      const entries: Promise<void>[] = [];
       for (const entry of suite.entries) {
         if (only && !hasOnly(entry)) continue;
-        if ("entries" in entry) {
-          await runSuite(
-            entry,
-            nested,
-            only && entry.kind !== "only",
-            result,
-            ++index
-          );
-        } else {
-          const outcome = await runTestCase(entry, nested, ++index);
-          result[outcome.status]++;
-          if (outcome.status === "fail")
-            result.failed.push({ name: entry.name, error: outcome.error });
+        if (scope.patterns?.length && !("entries" in entry)) {
+          const full = nested.fullName ? nested.fullName + " " + entry.name : entry.name;
+          if (!scope.patterns.some(re => {
+            re.lastIndex = 0;
+            return re.test(full);
+          })) continue;
         }
+        const number = ++index;
+        entries.push(schedule(async () => {
+          if ("entries" in entry) {
+            // A failure in a parallel sibling must not fail this suite.
+            const childResult: RunResult = { pass: 0, fail: 0, skip: 0, todo: 0, failed: [] };
+            await runSuite(entry, nested, only && entry.kind !== "only", childResult, number);
+            for (const key of ["pass", "fail", "skip", "todo"] as const) result[key] += childResult[key];
+            for (const failure of childResult.failed) result.failed.push(failure);
+          } else {
+            const outcome = await runTestCase(entry, nested, number);
+            result[outcome.status]++;
+            if (outcome.status === "fail")
+              result.failed.push({ name: entry.name, error: outcome.error });
+          }
+        }));
       }
+      await Promise.all(entries);
     } finally {
       try {
         await runHooks(suite.after, timeout, ctx);
@@ -701,7 +797,9 @@ async function runPlan(options?: RunOptions): Promise<RunResult> {
   try {
     await prepare(plan);
     const only = options?.only ?? child?.only ?? hasOnly(plan);
-    await runSuite(plan, rootScope(options?.timeout), only, result);
+    const scope = rootScope(options?.timeout);
+    scope.patterns = child?.patterns?.map(([source, flags]) => new RegExp(source, flags));
+    await runSuite(plan, scope, only, result);
     if (result.fail > 0) process.exitCode = 1;
     return result;
   } finally {
@@ -709,15 +807,38 @@ async function runPlan(options?: RunOptions): Promise<RunResult> {
   }
 }
 
+// Collect all files in one scope without consuming the caller's test plan.
+async function runLocal(files: string[], options: RunOptions, report: Report) {
+  const plan = createSuite("<root>", "suite");
+  const scope = rootScope(options.timeout);
+  scope.patterns = compilePatterns(options.testNamePatterns);
+  plan.context = new TestContext(plan.name, scope);
+  await localRun.run({ report }, () => collecting.run(plan, async () => {
+    for (const file of files) {
+      if (options.signal?.aborted) break;
+      try {
+        await localRun.run({ report, file }, async () => {
+          await import(require("node:url").pathToFileURL(file).href);
+        });
+      } catch (error) {
+        report("test:fail", { file, name: file, nesting: 0,
+          details: { type: "test", duration_ms: 0, error: failure(error) } });
+      }
+    }
+    await prepare(plan);
+    await runSuite(plan, scope, options.only ?? hasOnly(plan),
+      { pass: 0, fail: 0, skip: 0, todo: 0, failed: [] });
+  }));
+}
+
 // Keep the explicit in-process summary API for Lexe's existing callers.
 export function run(
-  options: RunOptions & { files: string[] }
+  options: RunOptions
 ): ReturnType<typeof runFiles>;
-export function run(options?: RunOptions): Promise<RunResult>;
+export function run(): Promise<RunResult>;
 export function run(options?: RunOptions) {
-  if (options?.files !== undefined)
-    return runFiles({ ...options, files: options.files });
-  return runPlan(options);
+  if (options !== undefined) return runFiles(options, runLocal);
+  return runPlan();
 }
 
 export function test(
@@ -746,7 +867,10 @@ function hook(
   return (fn: HookFn) => {
     const target = collector();
     const suite = currentSuite();
-    if (target && (name === "before" || name === "after")) {
+    if (name === "before" && localRun.getStore() && suite.name === "<root>") {
+      const started = runFn(fn, suite.timeout ?? DEFAULT_TIMEOUT_MS, suite.context!);
+      suite.ready = Promise.all([suite.ready, started]).then(() => {}, error => { suite.buildError = error; });
+    } else if (target && (name === "before" || name === "after")) {
       const ctx = suite.context ?? new TestContext(suite.name);
       target[name === "before" ? "beforeAll" : "afterAll"](() =>
         runFn(fn, suite.timeout ?? DEFAULT_TIMEOUT_MS, ctx)
@@ -786,5 +910,28 @@ suite.only = describe.only;
 export function __resetTestPlanForTests(): void {
   takePlan().task?.finish();
 }
+
+// The Node-compatible CLI owns one run of the selected files. Lexe's
+// separate `test` subcommand continues to use its existing test collector.
+Object.defineProperty(test, Symbol.for("lexe.test.cli"), {
+  async value() {
+    try {
+      const { options, reporters } = cliOptions();
+      options.concurrency = options.isolation === "none" ? 1 : options.concurrency ?? true;
+      const files = process.argv.slice(1);
+      if (files.length) options.files = files;
+      require("node:util").debuglog("test_runner")("test runner configuration: %o", {
+        concurrency: options.concurrency,
+        timeout: options.timeout ?? Infinity,
+        isolation: options.isolation ?? "process",
+        files,
+      });
+      await reportToDestinations(run(options), reporters);
+    } catch (error) {
+      process.exitCode = 1;
+      console.error(error);
+    }
+  },
+});
 
 export default test;

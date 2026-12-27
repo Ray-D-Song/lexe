@@ -19,6 +19,7 @@ _subtle-full = ["lexe_json", "const-oid", "der", "pkcs8", "sec1", "spki", "x509-
 
 # Internal feature: enables RustCrypto dependencies for key import/export
 _rustcrypto = [
+  "dep:lexe_x509",
   "_subtle-full",
   "aes",
   "aes-gcm",
@@ -26,8 +27,12 @@ _rustcrypto = [
   "aes-kw",
   "argon2",
   "cbc",
+  "ccm",
+  "ocb3",
   "chacha20poly1305",
   "ctr",
+  "crypto-primes",
+  "crypto-bigint",
   "dsa",
   "ecdsa",
   "ed25519-dalek",
@@ -36,26 +41,34 @@ _rustcrypto = [
   "hkdf",
   "hmac",
   "num-bigint",
+  "dep:memmap2",
   "rsa",
   "zeroize",
   "p256",
+  "k256",
   "p384",
   "p521",
   "pbkdf2",
   "scrypt",
   "sha1",
+  "sha3",
   "x25519-dalek",
   "x448",
 ]
 
 crypto-rust = ["_rustcrypto"]
-crypto-ring = ["ring"]
+crypto-ring = ["ring", "hmac"]
 crypto-ring-rust = ["ring", "_rustcrypto"]
-crypto-graviola = ["graviola"]
+crypto-graviola = ["graviola", "sha1", "hmac"]
 crypto-graviola-rust = ["graviola", "_rustcrypto"]
 crypto-openssl = ["openssl-sys", "openssl", "_subtle-full"]
 
+[target.'cfg(unix)'.dependencies]
+memmap2 = { version = "0.9", optional = true }
+
 [dependencies]
+lexe_x509 = { version = "0.1.19", path = "../../libs/lexe_x509", optional = true }
+lexe_async_hooks = { version = "0.1.19", path = "../lexe_async_hooks" }
 constant_time = { package = "subtle", version = "2.6" }
 crc32c = { version = "0.6", default-features = false }
 crc32fast = { version = "1", default-features = false }
@@ -63,7 +76,7 @@ lexe_buffer = { version = "0.1.19", path = "../lexe_buffer" }
 lexe_context = { version = "0.1.19", path = "../../libs/lexe_context" }
 lexe_encoding = { version = "0.1.19", path = "../../libs/lexe_encoding" }
 lexe_utils = { version = "0.1.19", path = "../../libs/lexe_utils", default-features = false }
-md-5 = { version = "0.11.0", default-features = false }
+md-5 = { version = "0.11.0", features = ["oid"], default-features = false }
 once_cell = { version = "1", features = ["std"], default-features = false }
 rand = { version = "0.10.1", features = [
   "std",
@@ -85,11 +98,15 @@ aes-kw = { version = "0.3.0", features = [
   "oid",
 ], default-features = false, optional = true }
 argon2 = { version = "0.6.0", features = ["alloc"], default-features = false, optional = true }
+ccm = { version = "0.6.1", default-features = false, optional = true }
+ocb3 = { version = "0.2", default-features = false, optional = true }
 cbc = { version = "0.2.0", features = ["alloc"], optional = true }
 chacha20poly1305 = { version = "0.11.0", features = ["alloc"], default-features = false, optional = true }
 const-oid = { version = "0.10", features = [
   "db",
 ], default-features = false, optional = true }
+crypto-primes = { version = "0.7", optional = true, default-features = false }
+crypto-bigint = { version = "0.7", features = ["alloc"], optional = true, default-features = false }
 ctr = { version = "0.10.0", default-features = false, optional = true }
 der = { version = "0.8", features = [
   "derive",
@@ -120,6 +137,7 @@ rsa = { version = "0.10.0-rc.18", features = [
   "encoding",
   "hazmat",
 ], default-features = false, optional = true }
+k256 = { version = "0.14", features = ["alloc", "ecdsa", "ecdh", "pkcs8"], default-features = false, optional = true }
 p256 = { version = "0.14.0", features = [
   "ecdh",
   "ecdsa",
@@ -142,6 +160,7 @@ pkcs8 = { version = "0.11.0-rc.11", default-features = false, features = [
   "alloc",
   "encryption",
 ], optional = true }
+sha3 = { version = "0.11", default-features = false, optional = true }
 sha1 = { version = "0.11.0", features = ["oid"], default-features = false, optional = true }
 sec1 = { version = "0.8.0", features = [
   "alloc",

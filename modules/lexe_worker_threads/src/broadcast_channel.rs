@@ -20,7 +20,7 @@ use rquickjs::{
     qjs, Class, Coerced, Ctx, Exception, FromJs, Function, IntoJs, JsLifetime, Null, Object,
     Result, Value,
 };
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 struct ChannelEntry {
     name: String,
@@ -49,6 +49,7 @@ pub struct BroadcastChannel<'js> {
     id: u64,
     name: String,
     closed: Arc<AtomicBool>,
+    receiver: Arc<Mutex<UnboundedReceiver<CloneWirePayload>>>,
     emitter: EventEmitter<'js>,
     loop_ref: Arc<EventLoopRef>,
     on_message: Option<Function<'js>>,
@@ -107,6 +108,25 @@ impl<'js> BroadcastChannel<'js> {
         }
     }
 
+    // Synchronous receives and the event pump consume the same FIFO. No
+    // lock is held while decoding data or invoking an event listener.
+    pub fn receive(ctx: Ctx<'js>, this: Class<'js, Self>) -> Result<Value<'js>> {
+        let wire = {
+            let channel = this.try_borrow()?;
+            if channel.closed.load(Ordering::Relaxed) {
+                return Ok(Value::new_undefined(ctx));
+            }
+            let wire = channel.receiver.lock().unwrap().try_recv();
+            wire
+        };
+        let Ok(wire) = wire else {
+            return Ok(Value::new_undefined(ctx));
+        };
+        let result = Object::new(ctx.clone())?;
+        result.set("message", deserialize(&ctx, &wire)?)?;
+        Ok(result.into_value())
+    }
+
     pub fn install_prototype(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<()> {
         Self::add_event_target_prototype(ctx)?;
 
@@ -118,6 +138,41 @@ impl<'js> BroadcastChannel<'js> {
                 let _ = proto.set_prototype(Some(&et_proto));
             }
         }
+        let setup: Function = ctx.eval(r#"((proto, state) => {
+            function check(self) {
+                const active = state(self);
+                if (active === undefined) {
+                    throw Object.assign(new TypeError("Value of this must be of type BroadcastChannel"), { code: "ERR_INVALID_THIS" });
+                }
+                return active;
+            }
+            for (const name of ["name", "close", "postMessage", "ref", "unref"]) {
+                const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+                const key = name === "name" ? "get" : "value";
+                const method = descriptor[key];
+                descriptor[key] = new Proxy(method, { apply(target, self, args) {
+                    check(self);
+                    return Reflect.apply(target, self, args);
+                } });
+                Object.defineProperty(proto, name, descriptor);
+            }
+            Object.defineProperty(proto, Symbol.for("nodejs.util.inspect.custom"), {
+                value(depth, options) {
+                    const active = check(this);
+                    if (depth < 0) return "BroadcastChannel";
+                    return "BroadcastChannel " + require("node:util").inspect({ name: this.name, active }, options);
+                },
+                configurable: true
+            });
+        })"#)?;
+        let state = Function::new(ctx.clone(), |value: Value<'js>| -> Result<Value<'js>> {
+            let Ok(channel) = Class::<Self>::from_value(&value) else {
+                return Ok(Value::new_undefined(value.ctx().clone()));
+            };
+            let active = !channel.try_borrow()?.closed.load(Ordering::Relaxed);
+            active.into_js(value.ctx())
+        })?;
+        let _: () = setup.call((Class::<Self>::prototype(ctx)?, state))?;
         if let Some(ctor) = globals.get::<_, Option<Object>>("BroadcastChannel")? {
             if let Some(et_ctor) = globals.get::<_, Option<Object>>("EventTarget")? {
                 let _ = ctor.set_prototype(Some(&et_ctor));
@@ -134,13 +189,20 @@ impl<'js> BroadcastChannel<'js> {
         let Some(name_val) = name.0 else {
             return Err(Exception::throw_type(
                 &ctx,
-                "Failed to construct 'BroadcastChannel': 1 argument required, but only 0 present.",
+                "The \"name\" argument must be specified",
             ));
         };
+        if name_val.is_symbol() {
+            return Err(Exception::throw_type(
+                &ctx,
+                "Cannot convert a Symbol value to a string",
+            ));
+        }
         let name = Coerced::<String>::from_js(&ctx, name_val)?.0;
         let id = NEXT_CHANNEL_ID.fetch_add(1, Ordering::Relaxed);
         let closed = Arc::new(AtomicBool::new(false));
-        let (tx, mut rx) = unbounded_channel::<CloneWirePayload>();
+        let (tx, rx) = unbounded_channel::<CloneWirePayload>();
+        let receiver = Arc::new(Mutex::new(rx));
 
         {
             let mut map = hub().lock().unwrap();
@@ -163,6 +225,7 @@ impl<'js> BroadcastChannel<'js> {
                 id,
                 name,
                 closed: Arc::clone(&closed),
+                receiver: receiver.clone(),
                 emitter: EventEmitter::new(),
                 loop_ref: Arc::clone(&loop_ref),
                 on_message: None,
@@ -178,7 +241,7 @@ impl<'js> BroadcastChannel<'js> {
             let _registration = registration;
             while !loop_ref.is_stopping() {
                 tokio::select! {
-                    maybe = rx.recv() => {
+                    maybe = std::future::poll_fn(|cx| receiver.lock().unwrap().poll_recv(cx)) => {
                         let Some(wire) = maybe else {
                             break;
                         };
@@ -186,7 +249,7 @@ impl<'js> BroadcastChannel<'js> {
                     }
                     _ = wait_until_io_unref(Arc::clone(&loop_ref)) => {
                         while !loop_ref.is_stopping() {
-                            let Ok(wire) = rx.try_recv() else { break };
+                            let Ok(wire) = receiver.lock().unwrap().try_recv() else { break };
                             Self::dispatch_wire(&spawn_ctx, &weak_inst, wire);
                         }
                         break;
@@ -199,7 +262,7 @@ impl<'js> BroadcastChannel<'js> {
         Ok(instance)
     }
 
-    #[qjs(get)]
+    #[qjs(get, configurable)]
     pub fn name(&self) -> String {
         self.name.clone()
     }
@@ -317,9 +380,9 @@ impl<'js> BroadcastChannel<'js> {
             )?;
             return Err(ctx.throw(err.into_js(&ctx)?));
         }
-        let msg = message
-            .0
-            .unwrap_or_else(|| rquickjs::Undefined.into_value(ctx.clone()));
+        let msg = message.0.ok_or_else(|| {
+            Exception::throw_type(&ctx, "The \"message\" argument must be specified")
+        })?;
         let wire = serialize(&ctx, msg, Opt(None))?;
         let targets: Vec<UnboundedSender<CloneWirePayload>> = {
             let map = hub().lock().unwrap();

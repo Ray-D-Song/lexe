@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { compareApiSurface } from "../api-surface/check.mjs";
 import { cases, reduceSequence } from "./behavior.mjs";
 import { cases as peers } from "./interop.mjs";
 import { classify } from "./classify.mjs";
@@ -13,7 +14,7 @@ import { decode, compare, pair } from "./compare.mjs";
 import { execute, pool } from "./process.mjs";
 import { digest, loadResults, parseRun, selection, origin, mergeAttempt, tally } from "./results.mjs";
 import { metadata, cases as languageCases, run as runLanguage } from "./test262.mjs";
-import { headers, statuses, result, counts, inventory, privateDependency, runUpstream } from "./upstream.mjs";
+import { headers, statuses, result, counts, inventory, privateDependency, relaunchesWithCrypto, runUpstream } from "./upstream.mjs";
 
 const ok = { code: 0, signal: null, stdout: "", stderr: "" };
 const cli = promisify(execFile);
@@ -23,6 +24,21 @@ async function scratch(t) {
   t.after(() => rm(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test("a non-enumerable CJS key cannot hide a missing public ESM export", () => {
+  const probe = (keys, esmKeys) => ({
+    modules: {
+      sample: { cjsLoaded: true, esmLoaded: true, cjs: { kind: "object", keys }, esmKeys, esmCjsMissingInEsm: [] },
+    },
+  });
+  const keys = { open: "function", hidden: "function" };
+  const node = probe(keys, ["default", "open"]);
+  assert.deepEqual(compareApiSurface(node, node, {}).failures, []);
+  const missing = compareApiSurface(node, probe(keys, ["default"]), {});
+  assert.deepEqual(missing.failures, ['[sample] missing Node ESM export "open"']);
+  const cjs = compareApiSurface(node, probe({ open: "function" }, ["default", "open"]), {});
+  assert.match(cjs.failures[0], /missing export "hidden"/);
+});
 
 test("conditions, skip tags, arguments and environment are preserved", () => {
   const set = statuses(
@@ -74,6 +90,15 @@ test("Node control failures and missing flags cannot be counted as Lexe passes",
     assert.equal(r.status, expected);
     if (expected.startsWith("baseline-")) assert.equal(r.lexe, undefined);
   }
+});
+
+test("self-fork and worker entry points propagate the test-only TLS marker", () => {
+  for (const entry of ["__filename", "import.meta.filename", "process.argv[1]"]) {
+    assert(relaunchesWithCrypto(`if (common.hasCrypto) require("child_process").fork(${entry})`));
+  }
+  assert(relaunchesWithCrypto('if (common.hasCrypto) cluster.fork()'));
+  assert(!relaunchesWithCrypto('require("child_process").fork(__filename)'));
+  assert(!relaunchesWithCrypto('if (common.hasCrypto) require("child_process").fork(process.argv[2])'));
 });
 
 test("TAP, spec, skipped, incomplete and fatal diagnostics take precedence over exit zero", () => {

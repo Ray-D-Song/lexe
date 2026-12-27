@@ -525,6 +525,7 @@ impl FdRef {
     ) -> Result<T> {
         let entry = self
             .entry
+            .filter(|_| !stdio_closed(ctx, self.fd))
             .ok_or_else(|| throw_ebadf(ctx, self.fd, syscall))?;
         f(&entry).map_err(|err| throw_fs_error(ctx, err, syscall, &entry.path.to_string_lossy()))
     }
@@ -537,6 +538,7 @@ impl FdRef {
     ) -> Result<T> {
         let entry = self
             .entry
+            .filter(|_| !stdio_closed(ctx, self.fd))
             .ok_or_else(|| throw_ebadf(ctx, self.fd, syscall))?;
         let owned = entry.clone();
         tokio::task::spawn_blocking(move || f(&owned.file))
@@ -624,6 +626,18 @@ fn release(_fd: i32, entry: Arc<FdEntry>) {
     drop(entry);
 }
 
+// Inherited streams belong to the host. Account for their closure per
+// isolate without allowing unrelated I/O to reuse descriptor 0, 1 or 2.
+#[derive(rquickjs::JsLifetime)]
+struct ClosedStdio(std::cell::Cell<u8>);
+
+fn stdio_closed(ctx: &Ctx<'_>, fd: i32) -> bool {
+    (0..=2).contains(&fd)
+        && ctx
+            .userdata::<ClosedStdio>()
+            .is_some_and(|m| m.0.get() & (1 << fd) != 0)
+}
+
 /// `fs.closeSync(fd)`.
 pub fn close_sync(ctx: Ctx<'_>, fd: Value<'_>) -> Result<()> {
     let fd = crate::validate::fd(&ctx, &fd)?;
@@ -638,6 +652,14 @@ pub fn close_sync(ctx: Ctx<'_>, fd: Value<'_>) -> Result<()> {
         if unmanaged {
             track(&ctx, fd, false);
         }
+        Ok(())
+    } else if cfg!(unix) && (0..=2).contains(&fd) && !stdio_closed(&ctx, fd) {
+        if ctx.userdata::<ClosedStdio>().is_none() {
+            ctx.store_userdata(ClosedStdio(std::cell::Cell::new(0)))
+                .map_err(|_| Exception::throw_message(&ctx, "Cannot close standard descriptor"))?;
+        }
+        let mask = ctx.userdata::<ClosedStdio>().unwrap();
+        mask.0.set(mask.0.get() | (1 << fd));
         Ok(())
     } else {
         Err(throw_ebadf(&ctx, fd, "close"))
@@ -678,7 +700,7 @@ pub(crate) fn prepare_fd_write<'js>(
             .and_then(Value::as_string)
             .map(|s| s.to_string())
             .transpose()?;
-        let bytes = encode_string_bytes(ctx, s.to_string()?, encoding.as_deref())?;
+        let bytes = encode_string_bytes(ctx, s, encoding.as_deref())?;
         return Ok((bytes, pos));
     }
     let view = write_view(ctx, data)?;
@@ -779,22 +801,30 @@ pub(crate) fn prepare_view_write<'js>(
     Ok((bytes[offset..offset + length as usize].to_vec(), pos))
 }
 
-pub(crate) fn encode_string_bytes(
+fn encode_string_bytes(
     ctx: &Ctx<'_>,
-    text: String,
+    text: &rquickjs::String<'_>,
     encoding: Option<&str>,
 ) -> Result<Vec<u8>> {
-    match encoding.unwrap_or("utf8") {
-        "utf8" | "utf-8" => Ok(text.into_bytes()),
-        "latin1" | "binary" => Ok(text.chars().map(|c| c as u8).collect()),
-        other => {
-            use lexe_encoding::Encoder;
-            use lexe_utils::result::ResultExt;
-            Encoder::from_str(other)
-                .and_then(|enc| enc.decode_from_string(text))
-                .or_throw(ctx)
-        },
+    use lexe_encoding::NodeEncoding;
+    // The fd overload validates hex length before writing. Buffer.from
+    // and writeFile instead truncate an unmatched final nibble.
+    let label = encoding.unwrap_or("utf8");
+    let enc = NodeEncoding::parse(label).unwrap_or(NodeEncoding::Utf8);
+    if enc == NodeEncoding::Utf8 {
+        return lexe_buffer::encode_string(text, None);
     }
+    let units = lexe_buffer::string_units(text)?;
+    if enc == NodeEncoding::Hex && units.len() % 2 != 0 {
+        return Err(throw_invalid_arg_value(
+            ctx,
+            &format!(
+                "The argument 'encoding' is invalid for data of length {}. Received '{label}'",
+                units.len()
+            ),
+        ));
+    }
+    Ok(enc.encode_units(&units))
 }
 
 /// `fs.readSync(fd, buffer[, offset[, length[, position]]])` /

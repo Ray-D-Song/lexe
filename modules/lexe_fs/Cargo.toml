@@ -12,6 +12,7 @@ name = "lexe_fs"
 path = "src/lib.rs"
 
 [dependencies]
+lexe_async_hooks = { version = "0.1.19", path = "../lexe_async_hooks" }
 either = { version = "1", default-features = false }
 lexe_buffer = { version = "0.1.19", path = "../lexe_buffer" }
 lexe_context = { version = "0.1.19", path = "../../libs/lexe_context" }

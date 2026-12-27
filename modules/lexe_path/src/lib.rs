@@ -123,6 +123,17 @@ where
     S: AsRef<str>,
     I: IntoIterator<Item = S>,
 {
+    // An absolute path does not depend on a still accessible working
+    // directory. In particular a preload can require its siblings after
+    // the parent shell has removed cwd.
+    let mut parts = parts.into_iter().peekable();
+    #[cfg(unix)]
+    let cwd = if parts.peek().is_some_and(|p| p.as_ref().starts_with('/')) {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir()?
+    };
+    #[cfg(not(unix))]
     let cwd = std::env::current_dir()?;
 
     let mut result = cwd.clone().into_os_string().into_string().unwrap();
@@ -252,6 +263,7 @@ where
                 if part_ref.starts_with(MAIN_SEPARATOR) {
                     empty = false;
                     result = MAIN_SEPARATOR.into();
+                    index_stack.clear();
                     start = 1;
                 }
             } else {
@@ -260,6 +272,7 @@ where
                     let (prefix, _) = get_path_prefix(&cwd);
                     prefix_len = prefix.len();
                     result = prefix;
+                    index_stack.clear();
                     empty = false;
                     result.push(sep);
                 } else {
@@ -272,6 +285,7 @@ where
                         }
                         prefix_len = prefix.len();
                         result = prefix;
+                        index_stack.clear();
                         result.push(sep);
                         resolve_cow = components
                             .map(|comp| comp.as_os_str().to_str().unwrap_or_default()) // Convert each component to &str
@@ -296,7 +310,12 @@ where
                         result.truncate(last_index);
                     } else if empty {
                         if let Some(last_index) = find_last_sep(&result) {
-                            result.truncate(last_index);
+                            // Resolving through the cwd must retain the filesystem root.
+                            result.truncate(if resolve {
+                                last_index.max(prefix_len + 1)
+                            } else {
+                                last_index
+                            });
                         }
                     }
                 },
@@ -930,8 +949,8 @@ mod tests {
 
         assert_eq!(
             resolve_path(["../".repeat(32)].iter()).unwrap(),
-            prefix.clone()
-        ); // Many ..
+            prefix + MAIN_SEPARATOR_STR
+        ); // Traversal above the root stays at the root.
     }
 
     #[test]

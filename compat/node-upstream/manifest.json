@@ -83,7 +83,7 @@
     },
     "test-diagnostics-channel-http.js": {
       "suite": "diagnostics_channel",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-diagnostics-channel-http2-client-stream-close-error.js": {
       "suite": "diagnostics_channel",
@@ -294,7 +294,7 @@
     },
     "test-http2-allow-http1.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-alpn.js": {
       "suite": "http2",
@@ -314,7 +314,7 @@
     },
     "test-http2-backpressure.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-binding.js": {
       "suite": "http2",
@@ -343,7 +343,7 @@
     },
     "test-http2-client-connection-tunnelling.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-client-data-end.js": {
       "suite": "http2",
@@ -406,7 +406,7 @@
     },
     "test-http2-client-setLocalWindowSize.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-client-setNextStreamID-errors.js": {
       "suite": "http2",
@@ -451,7 +451,7 @@
     },
     "test-http2-close-while-writing.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-compat-aborted.js": {
       "suite": "http2",
@@ -471,7 +471,7 @@
     },
     "test-http2-compat-expect-continue.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-compat-expect-handling.js": {
       "suite": "http2",
@@ -487,7 +487,7 @@
     },
     "test-http2-compat-serverrequest-headers.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-compat-serverrequest-host.js": {
       "suite": "http2",
@@ -587,7 +587,7 @@
     },
     "test-http2-compat-serverresponse-writehead-array.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-compat-serverresponse-writehead.js": {
       "suite": "http2",
@@ -640,7 +640,7 @@
     },
     "test-http2-connect-method-extended.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-connect-method.js": {
       "suite": "http2",
@@ -747,7 +747,7 @@
     },
     "test-http2-goaway-opaquedata.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-graceful-close.js": {
       "suite": "http2",
@@ -821,7 +821,7 @@
     },
     "test-http2-max-concurrent-streams.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-max-invalid-frames.js": {
       "suite": "http2",
@@ -859,7 +859,7 @@
     },
     "test-http2-misused-pseudoheaders.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-multi-content-length.js": {
       "suite": "http2",
@@ -867,7 +867,7 @@
     },
     "test-http2-multiheaders-raw.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-multiheaders.js": {
       "suite": "http2",
@@ -965,7 +965,7 @@
     },
     "test-http2-priority-event.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-propagate-session-destroy-code.js": {
       "suite": "http2",
@@ -1084,7 +1084,7 @@
     },
     "test-http2-respond-with-file-connection-abort.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-response-splitting.js": {
       "suite": "http2",
@@ -1092,7 +1092,7 @@
     },
     "test-http2-sensitive-headers.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-sent-headers.js": {
       "suite": "http2",
@@ -1104,7 +1104,7 @@
     },
     "test-http2-server-async-dispose.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-server-close-callback.js": {
       "suite": "http2",
@@ -1142,11 +1142,11 @@
     },
     "test-http2-server-push-stream.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-server-rfc-9113-client.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-server-rfc-9113-server.js": {
       "suite": "http2",
@@ -1297,7 +1297,7 @@
     },
     "test-http2-too-many-headers.js": {
       "suite": "http2",
-      "expected": "xfail"
+      "expected": "pass"
     },
     "test-http2-too-many-settings.js": {
       "suite": "http2",

@@ -26,9 +26,11 @@ use crate::{
 
 mod compression;
 mod encoding;
+mod observer;
 mod queuing_strategy;
 pub mod readable;
 mod readable_writable_pair;
+mod transfer;
 mod transform;
 pub mod utils;
 mod writable;
@@ -70,6 +72,29 @@ pub use readable::{NativePull, NativePullFn, NativePullResult};
 ///
 /// Data is written to the stream using a WritableStreamDefaultWriter, which is obtained using stream.getWriter(). A writer 'locks' the stream for writing,
 /// preventing other writers from being created. When a writer is released with `writer.releaseLock()`, the stream goes back to having no writer and a new one can be created.
+#[derive(rquickjs::JsLifetime)]
+struct Constructors<'js>(Object<'js>);
+
+const STREAM_CONSTRUCTORS: &[&str] = &[
+    "ByteLengthQueuingStrategy",
+    "CountQueuingStrategy",
+    "ReadableByteStreamController",
+    "ReadableStream",
+    "ReadableStreamBYOBReader",
+    "ReadableStreamBYOBRequest",
+    "ReadableStreamDefaultController",
+    "ReadableStreamDefaultReader",
+    "WritableStream",
+    "WritableStreamDefaultController",
+    "WritableStreamDefaultWriter",
+    "TransformStream",
+    "TransformStreamDefaultController",
+    "TextEncoderStream",
+    "TextDecoderStream",
+    "CompressionStream",
+    "DecompressionStream",
+];
+
 pub struct StreamWebModule;
 
 // https://nodejs.org/api/webstreams.html
@@ -104,26 +129,14 @@ impl ModuleDef for StreamWebModule {
     #[inline]
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
         export_default(ctx, exports, |default| {
-            Class::<ReadableStream>::define(default)?;
-            Class::<ReadableStreamDefaultReader>::define(default)?;
-            Class::<ReadableStreamBYOBReader>::define(default)?;
-            Class::<ReadableStreamDefaultController>::define(default)?;
-            Class::<ReadableByteStreamController>::define(default)?;
-            Class::<ReadableStreamBYOBRequest>::define(default)?;
-
-            Class::<WritableStream>::define(default)?;
-            Class::<WritableStreamDefaultWriter>::define(default)?;
-            Class::<WritableStreamDefaultController>::define(default)?;
-
-            Class::<ByteLengthQueuingStrategy>::define(default)?;
-            Class::<CountQueuingStrategy>::define(default)?;
-
-            Class::<TransformStream>::define(default)?;
-            Class::<TransformStreamDefaultController>::define(default)?;
-
-            encoding::export_encoding_streams(default)?;
-            compression::export_compression_streams(default)?;
-
+            // A second Class::define would return different constructors.
+            // Capture the originals at startup, even if a global is reassigned.
+            let constructors = ctx.userdata::<Constructors>().ok_or_else(|| {
+                rquickjs::Exception::throw_message(ctx, "Web Streams not initialized")
+            })?;
+            for &name in STREAM_CONSTRUCTORS {
+                default.set(name, constructors.0.get::<_, Object>(name)?)?;
+            }
             Ok(())
         })?;
 
@@ -173,32 +186,10 @@ pub fn init(ctx: &Ctx) -> Result<()> {
     encoding::install_encoding_streams(ctx)?;
     compression::install_compression_streams(ctx)?;
 
-    define_to_string_tags(globals)?;
-
-    Ok(())
-}
-
-fn define_to_string_tags(globals: &Object<'_>) -> Result<()> {
-    for name in [
-        "ByteLengthQueuingStrategy",
-        "CountQueuingStrategy",
-        "ReadableByteStreamController",
-        "ReadableStream",
-        "ReadableStreamBYOBReader",
-        "ReadableStreamBYOBRequest",
-        "ReadableStreamDefaultController",
-        "ReadableStreamDefaultReader",
-        "WritableStream",
-        "WritableStreamDefaultController",
-        "WritableStreamDefaultWriter",
-        "TransformStream",
-        "TransformStreamDefaultController",
-        "TextEncoderStream",
-        "TextDecoderStream",
-        "CompressionStream",
-        "DecompressionStream",
-    ] {
+    let constructors = Object::new(ctx.clone())?;
+    for &name in STREAM_CONSTRUCTORS {
         let ctor: Object = globals.get(name)?;
+        constructors.set(name, ctor.clone())?;
         let proto: Object = ctor.get(PredefinedAtom::Prototype)?;
         if !proto.contains_key(PredefinedAtom::SymbolToStringTag)? {
             proto.prop(
@@ -207,5 +198,7 @@ fn define_to_string_tags(globals: &Object<'_>) -> Result<()> {
             )?;
         }
     }
+    transfer::init(ctx, &constructors)?;
+    let _ = ctx.store_userdata(Constructors(constructors));
     Ok(())
 }

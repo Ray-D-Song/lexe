@@ -205,13 +205,17 @@ fn decrement_ref(state: &RuntimeLoopState, rt: RtKey, id: u64) {
     }
 }
 
-/// Active referenced resource names for `process.getActiveResourcesInfo()`.
-pub fn active_resource_names(rt: RtKey) -> Vec<&'static str> {
+/// The process module keeps JS owners weakly, outside the shared loop state.
+#[derive(rquickjs::JsLifetime)]
+pub struct RegisterHandle<'js>(pub rquickjs::Function<'js>);
+
+/// Stable order for both process.getActiveResourcesInfo and _getActiveHandles.
+pub fn active_resources(rt: RtKey) -> Vec<(u64, &'static str)> {
     let state = state_for(rt);
     let guard = state.active.lock().unwrap();
     let mut entries: Vec<(u64, &'static str)> = guard.iter().map(|(&id, &k)| (id, k)).collect();
     entries.sort_unstable_by_key(|(id, _)| *id);
-    entries.into_iter().map(|(_, k)| k).collect()
+    entries
 }
 
 /// Shared notify fired when this runtime's ref count hits zero.
@@ -266,6 +270,17 @@ impl EventLoopRef {
             kind,
             referenced: AtomicBool::new(false),
         })
+    }
+
+    pub fn register_owner(&self, owner: &rquickjs::Object<'_>) -> rquickjs::Result<()> {
+        let register = owner
+            .ctx()
+            .userdata::<RegisterHandle>()
+            .map(|r| r.0.clone());
+        if let Some(register) = register {
+            register.call::<_, ()>((self.id, owner.clone()))?;
+        }
+        Ok(())
     }
 
     pub fn is_referenced(&self) -> bool {

@@ -547,6 +547,27 @@ describe("fs and fs/promises full Node.js parity", () => {
     }
   });
 
+  it("checks file-backed Blob slices, composed parts and successive stream pulls", async () => {
+    const dir = makeTmpDir();
+    const target = path.join(dir, "blob.bin");
+    try {
+      fs.writeFileSync(target, "abc" + "x".repeat(256 * 1024));
+      const blob = await F.openAsBlob(target);
+      const slice = blob.slice(0, 5).slice(1, -1);
+      const combined = new Blob(["(", slice, ")"]);
+      expect(await combined.text()).toBe("(bcx)");
+      expect(() => structuredClone(combined)).toThrow(/File-backed/);
+      const reader = blob.stream().getReader();
+      expect((await reader.read()).done).toBe(false);
+      fs.writeFileSync(target, "updated");
+      const failures = await Promise.all([reader.read(), combined.text(), slice.arrayBuffer()]
+        .map(p => p.then(() => null, (err: Error) => err.name)));
+      expect(failures).toEqual(["NotReadableError", "NotReadableError", "NotReadableError"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("watchFile / unwatchFile and fsp.watch and openAsBlob and exists work", async () => {
     const dir = makeTmpDir();
     const target = path.join(dir, "watched.txt");
@@ -616,4 +637,33 @@ describe("fs and fs/promises full Node.js parity", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+it("rejects forged FileHandle deserializers without handing off the file", async () => {
+  const { MessageChannel } = await import("node:worker_threads");
+  const { once } = await import("node:events");
+  const { port1, port2 } = new MessageChannel();
+  const dir = makeTmpDir();
+  const file = await fsp.open(path.join(dir, "owned"), "w+");
+  try {
+    const key = Object.getOwnPropertySymbols(Object.getPrototypeOf(file))
+      .find(symbol => symbol.description === "messaging_transfer_symbol")!;
+    let calls = 0;
+    (file as any)[key] = () => {
+      calls++;
+      return { data: "ignored", deserializeInfo: "net:Socket" };
+    };
+    const failure = once(port2, "messageerror");
+    port1.postMessage([file, file], [file]);
+    const [error] = await failure;
+    expect(error.message).toBe("Unknown deserialize spec net:Socket");
+    expect(calls).toBe(1);
+    expect(() => structuredClone(file, { transfer: [file as any] })).toThrow("Unknown deserialize spec");
+    expect((await file.write("ok")).bytesWritten).toBe(2);
+  } finally {
+    port1.close();
+    port2.close();
+    await file.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

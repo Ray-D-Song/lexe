@@ -1,6 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::{cell::RefCell, collections::HashMap, marker::PhantomData, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, marker::PhantomData};
 
 use lexe_hooking::{register_finalization_registry, set_async_tracking_active, AsyncTrackingState};
 use lexe_utils::{
@@ -9,13 +9,12 @@ use lexe_utils::{
 };
 use rquickjs::{
     module::{Declarations, Exports, ModuleDef},
-    prelude::{Func, This},
+    prelude::Func,
     promise::PromiseHookType,
     qjs,
     runtime::PromiseHook,
     Ctx, Exception, Function, JsLifetime, Object, Result, Value,
 };
-use tracing::trace;
 
 mod finalization_registry;
 
@@ -24,12 +23,13 @@ use crate::finalization_registry::init_finalization_registry;
 type AsyncId = u64;
 type TriggerAsyncId = i64;
 
-const BOOTSTRAP_CONTEXT: (AsyncId, TriggerAsyncId) = (1, 1);
+const BOOTSTRAP_CONTEXT: (AsyncId, TriggerAsyncId) = (1, 0);
 
 /// User-facing hooks from `createHook()`. Dispatched whenever at least one
 /// hook has been enabled via `.enable()`.
+#[derive(Clone)]
 struct Hook<'js> {
-    enabled: Rc<RefCell<bool>>,
+    owner: Object<'js>,
     init: Option<Function<'js>>,
     before: Option<Function<'js>>,
     after: Option<Function<'js>>,
@@ -51,8 +51,10 @@ struct AsyncHookState<'js> {
     internal_hooks: Vec<InternalHook<'js>>,
     /// Number of enabled AsyncLocalStorage (or other internal) consumers.
     internal_consumer_count: usize,
-    /// Number of currently enabled user hooks from `createHook()`.
-    enabled_user_hook_count: usize,
+    // Changes during a hook take effect after the outermost dispatch, including
+    // any async resources created recursively by the hook itself.
+    dispatch_depth: usize,
+    pending_hooks: Option<Vec<Hook<'js>>>,
 }
 
 impl Default for AsyncHookState<'_> {
@@ -67,7 +69,8 @@ impl AsyncHookState<'_> {
             hooks: Vec::new(),
             internal_hooks: Vec::new(),
             internal_consumer_count: 0,
-            enabled_user_hook_count: 0,
+            dispatch_depth: 0,
+            pending_hooks: None,
         }
     }
 }
@@ -130,7 +133,7 @@ fn allocate_async_id(ids: &mut AsyncHookIds<'_>) -> AsyncId {
 /// instances exist. When both counts are zero, promise/async Init fast-paths
 /// skip tracking completely.
 fn should_track(state: &AsyncHookState<'_>) -> bool {
-    state.internal_consumer_count > 0 || state.enabled_user_hook_count > 0
+    state.internal_consumer_count > 0 || !state.hooks.is_empty()
 }
 
 fn refresh_tracking_flag(ctx: &Ctx<'_>) -> Result<()> {
@@ -143,80 +146,108 @@ fn refresh_tracking_flag(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
-fn create_hook<'js>(ctx: Ctx<'js>, hooks_obj: Object<'js>) -> Result<Value<'js>> {
-    let init = hooks_obj.get::<_, Function>("init").ok();
-    let before = hooks_obj.get::<_, Function>("before").ok();
-    let after = hooks_obj.get::<_, Function>("after").ok();
-    let promise_resolve = hooks_obj.get::<_, Function>("promiseResolve").ok();
-    let destroy = hooks_obj.get::<_, Function>("destroy").ok();
-    let enabled = Rc::new(RefCell::new(false));
+fn create_hook<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
+    let factory: Function = ctx.eval(
+        r#"(function(toggle) {
+        class AsyncHook {
+            #callbacks = Object.create(null);
+            constructor({ init, before, after, destroy, promiseResolve }) {
+                const callbacks = { init, before, after, destroy, promiseResolve };
+                for (const name of Object.keys(callbacks)) {
+                    const fn = callbacks[name];
+                    if (fn === undefined) continue;
+                    if (typeof fn !== "function") {
+                        const err = new TypeError("hook." + name + " must be a function");
+                        err.code = "ERR_ASYNC_CALLBACK";
+                        throw err;
+                    }
+                    this.#callbacks[name] = Function.prototype.bind.call(fn, this);
+                }
+            }
+            enable() { toggle(this, this.#callbacks); return this; }
+            disable() { toggle(this, null); return this; }
+        }
+        return function createHook(callbacks) { return new AsyncHook(callbacks); };
+    })"#,
+    )?;
+    factory.call((Func::from(toggle_hook),))
+}
 
-    let hook = Hook {
-        enabled: enabled.clone(),
-        init,
-        before,
-        after,
-        promise_resolve,
-        destroy,
-    };
-
+fn toggle_hook<'js>(
+    ctx: Ctx<'js>,
+    owner: Object<'js>,
+    callbacks: Option<Object<'js>>,
+) -> Result<()> {
     {
         let binding = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(&ctx)?;
         let mut state = binding.borrow_mut();
-        state.hooks.push(hook);
+        let hooks = if state.dispatch_depth == 0 {
+            &mut state.hooks
+        } else {
+            let AsyncHookState {
+                hooks,
+                pending_hooks,
+                ..
+            } = &mut *state;
+            pending_hooks.get_or_insert_with(|| hooks.clone())
+        };
+        let position = hooks.iter().position(|hook| hook.owner == owner);
+        match (position, callbacks) {
+            (None, Some(callbacks)) => hooks.push(Hook {
+                owner,
+                init: callbacks.get("init")?,
+                before: callbacks.get("before")?,
+                after: callbacks.get("after")?,
+                promise_resolve: callbacks.get("promiseResolve")?,
+                destroy: callbacks.get("destroy")?,
+            }),
+            (Some(index), None) => {
+                hooks.remove(index);
+            },
+            _ => return Ok(()),
+        }
+        if state.dispatch_depth > 0 {
+            return Ok(());
+        }
     }
+    refresh_tracking_flag(&ctx)
+}
 
-    let obj = Object::new(ctx.clone())?;
-    {
-        let enabled_clone = enabled.clone();
-        obj.set(
-            "enable",
-            Function::new(
-                ctx.clone(),
-                move |this: This<Value<'js>>, ctx: Ctx<'js>| -> Result<Value<'js>> {
-                    let mut is_enabled = enabled_clone.borrow_mut();
-                    if !*is_enabled {
-                        *is_enabled = true;
-                        drop(is_enabled);
-                        {
-                            let binding =
-                                ctx.userdata::<RefCell<AsyncHookState>>().or_throw(&ctx)?;
-                            binding.borrow_mut().enabled_user_hook_count += 1;
-                        }
-                        refresh_tracking_flag(&ctx)?;
-                    }
-                    Ok(this.0)
-                },
-            ),
-        )?;
+fn dispatch_user<'js, A: rquickjs::function::IntoArgs<'js>>(
+    ctx: &Ctx<'js>,
+    callbacks: Vec<Function<'js>>,
+    args: impl Fn() -> A,
+) -> Result<()> {
+    if callbacks.is_empty() {
+        return Ok(());
     }
-    {
-        let enabled_clone = enabled.clone();
-        obj.set(
-            "disable",
-            Function::new(
-                ctx.clone(),
-                move |this: This<Value<'js>>, ctx: Ctx<'js>| -> Result<Value<'js>> {
-                    let mut is_enabled = enabled_clone.borrow_mut();
-                    if *is_enabled {
-                        *is_enabled = false;
-                        drop(is_enabled);
-                        {
-                            let binding =
-                                ctx.userdata::<RefCell<AsyncHookState>>().or_throw(&ctx)?;
-                            let mut state = binding.borrow_mut();
-                            state.enabled_user_hook_count =
-                                state.enabled_user_hook_count.saturating_sub(1);
-                        }
-                        refresh_tracking_flag(&ctx)?;
-                    }
-                    Ok(this.0)
-                },
-            ),
-        )?;
+    let binding = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(ctx)?;
+    binding.borrow_mut().dispatch_depth += 1;
+    let result = callbacks
+        .into_iter()
+        .try_for_each(|func| func.call::<_, ()>(args()));
+    let mut state = binding.borrow_mut();
+    state.dispatch_depth -= 1;
+    if state.dispatch_depth == 0 {
+        if let Some(hooks) = state.pending_hooks.take() {
+            state.hooks = hooks;
+            set_async_tracking_active(ctx, should_track(&state));
+        }
     }
-
-    Ok(obj.into())
+    drop(state);
+    if let Err(rquickjs::Error::Exception) = result {
+        // Async hook failures are fatal, even with an uncaughtException handler.
+        let error = ctx.catch();
+        let key = rquickjs::Symbol::new_global(ctx.clone(), "lexe.process")?;
+        if let Some(proc) = ctx.globals().get::<_, Option<Object>>(key)? {
+            let key = rquickjs::Symbol::new_global(ctx.clone(), "lexe.fatalAsyncHook")?;
+            if let Some(fatal) = proc.get::<_, Option<Function>>(key)? {
+                return fatal.call((error,));
+            }
+        }
+        return Err(ctx.throw(error));
+    }
+    result
 }
 
 /// Register an internal hook used by AsyncLocalStorage.
@@ -303,9 +334,6 @@ fn collect_enabled_user_hooks<'js>(
 ) -> Vec<Function<'js>> {
     let mut funcs = Vec::new();
     for hook in &state.hooks {
-        if !*hook.enabled.as_ref().borrow() {
-            continue;
-        }
         let func = match kind {
             HookKind::Init => hook.init.as_ref(),
             HookKind::Before => hook.before.as_ref(),
@@ -344,11 +372,7 @@ fn has_enabled_destroy_hooks(ctx: &Ctx<'_>) -> Result<bool> {
     {
         return Ok(true);
     }
-    Ok(state.enabled_user_hook_count > 0
-        && state
-            .hooks
-            .iter()
-            .any(|hook| *hook.enabled.as_ref().borrow() && hook.destroy.is_some()))
+    Ok(state.hooks.iter().any(|hook| hook.destroy.is_some()))
 }
 
 fn has_enabled_init_hooks(ctx: &Ctx<'_>) -> Result<bool> {
@@ -357,11 +381,7 @@ fn has_enabled_init_hooks(ctx: &Ctx<'_>) -> Result<bool> {
     if state.internal_consumer_count > 0 && state.internal_hooks.iter().any(|h| h.init.is_some()) {
         return Ok(true);
     }
-    Ok(state.enabled_user_hook_count > 0
-        && state
-            .hooks
-            .iter()
-            .any(|hook| *hook.enabled.as_ref().borrow() && hook.init.is_some()))
+    Ok(state.hooks.iter().any(|hook| hook.init.is_some()))
 }
 
 fn push_async_context<'js>(
@@ -425,9 +445,10 @@ fn async_resource_emit_init<'js>(
     }
 
     if type_name.is_empty() && has_enabled_init_hooks(&ctx)? {
-        return Err(Exception::throw_type(
+        return Err(lexe_utils::error::with_code(
             &ctx,
-            "The \"type\" argument must be of type string and non-empty when init hooks exist.",
+            Exception::throw_type(&ctx, "Invalid name for async \"type\": "),
+            "ERR_ASYNC_TYPE",
         ));
     }
 
@@ -435,7 +456,7 @@ fn async_resource_emit_init<'js>(
         let bind_state = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(&ctx)?;
         let state = bind_state.borrow();
         let internal = collect_internal_hooks(&state, HookKind::Init);
-        let user = if state.enabled_user_hook_count > 0 {
+        let user = if !state.hooks.is_empty() {
             collect_enabled_user_hooks(&state, HookKind::Init)
         } else {
             Vec::new()
@@ -452,14 +473,14 @@ fn async_resource_emit_init<'js>(
             resource_val.clone(),
         ));
     }
-    for func in user_fns {
-        let _ = func.call::<_, ()>((
+    dispatch_user(&ctx, user_fns, || {
+        (
             async_id,
             type_name.as_str(),
             trigger_async_id,
             resource_val.clone(),
-        ));
-    }
+        )
+    })?;
 
     has_enabled_destroy_hooks(&ctx)
 }
@@ -476,7 +497,7 @@ fn async_resource_before<'js>(
         let bind_state = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(&ctx)?;
         let state = bind_state.borrow();
         let internal = collect_internal_hooks(&state, HookKind::Before);
-        let user = if state.enabled_user_hook_count > 0 {
+        let user = if !state.hooks.is_empty() {
             collect_enabled_user_hooks(&state, HookKind::Before)
         } else {
             Vec::new()
@@ -486,9 +507,7 @@ fn async_resource_before<'js>(
     for func in internal_fns {
         let _ = func.call::<_, ()>((async_id,));
     }
-    for func in user_fns {
-        let _ = func.call::<_, ()>((async_id,));
-    }
+    dispatch_user(&ctx, user_fns, || (async_id,))?;
     Ok(())
 }
 
@@ -497,7 +516,7 @@ fn async_resource_after(ctx: Ctx<'_>, async_id: u64) -> Result<()> {
         let bind_state = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(&ctx)?;
         let state = bind_state.borrow();
         let internal = collect_internal_hooks(&state, HookKind::After);
-        let user = if state.enabled_user_hook_count > 0 {
+        let user = if !state.hooks.is_empty() {
             collect_enabled_user_hooks(&state, HookKind::After)
         } else {
             Vec::new()
@@ -507,9 +526,7 @@ fn async_resource_after(ctx: Ctx<'_>, async_id: u64) -> Result<()> {
     for func in internal_fns {
         let _ = func.call::<_, ()>((async_id,));
     }
-    for func in user_fns {
-        let _ = func.call::<_, ()>((async_id,));
-    }
+    dispatch_user(&ctx, user_fns, || (async_id,))?;
 
     pop_async_context(&ctx)?;
     Ok(())
@@ -532,10 +549,26 @@ pub struct NativeAsyncScope<'js> {
 
 impl NativeAsyncResource {
     pub fn new<'js>(ctx: &Ctx<'js>, object: Object<'js>, kind: &str) -> Result<Self> {
+        Self::with_trigger(ctx, object, kind, None)
+    }
+
+    fn with_trigger<'js>(
+        ctx: &Ctx<'js>,
+        object: Object<'js>,
+        kind: &str,
+        parent: Option<AsyncId>,
+    ) -> Result<Self> {
+        if ctx.userdata::<RefCell<AsyncHookIds>>().is_none() {
+            return Ok(Self {
+                async_id: 0,
+                trigger_async_id: 0,
+                needs_destroy: false,
+            });
+        }
         let (async_id, trigger_async_id) = {
             let bind_ids = ctx.userdata::<RefCell<AsyncHookIds>>().or_throw(ctx)?;
             let mut ids = bind_ids.borrow_mut();
-            let trigger = ids.current_id.0 as TriggerAsyncId;
+            let trigger = parent.unwrap_or(ids.current_id.0) as TriggerAsyncId;
             (allocate_async_id(&mut ids), trigger)
         };
         let needs_destroy =
@@ -548,12 +581,14 @@ impl NativeAsyncResource {
     }
 
     pub fn enter<'js>(self, ctx: &Ctx<'js>, object: Object<'js>) -> Result<NativeAsyncScope<'js>> {
-        async_resource_before(
-            ctx.clone(),
-            self.async_id,
-            self.trigger_async_id,
-            Some(object),
-        )?;
+        if self.async_id != 0 {
+            async_resource_before(
+                ctx.clone(),
+                self.async_id,
+                self.trigger_async_id,
+                Some(object),
+            )?;
+        }
         Ok(NativeAsyncScope {
             ctx: ctx.clone(),
             resource: self,
@@ -564,6 +599,79 @@ impl NativeAsyncResource {
     pub fn destroy(self, ctx: &Ctx<'_>) {
         if self.needs_destroy {
             let _ = async_resource_destroy(ctx.clone(), self.async_id);
+        }
+    }
+}
+
+/// A native request owns its JS handle until completion. Keeping a request
+/// across an await is safe. Enter only for synchronous completion work.
+pub struct NativeRequest<'js>(Option<(NativeAsyncResource, Object<'js>)>);
+
+impl<'js> NativeRequest<'js> {
+    pub fn new(ctx: &Ctx<'js>, provider: &str) -> Result<Self> {
+        if ctx.userdata::<RefCell<AsyncHookIds>>().is_none() {
+            return Ok(Self(None));
+        }
+        Self::with_handle(ctx, provider, Object::new(ctx.clone())?)
+    }
+
+    pub fn with_handle(ctx: &Ctx<'js>, provider: &str, handle: Object<'js>) -> Result<Self> {
+        if ctx.userdata::<RefCell<AsyncHookIds>>().is_none() {
+            return Ok(Self(None));
+        }
+        let resource = NativeAsyncResource::new(ctx, handle.clone(), provider)?;
+        Ok(Self(Some((resource, handle))))
+    }
+
+    pub fn identity(&self) -> Option<NativeAsyncResource> {
+        self.0.as_ref().map(|(resource, _)| *resource)
+    }
+
+    pub fn with_trigger(ctx: &Ctx<'js>, provider: &str, parent: Option<AsyncId>) -> Result<Self> {
+        let object = Object::new(ctx.clone())?;
+        let resource = NativeAsyncResource::with_trigger(ctx, object.clone(), provider, parent)?;
+        Ok(Self(Some((resource, object))))
+    }
+
+    pub fn child(&self, provider: &str) -> Result<Self> {
+        let Some((resource, handle)) = &self.0 else {
+            return Ok(Self(None));
+        };
+        let ctx = handle.ctx();
+        let object = Object::new(ctx.clone())?;
+        let child = NativeAsyncResource::with_trigger(
+            ctx,
+            object.clone(),
+            provider,
+            Some(resource.async_id),
+        )?;
+        Ok(Self(Some((child, object))))
+    }
+
+    pub fn enter(&self) -> Result<Option<NativeAsyncScope<'js>>> {
+        self.0
+            .as_ref()
+            .map(|(resource, handle)| resource.enter(handle.ctx(), handle.clone()))
+            .transpose()
+    }
+
+    /// Start the next request in the completion callback of the current one.
+    pub fn advance(&mut self, provider: &str) -> Result<()> {
+        if let Some((_, handle)) = &self.0 {
+            let next = {
+                let _scope = self.enter()?;
+                Self::new(handle.ctx(), provider)?
+            };
+            *self = next;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for NativeRequest<'_> {
+    fn drop(&mut self) {
+        if let Some((resource, handle)) = self.0.take() {
+            resource.destroy(handle.ctx());
         }
     }
 }
@@ -580,7 +688,9 @@ pub fn begin_http_incoming_message_scope<'js>(
 
 impl Drop for NativeAsyncScope<'_> {
     fn drop(&mut self) {
-        let _ = async_resource_after(self.ctx.clone(), self.resource.async_id);
+        if self.resource.async_id != 0 {
+            let _ = async_resource_after(self.ctx.clone(), self.resource.async_id);
+        }
         if self.destroy_on_drop {
             self.resource.destroy(&self.ctx);
         }
@@ -588,24 +698,7 @@ impl Drop for NativeAsyncScope<'_> {
 }
 
 fn async_resource_destroy(ctx: Ctx<'_>, async_id: u64) -> Result<()> {
-    let (internal_fns, user_fns) = {
-        let bind_state = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(&ctx)?;
-        let state = bind_state.borrow();
-        let internal = collect_internal_hooks(&state, HookKind::Destroy);
-        let user = if state.enabled_user_hook_count > 0 {
-            collect_enabled_user_hooks(&state, HookKind::Destroy)
-        } else {
-            Vec::new()
-        };
-        (internal, user)
-    };
-    for func in internal_fns {
-        let _ = func.call::<_, ()>((async_id,));
-    }
-    for func in user_fns {
-        let _ = func.call::<_, ()>((async_id,));
-    }
-    Ok(())
+    dispatch_destroy_hooks(&ctx, async_id)
 }
 
 const ASYNC_RESOURCE_FACTORY_JS: &str = r#"(function (
@@ -614,10 +707,11 @@ const ASYNC_RESOURCE_FACTORY_JS: &str = r#"(function (
   beforeNative,
   afterNative,
   destroyNative,
-  executionAsyncId
+  executionAsyncId,
+  { invalidType }
 ) {
-  const kAsyncId = Symbol("asyncId");
-  const kTriggerAsyncId = Symbol("triggerAsyncId");
+  const kAsyncId = Symbol("async_id_symbol");
+  const kTriggerAsyncId = Symbol("trigger_async_id_symbol");
   const kDestroyed = Symbol("destroyed");
 
   const destroyRegistry = new FinalizationRegistry((held) => {
@@ -628,26 +722,17 @@ const ASYNC_RESOURCE_FACTORY_JS: &str = r#"(function (
   });
 
   function validateType(type) {
-    if (typeof type !== "string") {
-      throw new TypeError('The "type" argument must be of type string. Received type ' + typeof type);
-    }
+    if (typeof type !== "string") throw invalidType("type", "of type string", type);
   }
 
   function validateFunction(fn, name) {
-    if (typeof fn !== "function") {
-      const error = new TypeError(
-        'The "' + name + '" argument must be of type function. Received type ' + typeof fn
-      );
-      error.code = "ERR_INVALID_ARG_TYPE";
-      throw error;
-    }
+    if (typeof fn !== "function") throw invalidType(name, "of type function", fn);
   }
 
   function validateTriggerAsyncId(triggerAsyncId) {
     if (!Number.isSafeInteger(triggerAsyncId) || triggerAsyncId < -1) {
-      throw new RangeError(
-        'The "triggerAsyncId" argument must be a safe integer >= -1. Received ' + triggerAsyncId
-      );
+      throw Object.assign(new RangeError("Invalid triggerAsyncId value: " + String(triggerAsyncId)),
+                          { code: "ERR_INVALID_ASYNC_ID" });
     }
   }
 
@@ -702,6 +787,8 @@ const ASYNC_RESOURCE_FACTORY_JS: &str = r#"(function (
       beforeNative(this[kAsyncId], this[kTriggerAsyncId], this);
 
       try {
+        // Avoid a native apply frame on the common zero-argument path.
+        if (thisArg === undefined && args.length === 0) return fn();
         return Reflect.apply(fn, thisArg, args);
       } finally {
         afterNative(this[kAsyncId]);
@@ -1019,6 +1106,7 @@ fn create_async_resource_constructor<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> 
         after_native,
         destroy_native,
         execution_fn,
+        lexe_utils::error::validators(ctx)?,
     ))
 }
 
@@ -1135,7 +1223,7 @@ impl ModuleDef for AsyncHooksModule {
             default.set("asyncWrapProviders", wrap_providers)?;
             default.set("AsyncResource", async_resource)?;
             default.set("AsyncLocalStorage", async_local_storage)?;
-            default.set("createHook", Func::from(create_hook))?;
+            default.set("createHook", create_hook(ctx)?)?;
             default.set("currentId", Func::from(current_id))?;
             default.set("executionAsyncId", Func::from(execution_async_id))?;
             default.set(
@@ -1166,79 +1254,191 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     let _ = ctx.store_userdata(RefCell::new(AsyncHookState::default()));
     let _ = ctx.store_userdata(RefCell::new(AsyncHookIds::default()));
     let _ = ctx.store_userdata(AsyncTrackingState::default());
+    let _ = ctx.store_userdata(lexe_hooking::PromiseObservers::default());
 
-    global.set(
-        "invokeAsyncHook",
-        Func::from(
-            move |ctx: Ctx<'_>, type_: String, async_type: String, uid: usize| {
-                if type_ == "destroy" {
-                    // Timer/microtask/tick cleanup: remove id_map entry and fire destroy hooks.
-                    if let Ok(resource_id) = remove_id_map(&ctx, uid) {
-                        if resource_id.0 != 0 {
-                            let _ = dispatch_destroy_hooks(&ctx, resource_id.0);
-                        }
-                    }
-                    return;
-                }
-                let type_ = match type_.as_ref() {
-                    "init" => PromiseHookType::Init,
-                    "before" => PromiseHookType::Before,
-                    "after" => PromiseHookType::After,
-                    "resolve" => PromiseHookType::Resolve,
-                    _ => return,
-                };
-
-                let _ = invoke_async_hook(&ctx, type_, async_type.as_ref(), uid, None, None);
-            },
-        ),
-    )?;
+    global.set("invokeAsyncHook", Func::from(dispatch_provider))?;
 
     init_finalization_registry(ctx)?;
 
     Ok(())
 }
 
+fn dispatch_provider<'js>(
+    ctx: Ctx<'js>,
+    phase: String,
+    provider: String,
+    uid: usize,
+    resource: rquickjs::prelude::Opt<Object<'js>>,
+) -> Result<()> {
+    let phase = match phase.as_str() {
+        "init" => PromiseHookType::Init,
+        "before" => PromiseHookType::Before,
+        "after" => PromiseHookType::After,
+        "resolve" => PromiseHookType::Resolve,
+        "destroy" => {
+            let id = remove_id_map(&ctx, uid)?;
+            if id.0 != 0 {
+                dispatch_destroy_hooks(&ctx, id.0)?;
+            }
+            return Ok(());
+        },
+        _ => return Ok(()),
+    };
+    invoke_async_hook(
+        &ctx,
+        phase,
+        &provider,
+        uid,
+        None,
+        resource.0.map(Object::into_value),
+    )?;
+    Ok(())
+}
+
+// Unhandled rejections run in the rejected promise's context, without
+// invoking before/after a second time for the same reaction.
+pub fn in_rejection_context<'js>(
+    ctx: Ctx<'js>,
+    promise: Object<'js>,
+    emit: Function<'js>,
+) -> Result<()> {
+    let key = unsafe { qjs::JS_VALUE_GET_PTR(promise.as_raw()) } as usize;
+    let id = get_id_map(&ctx, key)?;
+    if id.0 == 0 {
+        return emit.call(());
+    }
+    push_async_context(&ctx, id, Some(promise))?;
+    let result = emit.call(());
+    pop_async_context(&ctx)?;
+    result
+}
+
 /// Always install the Promise hook when the async-hooks feature is enabled.
 /// The hook itself has a fast path when no consumers need tracking.
 pub fn promise_hook_tracker() -> PromiseHook {
-    Box::new(
-        |ctx: Ctx<'_>, type_: PromiseHookType, promise: Value<'_>, parent: Value<'_>| {
-            // Fast path for Init only: skip allocation when nothing is consuming context.
-            // Before/After for already-mapped promises must still run so the
-            // execution stack cannot leak if consumers disable mid-flight.
-            if type_ == PromiseHookType::Init && !lexe_hooking::is_async_tracking_active(&ctx) {
-                return;
+    Box::new(|ctx, phase, promise, parent| {
+        let dispatcher = ctx
+            .userdata::<lexe_hooking::PromiseObservers>()
+            .and_then(|observers| observers.0.borrow().clone());
+        if let Some(dispatcher) = dispatcher {
+            let kind = match phase {
+                PromiseHookType::Init => "init",
+                PromiseHookType::Before => "before",
+                PromiseHookType::After => "after",
+                PromiseHookType::Resolve => "settled",
+            };
+            // Clone before entering JS. A callback can unsubscribe itself.
+            if let Err(error) = dispatcher.call::<_, ()>((kind, promise.clone(), parent.clone())) {
+                if error.is_exception() {
+                    let _ = ctx.catch();
+                }
             }
+        }
+        let _ = promise_event(&ctx, phase, promise, parent);
+    })
+}
 
-            // SAFETY: Since it checks in advance whether it is an Object type, we can always get a pointer to the object.
-            let object = promise
-                .as_object()
-                .map(|v| unsafe { qjs::JS_VALUE_GET_PTR(v.as_raw()) } as usize)
-                .unwrap();
-            let parent = parent
-                .as_object()
-                .map(|v| unsafe { qjs::JS_VALUE_GET_PTR(v.as_raw()) } as usize);
+// Lazily assign an identity to an existing promise. Enabling a hook between
+// .then() and its callback must not synthesize an init event for either.
+fn identify_promise<'js>(
+    ctx: &Ctx<'js>,
+    promise: Value<'js>,
+    key: usize,
+) -> Result<(AsyncId, TriggerAsyncId)> {
+    let id = get_id_map(ctx, key)?;
+    if id.0 != 0 {
+        return Ok(id);
+    }
+    let id = insert_id_map(ctx, key, None)?;
+    register_finalization_registry(ctx, promise, key, Some(id.0))?;
+    Ok(id)
+}
 
-            let is_init = type_ == PromiseHookType::Init;
-            let promise_for_registry = promise.clone();
-            let resource_id =
-                invoke_async_hook(&ctx, type_, "PROMISE", object, parent, Some(promise))
-                    .unwrap_or((0, 0));
-
-            // Registering after the async id is assigned (rather than before,
-            // as previously) lets the finalizer verify the id map entry for
-            // `object` still belongs to this async id when it eventually
-            // runs. See `register_finalization_registry` for why that matters.
-            if is_init && resource_id.0 != 0 {
-                let _ = register_finalization_registry(
-                    &ctx,
-                    promise_for_registry,
-                    object,
-                    Some(resource_id.0),
-                );
+fn promise_event<'js>(
+    ctx: &Ctx<'js>,
+    phase: PromiseHookType,
+    promise: Value<'js>,
+    parent: Value<'js>,
+) -> Result<()> {
+    let active = lexe_hooking::is_async_tracking_active(ctx);
+    let ptr = |obj: &Object| unsafe { qjs::JS_VALUE_GET_PTR(obj.as_raw()) } as usize;
+    let Some(object) = promise.as_object() else {
+        return Ok(());
+    };
+    let key = ptr(object);
+    if phase == PromiseHookType::Init {
+        if !active {
+            // An address can be reused before its pending finalizer runs.
+            if let Some(ids) = ctx.userdata::<RefCell<AsyncHookIds>>() {
+                if !ids.borrow().id_map.is_empty() {
+                    ids.borrow_mut().id_map.remove(&key);
+                }
             }
-        },
-    )
+            return Ok(());
+        }
+        let parent_key = parent.as_object().map(ptr);
+        if let Some(parent_key) = parent_key {
+            identify_promise(ctx, parent, parent_key)?;
+        }
+        let id = invoke_async_hook(
+            ctx,
+            phase,
+            "PROMISE",
+            key,
+            parent_key,
+            Some(promise.clone()),
+        )?;
+        register_finalization_registry(ctx, promise, key, Some(id.0))?;
+        return Ok(());
+    }
+
+    if phase == PromiseHookType::After {
+        let temporary = ctx
+            .userdata::<RefCell<AsyncHookIds>>()
+            .or_throw(ctx)?
+            .borrow_mut()
+            .temporary_promises
+            .pop_if(|(target, _)| *target == key);
+        if let Some((_, id)) = temporary {
+            async_resource_after(ctx.clone(), id)?;
+            let state = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(ctx)?;
+            let hooks = collect_internal_hooks(&state.borrow(), HookKind::Destroy);
+            for hook in hooks {
+                hook.call::<_, ()>((id,))?;
+            }
+            return Ok(());
+        }
+    }
+    let id = if active {
+        identify_promise(ctx, promise.clone(), key)?
+    } else {
+        get_id_map(ctx, key)?
+    };
+    if id.0 == 0 {
+        // enterWith() can first be used in a previously scheduled callback.
+        // Only ALS needs a temporary scope while all hooks are disabled.
+        if phase == PromiseHookType::Before
+            && ctx
+                .userdata::<RefCell<AsyncHookState>>()
+                .is_some_and(|state| !state.borrow().internal_hooks.is_empty())
+        {
+            let temporary = {
+                let ids = ctx.userdata::<RefCell<AsyncHookIds>>().or_throw(ctx)?;
+                let mut ids = ids.borrow_mut();
+                let id = allocate_async_id(&mut ids);
+                ids.temporary_promises.push((key, id));
+                (id, ids.current_id.0 as TriggerAsyncId)
+            };
+            push_async_context(ctx, temporary, promise.into_object())?;
+        }
+        return Ok(());
+    }
+    if phase == PromiseHookType::After && execution_async_id(ctx.clone())? != id.0 {
+        // Hooks were enabled by the reaction itself. There was no before.
+        push_async_context(ctx, id, Some(object.clone()))?;
+    }
+    invoke_async_hook(ctx, phase, "PROMISE", key, None, Some(promise))?;
+    Ok(())
 }
 
 fn invoke_async_hook<'js>(
@@ -1249,161 +1449,49 @@ fn invoke_async_hook<'js>(
     parent: Option<usize>,
     resource: Option<Value<'js>>,
 ) -> Result<(AsyncId, TriggerAsyncId)> {
-    // Init requires active consumers; Before/After/Resolve may still need stack
-    // maintenance for resources created while tracking was on.
-    if type_ == PromiseHookType::Init {
-        let bind_state = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(ctx)?;
-        if !should_track(&bind_state.borrow()) {
-            return Ok((0, 0));
-        }
-    }
-
-    let bind_state = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(ctx)?;
-
-    // Snapshot callbacks, then release the state borrow before calling JS.
-    let (
-        internal_init,
-        internal_before,
-        internal_after,
-        user_init,
-        user_before,
-        user_after,
-        user_resolve,
-    ) = {
-        let state = bind_state.borrow();
-        let user = state.enabled_user_hook_count > 0;
-        (
-            collect_internal_hooks(&state, HookKind::Init),
-            collect_internal_hooks(&state, HookKind::Before),
-            collect_internal_hooks(&state, HookKind::After),
-            if user {
-                collect_enabled_user_hooks(&state, HookKind::Init)
-            } else {
-                Vec::new()
-            },
-            if user {
-                collect_enabled_user_hooks(&state, HookKind::Before)
-            } else {
-                Vec::new()
-            },
-            if user {
-                collect_enabled_user_hooks(&state, HookKind::After)
-            } else {
-                Vec::new()
-            },
-            if user {
-                collect_enabled_user_hooks(&state, HookKind::PromiseResolve)
-            } else {
-                Vec::new()
-            },
-        )
+    let id = if type_ == PromiseHookType::Init {
+        insert_id_map(ctx, object, parent)?
+    } else {
+        get_id_map(ctx, object)?
     };
-
+    if id.0 == 0 {
+        return Ok(id);
+    }
     match type_ {
         PromiseHookType::Init => {
-            let resource_id = insert_id_map(ctx, object, parent)?;
-            trace!("Init(async_id, trigger_id): {:?}", resource_id);
-
-            let resource = resource.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-            for func in internal_init {
-                let _ = func.call::<_, ()>((
-                    resource_id.0,
-                    async_type,
-                    resource_id.1,
-                    resource.clone(),
-                ));
+            let resource = match resource.and_then(Value::into_object) {
+                Some(object) => object,
+                None => Object::new(ctx.clone())?,
+            };
+            if async_type != "PROMISE" {
+                // Explicit providers release this reference on destroy.
+                // Promises are instead supplied by QuickJS on every hook.
+                ctx.userdata::<RefCell<AsyncHookIds>>()
+                    .or_throw(ctx)?
+                    .borrow_mut()
+                    .fallback_resources
+                    .insert(id.0, resource.clone());
             }
-            for func in user_init {
-                let _ = func.call::<_, ()>((
-                    resource_id.0,
-                    async_type,
-                    resource_id.1,
-                    resource.clone(),
-                ));
-            }
-            Ok(resource_id)
+            async_resource_emit_init(ctx.clone(), resource, async_type.into(), id.0, id.1)?;
         },
         PromiseHookType::Before => {
-            let resource_id = get_id_map(ctx, object)?;
-            if resource_id.0 == 0 {
-                // A promise can predate the first enterWith(). Give its callback
-                // a temporary scope so that write cannot modify the parent.
-                if async_type == "PROMISE" && !internal_init.is_empty() {
-                    let temporary = {
-                        let ids = ctx.userdata::<RefCell<AsyncHookIds>>().or_throw(ctx)?;
-                        let mut ids = ids.borrow_mut();
-                        let id = allocate_async_id(&mut ids);
-                        ids.temporary_promises.push((object, id));
-                        (id, ids.current_id.0 as TriggerAsyncId)
-                    };
-                    push_async_context(ctx, temporary, None)?;
-                }
-                return Ok((0, 0));
-            }
-
-            trace!("Before(async_id, trigger_id): {:?}", resource_id);
-            push_async_context(ctx, resource_id, None)?;
-
-            for func in internal_before {
-                let _ = func.call::<_, ()>((resource_id.0,));
-            }
-            for func in user_before {
-                let _ = func.call::<_, ()>((resource_id.0,));
-            }
-            Ok(resource_id)
+            let object = resource.and_then(Value::into_object).or_else(|| {
+                ctx.userdata::<RefCell<AsyncHookIds>>()?
+                    .borrow()
+                    .fallback_resources
+                    .get(&id.0)
+                    .cloned()
+            });
+            async_resource_before(ctx.clone(), id.0, id.1, object)?;
         },
-        PromiseHookType::After => {
-            let resource_id = get_id_map(ctx, object)?;
-            if resource_id.0 == 0 {
-                if async_type == "PROMISE" && !internal_init.is_empty() {
-                    let temporary = {
-                        let ids = ctx.userdata::<RefCell<AsyncHookIds>>().or_throw(ctx)?;
-                        let mut ids = ids.borrow_mut();
-                        ids.temporary_promises
-                            .pop_if(|(target, _)| *target == object)
-                    };
-                    if let Some((_, id)) = temporary {
-                        pop_async_context(ctx)?;
-                        let callbacks = {
-                            let state = bind_state.borrow();
-                            if state.internal_consumer_count == 0 {
-                                Vec::new()
-                            } else {
-                                collect_internal_hooks(&state, HookKind::Destroy)
-                            }
-                        };
-                        for func in callbacks {
-                            func.call::<_, ()>((id,))?;
-                        }
-                    }
-                }
-                return Ok((0, 0));
-            }
-
-            trace!("After(async_id, trigger_id): {:?}", resource_id);
-            for func in internal_after {
-                let _ = func.call::<_, ()>((resource_id.0,));
-            }
-            for func in user_after {
-                let _ = func.call::<_, ()>((resource_id.0,));
-            }
-
-            pop_async_context(ctx)?;
-            Ok(resource_id)
-        },
+        PromiseHookType::After => async_resource_after(ctx.clone(), id.0)?,
         PromiseHookType::Resolve => {
-            let resource_id = get_id_map(ctx, object)?;
-            if resource_id.0 == 0 {
-                return Ok((0, 0));
-            }
-
-            trace!("Resolve(async_id, trigger_id): {:?}", resource_id);
-            for func in user_resolve {
-                let _ = func.call::<_, ()>((resource_id.0,));
-            }
-            Ok(resource_id)
+            let state = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(ctx)?;
+            let hooks = collect_enabled_user_hooks(&state.borrow(), HookKind::PromiseResolve);
+            dispatch_user(ctx, hooks, || (id.0,))?;
         },
     }
+    Ok(id)
 }
 
 fn insert_id_map(
@@ -1478,7 +1566,7 @@ pub(crate) fn dispatch_destroy_hooks(ctx: &Ctx<'_>, async_id: AsyncId) -> Result
         let bind_state = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(ctx)?;
         let state = bind_state.borrow();
         let internal = collect_internal_hooks(&state, HookKind::Destroy);
-        let user = if state.enabled_user_hook_count > 0 {
+        let user = if !state.hooks.is_empty() {
             collect_enabled_user_hooks(&state, HookKind::Destroy)
         } else {
             Vec::new()
@@ -1488,8 +1576,6 @@ pub(crate) fn dispatch_destroy_hooks(ctx: &Ctx<'_>, async_id: AsyncId) -> Result
     for func in internal_fns {
         let _ = func.call::<_, ()>((async_id,));
     }
-    for func in user_fns {
-        let _ = func.call::<_, ()>((async_id,));
-    }
+    dispatch_user(ctx, user_fns, || (async_id,))?;
     Ok(())
 }

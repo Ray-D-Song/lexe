@@ -86,23 +86,30 @@ pub struct TlsSocket<'js> {
     ready_state: ReadyState,
     #[allow(dead_code)]
     allow_half_open: bool,
+    pub(crate) issuer_certs: Option<Vec<Vec<u8>>>,
     pub(crate) secure_connecting: bool,
     pub(crate) authorized: bool,
+    chain_error: Option<String>,
     pub(crate) authorization_error: Option<Value<'js>>,
     alpn_protocol: Option<String>,
     pub(crate) servername: Option<String>,
     protocol: Option<String>,
+    shared_sigalgs: Vec<String>,
     cipher_name: Option<String>,
     cipher_standard_name: Option<String>,
     peer_certs: Vec<CertObject>,
-    local_cert_der: Option<Vec<u8>>,
+    pub(crate) local_cert_der: Option<Vec<u8>>,
     pub(crate) session_reused: bool,
+    received_ticket: bool,
+    pub(crate) sessions: Option<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
     pub(crate) session_slot: Arc<Mutex<Option<Vec<u8>>>>,
     pub(crate) check_server_identity_cb: Option<Function<'js>>,
     tcp_options: TcpSocketOptions,
     pub(crate) tcp_control: Option<Arc<std::net::TcpStream>>,
+    pub(crate) listener: Option<std::sync::Weak<tokio::sync::watch::Sender<bool>>>,
+    transport: crate::transport::Control,
     pub(crate) transport_state: TransportState,
-    loop_ref: Arc<EventLoopRef>,
+    pub(crate) loop_ref: Arc<EventLoopRef>,
     /// The JS `tls.TLSSocket` (a `net.Socket`, hence a Duplex) owning this
     /// handle. Same split as `net.Socket`: the native class is only the
     /// transport backend.
@@ -148,6 +155,22 @@ impl<'js> Emitter<'js> for TlsSocket<'js> {
 }
 
 impl<'js> ReadableStream<'js> for TlsSocket<'js> {
+    fn before_read(this: &Class<'js, Self>, ctx: &Ctx<'js>) -> Result<()> {
+        Self::drain_sessions(this, ctx)
+    }
+
+    fn read_error(ctx: &Ctx<'js>, err: io::Error) -> rquickjs::Error {
+        if err.kind() == io::ErrorKind::ConnectionReset {
+            return match lexe_utils::error::read_connection_reset(ctx, err.raw_os_error()) {
+                Ok(error) => error.throw(),
+                Err(error) => error,
+            };
+        }
+        let message = err.to_string();
+        let code = crate::error::client_error_code(&message).unwrap_or("ERR_SSL_PROTOCOL_ERROR");
+        crate::error::throw_tls_error(ctx, code, &message, &[])
+    }
+
     fn inner_mut(&mut self) -> &mut ReadableStreamInner<'js> {
         &mut self.readable_stream_inner
     }
@@ -181,15 +204,21 @@ impl<'js> WritableStream<'js> for TlsSocket<'js> {
 #[rquickjs::methods(rename_all = "camelCase")]
 impl<'js> TlsSocket<'js> {
     /// Bind the owning JS `tls.TLSSocket` so native events reach it.
-    pub fn set_owner(this: This<Class<'js, Self>>, owner: Object<'js>) -> Class<'js, Self> {
+    pub fn set_owner(this: This<Class<'js, Self>>, owner: Object<'js>) -> Result<Class<'js, Self>> {
+        this.borrow().loop_ref.register_owner(&owner)?;
         this.borrow_mut().js_owner = Some(owner);
-        this.0
+        Ok(this.0)
     }
 
     /// The JS TLSSocket owning this handle.
     #[qjs(get, enumerable)]
     pub fn js_owner_ref(&self) -> Option<Object<'js>> {
         self.js_owner.clone()
+    }
+
+    #[qjs(get, enumerable)]
+    pub fn write_queue_size(&self) -> usize {
+        self.writable_stream_inner.write_queue_size()
     }
 
     /// Whether a write can reach the TLS transport right now.
@@ -203,79 +232,31 @@ impl<'js> TlsSocket<'js> {
         !self.secure_connecting && !self.destroyed
     }
 
-    /// STARTTLS server side: take over an accepted plain socket and run the TLS
-    /// server handshake on its transport.
-    ///
-    /// `new tls.TLSSocket(socket, { isServer: true, key, cert })` in Node. The
-    /// socket's transport is handed off (its read/write loops stop), the
-    /// handshake runs, and this object's loops take over the negotiated stream.
+    /// Use the same handshake driver for accepted TCP sockets, STARTTLS,
+    /// tunnels and pipes. A JS Duplex supplies its own event-loop lifetime.
     pub fn starttls_server(
         this: This<Class<'js, Self>>,
         ctx: Ctx<'js>,
-        socket: Value<'js>,
-        options: Value<'js>,
+        source: Value<'js>,
+        options: Object<'js>,
     ) -> Result<()> {
-        let Some(net_socket) = crate::client::net_handle_of(&socket) else {
-            return Err(Exception::throw_type(&ctx, "socket must be a net.Socket"));
+        let server = match options.get::<_, Option<Class<crate::server::Server>>>("_tlsConfig")? {
+            Some(config) => config.borrow().clone(),
+            None => crate::server::Server::new(ctx.clone(), options)?,
         };
-        let opts = crate::options::parse_server_options(&ctx, options)?;
-        let secure_context = match opts.secure_context.clone() {
-            Some(context) => context,
-            None => crate::secure_context::SecureContext::from_options(&opts)
-                .map_err(|e| Exception::throw_message(&ctx, &e))?,
-        };
-        let request_cert = opts.request_cert;
-        let reject_unauthorized = opts.reject_unauthorized;
-        let this2 = this.clone();
-        let ctx2 = ctx.clone();
-
-        ctx.spawn_exit(async move {
-            let (net_control, net_options) = net_socket.borrow().tcp_control_and_options();
-            let (read_half, write_half, prefix) =
-                lexe_net::Socket::begin_handoff(&ctx2, net_socket).await?;
-            Self::adopt_tcp_control(&this2, &ctx2, net_control, net_options)?;
-            let io = lexe_net::PrefixedTcpStream::new(prefix, read_half, write_half);
-            let selected_local_cert = std::sync::Arc::new(std::sync::Mutex::new(None));
-            let accept_opts = crate::backend::AcceptOptions {
-                context: secure_context.clone(),
-                request_cert,
-                reject_unauthorized,
-                timeout: Some(std::time::Duration::from_secs(30)),
-                sni_registry: Default::default(),
-                selected_local_cert: selected_local_cert.clone(),
-                server_state: None,
-                chosen_alpn: None,
-            };
-            let tls_stream = crate::backend::accept(io, accept_opts)
-                .await
-                .map_err(|e| Exception::throw_message(&ctx2, &e.to_string()))?;
-            let tls_stream = match Self::finish_server_handshake(
-                this2.clone(),
-                ctx2.clone(),
-                tls_stream,
-                request_cert,
-                reject_unauthorized,
-                &secure_context,
-                selected_local_cert,
-            )
-            .await
-            {
-                Ok(stream) => stream,
-                Err(err_value) => {
-                    Self::fail_connect(this2, &ctx2, err_value)?;
-                    return Ok(());
-                },
-            };
-            let (reader, writer) = tokio::io::split(tls_stream);
-            // The native side is always half-open for TLS; JS decides policy.
-            let (readable_done, writable_done) =
-                Self::process_split_io(&this2, &ctx2, reader, writer, true)?;
-            let had_error = rw_join(&ctx2, &this2, readable_done, writable_done).await?;
-            this2.borrow_mut().tcp_control = None;
-            Self::emit_close(this2, &ctx2, had_error)?;
-            Ok::<_, rquickjs::Error>(())
+        if crate::client::net_handle_of(&source).is_some() {
+            this.borrow().loop_ref.reference();
+        }
+        let target = this.0;
+        ctx.clone().spawn_exit(async move {
+            if let Err(err) = server.run(ctx.clone(), target.clone(), source).await {
+                let value = err.into_value(&ctx)?;
+                if !target.borrow().destroyed {
+                    Self::fail_connect(target, &ctx, value)?;
+                }
+            }
+            Ok(())
         })?;
-
         Ok(())
     }
 
@@ -471,7 +452,14 @@ impl<'js> TlsSocket<'js> {
     /// Same as `net.Socket.ref`.
     #[qjs(rename = "ref")]
     pub fn js_ref(this: This<Class<'js, Self>>) -> Class<'js, Self> {
-        this.borrow().loop_ref.reference();
+        {
+            let socket = this.borrow();
+            // A queued resume can run after destroy or a protocol handoff.
+            // Such a handle has no future I/O that could release a new ref.
+            if !socket.destroyed && socket.transport_state == TransportState::Attached {
+                socket.loop_ref.reference();
+            }
+        }
         this.0
     }
 
@@ -480,6 +468,36 @@ impl<'js> TlsSocket<'js> {
     pub fn js_unref(this: This<Class<'js, Self>>) -> Class<'js, Self> {
         this.borrow().loop_ref.unreference();
         this.0
+    }
+
+    pub fn export_keying_material(
+        &self,
+        ctx: Ctx<'js>,
+        length: usize,
+        label: String,
+        context: Opt<Value<'js>>,
+    ) -> Result<Value<'js>> {
+        if length == 0 || length > 65535 {
+            return Err(Exception::throw_range(&ctx, "Invalid TLS exporter length"));
+        }
+        let bytes = context
+            .0
+            .filter(|v| !v.is_undefined())
+            .map(|v| lexe_utils::bytes::ObjectBytes::from(&ctx, &v)?.into_bytes(&ctx))
+            .transpose()?;
+        let exported = self
+            .transport
+            .export(length, &label, bytes.as_deref())
+            .map_err(|msg| Exception::throw_message(&ctx, &msg))?;
+        Buffer(exported).into_js(&ctx)
+    }
+
+    pub fn finished(&self, peer: bool) -> Option<Buffer> {
+        self.transport.finished(peer).map(Buffer)
+    }
+
+    pub fn negotiated_group(&self) -> Option<&'static str> {
+        self.transport.group()
     }
 
     pub fn write(
@@ -532,8 +550,18 @@ impl<'js> TlsSocket<'js> {
             borrow.js_owner = None;
             borrow.destroyed = true;
             if let Some(control) = borrow.tcp_control.take() {
-                if shutdown {
-                    let _ = control.shutdown(Shutdown::Both);
+                // Writable gives already-submitted writes one poll before
+                // cancellation. Do not shut the descriptor down underneath
+                // such a write. A blocked write still loses to destroy_rx.
+                if shutdown
+                    && borrow.writable_stream_inner.write_queue_size() == 0
+                    && control.shutdown(Shutdown::Both).is_ok()
+                {
+                    // A destroyed idle TLS socket no longer owns an active
+                    // connection. Do not wait for the read task to observe EOF.
+                    if let Some(guard) = borrow.listener.take().and_then(|l| l.upgrade()) {
+                        guard.send_replace(true);
+                    }
                 }
             }
             borrow.loop_ref.unreference();
@@ -549,6 +577,25 @@ impl<'js> TlsSocket<'js> {
         size: Opt<usize>,
     ) -> Result<Value<'js>> {
         ReadableStream::read(this, ctx, size)
+    }
+
+    #[cfg(unix)]
+    #[qjs(get)]
+    pub fn fd(&self) -> i32 {
+        use std::os::fd::AsRawFd;
+        self.tcp_control
+            .as_ref()
+            .map(|s| s.as_raw_fd())
+            .unwrap_or(-1)
+    }
+
+    pub fn verify_error(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
+        // The low-level SSL verification result describes the certificate
+        // chain. The subsequent hostname check has its own authorizationError.
+        match &self.chain_error {
+            Some(code) => Ok(crate::error::tls_error(&ctx, code, code, &[])?.into_value()),
+            None => Null.into_js(&ctx),
+        }
     }
 
     pub fn get_peer_certificate(
@@ -577,7 +624,7 @@ impl<'js> TlsSocket<'js> {
                 return cert.to_js_object(&ctx)?.into_js(&ctx);
             }
         }
-        Undefined.into_js(&ctx)
+        Object::new(ctx.clone())?.into_js(&ctx)
     }
 
     pub fn get_cipher(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> Result<Value<'js>> {
@@ -599,6 +646,10 @@ impl<'js> TlsSocket<'js> {
             .unwrap_or_else(|| "TLSv1.2".to_string());
         obj.set("version", version)?;
         obj.into_js(&ctx)
+    }
+
+    pub fn get_shared_sigalgs(&self) -> Vec<String> {
+        self.shared_sigalgs.clone()
     }
 
     pub fn get_protocol(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> Result<Value<'js>> {
@@ -628,11 +679,54 @@ impl<'js> TlsSocket<'js> {
 
     #[qjs(rename = "getTLSTicket")]
     pub fn get_tls_ticket(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> Result<Value<'js>> {
+        if !this.borrow().received_ticket && !this.borrow().session_reused {
+            return Undefined.into_js(&ctx);
+        }
         Self::get_session(this, ctx)
     }
 }
 
 impl<'js> TlsSocket<'js> {
+    pub(crate) fn emit_session(
+        this: &Class<'js, Self>,
+        ctx: &Ctx<'js>,
+        token: Vec<u8>,
+    ) -> Result<()> {
+        {
+            let mut socket = this.borrow_mut();
+            if socket.session_reused {
+                return Ok(());
+            }
+            socket.received_ticket = true;
+            if let Ok(mut slot) = socket.session_slot.lock() {
+                *slot = Some(token.clone());
+            };
+        }
+        Self::emit_str(
+            this.clone(),
+            ctx,
+            "session",
+            vec![Buffer(token).into_js(ctx)?],
+            false,
+        )?;
+        Ok(())
+    }
+
+    // A TLS read may deliver both a session ticket and the first HTTP
+    // response. A request started by the response handler must see the new
+    // ticket even if the standalone notification task hasn't run yet.
+    pub(crate) fn drain_sessions(this: &Class<'js, Self>, ctx: &Ctx<'js>) -> Result<()> {
+        loop {
+            let token = this
+                .borrow_mut()
+                .sessions
+                .as_mut()
+                .and_then(|rx| rx.try_recv().ok());
+            let Some(token) = token else { return Ok(()) };
+            Self::emit_session(this, ctx, token)?;
+        }
+    }
+
     pub fn new(ctx: Ctx<'js>, allow_half_open: bool) -> Result<Class<'js, Self>> {
         let emitter = EventEmitter::new();
         let readable_stream_inner = ReadableStreamInner::new(emitter.clone(), false);
@@ -661,21 +755,28 @@ impl<'js> TlsSocket<'js> {
                 allow_half_open,
                 secure_connecting: true,
                 authorized: false,
+                issuer_certs: None,
+                chain_error: None,
                 authorization_error: None,
                 alpn_protocol: None,
                 servername: None,
                 protocol: None,
+                shared_sigalgs: Vec::new(),
                 cipher_name: None,
                 cipher_standard_name: None,
                 peer_certs: Vec::new(),
                 local_cert_der: None,
                 session_reused: false,
+                received_ticket: false,
+                sessions: None,
                 session_slot: Arc::new(Mutex::new(None)),
                 check_server_identity_cb: None,
                 tcp_options: TcpSocketOptions::default(),
                 tcp_control: None,
+                listener: None,
+                transport: Default::default(),
                 transport_state: TransportState::Attached,
-                loop_ref: EventLoopRef::new_referenced(rt_key),
+                loop_ref: EventLoopRef::new_referenced_named(rt_key, "TLSWrap"),
                 js_owner: None,
             },
         )
@@ -688,7 +789,10 @@ impl<'js> TlsSocket<'js> {
                 allow_half_open = v;
             }
         }
-        Self::new(ctx, allow_half_open)
+        // A constructed TLSSocket may never be connected to a transport.
+        let handle = Self::new(ctx, allow_half_open)?;
+        handle.borrow().loop_ref.unreference();
+        Ok(handle)
     }
 
     pub fn apply_connection_info(&mut self, ctx: &Ctx<'js>, info: &TlsConnectionInfo) {
@@ -709,13 +813,19 @@ impl<'js> TlsSocket<'js> {
                 self.peer_certs = certs;
             }
         }
-        self.local_cert_der = info.local_cert.clone();
-        self.session_reused = info.session_reused;
-        if let Some(err) = &info.chain_error {
-            if let Ok(exception) = Exception::from_message(ctx.clone(), err) {
-                self.authorization_error = Some(exception.into_value());
-            }
+        if let Some(der) = &info.local_cert {
+            self.local_cert_der = Some(der.clone());
         }
+        self.session_reused = info.session_reused;
+        self.chain_error = info.chain_error.as_ref().map(|err| {
+            crate::error::client_error_code(err)
+                .unwrap_or(err)
+                .to_owned()
+        });
+        self.authorization_error = self
+            .chain_error
+            .as_ref()
+            .and_then(|code| code.as_str().into_js(ctx).ok());
     }
 
     pub fn emit_close(this: Class<'js, Self>, ctx: &Ctx<'js>, had_error: bool) -> Result<()> {
@@ -775,18 +885,24 @@ impl<'js> TlsSocket<'js> {
         closed
     }
 
-    pub async fn finish_client_handshake<IO>(
+    pub(crate) fn finish_client_handshake(
         this: Class<'js, Self>,
         ctx: Ctx<'js>,
-        stream: ClientTlsStream<IO>,
+        stream: ClientTlsStream<crate::transport::Io>,
         reject_unauthorized: bool,
         hostname: &str,
         verify_record: Option<Arc<Mutex<VerifyRecord>>>,
-    ) -> std::result::Result<ClientTlsStream<IO>, Value<'js>>
-    where
-        IO: AsyncRead + AsyncWrite + Send + Unpin + 'js,
-    {
-        let info = inspect_client_connection(&stream, verify_record.as_ref());
+    ) -> std::result::Result<crate::transport::Connection, Value<'js>> {
+        let mut info = inspect_client_connection(&stream, verify_record.as_ref());
+        if let Some(anchors) = &this.borrow().issuer_certs {
+            if let Some(last) = info.peer_certs.last() {
+                let mut chain = vec![crate::pem::der_to_pem("CERTIFICATE", last)];
+                crate::certificate::append_issuers(&mut chain, anchors, true);
+                info.peer_certs
+                    .extend(crate::pem::pem_certs_to_der(&chain[1..]).unwrap_or_default());
+            }
+        }
+        let stream = this.borrow_mut().transport.attach(stream);
         Self::complete_handshake(
             this,
             &ctx,
@@ -802,18 +918,20 @@ impl<'js> TlsSocket<'js> {
         Ok(stream)
     }
 
-    pub async fn finish_server_handshake<IO>(
+    pub(crate) fn finish_server_handshake(
         this: Class<'js, Self>,
         ctx: Ctx<'js>,
-        stream: ServerTlsStream<IO>,
+        stream: ServerTlsStream<crate::transport::Io>,
         request_cert: bool,
         reject_unauthorized: bool,
         context: &crate::secure_context::SecureContext,
         selected_local_cert: Arc<Mutex<Option<Vec<u8>>>>,
-    ) -> std::result::Result<ServerTlsStream<IO>, Value<'js>>
-    where
-        IO: AsyncRead + AsyncWrite + Send + Unpin + 'js,
-    {
+    ) -> std::result::Result<crate::transport::Connection, Value<'js>> {
+        #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
+        {
+            this.borrow_mut().shared_sigalgs =
+                crate::backend::signature_names(stream.get_ref().1.shared_signature_schemes());
+        }
         let info = inspect_server_connection(
             &stream,
             request_cert,
@@ -823,6 +941,7 @@ impl<'js> TlsSocket<'js> {
         );
         // Without a certificate request the connection is allowed, but no
         // client identity has been verified.
+        let stream = this.borrow_mut().transport.attach(stream);
         Self::complete_handshake(
             this,
             &ctx,
@@ -893,7 +1012,16 @@ impl<'js> TlsSocket<'js> {
                 chain_authorized && identity_ok
             };
             if let Some(err) = identity_error {
-                borrow.authorization_error = Some(err);
+                let code = err.as_object().and_then(|o| {
+                    o.get::<_, Option<String>>("code")
+                        .ok()
+                        .flatten()
+                        .or_else(|| o.get::<_, Option<String>>("message").ok().flatten())
+                });
+                borrow.authorization_error = Some(match code {
+                    Some(code) => code.into_js(ctx)?,
+                    None => err,
+                });
             }
             borrow.secure_connecting = false;
             borrow.connecting = false;
@@ -904,9 +1032,27 @@ impl<'js> TlsSocket<'js> {
             }
         }
 
-        if role == TlsRole::Client {
-            Self::emit_str(this.clone(), ctx, "secure", vec![], false)?;
-            Self::emit_str(this.clone(), ctx, "secureConnect", vec![], false)?;
+        // These are user callbacks after a completed handshake. A thrown
+        // exception must reach uncaughtException, never a TLS error handler.
+        let owner = this.borrow().js_owner.clone();
+        if let Some(owner) = owner {
+            let key = rquickjs::Symbol::new_global(ctx.clone(), "lexe.tls.handshake")?;
+            if let Some(notify) = owner.get::<_, Option<rquickjs::Function>>(key)? {
+                if let Err(err) = notify
+                    .call::<_, ()>((This(owner), role == TlsRole::Client))
+                    .catch(ctx)
+                {
+                    lexe_context::report_callback_error(ctx, err);
+                }
+                return Ok(());
+            }
+        }
+        if let Err(err) = Self::emit_str(this.clone(), ctx, "secure", vec![], false).catch(ctx) {
+            lexe_context::report_callback_error(ctx, err);
+        } else if role == TlsRole::Client {
+            if let Err(err) = Self::emit_str(this, ctx, "secureConnect", vec![], false).catch(ctx) {
+                lexe_context::report_callback_error(ctx, err);
+            }
         }
         Ok(())
     }

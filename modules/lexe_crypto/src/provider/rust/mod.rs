@@ -108,6 +108,7 @@ impl SimpleDigest for RustDigest {
 
 // HMAC implementation using hmac crate
 pub enum RustHmac {
+    Md5(HmacImpl<md5::Md5>),
     Sha1(HmacImpl<Sha1>),
     Sha256(HmacImpl<Sha256>),
     Sha384(HmacImpl<Sha384>),
@@ -117,6 +118,7 @@ pub enum RustHmac {
 impl HmacProvider for RustHmac {
     fn update(&mut self, data: &[u8]) {
         match self {
+            RustHmac::Md5(h) => Mac::update(h, data),
             RustHmac::Sha1(h) => Mac::update(h, data),
             RustHmac::Sha256(h) => Mac::update(h, data),
             RustHmac::Sha384(h) => Mac::update(h, data),
@@ -126,6 +128,7 @@ impl HmacProvider for RustHmac {
 
     fn finalize(self) -> Vec<u8> {
         match self {
+            RustHmac::Md5(h) => h.finalize().into_bytes().to_vec(),
             RustHmac::Sha1(h) => h.finalize().into_bytes().to_vec(),
             RustHmac::Sha256(h) => h.finalize().into_bytes().to_vec(),
             RustHmac::Sha384(h) => h.finalize().into_bytes().to_vec(),
@@ -154,7 +157,9 @@ impl CryptoProvider for RustCryptoProvider {
 
     fn hmac(&self, algorithm: HashAlgorithm, key: &[u8]) -> Self::Hmac {
         match algorithm {
-            HashAlgorithm::Md5 => panic!("HMAC-MD5 not supported"),
+            HashAlgorithm::Md5 => RustHmac::Md5(
+                HmacImpl::new_from_slice(key).expect("HMAC accepts keys of any length"),
+            ),
             HashAlgorithm::Sha1 => RustHmac::Sha1(HmacImpl::<Sha1>::new_from_slice(key).unwrap()),
             HashAlgorithm::Sha256 => {
                 RustHmac::Sha256(HmacImpl::<Sha256>::new_from_slice(key).unwrap())
@@ -555,7 +560,9 @@ impl CryptoProvider for RustCryptoProvider {
         let secret_key = x25519_dalek::StaticSecret::from(private_array);
         let public_key = x25519_dalek::PublicKey::from(public_array);
         let shared_secret = secret_key.diffie_hellman(&public_key);
-
+        if !shared_secret.was_contributory() {
+            return Err(CryptoError::InvalidKey(None));
+        }
         Ok(shared_secret.as_bytes().to_vec())
     }
 

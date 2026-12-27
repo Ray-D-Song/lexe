@@ -987,20 +987,72 @@ async fn resolve_runtime_binary(
     download_and_cache_runtime_binary(platform, sha256sums_cache).await
 }
 
+fn sea_blob(payload: &[u8], assets: &[(String, PathBuf)]) -> Result<Vec<u8>, ExecError> {
+    let assets = assets.iter().map(|(key, path)| {
+        fs::read(path)
+            .map(|bytes| (key.as_str(), bytes))
+            .map_err(|e| {
+                format!(
+                    "Failed to read SEA asset '{key}' from '{}': {e}",
+                    path.display()
+                )
+            })
+    });
+    Ok(lexe_sea::container::encode_sea_payload_from_iter(
+        payload, assets, true,
+    )?)
+}
+
+/// Write the same payload as "compile --executable --sea-config", without
+/// embedding a runtime. The blob is specific to the Lexe bytecode format.
+pub async fn emit_sea_blob(path: &Path) -> Result<(), ExecError> {
+    use lexe_utils::permissions::has;
+    use std::io::Write;
+    let check = |access: &str, path: &Path| -> Result<(), ExecError> {
+        if !has(access, Some(&path.to_string_lossy())) {
+            return Err(format!("Access denied: {access} {}", path.display()).into());
+        }
+        Ok(())
+    };
+    check("fs.read", path)?;
+    let cfg = load_sea_config(path)?;
+    let main = cfg.main.ok_or("SEA config requires a main script")?;
+    let output = PathBuf::from(cfg.output.ok_or("SEA config requires an output file")?);
+    check("fs.read", &main)?;
+    check("fs.write", &output)?;
+    for (_, asset) in &cfg.assets {
+        check("fs.read", asset)?;
+    }
+    if let Ok(dest) = fs::canonicalize(&output) {
+        for input in [path, main.as_path()]
+            .into_iter()
+            .chain(cfg.assets.iter().map(|(_, p)| p.as_path()))
+        {
+            if fs::canonicalize(input)? == dest {
+                return Err("SEA output would overwrite an input file".into());
+            }
+        }
+    }
+    let bytes = compile_file_to_bytes(&main).await?;
+    let payload = sea_blob(&bytes, &cfg.assets)?;
+    let tmp = output.with_extension(format!("{}.sea.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let written = file.write_all(&payload);
+    drop(file);
+    if let Err(error) = written.and_then(|()| fs::rename(&tmp, &output)) {
+        let _ = fs::remove_file(tmp);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 pub async fn run_compile_executable(args: &CompileArgs) -> Result<(), ExecError> {
     let mut payload = compile_file_to_bytes(&args.input).await?;
     if args.sea_mode {
-        let assets = args.assets.iter().map(|(key, path)| {
-            fs::read(path)
-                .map(|bytes| (key.as_str(), bytes))
-                .map_err(|e| {
-                    format!(
-                        "Failed to read SEA asset '{key}' from '{}': {e}",
-                        path.display()
-                    )
-                })
-        });
-        payload = lexe_sea::container::encode_sea_payload_from_iter(&payload, assets, true)?;
+        payload = sea_blob(&payload, &args.assets)?;
     }
     let mut targets = resolve_executable_targets(args).into_iter();
     let mut sha256sums_cache: Option<String> = None;

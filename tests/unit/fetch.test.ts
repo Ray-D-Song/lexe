@@ -1,8 +1,6 @@
 import net from "node:net";
-import { platform } from "node:os";
 import { spawnCapture } from "./test-utils";
 
-const IS_WINDOWS = platform() === "win32";
 
 let server: net.Server;
 let url: string;
@@ -106,9 +104,9 @@ beforeAll((done) => {
     });
   });
 
-  server.listen(() => {
+  server.listen(0, "127.0.0.1", () => {
     const { address, port } = server.address()! as any as net.AddressInfo;
-    const host = IS_WINDOWS ? "localhost" : address;
+    const host = address;
     url = `http://${host}:${port}`;
     streamingUrl = `http://${host}:${port}/streaming`;
     echoUrl = `http://${host}:${port}/echo`;

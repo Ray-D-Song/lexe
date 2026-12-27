@@ -42,3 +42,10 @@ it("reports real IPv6 scopeid values on link-local addresses", () => {
     expect(linkLocals.some((e) => e.scopeid > 0)).toBe(true);
   }
 });
+
+it("rejects invalid priorities and process IDs before making a system call", () => {
+  expect(() => defaultImport.getPriority(0.5)).toThrow(RangeError);
+  expect(() => defaultImport.getPriority("0" as any)).toThrow(TypeError);
+  expect(() => defaultImport.setPriority(20)).toThrow(RangeError);
+  expect(() => defaultImport.setPriority(0, -21)).toThrow(RangeError);
+});

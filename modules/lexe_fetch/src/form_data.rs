@@ -373,7 +373,7 @@ impl FormData {
                     } else {
                         raw_ct.as_str()
                     };
-                    let bytes = file.get_blob().get_bytes();
+                    let bytes = file.get_blob().get_bytes(ctx)?;
                     write!(
                         body,
                         "--{boundary}\r\nContent-Disposition: form-data; name=\"{esc_name}\"; filename=\"{esc_filename}\"\r\nContent-Type: {content_type}\r\n\r\n"

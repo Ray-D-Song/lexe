@@ -84,3 +84,19 @@ it("Should be returned 'undefined' (So it's not an error)", () => {
   expect(assert([])).toBeUndefined();
   expect(assert({})).toBeUndefined();
 });
+
+it("compares typed array slices and their own enumerable metadata", () => {
+  const storage = new Uint8Array(1024 * 1024 + 2);
+  const view = storage.subarray(1, -1);
+  const copy = view.slice();
+  storage[0] = 1;
+  assert.deepStrictEqual(view, copy);
+  view[view.length - 1] = 1;
+  assert.notDeepStrictEqual(view, copy);
+  const key = Symbol("meta");
+  const a = Object.assign(Uint8Array.of(7), { [key]: 1 });
+  const b = Object.assign(Uint8Array.of(7), { [key]: 2 });
+  assert.notDeepStrictEqual(a, b);
+  b[key] = 1;
+  assert.deepStrictEqual(a, b);
+});

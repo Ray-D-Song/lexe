@@ -5,8 +5,30 @@ use rquickjs::{
     atom::PredefinedAtom,
     class::{Trace, Tracer},
     prelude::Opt,
-    Array, Coerced, Ctx, Exception, Function, IntoJs, JsLifetime, Null, Object, Result, Value,
+    Array, Coerced, Ctx, Exception, FromJs, Function, IntoJs, JsLifetime, Null, Object, Result,
+    Value,
 };
+
+// worker_threads installs a brand check backed by its per-runtime WeakMap.
+// Checking prototype inheritance would also accept look-alike receivers.
+type PortBrand = for<'js> fn(&Ctx<'js>, &Value<'js>) -> Result<bool>;
+static PORT_BRAND: std::sync::OnceLock<PortBrand> = std::sync::OnceLock::new();
+
+fn check_port<'js>(ctx: &Ctx<'js>, value: &Value<'js>, name: &str) -> Result<()> {
+    if let Some(check) = PORT_BRAND.get() {
+        if check(ctx, value)? {
+            return Ok(());
+        }
+    }
+    let repr = if value.is_object() {
+        "{}".to_owned()
+    } else {
+        Coerced::<String>::from_js(ctx, value.clone())?.0
+    };
+    Err(Exception::throw_type(ctx, &format!(
+        "MessageEvent constructor: Expected eventInitDict.{name} (\"{repr}\") to be an instance of MessagePort."
+    )))
+}
 
 #[rquickjs::class]
 #[derive(JsLifetime)]
@@ -80,21 +102,32 @@ impl<'js> MessageEvent<'js> {
                     last_event_id = opt.0;
                 }
                 if let Some(opt) = options.get_optional::<_, Value<'js>>("source")? {
+                    if !opt.is_null() {
+                        check_port(&ctx, &opt, "source")?;
+                    }
                     source = opt;
                 }
                 if let Some(opt) = options.get_optional::<_, Value<'js>>("ports")? {
-                    if let Some(arr) = opt.as_array() {
-                        let copy = Array::new(ctx.clone())?;
-                        for (i, item) in arr.iter::<Value<'js>>().enumerate() {
-                            copy.set(i, item?)?;
+                    if !opt.is_undefined() {
+                        let iterable = opt
+                            .as_object()
+                            .map(|o| o.get::<_, Value>(rquickjs::Symbol::iterator(ctx.clone())))
+                            .transpose()?
+                            .is_some_and(|v| v.is_function());
+                        if !iterable {
+                            let repr = Coerced::<String>::from_js(&ctx, opt)?.0;
+                            return Err(Exception::throw_type(&ctx, &format!(
+                                "MessageEvent constructor: eventInitDict.ports ({repr}) is not iterable."
+                            )));
+                        }
+                        use lexe_utils::primordials::{BasePrimordials, Primordial};
+                        let from = BasePrimordials::get(&ctx)?.function_array_from.clone();
+                        let copy: Array = from.call((opt,))?;
+                        for (i, item) in copy.iter::<Value>().enumerate() {
+                            check_port(&ctx, &item?, &format!("ports[{i}]"))?;
                         }
                         let freeze: Function = ctx.eval("Object.freeze")?;
                         ports = freeze.call((copy,))?;
-                    } else if !opt.is_undefined() {
-                        return Err(Exception::throw_type(
-                            &ctx,
-                            "Failed to construct 'MessageEvent': 'ports' must be an iterable.",
-                        ));
                     }
                 }
             }
@@ -165,6 +198,10 @@ impl<'js> MessageEvent<'js> {
 }
 
 impl<'js> MessageEvent<'js> {
+    pub fn register_port_brand(check: PortBrand) {
+        let _ = PORT_BRAND.set(check);
+    }
+
     pub fn with_data(
         ctx: &Ctx<'js>,
         event_type: impl Into<String>,

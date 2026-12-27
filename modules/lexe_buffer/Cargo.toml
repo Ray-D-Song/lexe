@@ -11,6 +11,7 @@ name = "lexe_buffer"
 path = "src/lib.rs"
 
 [dependencies]
+tokio = { version = "1", features = ["rt"], default-features = false }
 lexe_encoding = { version = "0.1.19", path = "../../libs/lexe_encoding" }
 lexe_events = { version = "0.1.19", path = "../lexe_events" }
 lexe_exceptions = { version = "0.1.19", path = "../lexe_exceptions" }

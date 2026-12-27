@@ -5,6 +5,7 @@ mod client;
 mod compat;
 mod constants;
 mod duplex;
+mod headers;
 mod server;
 mod session;
 mod stream;

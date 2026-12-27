@@ -187,6 +187,12 @@ describe("join", () => {
 });
 
 describe("resolve", () => {
+  it("retains the filesystem root after walking past cwd and discards previous absolute paths", () => {
+    const root = path.parse(process.cwd()).root;
+    expect(resolve("../".repeat(256), "file")).toBe(join(root, "file"));
+    expect(resolve("old", root, "..", "file")).toBe(join(root, "file"));
+  });
+
   it("should resolve a sequence of paths and return an absolute path", () => {
     // On Windows, paths starting with "/" are relative to the current drive
     // So resolve("/foo/bar") returns "D:\foo\bar" if current drive is D:

@@ -7,12 +7,16 @@ mod fork;
 #[cfg(unix)]
 mod ipc_channel;
 mod options;
+#[cfg(unix)]
+mod pipe_fd;
+#[cfg(unix)]
+mod rights;
 mod sync;
 
 #[cfg(unix)]
 pub use fork::fork;
 #[cfg(unix)]
-pub use ipc_channel::install_child_process_ipc;
+pub use ipc_channel::{install_child_process_ipc, ChildIpc};
 
 #[cfg(unix)]
 use std::os::{
@@ -56,8 +60,8 @@ use tokio::{
 };
 
 use crate::options::{
-    attach_abort_error_helper, build_command, dup_fd_stdio, make_abort_error,
-    parse_cmd_args_and_opts, SerializationMode, StdioSpec,
+    attach_abort_error_helper, build_command, dup_fd_stdio, parse_cmd_args_and_opts,
+    SerializationMode, StdioSpec,
 };
 #[cfg(not(unix))]
 use lexe_utils::signals::kill_process_raw;
@@ -76,9 +80,9 @@ pub struct ChildPipe<'js> {
 #[cfg(unix)]
 impl<'js> Trace<'js> for ChildPipe<'js> {
     fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
+        // The two stream halves share this exact listener table. Tracing
+        // either clone again subtracts the same JS edges twice during GC.
         self.emitter.trace(tracer);
-        self.readable.trace(tracer);
-        self.writable.trace(tracer);
     }
 }
 
@@ -174,7 +178,7 @@ pub struct ChildProcess<'js> {
     loop_ref: Arc<EventLoopRef>,
     ipc_loop_ref: Option<Arc<EventLoopRef>>,
     #[cfg(unix)]
-    ipc_outbound: Option<tokio::sync::mpsc::UnboundedSender<ipc_channel::IpcPacket>>,
+    ipc_outbound: Option<ipc_channel::IpcWriter>,
 }
 
 impl<'js> Trace<'js> for ChildProcess<'js> {
@@ -203,7 +207,7 @@ impl<'js> ChildProcess<'js> {
                 exit_code: None,
                 signal_code: None,
                 connected: false,
-                serialization: SerializationMode::Advanced,
+                serialization: SerializationMode::Json,
                 loop_ref: EventLoopRef::new_unreferenced(rt_key),
                 ipc_loop_ref: None,
                 #[cfg(unix)]
@@ -261,8 +265,8 @@ impl<'js> ChildProcess<'js> {
         if let Some(pid) = self.pid {
             #[cfg(unix)]
             {
-                let sig = parse_signal(signal.0.clone())?;
-                let ok = kill(&ctx, pid, signal)?;
+                let sig = parse_signal(signal.0)?;
+                let ok = kill(&ctx, pid as i32, sig, true)?;
                 if ok && sig != 0 {
                     self.killed = true;
                 }
@@ -376,73 +380,20 @@ impl<'js> ChildProcess<'js> {
         }
     }
 
-    fn new_aborted(
-        ctx: Ctx<'js>,
-        command: String,
-        args: Option<Vec<String>>,
-        spawnfile: String,
-        spawnargs: Vec<String>,
-    ) -> Result<Class<'js, Self>> {
-        let rt_ptr = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
-        let rt_key = lexe_utils::event_loop::rt_key_from_ptr(rt_ptr as *mut std::ffi::c_void);
-        let loop_ref = EventLoopRef::new_unreferenced(rt_key);
-
-        let instance = Class::instance(
-            ctx.clone(),
-            Self {
-                emitter: EventEmitter::new(),
-                spawnfile,
-                spawnargs,
-                command,
-                args,
-                kill_tx: None,
-                pid: None,
-                killed: false,
-                exit_code: None,
-                signal_code: None,
-                connected: false,
-                serialization: SerializationMode::Advanced,
-                loop_ref,
-                ipc_loop_ref: None,
-                #[cfg(unix)]
-                ipc_outbound: None,
-            },
-        )?;
-
-        let null_val = Null.into_value(ctx.clone());
-        instance.set("stdin", null_val.clone())?;
-        instance.set("stdout", null_val.clone())?;
-        instance.set("stderr", null_val.clone())?;
-        let stdio = Array::new(ctx.clone())?;
-        stdio.set(0, null_val.clone())?;
-        stdio.set(1, null_val.clone())?;
-        stdio.set(2, null_val)?;
-        instance.set("stdio", stdio)?;
-
-        let inst2 = instance.clone();
-        let ctx2 = ctx.clone();
-        ctx.spawn_exit_simple(async move {
-            let err_val = make_abort_error(&ctx2)?;
-            if !inst2.borrow().emitter.has_listener_str("error") {
-                return Err(ctx2.throw(err_val));
-            }
-            ChildProcess::emit_str(inst2, &ctx2, "error", vec![err_val], false)?;
-            Ok(())
-        });
-
-        Ok(instance)
-    }
-
     fn new_spawned(
         ctx: Ctx<'js>,
         cfg: SpawnRuntimeConfig<'js>,
         child: std::io::Result<Child>,
+        existing: Option<Class<'js, Self>>,
     ) -> Result<Class<'js, Self>> {
         let (kill_tx, kill_rx) = broadcast_channel::<i32>(4);
 
         let rt_ptr = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
         let rt_key = lexe_utils::event_loop::rt_key_from_ptr(rt_ptr as *mut std::ffi::c_void);
         let loop_ref = EventLoopRef::new_referenced_named(rt_key, "ChildProcess");
+        // A signal timeout created by the previous child's close handler
+        // may be parked until another referenced resource appears.
+        lexe_utils::perf::resume_timer_loop(&ctx)?;
 
         let instance = Self {
             emitter: EventEmitter::new(),
@@ -463,7 +414,15 @@ impl<'js> ChildProcess<'js> {
             ipc_outbound: None,
         };
 
-        let instance = Class::instance(ctx.clone(), instance)?;
+        let instance = if let Some(existing) = existing {
+            let mut updated = instance;
+            updated.emitter = existing.borrow().emitter.clone();
+            *existing.borrow_mut() = updated;
+            existing
+        } else {
+            Class::instance(ctx.clone(), instance)?
+        };
+        loop_ref.register_owner(&instance)?;
         lexe_utils::diagnostics::publish(&ctx, "child_process", |ctx| {
             let message = rquickjs::Object::new(ctx.clone())?;
             message.set("process", instance.clone())?;
@@ -543,20 +502,61 @@ impl<'js> ChildProcess<'js> {
 
         match child {
             Ok(mut child) => {
+                // A process and each owned pipe have independent lifetimes.
+                // Keep pipe identities until the corresponding I/O has drained.
+                let process_resource = lexe_async_hooks::NativeRequest::with_handle(
+                    &ctx,
+                    "PROCESSWRAP",
+                    (*instance).clone(),
+                )?;
+                let mut pipes = Vec::new();
+                if let Some(stdin) = &stdin_instance {
+                    pipes.push(lexe_async_hooks::NativeRequest::with_handle(
+                        &ctx,
+                        "PIPEWRAP",
+                        (**stdin).clone(),
+                    )?);
+                }
+                for pipe in [&stdout_instance, &stderr_instance].into_iter().flatten() {
+                    let resource = lexe_async_hooks::NativeRequest::with_handle(
+                        &ctx,
+                        "PIPEWRAP",
+                        (**pipe).clone(),
+                    )?;
+                    pipe.borrow_mut().inner_mut().read_resource = resource.identity();
+                    pipes.push(resource);
+                }
                 instance2.borrow_mut().pid = child.id();
+                instance.prop(
+                    "pid",
+                    rquickjs::object::Property::from(child.id())
+                        .enumerable()
+                        .writable()
+                        .configurable(),
+                )?;
 
                 if let (Some(stdin_inst), Some(child_stdin)) =
                     (stdin_instance.as_ref(), child.stdin.take())
                 {
+                    #[cfg(unix)]
+                    let child_stdin = pipe_fd::attach(&ctx, stdin_inst, child_stdin)?;
                     DefaultWritableStream::process(stdin_inst.clone(), &ctx, child_stdin)?;
                 }
 
                 let stdout_join_receiver = match (stdout_instance.as_ref(), child.stdout.take()) {
-                    (Some(inst), Some(out)) => create_output(&ctx, Some(out), inst.clone())?,
+                    (Some(inst), Some(pipe)) => {
+                        #[cfg(unix)]
+                        let pipe = pipe_fd::attach(&ctx, inst, pipe)?;
+                        create_output(&ctx, Some(pipe), inst.clone())?
+                    },
                     _ => None,
                 };
                 let stderr_join_receiver = match (stderr_instance.as_ref(), child.stderr.take()) {
-                    (Some(inst), Some(err)) => create_output(&ctx, Some(err), inst.clone())?,
+                    (Some(inst), Some(pipe)) => {
+                        #[cfg(unix)]
+                        let pipe = pipe_fd::attach(&ctx, inst, pipe)?;
+                        create_output(&ctx, Some(pipe), inst.clone())?
+                    },
                     _ => None,
                 };
 
@@ -602,6 +602,7 @@ impl<'js> ChildProcess<'js> {
 
                 let ctx2 = ctx.clone();
                 let ctx3 = ctx.clone();
+                let inherited = cfg.stdio_specs;
                 let wait_loop_ref = instance2.borrow().loop_ref.clone();
                 let timeout_ms = cfg.timeout_ms;
                 let kill_signal = cfg.kill_signal;
@@ -626,6 +627,9 @@ impl<'js> ChildProcess<'js> {
                         )
                         .await?;
 
+                        // Resume the parent side before an exit listener can
+                        // attach another reader or reuse the descriptor.
+                        drop(inherited);
                         if matches!(outcome, WaitOutcome::Detached) {
                             return Ok::<_, Error>(());
                         }
@@ -665,13 +669,16 @@ impl<'js> ChildProcess<'js> {
                             }
                         }
 
-                        ChildProcess::emit_completion(
-                            &instance2,
-                            &ctx3,
-                            "exit",
-                            code.clone(),
-                            signal.clone(),
-                        );
+                        {
+                            let _scope = process_resource.enter()?;
+                            ChildProcess::emit_completion(
+                                &instance2,
+                                &ctx3,
+                                "exit",
+                                code.clone(),
+                                signal.clone(),
+                            );
+                        }
 
                         if let Some(stdin_inst) = stdin_inst_clone {
                             WritableStream::end(This(stdin_inst));
@@ -707,7 +714,10 @@ impl<'js> ChildProcess<'js> {
                             let _ = rx.await;
                         }
 
+                        drop(pipes);
+                        let _scope = process_resource.enter()?;
                         ChildProcess::emit_completion(&instance2, &ctx3, "close", code, signal);
+                        drop(_scope);
 
                         if let Some(stdout_inst) = stdout_inst_clone {
                             ReadableStream::destroy(This(stdout_inst), Opt(None));
@@ -736,9 +746,15 @@ impl<'js> ChildProcess<'js> {
                 })?;
             },
             Err(err) => {
-                instance.set("stdio", stdio_arr)?;
-                let ctx3 = ctx.clone();
                 let (err_code, errno) = options::io_error_to_errno(&err);
+                if matches!(err_code, "EMFILE" | "ENFILE") {
+                    for name in ["stdin", "stdout", "stderr"] {
+                        instance.remove(name)?;
+                    }
+                } else {
+                    instance.set("stdio", stdio_arr)?;
+                }
+                let ctx3 = ctx.clone();
                 let cmd_name = instance.borrow().spawnfile.clone();
                 let err_message = format!("spawn {cmd_name} {err_code}");
 
@@ -901,6 +917,8 @@ fn spec_to_async_stdio(ctx: &Ctx<'_>, spec: &StdioSpec) -> Result<Stdio> {
         StdioSpec::Ignore => Ok(Stdio::null()),
         StdioSpec::Inherit => Ok(Stdio::inherit()),
         StdioSpec::Fd(fd) => dup_fd_stdio(ctx, *fd),
+        #[cfg(unix)]
+        StdioSpec::Stream(lease) => Ok(lease.fd.try_clone().or_throw(ctx)?.into()),
         StdioSpec::Ipc => Ok(Stdio::null()),
     }
 }
@@ -923,7 +941,13 @@ fn spawn<'js>(
         true,
     )?;
 
-    spawn_with_options(ctx, raw_cmd, raw_args, opts)
+    spawn_with_options(
+        ctx,
+        raw_cmd,
+        raw_args,
+        opts,
+        args_and_opts.get(2).map(Value::get).transpose()?,
+    )
 }
 
 fn spawn_with_options<'js>(
@@ -931,15 +955,10 @@ fn spawn_with_options<'js>(
     raw_cmd: String,
     raw_args: Option<Vec<String>>,
     opts: options::ParsedOptions<'js>,
+    existing: Option<Class<'js, ChildProcess<'js>>>,
 ) -> Result<Class<'js, ChildProcess<'js>>> {
     let (mut std_cmd, spawnfile, spawnargs) =
         build_command(raw_cmd.clone(), raw_args.clone(), &opts);
-
-    if let Some(ref sig_obj) = opts.signal {
-        if sig_obj.get::<_, bool>("aborted").unwrap_or(false) {
-            return ChildProcess::new_aborted(ctx, raw_cmd, raw_args, spawnfile, spawnargs);
-        }
-    }
 
     #[cfg(unix)]
     let mut fd_maps: Vec<(i32, i32)> = Vec::new();
@@ -1004,12 +1023,22 @@ fn spawn_with_options<'js>(
                 close_in_parent.push(child_raw);
                 fd_maps.push((idx as i32, child_raw));
                 std_cmd.env("NODE_CHANNEL_FD", idx.to_string());
+                // spawn(process.execPath, ..., { stdio: [..., "ipc"] })
+                // must set up process.send just like fork().
+                if std::env::current_exe().is_ok_and(|exe| exe.as_os_str() == std_cmd.get_program())
+                {
+                    std_cmd.env("LEXE_FORK_CHILD", "1");
+                }
                 match opts.serialization {
                     SerializationMode::Json => std_cmd.env("LEXE_FORK_SERIALIZATION", "json"),
                     SerializationMode::Advanced => std_cmd.env_remove("LEXE_FORK_SERIALIZATION"),
                 };
                 let tokio_parent = UnixStream::from_std(parent_sock).or_throw(&ctx)?;
                 ipc_stream = Some(tokio_parent);
+            },
+            StdioSpec::Stream(lease) => {
+                use std::os::fd::AsRawFd;
+                fd_maps.push((idx as i32, lease.fd.as_raw_fd()));
             },
             StdioSpec::Fd(src_fd) => {
                 let duped = unsafe { libc::dup(*src_fd) };
@@ -1097,7 +1126,24 @@ fn spawn_with_options<'js>(
         ipc_stream,
     };
 
-    ChildProcess::new_spawned(ctx, cfg, spawned)
+    // Errors other than the async spawn failures are thrown before
+    // returning a ChildProcess, with the original platform errno.
+    if let Err(error) = &spawned {
+        let (code, errno) = options::io_error_to_errno(error);
+        if !matches!(code, "EACCES" | "ENOENT" | "EMFILE" | "ENFILE" | "EAGAIN") {
+            let syscall = format!("spawn {}", cfg.spawnfile);
+            let err = options::make_errno_error(
+                &ctx,
+                code,
+                errno,
+                &syscall,
+                Some(&cfg.spawnfile),
+                &format!("{syscall} {code}"),
+            )?;
+            return Err(ctx.throw(err));
+        }
+    }
+    ChildProcess::new_spawned(ctx, cfg, spawned, existing)
 }
 
 #[cfg(unix)]
@@ -1167,148 +1213,15 @@ impl ModuleDef for ChildProcessModule {
             #[cfg(unix)]
             default.set("fork", Func::from(fork))?;
 
-            let helpers: rquickjs::Object = ctx.eval(EXEC_HELPERS_JS)?;
-            let exec: Function = helpers.get("exec")?;
-            let exec_file: Function = helpers.get("execFile")?;
-            default.set("exec", exec)?;
-            default.set("execFile", exec_file)?;
             default.set("execSync", Func::from(sync::exec_sync))?;
             default.set("execFileSync", Func::from(sync::exec_file_sync))?;
-            Ok(())
+            let init: Function = ctx.eval(include_str!("child_process.js"))?;
+            init.call::<_, ()>((default.clone(), lexe_utils::error::validators(ctx)?))
         })?;
 
         Ok(())
     }
 }
-
-const EXEC_HELPERS_JS: &str = r#"(function(){
-  const DEFAULT_MAX_BUFFER = 1024 * 1024;
-  const runExec = (isExec, target, args, options, callback) => {
-    const { spawn } = require("child_process");
-    // An explicitly supplied undefined encoding requests binary output.
-    options = { encoding: "utf8", ...options };
-    const encoding = Buffer.isEncoding(options.encoding) ? options.encoding : null;
-    const maxBuffer = options.maxBuffer === undefined ? DEFAULT_MAX_BUFFER : options.maxBuffer;
-    const killSignal = options.killSignal === undefined ? "SIGTERM" : options.killSignal;
-    const spawnOpts = {
-      cwd: options.cwd,
-      env: options.env,
-      shell: isExec ? (options.shell === false ? false : (options.shell || true)) : options.shell,
-      uid: options.uid,
-      gid: options.gid,
-      argv0: options.argv0,
-      timeout: options.timeout,
-      maxBuffer,
-      killSignal,
-      signal: options.signal,
-      windowsHide: options.windowsHide,
-      windowsVerbatimArguments: options.windowsVerbatimArguments,
-    };
-    const child = isExec ? spawn(String(target), spawnOpts) : spawn(target, args, spawnOpts);
-    const stdoutChunks = [];
-    const stderrChunks = [];
-    let exitedError = null;
-    let maxBufferErr = null;
-    let settled = false;
-
-    const collect = (stream, chunks) =>
-      encoding || stream?.readableEncoding ? chunks.join("") : Buffer.concat(chunks);
-
-    const finish = (err) => {
-      if (settled) return;
-      settled = true;
-      if (typeof callback === "function") {
-        const stdout = collect(child.stdout, stdoutChunks);
-        const stderr = collect(child.stderr, stderrChunks);
-        if (err && !maxBufferErr && !exitedError) {
-          err.stdout = stdout;
-          err.stderr = stderr;
-        }
-        callback(err || null, stdout, stderr);
-      }
-    };
-
-    const bindPipe = (stream, chunks, name) => {
-      if (!stream) return;
-      if (encoding) stream.setEncoding(encoding);
-      let remaining = maxBuffer;
-      stream.on("data", (chunk) => {
-        if (maxBufferErr || settled) return;
-        if (remaining !== Infinity) {
-          const enc = stream.readableEncoding;
-          const size = enc ? Buffer.byteLength(chunk, enc) : chunk.length;
-          if (size > remaining) {
-            // Node counts bytes but slices the stream's actual chunk (text or Buffer).
-            chunks.push(chunk.slice(0, remaining));
-            maxBufferErr = new RangeError(name + " maxBuffer length exceeded");
-            maxBufferErr.code = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
-            child.stdout?.destroy();
-            child.stderr?.destroy();
-            child.kill(killSignal);
-            return;
-          }
-          remaining -= size;
-        }
-        chunks.push(chunk);
-      });
-    };
-
-    bindPipe(child.stdout, stdoutChunks, "stdout");
-    bindPipe(child.stderr, stderrChunks, "stderr");
-
-    child.on("error", (err) => {
-      exitedError = err;
-      finish(err);
-    });
-    child.on("close", (code, signal) => {
-      if (maxBufferErr) return finish(maxBufferErr);
-      if (exitedError) return finish(exitedError);
-      if (code === 0 && !signal) return finish(null);
-      const label = String(target);
-      const stderrText = isExec ? "\n" + collect(child.stderr, stderrChunks).toString() : "";
-      const err = new Error("Command failed: " + label + stderrText);
-      err.code = code;
-      err.killed = child.killed;
-      err.signal = signal;
-      err.cmd = isExec ? String(target) : [target, ...args].join(" ");
-      finish(err);
-    });
-    return child;
-  };
-
-  const methods = {
-    exec(command, options, callback) {
-      if (typeof options === "function") { callback = options; options = {}; }
-      return runExec(true, command, [], options, callback);
-    },
-    execFile(file, args, options, callback) {
-      if (typeof args === "function") { callback = args; args = []; options = {}; }
-      else if (args && !Array.isArray(args)) {
-        if (typeof options === "function") callback = options;
-        options = args;
-        args = [];
-      } else if (typeof options === "function") { callback = options; options = {}; }
-      return runExec(false, file, args || [], options, callback);
-    },
-  };
-  for (const method of Object.values(methods)) {
-    Object.defineProperty(method, Symbol.for("nodejs.util.promisify.custom"), {
-      configurable: true,
-      value(...args) {
-        let child;
-        const pending = new Promise((resolve, reject) => {
-          child = method(...args, (error, stdout, stderr) => {
-            if (error) reject(Object.assign(error, { stdout, stderr }));
-            else resolve({ stdout, stderr });
-          });
-        });
-        pending.child = child;
-        return pending;
-      },
-    });
-  }
-  return methods;
-})()"#;
 
 impl From<ChildProcessModule> for ModuleInfo<ChildProcessModule> {
     fn from(val: ChildProcessModule) -> Self {

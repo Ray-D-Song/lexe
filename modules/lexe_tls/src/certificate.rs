@@ -1,45 +1,12 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
+use rquickjs::{Ctx, Object};
 use std::collections::BTreeMap;
 
-use rquickjs::{Ctx, IntoJs, Object, Result};
-use sha1::Sha1;
-use sha2::{Digest, Sha256};
-use x509_parser::prelude::*;
-
 use crate::identity::CnValue;
-
+pub use lexe_x509::{parse_cert_der, CertObject};
+use x509_parser::prelude::*;
 type CertResult<T> = std::result::Result<T, String>;
-
-/// Node-style certificate object (Rust representation).
-#[derive(Debug, Clone)]
-pub struct CertObject {
-    pub subject: BTreeMap<String, CnValue>,
-    pub issuer: BTreeMap<String, CnValue>,
-    pub subjectaltname: Option<String>,
-    pub valid_from: String,
-    pub valid_to: String,
-    pub serial_number: String,
-    pub fingerprint: String,
-    pub fingerprint256: String,
-    pub raw: Vec<u8>,
-    pub issuer_certificate: Option<Box<CertObject>>,
-}
-
-impl CertObject {
-    pub fn to_js_object<'js>(&self, ctx: &Ctx<'js>) -> Result<Object<'js>> {
-        cert_to_js(ctx, self, false)
-    }
-
-    pub fn to_js_object_detailed<'js>(&self, ctx: &Ctx<'js>) -> Result<Object<'js>> {
-        cert_to_js(ctx, self, true)
-    }
-}
-
-pub fn parse_cert_der(der: &[u8]) -> CertResult<CertObject> {
-    let (_, cert) = X509Certificate::from_der(der).map_err(|e| e.to_string())?;
-    Ok(cert_from_x509(&cert, der))
-}
 
 pub fn parse_cert_pem(pem: &[u8]) -> CertResult<CertObject> {
     let der = crate::pem::pem_block_to_der(pem)?;
@@ -126,6 +93,43 @@ fn dn_map_from_js(obj: &rquickjs::Object<'_>) -> CertResult<BTreeMap<String, CnV
     Ok(map)
 }
 
+/// Complete a local PEM chain from the supplied CA material. Verifying
+/// trust is the TLS provider's responsibility. Authority names are used
+/// only to choose which public certificates to present to the peer.
+pub(crate) fn append_issuers(chain: &mut Vec<Vec<u8>>, candidates: &[Vec<u8>], include_root: bool) {
+    let parsed: Vec<_> = candidates
+        .iter()
+        .filter_map(|pem| {
+            let der = crate::pem::pem_block_to_der(pem).ok()?;
+            let (_, cert) = X509Certificate::from_der(&der).ok()?;
+            Some((
+                pem,
+                cert.subject().as_raw().to_vec(),
+                cert.issuer().as_raw().to_vec(),
+            ))
+        })
+        .collect();
+    while let Some(last) = chain.last() {
+        let Ok(der) = crate::pem::pem_block_to_der(last) else {
+            break;
+        };
+        let Ok((_, cert)) = X509Certificate::from_der(&der) else {
+            break;
+        };
+        if cert.subject() == cert.issuer() {
+            break;
+        }
+        let Some((pem, _, _)) = parsed.iter().find(|(pem, subject, issuer)| {
+            subject.as_slice() == cert.issuer().as_raw()
+                && (include_root || subject != issuer)
+                && !chain.contains(pem)
+        }) else {
+            break;
+        };
+        chain.push((*pem).clone());
+    }
+}
+
 pub fn parse_cert_chain_der(chain: &[Vec<u8>]) -> CertResult<Vec<CertObject>> {
     let mut certs = chain
         .iter()
@@ -152,183 +156,11 @@ pub fn parse_cert_chain_der(chain: &[Vec<u8>]) -> CertResult<Vec<CertObject>> {
     Ok(certs)
 }
 
-fn cert_from_x509(cert: &X509Certificate<'_>, raw: &[u8]) -> CertObject {
-    let subject = dn_to_map(&cert.subject());
-    let issuer = dn_to_map(&cert.issuer());
-    let subjectaltname = extract_subject_alt_name(cert);
-    let valid_from = format_asn1_time(&cert.validity().not_before);
-    let valid_to = format_asn1_time(&cert.validity().not_after);
-    let serial_number = cert.serial.to_str_radix(16).to_uppercase();
-    let fingerprint = fingerprint_hex::<Sha1>(raw);
-    let fingerprint256 = fingerprint_hex::<Sha256>(raw);
-
-    CertObject {
-        subject,
-        issuer,
-        subjectaltname,
-        valid_from,
-        valid_to,
-        serial_number,
-        fingerprint,
-        fingerprint256,
-        raw: raw.to_vec(),
-        issuer_certificate: None,
-    }
-}
-
-fn dn_to_map(dn: &X509Name<'_>) -> BTreeMap<String, CnValue> {
-    let mut map = BTreeMap::new();
-    for rdn in dn.iter() {
-        for attr in rdn.iter() {
-            if let Ok(s) = attr.as_str() {
-                let oid = attr.attr_type().to_id_string();
-                let key = oid_to_short_name(&oid);
-                map.entry(key.to_string())
-                    .and_modify(|v: &mut CnValue| {
-                        let existing = std::mem::replace(v, CnValue::Single(String::new()));
-                        match existing {
-                            CnValue::Single(a) => {
-                                *v = CnValue::Multiple(vec![a, s.to_string()]);
-                            },
-                            CnValue::Multiple(mut list) => {
-                                list.push(s.to_string());
-                                *v = CnValue::Multiple(list);
-                            },
-                        }
-                    })
-                    .or_insert(CnValue::Single(s.to_string()));
-            }
-        }
-    }
-    map
-}
-
-fn oid_to_short_name(oid: &str) -> &str {
-    match oid {
-        "2.5.4.3" => "CN",
-        "2.5.4.4" => "SN",
-        "2.5.4.5" => "serialNumber",
-        "2.5.4.6" => "C",
-        "2.5.4.7" => "L",
-        "2.5.4.8" => "ST",
-        "2.5.4.9" => "STREET",
-        "2.5.4.10" => "O",
-        "2.5.4.11" => "OU",
-        "2.5.4.12" => "T",
-        "2.5.4.13" => "D",
-        "2.5.4.42" => "G",
-        "2.5.4.43" => "I",
-        "1.2.840.113549.1.9.1" => "emailAddress",
-        _ => oid,
-    }
-}
-
-fn extract_subject_alt_name(cert: &X509Certificate<'_>) -> Option<String> {
-    let ext = cert
-        .extensions()
-        .iter()
-        .find(|e| e.oid == oid_registry::OID_X509_EXT_SUBJECT_ALT_NAME)?;
-    if let ParsedExtension::SubjectAlternativeName(san) = ext.parsed_extension() {
-        let mut parts = Vec::new();
-        for name in &san.general_names {
-            match name {
-                GeneralName::DNSName(dns) => parts.push(format!("DNS:{dns}")),
-                GeneralName::IPAddress(ip) => {
-                    let ip_str = if ip.len() == 4 {
-                        format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
-                    } else if ip.len() == 16 {
-                        let segments: Vec<String> = ip
-                            .chunks(2)
-                            .map(|c| format!("{:x}", u16::from_be_bytes([c[0], c[1]])))
-                            .collect();
-                        segments.join(":")
-                    } else {
-                        continue;
-                    };
-                    parts.push(format!("IP Address:{ip_str}"));
-                },
-                _ => {},
-            }
-        }
-        if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join(", "))
-        }
-    } else {
-        None
-    }
-}
-
-fn format_asn1_time(time: &ASN1Time) -> String {
-    time.to_string()
-}
-
-fn fingerprint_hex<D: Digest + Default>(data: &[u8]) -> String {
-    let mut hasher = D::new();
-    hasher.update(data);
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(":")
-}
-
-fn cert_to_js<'js>(ctx: &Ctx<'js>, cert: &CertObject, detailed: bool) -> Result<Object<'js>> {
-    let obj = Object::new(ctx.clone())?;
-    obj.set("subject", dn_map_to_js(ctx, &cert.subject)?)?;
-    obj.set("issuer", dn_map_to_js(ctx, &cert.issuer)?)?;
-    if let Some(san) = &cert.subjectaltname {
-        obj.set("subjectaltname", san.as_str())?;
-    }
-    obj.set("valid_from", cert.valid_from.as_str())?;
-    obj.set("valid_to", cert.valid_to.as_str())?;
-    obj.set("serialNumber", cert.serial_number.as_str())?;
-    obj.set("fingerprint", cert.fingerprint.as_str())?;
-    obj.set("fingerprint256", cert.fingerprint256.as_str())?;
-    obj.set("raw", lexe_buffer::Buffer(cert.raw.clone()).into_js(ctx)?)?;
-
-    if detailed {
-        if let Some(issuer) = &cert.issuer_certificate {
-            obj.set("issuerCertificate", issuer.to_js_object_detailed(ctx)?)?;
-        }
-    }
-
-    Ok(obj)
-}
-
-fn dn_map_to_js<'js>(ctx: &Ctx<'js>, map: &BTreeMap<String, CnValue>) -> Result<Object<'js>> {
-    let obj = Object::new(ctx.clone())?;
-    for (key, value) in map {
-        match value {
-            CnValue::Single(s) => {
-                obj.set(key.as_str(), s.as_str())?;
-            },
-            CnValue::Multiple(list) => {
-                let array = rquickjs::Array::new(ctx.clone())?;
-                for (i, item) in list.iter().enumerate() {
-                    array.set(i, item.as_str())?;
-                }
-                obj.set(key.as_str(), array)?;
-            },
-        }
-    }
-    Ok(obj)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::identity::{check_server_identity, CnValue};
     use rquickjs::{Context, Runtime};
-
-    #[test]
-    fn fingerprint_format() {
-        let fp = fingerprint_hex::<Sha256>(b"test");
-        assert!(fp.contains(':'));
-        assert_eq!(fp.len(), 32 * 3 - 1);
-    }
 
     #[test]
     fn parse_cert_chain_links_all_issuer_levels() {

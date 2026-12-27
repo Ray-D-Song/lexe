@@ -101,5 +101,5 @@
     options.settings = { ...options.settings, ...settings };
   };
 
-  return { pack, unpack, invalid, config, fail };
+  return { pack, unpack, invalid, config, optionsKey, fail };
 })

@@ -55,3 +55,30 @@ it("node:inspector/promises exposes promise-based Session and url()", async () =
     code: "ERR_INSPECTOR_NOT_CONNECTED",
   });
 });
+
+it("serves live heap statistics over an opt-in loopback inspector socket", async () => {
+  const { spawnCapture } = await import("./test-utils");
+  const result = await spawnCapture(process.execPath, ["--inspect=0", "-e", `
+    const assert = require("node:assert/strict");
+    const url = require("node:inspector").url();
+    const timer = setTimeout(() => process.exit(2), 5000);
+    const socket = new (require("node:http").WebSocket)(url);
+    socket.onopen = () => socket.send(JSON.stringify({id:1,method:"Runtime.getHeapUsage"}));
+    socket.onmessage = ({data}) => {
+      const response = JSON.parse(data);
+      if (response.id === 1) {
+        assert.ok(response.result.usedSize > 0);
+        socket.send(JSON.stringify({id:2,method:"Runtime.evaluate"}));
+      } else {
+        assert.equal(response.id, 2);
+        assert.equal(response.error.code, -32601);
+        clearTimeout(timer);
+        socket.close();
+        console.log("ok");
+      }
+    };
+  `]);
+  expect(result.stderr).toMatch(/listening on ws:\/\/127\.0\.0\.1:\d+\//);
+  expect(result.code).toBe(0);
+  expect(result.stdout).toBe("ok\n");
+});

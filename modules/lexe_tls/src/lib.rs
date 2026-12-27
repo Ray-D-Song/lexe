@@ -24,9 +24,13 @@ pub mod alpn;
 pub mod backend;
 pub mod certificate;
 pub mod client;
+#[cfg(all(
+    unix,
+    any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola")
+))]
+mod cluster;
 pub mod connect_args;
 pub mod error;
-pub mod http_handoff;
 pub mod identity;
 pub mod module;
 pub mod options;
@@ -36,6 +40,7 @@ pub mod secure_context;
 pub mod server;
 pub mod sni;
 pub mod tls_socket;
+mod transport;
 pub mod version;
 
 #[cfg(test)]

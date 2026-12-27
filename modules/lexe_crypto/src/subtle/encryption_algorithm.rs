@@ -33,7 +33,13 @@ pub enum EncryptionAlgorithm {
 
 impl<'js> FromJs<'js> for EncryptionAlgorithm {
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let obj = value.into_object_or_throw(ctx, "algorithm")?;
+        let obj = if let Some(name) = value.as_string() {
+            let dict = rquickjs::Object::new(ctx.clone())?;
+            dict.set("name", name.clone())?;
+            dict
+        } else {
+            value.into_object_or_throw(ctx, "algorithm")?
+        };
 
         let name = super::canonical_name(obj.get_required("name", "algorithm")?);
 

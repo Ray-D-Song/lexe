@@ -13,7 +13,65 @@ use tokio::io::AsyncWrite;
 // does not allocate a buffer or enlarge the individual stream windows.
 pub(super) const CONNECTION_WINDOW: u32 = 1024 * 1024;
 
+// A decoded header list is charged 32 bytes per field (RFC 7540 $6.5.2).
+// Sending is bounded by the uncompressed HPACK literal encoding instead.
+#[derive(Clone)]
+pub(crate) struct Limits {
+    pub pairs: usize,
+    pub header_bytes: usize,
+    pub block: usize,
+    pub memory: usize,
+    pub reserved: usize,
+    pub data_sent: Rc<std::cell::Cell<u64>>,
+    pub buffered: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Limits {
+    fn read(
+        options: Option<&Object<'_>>,
+        initial: &[u8],
+        server: bool,
+        link: &Link,
+    ) -> Result<Self> {
+        let option = |key: &str, default: usize| -> Result<usize> {
+            Ok(options
+                .map(|o| o.get::<_, Option<u32>>(key))
+                .transpose()?
+                .flatten()
+                .map_or(default, |n| n as usize))
+        };
+        Ok(Self {
+            pairs: option("maxHeaderListPairs", 128)?.max(if server { 4 } else { 1 }),
+            header_bytes: pairs(initial)
+                .find(|(id, _)| *id == 6)
+                .map_or(0xff_ffff, |(_, n)| n.min(0xff_ffff) as usize),
+            block: option("maxSendHeaderBlockLength", 65536)?,
+            memory: option("maxSessionMemory", 10)?
+                .max(1)
+                .saturating_mul(1_000_000),
+            reserved: option("maxReservedRemoteStreams", 200)?,
+            buffered: Default::default(),
+            data_sent: link.data_sent.clone(),
+        })
+    }
+
+    pub fn accepts(&self, map: &http::HeaderMap, pseudo_count: usize, pseudo_bytes: usize) -> bool {
+        let count = map.len() + pseudo_count;
+        if count > self.pairs {
+            return false;
+        }
+        let size = crate::headers::list_bytes(map) + pseudo_bytes + count * 32;
+        size <= self.header_bytes
+            && size
+                <= self
+                    .memory
+                    .saturating_sub(self.buffered.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
 pub(crate) struct Control<'js> {
+    pub limits: Limits,
+    pub padding: h2::ext::Padding,
     link: Rc<Link>,
     notify: Function<'js>,
     initial: Vec<u8>,
@@ -23,6 +81,8 @@ pub(crate) struct Control<'js> {
     pending: bool,
     server: bool,
     idle: IdleTimeout,
+    start: Option<f64>,
+    invalid_frames: usize,
 }
 
 fn pairs(bytes: &[u8]) -> impl Iterator<Item = (u16, u32)> + '_ {
@@ -50,11 +110,21 @@ impl<'js> Control<'js> {
         let send = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, kind: String, data: Value<'js>| -> Result<()> {
+                if kind == "nextStreamID" {
+                    if let Some(n) = data.as_number() {
+                        let id = n as u32;
+                        if id % 2 == 1 && id <= 0x7fff_ffff && id > target.next_stream.get() {
+                            target.next_stream.set(id);
+                        }
+                    }
+                    return Ok(());
+                }
                 if kind == "window" {
                     if let Some(n) = data
                         .as_number()
                         .filter(|n| (0.0..=2147483647.0).contains(n))
                     {
+                        target.window_pending.set(true);
                         target.target_window.set(Some(n as u32));
                         target.ready.notify_one();
                     }
@@ -62,7 +132,15 @@ impl<'js> Control<'js> {
                 }
                 let bytes = ObjectBytes::from(&ctx, &data)?.into_bytes(&ctx)?;
                 if kind == "ping" && bytes.len() == 8 {
-                    target.ping(&bytes);
+                    target.send_frame(crate::wire::PING, 0, &bytes);
+                } else if kind == "goaway" && (8..=16_384).contains(&bytes.len()) {
+                    target.goaway.replace(Some(bytes));
+                    target.ready.notify_one();
+                } else if kind == "origin" && bytes.len() <= 16_384 {
+                    target.send_frame(crate::wire::ORIGIN, 0, &bytes);
+                } else if kind == "altsvc" && (6..=16_388).contains(&bytes.len()) {
+                    let id = u32::from_be_bytes(bytes[..4].try_into().unwrap()) & 0x7fff_ffff;
+                    target.send_frame(crate::wire::ALTSVC, id, &bytes[4..]);
                 } else if kind == "settings" {
                     queue.replace(Some(bytes));
                     target.ready.notify_one();
@@ -73,17 +151,24 @@ impl<'js> Control<'js> {
         let state = link.clone();
         let snapshot = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Object<'js>> {
             let out = Object::new(ctx)?;
-            let effective = i64::from(state.target_window.get().unwrap_or(CONNECTION_WINDOW));
-            let window = state.local_window.get();
+            let effective = i64::from(state.target_window.get().unwrap_or(65535));
+            let mut window = state.local_window.get();
+            // An increase is immediately available to the receiver, before
+            // h2 flushes WINDOW_UPDATE. Existing credit cannot be retracted.
+            if state.window_pending.get() {
+                window = window.max(effective);
+            }
             out.set("effectiveLocalWindowSize", effective)?;
             out.set("effectiveRecvDataLength", (effective - window).max(0))?;
             out.set("nextStreamID", state.next_stream.get())?;
+            out.set("bytesWritten", state.bytes_sent.get())?;
+            out.set("bytesRead", state.bytes_received.get())?;
             out.set("localWindowSize", window)?;
             out.set("lastProcStreamID", state.last_stream.get())?;
             out.set("remoteWindowSize", state.remote_window.get())?;
             out.set(
                 "outboundQueueSize",
-                state.pings.borrow().len() / 17 + usize::from(state.settings.borrow().is_some()),
+                state.frame_count.get() + usize::from(state.settings.borrow().is_some()),
             )?;
             // h2 does not expose the sizes of its HPACK dynamic tables.
             out.set("deflateDynamicTableSize", 0)?;
@@ -102,6 +187,16 @@ impl<'js> Control<'js> {
             .find(|(id, _)| *id == 4)
             .map_or(65535, |(_, value)| value);
         Ok(Self {
+            padding: match options
+                .map(|o| o.get::<_, Option<u32>>("paddingStrategy"))
+                .transpose()?
+                .flatten()
+            {
+                Some(1) => h2::ext::Padding::Aligned,
+                Some(2) => h2::ext::Padding::Max,
+                _ => h2::ext::Padding::None,
+            },
+            limits: Limits::read(options, &initial, server, &link)?,
             link,
             notify: result.get("notify")?,
             initial,
@@ -109,15 +204,29 @@ impl<'js> Control<'js> {
             window,
             server,
             idle,
+            invalid_frames: options
+                .map(|o| o.get::<_, Option<u32>>("maxSessionInvalidFrames"))
+                .transpose()?
+                .flatten()
+                .unwrap_or(1000) as usize,
+            start: lexe_utils::perf::has_observers(
+                lexe_utils::perf::rt_key_for_ctx(ctx),
+                lexe_utils::perf::PerfEntryKind::Http2,
+            )
+            .then(lexe_utils::time::monotonic_elapsed_ms),
             pending: false,
             applied_target: None,
         })
     }
 
+    pub fn ids(&self) -> Rc<std::cell::Cell<u32>> {
+        self.link.next_stream.clone()
+    }
+
     pub fn client_builder(&self, cap: u32) -> h2::client::Builder {
         let mut builder = h2::client::Builder::new();
-        builder.initial_connection_window_size(CONNECTION_WINDOW);
         builder.initial_max_send_streams(cap as usize);
+        builder.max_local_error_reset_streams(Some(self.invalid_frames.saturating_add(1)));
         for (id, value) in pairs(&self.initial) {
             match id {
                 1 => builder.header_table_size(value),
@@ -125,7 +234,10 @@ impl<'js> Control<'js> {
                 3 => builder.max_concurrent_streams(value),
                 4 => builder.initial_window_size(value),
                 5 => builder.max_frame_size(value),
-                6 => builder.max_header_list_size(value),
+                // Enforce a small advertised limit on the decoded stream,
+                // retaining a bounded HPACK decoder to keep the connection
+                // usable after an oversized request.
+                6 => builder.max_header_list_size(value.clamp(16384, 0xff_ffff)),
                 _ => continue,
             };
         }
@@ -134,13 +246,16 @@ impl<'js> Control<'js> {
 
     pub fn server_builder(&self) -> h2::server::Builder {
         let mut builder = h2::server::Builder::new();
-        builder.initial_connection_window_size(CONNECTION_WINDOW);
+        builder.max_local_error_reset_streams(Some(self.invalid_frames.saturating_add(1)));
         for (id, value) in pairs(&self.initial) {
             match id {
                 3 => builder.max_concurrent_streams(value),
                 4 => builder.initial_window_size(value),
                 5 => builder.max_frame_size(value),
-                6 => builder.max_header_list_size(value),
+                // Enforce a small advertised limit on the decoded stream,
+                // retaining a bounded HPACK decoder to keep the connection
+                // usable after an oversized request.
+                6 => builder.max_header_list_size(value.clamp(16384, 0xff_ffff)),
                 8 if value != 0 => builder.enable_connect_protocol(),
                 _ => continue,
             };
@@ -149,7 +264,10 @@ impl<'js> Control<'js> {
     }
 
     pub fn wrap<T: AsyncWrite + Unpin>(&self, io: T) -> SessionIo<T> {
-        if pairs(&self.initial).any(|(id, _)| {
+        if pairs(&self.initial).any(|(id, value)| {
+            if id == 6 && !(16384..=0xff_ffff).contains(&value) {
+                return true;
+            }
             if self.server {
                 !matches!(id, 3..=6 | 8)
             } else {
@@ -161,6 +279,30 @@ impl<'js> Control<'js> {
         SessionIo::new(io, self.link.clone(), self.server)
     }
 
+    pub fn report(&self, ctx: &Ctx<'js>) -> Result<()> {
+        let Some(start) = self.start else {
+            return Ok(());
+        };
+        let elapsed = (lexe_utils::time::monotonic_elapsed_ms() - start).max(0.0);
+        lexe_utils::perf::emit_node_entry(
+            ctx,
+            lexe_utils::perf::PerfEntryKind::Http2,
+            "Http2Session",
+            start,
+            elapsed,
+            |ctx| {
+                let detail = Object::new(ctx.clone())?;
+                detail.set("type", if self.server { "server" } else { "client" })?;
+                detail.set("framesReceived", self.link.frames_received.get())?;
+                detail.set("framesSent", self.link.frames_sent.get())?;
+                detail.set("bytesRead", self.link.bytes_received.get())?;
+                detail.set("bytesWritten", self.link.bytes_sent.get())?;
+                Ok(detail.into_value())
+            },
+        );
+        Ok(())
+    }
+
     pub fn connected(&self) -> Result<()> {
         self.notify.call(("connected",))
     }
@@ -169,11 +311,19 @@ impl<'js> Control<'js> {
         self.link.ready.notified().await;
     }
 
+    pub fn goaway(&self) -> Option<(u32, h2::Reason, bytes::Bytes)> {
+        let bytes = self.link.goaway.take()?;
+        let id = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+        let code = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+        Some((id, code.into(), bytes::Bytes::from(bytes).slice(8..)))
+    }
+
     pub fn target_change(&mut self) -> Option<u32> {
         let target = self.link.target_window.get();
         if target == self.applied_target {
             return None;
         }
+        self.link.window_pending.set(false);
         self.applied_target = target;
         target
     }

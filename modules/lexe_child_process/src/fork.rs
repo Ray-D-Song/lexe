@@ -17,9 +17,11 @@ pub fn fork<'js>(
         _ => args_and_opts.get(1).and_then(Value::as_object),
     };
     let mut exec_path = None;
+    let mut argv = Vec::new();
     let mut stdio = StdioSpec::Inherit;
     if let Some(options) = options {
         exec_path = options.get_optional::<_, String>("execPath")?;
+        argv = options.get_optional("execArgv")?.unwrap_or_default();
         if options.get_optional("silent")?.unwrap_or(false) {
             stdio = StdioSpec::Pipe;
         }
@@ -41,11 +43,10 @@ pub fn fork<'js>(
         true,
     )?;
 
-    // The module is argv[1]. Let the child resolve it relative to its own cwd.
     // Use the same pipe, IPC and exit handling as spawn, including stdio overrides.
-    let mut argv = vec![module];
+    argv.push(module);
     argv.extend(args.unwrap_or_default());
     opts.shell = None;
     opts.env.insert("LEXE_FORK_CHILD".into(), "1".into());
-    spawn_with_options(ctx, exe, Some(argv), opts)
+    spawn_with_options(ctx, exe, Some(argv), opts, None)
 }

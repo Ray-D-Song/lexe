@@ -11,7 +11,7 @@ use std::{
     ffi::{c_void, CString},
     fs,
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use rquickjs::{
@@ -20,22 +20,56 @@ use rquickjs::{
 };
 
 const MAGIC: &[u8; 4] = b"LXCC";
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 const KIND_CJS: u8 = 1;
 const KIND_ESM: u8 = 2;
+const KIND_TRANSFORM: u8 = 7;
+const KIND_TRANSFORM_MAP: u8 = 8;
 
 pub const STATUS_FAILED: i32 = 0;
 pub const STATUS_ENABLED: i32 = 1;
 pub const STATUS_ALREADY_ENABLED: i32 = 2;
 pub const STATUS_DISABLED: i32 = 3;
 
+fn cache_debug_enabled() -> bool {
+    static DEBUG: OnceLock<bool> = OnceLock::new();
+    *DEBUG.get_or_init(|| {
+        env::var("NODE_DEBUG_NATIVE").is_ok_and(|flags| {
+            flags
+                .split([',', ' '])
+                .any(|item| item == "*" || item.eq_ignore_ascii_case("compile_cache"))
+        })
+    })
+}
+macro_rules! cache_debug {
+    ($($arg:tt)*)=> {
+        if cache_debug_enabled() { eprintln!("[compile_cache] {}",format_args!($($arg)*)); }
+    };
+}
+
+fn cache_type(kind: u8) -> &'static str {
+    match kind {
+        KIND_CJS => "CommonJS",
+        KIND_ESM => "ESModule",
+        KIND_TRANSFORM => "TransformedTypeScript",
+        KIND_TRANSFORM_MAP => "TransformedTypeScriptWithSourceMaps",
+        _ => "Unknown",
+    }
+}
+
+struct Pending {
+    kind: u8,
+    name: String,
+    blob: Arc<[u8]>,
+}
+
 #[derive(Default)]
 struct CacheRuntime {
     disabled_by_env: bool,
     base_dir: Option<PathBuf>,
     versioned_dir: Option<PathBuf>,
-    dirty: HashMap<String, Vec<u8>>,
-    memory: HashMap<String, Vec<u8>>,
+    dirty: HashMap<String, Pending>,
+    memory: HashMap<String, Arc<[u8]>>,
 }
 
 static COMPILE_CACHE: OnceLock<Mutex<CacheRuntime>> = OnceLock::new();
@@ -47,7 +81,9 @@ fn cache_lock() -> &'static Mutex<CacheRuntime> {
             disabled_by_env: disabled,
             ..Default::default()
         };
-        if !disabled {
+        if disabled {
+            cache_debug!("Disabled by NODE_DISABLE_COMPILE_CACHE");
+        } else {
             if let Ok(dir) = env::var("NODE_COMPILE_CACHE") {
                 if !dir.is_empty() {
                     let _ = enable_in_runtime(&mut rt, Some(dir));
@@ -120,6 +156,18 @@ fn enable_in_runtime(
     };
     let versioned_path = resolved_base.join(runtime_tag());
 
+    // Both environment and API activation must respect the same permission
+    // model before creating any directory or reading persisted bytecode.
+    for (permission, scope) in [("write", "fs.write"), ("read", "fs.read")] {
+        let dir = versioned_path.to_string_lossy();
+        if !lexe_utils::permissions::has(scope, Some(&dir)) {
+            let reason = format!(
+                "Skipping compile cache because {permission} permission for {dir} is not granted"
+            );
+            cache_debug!("{reason}");
+            return Err(reason);
+        }
+    }
     fs::create_dir_all(&versioned_path)
         .map_err(|e| format!("Failed to enable compile cache: {e}"))?;
 
@@ -139,45 +187,18 @@ fn throw_type_code(ctx: &Ctx<'_>, code: &str, message: &str) -> Error {
     rquickjs::Exception::throw_type(ctx, message)
 }
 
-/// JS `module.enableCompileCache([cacheDir | options])`.
+/// JS `module.enableCompileCache([cacheDir])`.
 pub fn enable_compile_cache<'js>(ctx: Ctx<'js>, cache_dir: Opt<Value<'js>>) -> Result<Object<'js>> {
     let dir_arg = match cache_dir.0 {
         None => None,
         Some(v) if v.is_undefined() => None,
-        Some(v) => {
-            if let Some(s) = v.as_string() {
-                Some(s.to_string()?)
-            } else if let Some(obj) = v.as_object() {
-                if v.is_array() {
-                    return Err(throw_type_code(
-                        &ctx,
-                        "ERR_INVALID_ARG_TYPE",
-                        "cacheDir should be a string",
-                    ));
-                }
-                if let Ok(d) = obj.get::<_, Value>("directory") {
-                    if d.is_undefined() {
-                        None
-                    } else if let Some(s) = d.as_string() {
-                        Some(s.to_string()?)
-                    } else {
-                        return Err(throw_type_code(
-                            &ctx,
-                            "ERR_INVALID_ARG_TYPE",
-                            "options.directory should be a string",
-                        ));
-                    }
-                } else {
-                    None
-                }
-            } else {
-                return Err(throw_type_code(
-                    &ctx,
-                    "ERR_INVALID_ARG_TYPE",
-                    "cacheDir should be a string",
-                ));
-            }
-        },
+        Some(v) => Some(
+            v.as_string()
+                .ok_or_else(|| {
+                    throw_type_code(&ctx, "ERR_INVALID_ARG_TYPE", "cacheDir should be a string")
+                })?
+                .to_string()?,
+        ),
     };
 
     let outcome = {
@@ -256,12 +277,30 @@ pub fn flush_dirty_to_disk(keep_memory_cache: bool) {
         return;
     }
     let _ = fs::create_dir_all(&dir);
-    for (key, blob) in dirty_items {
+    for (key, Pending { kind, name, blob }) in dirty_items {
+        use std::io::Write;
         let final_path = dir.join(format!("{key}.lxb"));
         let tmp_path = dir.join(format!("{key}.{}.tmp", std::process::id()));
-        if fs::write(&tmp_path, &blob).is_ok() && fs::rename(&tmp_path, &final_path).is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
+        let result = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .and_then(|mut file| {
+                let write = file.write_all(&blob);
+                drop(file);
+                let result = write.and_then(|()| fs::rename(&tmp_path, &final_path));
+                if result.is_err() {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+                result
+            });
+        cache_debug!(
+            "writing cache for {} {} to {}...{}",
+            cache_type(kind),
+            name,
+            final_path.display(),
+            result.map_or_else(|err| err.to_string(), |()| "success".into())
+        );
     }
 }
 
@@ -319,37 +358,162 @@ fn cache_key_and_digest(kind: u8, filename: &str, source_bytes: &[u8]) -> (Strin
     hasher.update(b"\0");
     hasher.update(filename.as_bytes());
     hasher.update(b"\0");
+    // Each file and format has one on-disk slot. Validate the contents
+    // independently, so edits replace the old entry instead of leaving an
+    // unbounded series of duplicate blobs in the cache.
+    let key = to_hex(&hasher.clone().finalize());
+    #[cfg(feature = "process")]
+    if matches!(kind, KIND_CJS | KIND_ESM)
+        && lexe_process::has_exec_flag("--experimental-transform-types")
+        && matches!(
+            std::path::Path::new(filename)
+                .extension()
+                .and_then(|s| s.to_str()),
+            Some("ts" | "cts" | "mts")
+        )
+    {
+        hasher.update(&[lexe_process::source_maps_default() as u8]);
+    }
     hasher.update(&(source_bytes.len() as u64).to_le_bytes());
     hasher.update(source_bytes);
     let digest = hasher.finalize();
-    let hex = to_hex(&digest);
-    (hex, digest)
+    (key, digest)
 }
 
-fn read_cached_blob(key: &str) -> Option<(Vec<u8>, Option<PathBuf>)> {
+fn read_cached_blob(
+    key: &str,
+    kind: u8,
+    name: &str,
+    digest: &[u8; 32],
+    len: usize,
+) -> Option<Arc<[u8]>> {
     let dir_opt = {
         let rt = cache_lock().lock().unwrap();
         if let Some(mem) = rt.memory.get(key) {
-            return Some((mem.clone(), None));
+            return Some(mem.clone());
         }
         if let Some(dirty) = rt.dirty.get(key) {
-            return Some((dirty.clone(), None));
+            return Some(dirty.blob.clone());
         }
         rt.versioned_dir.clone()
     };
     let dir = dir_opt?;
     let path = dir.join(format!("{key}.lxb"));
-    let data = fs::read(&path).ok()?;
-    Some((data, Some(path)))
+    let data = fs::read(&path);
+    let status = match &data {
+        Ok(blob) if decode_entry(blob, kind, digest, len).is_some() => "success",
+        Ok(_) => "mismatch",
+        Err(_) => "miss",
+    };
+    cache_debug!(
+        "reading cache from {} for {} {}...{}",
+        path.display(),
+        cache_type(kind),
+        name,
+        status
+    );
+    if status != "success" {
+        return None;
+    }
+    Some(data.ok()?.into())
 }
 
-fn store_cached_blob(key: String, blob: Vec<u8>) {
+fn accept_blob(key: &str, kind: u8, name: &str, blob: Arc<[u8]>) {
+    if matches!(kind, KIND_CJS | KIND_ESM) {
+        cache_debug!("QuickJS equivalent of V8 code cache for {} {} was accepted, keeping the in-memory entry",cache_type(kind),name);
+    }
+    let mut rt = cache_lock().lock().unwrap();
+    rt.memory.insert(key.to_owned(), blob);
+    if !rt.dirty.contains_key(key) {
+        cache_debug!(
+            "skip persisting {} {} because cache was the same",
+            cache_type(kind),
+            name
+        );
+    }
+}
+
+fn store_cached_blob(key: String, blob: Vec<u8>, kind: u8, name: &str) {
     let mut rt = cache_lock().lock().unwrap();
     if rt.disabled_by_env || rt.versioned_dir.is_none() {
         return;
     }
+    cache_debug!(
+        "{} {} was not initialized, initializing the in-memory entry",
+        cache_type(kind),
+        name
+    );
+    let blob: Arc<[u8]> = blob.into();
     rt.memory.insert(key.clone(), blob.clone());
-    rt.dirty.insert(key, blob);
+    rt.dirty.insert(
+        key,
+        Pending {
+            kind,
+            name: name.to_owned(),
+            blob,
+        },
+    );
+}
+
+/// Transpilation and bytecode caches have different inputs. A warm load
+/// must restore the source map even if the compiled code is already cached.
+#[cfg(feature = "process")]
+pub(super) fn transform_cached<E>(
+    name: &str,
+    source: &str,
+    maps: bool,
+    compile: impl FnOnce() -> std::result::Result<(String, String), E>,
+) -> std::result::Result<(String, String), E> {
+    if !is_enabled() {
+        return compile();
+    }
+    let kind = if maps {
+        KIND_TRANSFORM_MAP
+    } else {
+        KIND_TRANSFORM
+    };
+    let (key, digest) = cache_key_and_digest(kind, name, source.as_bytes());
+    if let Some(blob) = read_cached_blob(&key, kind, name, &digest, source.len()) {
+        if let Some(result) =
+            decode_entry(&blob, kind, &digest, source.len()).and_then(decode_transformation)
+        {
+            cache_debug!(
+                "retrieving transpile cache for {} {}...success",
+                cache_type(kind),
+                name
+            );
+            accept_blob(&key, kind, name, blob);
+            return Ok(result);
+        }
+    }
+    cache_debug!("no transpile cache for {} {}", cache_type(kind), name);
+    let (code, map) = compile()?;
+    let mut body = Vec::with_capacity(8 + map.len() + code.len());
+    body.extend_from_slice(&(map.len() as u64).to_le_bytes());
+    body.extend_from_slice(map.as_bytes());
+    body.extend_from_slice(code.as_bytes());
+    cache_debug!(
+        "saving transpilation cache for {} {}",
+        cache_type(kind),
+        name
+    );
+    store_cached_blob(
+        key,
+        encode_entry(kind, &digest, source.len(), &body),
+        kind,
+        name,
+    );
+    Ok((code, map))
+}
+
+#[cfg(feature = "process")]
+fn decode_transformation(bytes: &[u8]) -> Option<(String, String)> {
+    let size = usize::try_from(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?)).ok()?;
+    let (map, code) = bytes[8..].split_at_checked(size)?;
+    Some((
+        std::str::from_utf8(code).ok()?.to_string(),
+        std::str::from_utf8(map).ok()?.to_string(),
+    ))
 }
 
 fn eval_global_function_from_bytecode<'js>(ctx: &Ctx<'js>, bc: &[u8]) -> Option<Function<'js>> {
@@ -397,14 +561,13 @@ pub fn compile_cjs_with_cache<'js>(
     };
 
     if enabled {
-        if let Some((blob, disk_path)) = read_cached_blob(&key) {
+        if let Some(blob) = read_cached_blob(&key, KIND_CJS, filename, &digest, wrapped_code.len())
+        {
             if let Some(bc) = decode_entry(&blob, KIND_CJS, &digest, wrapped_code.len()) {
                 if let Some(func) = eval_global_function_from_bytecode(ctx, bc) {
+                    accept_blob(&key, KIND_CJS, filename, blob);
                     return Ok(func);
                 }
-            }
-            if let Some(path) = disk_path {
-                let _ = fs::remove_file(path);
             }
         }
     }
@@ -449,7 +612,7 @@ pub fn compile_cjs_with_cache<'js>(
             let bc = unsafe { std::slice::from_raw_parts(ptr, size as usize) };
             let blob = encode_entry(KIND_CJS, &digest, wrapped_code.len(), bc);
             unsafe { qjs::js_free(ctx_raw, ptr as *mut c_void) };
-            store_cached_blob(key, blob);
+            store_cached_blob(key, blob, KIND_CJS, filename);
         }
     }
 
@@ -461,6 +624,43 @@ pub fn compile_cjs_with_cache<'js>(
     let val = unsafe { Value::from_raw(ctx.clone(), fn_val) };
     val.into_function()
         .ok_or_else(|| rquickjs::Exception::throw_type(ctx, "Compiled CJS wrapper is not callable"))
+}
+
+/// Enable Node's unbound CommonJS-name diagnostics only for user ESM. The
+/// engine consumes the scope before resolving any nested modules. Generated
+/// bridge modules and internal scripts can still use the host bindings.
+pub fn declare_user_esm<'js>(ctx: &Ctx<'js>, name: &str, source: &[u8]) -> Result<Module<'js>> {
+    use crate::package::resolver::{read_package_scope_type, PackageScopeType};
+    let file = super::resolver::file_url_to_path_and_query(name);
+    let path = file.as_ref().map(|(path, _)| path.as_str()).unwrap_or(name);
+    let hint = path.ends_with(".js")
+        && !path.starts_with("data:")
+        && matches!(read_package_scope_type(path), Ok(PackageScopeType::Module));
+    let raw = ctx.as_raw().as_ptr();
+    unsafe {
+        qjs::JS_SetNextModuleScope(raw, if hint { 2 } else { 1 });
+    }
+    let module = Module::declare(ctx.clone(), name, source);
+    // Also reset the one-shot flag if filename/source conversion failed.
+    unsafe {
+        qjs::JS_SetNextModuleScope(raw, 0);
+    }
+    if super::ts_strip::is_typescript_filename(path)
+        && module.as_ref().is_err_and(|e| e.is_exception())
+    {
+        let thrown = ctx.catch();
+        if let Some(error) = thrown.as_exception() {
+            if error
+                .get::<_, String>("name")
+                .is_ok_and(|n| n == "SyntaxError")
+                && !error.contains_key("code")?
+            {
+                lexe_utils::error::set_code(error.as_object(), "ERR_INVALID_TYPESCRIPT_SYNTAX")?;
+            }
+        }
+        return Err(ctx.throw(thrown));
+    }
+    module
 }
 
 /// Declare an ESM `Module` using the on-disk compile cache when enabled.
@@ -477,23 +677,21 @@ pub fn declare_esm_with_cache<'js>(
     };
 
     if enabled {
-        if let Some((blob, disk_path)) = read_cached_blob(&key) {
+        if let Some(blob) = read_cached_blob(&key, KIND_ESM, module_name, &digest, source.len()) {
             if let Some(bc) = decode_entry(&blob, KIND_ESM, &digest, source.len()) {
                 if let Ok(module) = unsafe { Module::load(ctx.clone(), bc) } {
+                    accept_blob(&key, KIND_ESM, module_name, blob);
                     return Ok(module);
                 }
-            }
-            if let Some(path) = disk_path {
-                let _ = fs::remove_file(path);
             }
         }
     }
 
-    let module = Module::declare(ctx.clone(), module_name, source)?;
+    let module = declare_user_esm(ctx, module_name, source)?;
     if enabled {
         if let Ok(bc) = module.write(WriteOptions::default()) {
             let blob = encode_entry(KIND_ESM, &digest, source.len(), &bc);
-            store_cached_blob(key, blob);
+            store_cached_blob(key, blob, KIND_ESM, module_name);
         }
     }
     Ok(module)
@@ -510,6 +708,7 @@ fn to_hex(bytes: &[u8; 32]) -> String {
 }
 
 /// Minimal FIPS 180-4 SHA-256 so `lexe_modules` does not depend on optional `lexe_crypto`.
+#[derive(Clone)]
 struct Sha256 {
     state: [u32; 8],
     buf: [u8; 64],

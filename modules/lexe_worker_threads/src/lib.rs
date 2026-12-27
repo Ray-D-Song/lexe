@@ -44,10 +44,17 @@ thread_local! {
 
 static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(1);
 
+pub fn start_internal_thread() -> u64 {
+    let id = NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed);
+    set_worker_thread_id(id);
+    id
+}
+
 use thread_state::{worker_is_main_thread, worker_thread_id};
 
 pub struct WorkerIsolateStart {
     pub thread_id: u64,
+    pub performance: Arc<OnceLock<lexe_utils::perf::WorkerPerformance>>,
     pub script: String,
     pub argv: Vec<String>,
     pub exec_argv: Vec<String>,
@@ -266,7 +273,7 @@ fn spawn_worker<'js>(
         .unwrap_or_default();
     let env_flags = options
         .get::<_, Option<Vec<String>>>("envFlags")?
-        .unwrap_or_default();
+        .unwrap_or_else(lexe_process::inherited_env_flags);
     let worker_data: Value = options
         .get("workerData")
         .unwrap_or(Undefined.into_value(ctx.clone()));
@@ -324,7 +331,7 @@ fn spawn_worker<'js>(
     let worker_wire = serialize(&ctx, worker_data, Opt(worker_transfer))?;
 
     let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed);
-    let (to_main_tx, mut to_main_rx) = unbounded_channel::<WorkerToMain>();
+    let (to_main_tx, to_main_rx) = unbounded_channel::<WorkerToMain>();
     let (to_worker_tx, to_worker_rx) = unbounded_channel::<MainToWorker>();
     let (thread_inbox_tx, thread_inbox_rx) = unbounded_channel::<ThreadInboxItem>();
     thread_hub().lock().unwrap().insert(
@@ -349,6 +356,8 @@ fn spawn_worker<'js>(
         id: thread_id,
     });
 
+    let performance = Arc::new(OnceLock::<lexe_utils::perf::WorkerPerformance>::new());
+    let reader = performance.clone();
     let thread = thread::Builder::new()
         .name(format!("lexe-worker-{thread_id}"))
         .stack_size(stack_size)
@@ -357,6 +366,7 @@ fn spawn_worker<'js>(
             move || {
                 runner(WorkerIsolateStart {
                     thread_id,
+                    performance,
                     script,
                     eval: is_eval,
                     argv,
@@ -390,6 +400,19 @@ fn spawn_worker<'js>(
 
     let out = Object::new(ctx.clone())?;
     out.set("threadId", thread_id)?;
+    out.set(
+        "eventLoopStats",
+        Func::from(move |ctx: Ctx<'js>| -> Result<_> {
+            let (idle, active) = reader
+                .get()
+                .map(|metrics| metrics.snapshot())
+                .unwrap_or_default();
+            let sample = Object::new(ctx)?;
+            sample.set("idle", idle)?;
+            sample.set("active", active)?;
+            Ok(sample)
+        }),
+    )?;
 
     // A JS Worker can outlive its thread. The mailbox stores the receiver's
     // last waker, which in turn owns the worker's I/O driver. Only the
@@ -470,11 +493,25 @@ fn spawn_worker<'js>(
         }),
     )?;
 
+    let usable = Arc::new(AtomicBool::new(true));
+    let valid = usable.clone();
+    let checked = loop_ref.clone();
+    out.set(
+        "hasRef",
+        Func::from(move |ctx: Ctx<'js>| {
+            Ok::<_, rquickjs::Error>(if valid.load(Ordering::Acquire) {
+                Value::new_bool(ctx, checked.is_referenced())
+            } else {
+                Value::new_undefined(ctx)
+            })
+        }),
+    )?;
     let loop_ref_ref = loop_ref.clone();
     out.set(
         "ref",
-        Func::from(move |_ctx: Ctx<'_>| {
+        Func::from(move |ctx: Ctx<'_>| {
             loop_ref_ref.reference();
+            resume_workers(&ctx);
             Ok::<(), rquickjs::Error>(())
         }),
     )?;
@@ -488,40 +525,99 @@ fn spawn_worker<'js>(
         }),
     )?;
 
-    // A message listener can exit its own isolate synchronously. Check the
-    // stop state between messages, even when the receiver is always ready.
-    let ctx_events = ctx.clone();
-    ctx.spawn(async move {
-        let mut stopping = false;
+    let resource = lexe_async_hooks::NativeAsyncResource::new(&ctx, out.clone(), "WORKER")?;
+    let pump = WorkerPump {
+        receiver: to_main_rx,
+        state,
+        resource,
+        handle: out.clone(),
+        on_event,
+        loop_ref,
+        usable,
+    };
+    pump.start(ctx);
+    Ok(out)
+}
+
+// Quiescence and shutdown are different states. Keep the receiver and its
+// original event sink while beforeExit has a chance to ref the worker again.
+#[derive(rquickjs::JsLifetime, Default)]
+struct ParkedWorkers<'js>(std::cell::RefCell<Vec<WorkerPump<'js>>>);
+
+#[derive(rquickjs::JsLifetime)]
+struct WorkerPump<'js> {
+    receiver: UnboundedReceiver<WorkerToMain>,
+    state: Arc<WorkerState>,
+    resource: lexe_async_hooks::NativeAsyncResource,
+    handle: Object<'js>,
+    on_event: Function<'js>,
+    loop_ref: Arc<EventLoopRef>,
+    usable: Arc<AtomicBool>,
+}
+
+pub fn resume_workers(ctx: &Ctx<'_>) {
+    let Some(parked) = ctx.userdata::<ParkedWorkers>() else {
+        return;
+    };
+    let tasks = std::mem::take(&mut *parked.0.borrow_mut());
+    drop(parked);
+    for task in tasks {
+        task.start(ctx.clone());
+    }
+}
+
+impl<'js> WorkerPump<'js> {
+    fn start(self, ctx: Ctx<'js>) {
+        ctx.spawn(self.run(ctx.clone()));
+    }
+
+    fn dispatch(&self, ctx: &Ctx<'js>, event: WorkerToMain) -> Result<()> {
+        let _scope = self.resource.enter(ctx, self.handle.clone())?;
+        match event {
+            WorkerToMain::Exit { code, .. } => self.on_event.call(("exit", code)),
+            event => dispatch_worker_event(ctx, &self.on_event, event),
+        }
+    }
+
+    async fn run(mut self, ctx: Ctx<'js>) {
+        let thread_id = self.state.id;
         let code = loop {
             tokio::select! {
-                event = to_main_rx.recv() => match event {
-                    Some(WorkerToMain::Exit { code, .. }) => break code,
-                    None => break 1,
-                    Some(event) if !stopping && !loop_ref.is_stopping() => {
-                        if let Err(err) = dispatch_worker_event(&ctx_events, &on_event, event).catch(&ctx_events) {
-                            lexe_context::report_callback_error(&ctx_events, err);
+                biased;
+                _ = wait_until_io_unref(self.loop_ref.clone()) => {
+                    if !self.loop_ref.is_stopping() {
+                        if let Some(parked) = ctx.userdata::<ParkedWorkers>() {
+                            parked.0.borrow_mut().push(self);
+                            return;
                         }
                     }
-                    Some(_) => {}
-                },
-                _ = wait_until_io_unref(loop_ref.clone()), if !stopping => {
-                    stopping = true;
-                    state.stop();
+                    self.state.stop();
+                    return;
                 }
+                event = self.receiver.recv() => match event {
+                    Some(WorkerToMain::Exit { code, .. }) => break code,
+                    None => break 1,
+                    Some(event) => {
+                        if let Err(err) = self.dispatch(&ctx, event).catch(&ctx) {
+                            lexe_context::report_callback_error(&ctx, err);
+                        }
+                        while !self.loop_ref.is_stopping() && ctx.execute_pending_job() {}
+                    }
+                },
             }
         };
         unregister_thread_inbox(thread_id);
         registry().lock().unwrap().remove(&thread_id);
-        drop(state);
-        loop_ref.unreference();
-        if !stopping && !loop_ref.is_stopping() {
-            if let Err(err) = on_event.call::<_, ()>(("exit", code)).catch(&ctx_events) {
-                lexe_context::report_callback_error(&ctx_events, err);
+        if !self.loop_ref.is_stopping() {
+            let event = WorkerToMain::Exit { code, signal: None };
+            if let Err(err) = self.dispatch(&ctx, event).catch(&ctx) {
+                lexe_context::report_callback_error(&ctx, err);
             }
         }
-    });
-    Ok(out)
+        self.usable.store(false, Ordering::Release);
+        self.loop_ref.unreference();
+        self.resource.destroy(&ctx);
+    }
 }
 
 fn dispatch_worker_event<'js>(
@@ -724,6 +820,10 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     lexe_events::init(ctx)?;
     lexe_exceptions::init(ctx)?;
     port_hub::register_codecs();
+    if ctx.userdata::<ParkedWorkers>().is_none() {
+        ctx.store_userdata(ParkedWorkers::default())
+            .map_err(|_| Exception::throw_message(ctx, "Cannot initialize worker event queue"))?;
+    }
     <port_hub::PortSlot as lexe_utils::primordials::Primordial>::init(ctx)?;
     lexe_utils::clone::init_clone_marks(ctx)?;
 
@@ -740,6 +840,10 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         Func::from(port_hub::install_codec),
     )?;
     globals.set("__lexePortCreatePair", Func::from(port_hub::create_pair))?;
+    globals.set(
+        "__lexeReceiveBroadcast",
+        Func::from(BroadcastChannel::receive),
+    )?;
     globals.set("__lexePortReceive", Func::from(port_hub::receive_message))?;
     globals.set(
         "__lexePortClose",
@@ -785,6 +889,10 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         Func::from(worker_is_main_thread_ctx),
     )?;
     globals.set("__lexeWorkerThreadId", Func::from(worker_thread_id_ctx))?;
+    globals.set(
+        "__lexeParseWorkerOptions",
+        Func::from(|text: String| shlex::split(&text)),
+    )?;
     globals.set("__lexeWorkerSpawn", Func::from(spawn_worker))?;
     globals.set("__lexeWorkerBroadcastEnv", Func::from(worker_broadcast_env))?;
     // Expose global MessagePort / MessageChannel lazily from node:worker_threads so

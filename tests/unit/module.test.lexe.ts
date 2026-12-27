@@ -99,16 +99,25 @@ it("Module.prototype.require.call resolves relative fixtures", () => {
 it("handles cyclic requires", () => {
   const a = _require(`${CWD}/fixtures/a.js`);
   const b = _require(`${CWD}/fixtures/b.js`);
-  expect(a.done).toEqual(b.done);
+  expect(a.done).toBe(true);
+  expect(b.done).toBe(true);
 });
 
-it("deleting require.cache entry reloads the module", () => {
-  const target = _require.resolve(`${CWD}/fixtures/hello.js`);
-  const first = _require(`${CWD}/fixtures/hello.js`);
+it("deleting require.cache reloads a CommonJS file", () => {
+  const target = _require.resolve(`${CWD}/fixtures/prop-export.cjs`);
+  const first = _require(target);
   delete _require.cache[target];
-  const second = _require(`${CWD}/fixtures/hello.js`);
+  const second = _require(target);
   expect(first).not.toBe(second);
-  expect(first.hello).toBe(second.hello);
+  expect(first.prop).toBe(second.prop);
+});
+
+it("a named-only ES module keeps its live namespace after CommonJS cache deletion", async () => {
+  const target = _require.resolve(`${CWD}/fixtures/hello.js`);
+  const namespace = await import(_require("node:url").pathToFileURL(target).href);
+  expect(_require("node:util").types.isModuleNamespaceObject(_require(target))).toBe(true);
+  delete _require.cache[target];
+  expect(_require(target)).toBe(namespace);
 });
 
 it("deleting require.cache entry reloads json modules", () => {
@@ -126,7 +135,9 @@ it("module records link parent and children", () => {
   const aRecord = _require.cache[aFile];
   const bFile = _require.resolve(`${CWD}/fixtures/b.js`);
   const bRecord = _require.cache[bFile];
-  expect(aRecord.parent).toBeNull();
+  if (!aRecord?.parent || !bRecord) throw new Error("Missing parent or child module record");
+  expect(aRecord.parent.filename).toBe(import.meta.filename);
+  expect(aRecord.parent.children).toContain(aRecord);
   expect(bRecord.parent).toBe(aRecord);
   expect(aRecord.children).toContain(bRecord);
 });

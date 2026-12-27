@@ -135,14 +135,14 @@
       try {
         return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
       } catch {
-        return new Uint8Array(0);
+        throw makeError(Error, "ERR_INVALID_STATE", "Invalid state: Unable to validate on a detached buffer");
       }
     }
     if (input instanceof ArrayBuffer || (typeof SharedArrayBuffer === "function" && input instanceof SharedArrayBuffer)) {
       try {
         return new Uint8Array(input);
       } catch {
-        return new Uint8Array(0);
+        throw makeError(Error, "ERR_INVALID_STATE", "Invalid state: Unable to validate on a detached buffer");
       }
     }
     return undefined;

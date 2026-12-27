@@ -47,6 +47,31 @@ pub fn pem_certs_to_der(pem_blocks: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> 
         .collect()
 }
 
+/// Recognize historical OpenSSL labels containing a single X.509
+/// certificate. Never discard auxiliary trust/reject restrictions.
+pub(crate) fn normalize_certificate(block: &mut Vec<u8>) -> Result<(), String> {
+    for label in ["TRUSTED CERTIFICATE", "X509 CERTIFICATE"] {
+        if !block.starts_with(format!("-----BEGIN {label}-----").as_bytes()) {
+            continue;
+        }
+        if !block
+            .trim_ascii_end()
+            .ends_with(format!("-----END {label}-----").as_bytes())
+        {
+            return Err("missing certificate end line".into());
+        }
+        let der = pem_block_to_der(block)?;
+        let (remaining, _) =
+            x509_parser::parse_x509_certificate(&der).map_err(|_| "invalid X.509 certificate")?;
+        if !remaining.is_empty() {
+            return Err("auxiliary X.509 trust settings are not supported".into());
+        }
+        *block = der_to_pem("CERTIFICATE", &der);
+        break;
+    }
+    Ok(())
+}
+
 pub fn is_cert_pem(block: &[u8]) -> bool {
     block.starts_with(b"-----BEGIN CERTIFICATE-----")
 }
@@ -83,8 +108,16 @@ pub type ParsedPfx = (Option<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>);
 
 pub fn parse_pfx(pfx: &[u8], passphrase: Option<&str>) -> Result<ParsedPfx, String> {
     let pass = passphrase.unwrap_or("");
-    let store = KeyStore::from_pkcs12(pfx, pass, Pkcs12ImportPolicy::default())
-        .map_err(|e| format!("failed to parse PKCS#12 pfx: {e}"))?;
+    if pfx.len() < 2 || (pfx[1] < 128 && pfx.len() < usize::from(pfx[1]) + 2) {
+        return Err("not enough data".into());
+    }
+    let store = KeyStore::from_pkcs12(pfx, pass, Pkcs12ImportPolicy::default()).map_err(|e| {
+        if e.to_string().contains("MAC tag mismatch") {
+            "mac verify failure".into()
+        } else {
+            format!("failed to parse PKCS#12 pfx: {e}")
+        }
+    })?;
     let mut key_pem = None;
     let mut certs = Vec::new();
     let mut ca = Vec::new();
@@ -93,8 +126,13 @@ pub fn parse_pfx(pfx: &[u8], passphrase: Option<&str>) -> Result<ParsedPfx, Stri
             KeyStoreEntry::PrivateKeyChain(chain) => {
                 if key_pem.is_none() {
                     key_pem = Some(der_to_pem("PRIVATE KEY", chain.key().as_der()));
-                    for c in chain.certs() {
-                        certs.push(der_to_pem("CERTIFICATE", c.as_der()));
+                    for (index, c) in chain.certs().iter().enumerate() {
+                        let pem = der_to_pem("CERTIFICATE", c.as_der());
+                        // A PKCS#12 bundle supplies its own issuer certificates.
+                        if index > 0 {
+                            ca.push(pem.clone());
+                        }
+                        certs.push(pem);
                     }
                 }
             },
@@ -112,6 +150,11 @@ pub fn decrypt_private_key_pem_if_needed(
     passphrase: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let text = std::str::from_utf8(key_pem).unwrap_or("");
+    if text.lines().nth(1) == Some("Proc-Type: 4,ENCRYPTED") {
+        let (label, der) = lexe_x509::pem::decode_pem(key_pem, passphrase.map(str::as_bytes))
+            .map_err(|_| lexe_x509::pem::BAD_DECRYPT.to_owned())?;
+        return Ok(der_to_pem(label, &der));
+    }
     if !text.contains("BEGIN ENCRYPTED PRIVATE KEY") {
         return Ok(key_pem.to_vec());
     }

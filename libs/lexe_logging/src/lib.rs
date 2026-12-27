@@ -224,7 +224,6 @@ pub struct FormatOptions<'js> {
     pub break_length: Option<usize>,
     pub quote_root_string: bool,
     get_own_property_desc_fn: Function<'js>,
-    object_prototype: Object<'js>,
     number_function: Function<'js>,
     parse_float: Function<'js>,
     parse_int: Function<'js>,
@@ -237,7 +236,6 @@ impl<'js> FormatOptions<'js> {
         let primordials = BasePrimordials::get(ctx)?;
 
         let get_own_property_desc_fn = primordials.function_get_own_property_descriptor.clone();
-        let object_prototype = primordials.prototype_object.clone();
 
         let parse_float = primordials.function_parse_float.clone();
         let parse_int = primordials.function_parse_int.clone();
@@ -269,7 +267,6 @@ impl<'js> FormatOptions<'js> {
             quote_root_string: false,
             object_filter,
             get_own_property_desc_fn,
-            object_prototype,
             number_function,
             parse_float,
             parse_int,
@@ -538,6 +535,9 @@ fn format_raw<'js>(
     Ok(())
 }
 
+// Keep the guard in a separate small frame. The formatter can recurse
+// through Rust only, without a JS call where QuickJS checks the stack.
+#[inline(never)]
 fn format_raw_inner<'js>(
     result: &mut String,
     value: Value<'js>,
@@ -545,14 +545,57 @@ fn format_raw_inner<'js>(
     visited: &mut HashSet<usize>,
     depth: usize,
 ) -> Result<()> {
-    let value_type = value.type_of();
+    // A custom inspector can re-enter at depth zero.
+    {
+        let rt = unsafe { qjs::JS_GetRuntime(value.ctx().as_raw().as_ptr()) };
+        // Hosts may disable the JS limit. Always bound traversal in that case.
+        if depth >= 1024 || !unsafe { qjs::JS_HasStackSpace(rt, 64 * 1024) } {
+            result.push_str(
+                "[Object: Inspection interrupted because the maximum call stack size was exceeded]",
+            );
+            return Ok(());
+        }
+    }
+    format_checked(result, value, options, visited, depth)
+}
 
+#[inline(never)]
+fn format_checked<'js>(
+    result: &mut String,
+    value: Value<'js>,
+    options: &FormatOptions<'js>,
+    visited: &mut HashSet<usize>,
+    depth: usize,
+) -> Result<()> {
     let color_enabled = options.color;
     let is_root = depth == 0;
-
-    if options.show_proxy && unsafe { qjs::JS_IsProxy(value.as_raw()) } {
-        return format_proxy(result, value, options, visited, depth, color_enabled);
+    // Inspecting a proxy must not invoke get, ownKeys, or descriptor traps.
+    // The receiver of a trap is often the proxy itself, so a trap that
+    // logs its arguments would otherwise recursively re-enter inspect().
+    let mut value = value;
+    while unsafe { qjs::JS_IsProxy(value.as_raw()) } {
+        let ctx = value.ctx();
+        let raw = unsafe { qjs::JS_GetProxyTarget(ctx.as_raw().as_ptr(), value.as_raw()) };
+        if unsafe { qjs::JS_IsException(raw) } {
+            ctx.catch();
+            result.push_str("<Revoked Proxy>");
+            return Ok(());
+        }
+        let target = unsafe { Value::from_raw(ctx.clone(), raw) };
+        if options.show_proxy {
+            return format_proxy(
+                result,
+                value,
+                target,
+                options,
+                visited,
+                depth,
+                color_enabled,
+            );
+        }
+        value = target;
     }
+    let value_type = value.type_of();
 
     match value_type {
         Type::Uninitialized | Type::Null => {
@@ -672,12 +715,21 @@ fn format_raw_inner<'js>(
             if obj.contains_key(PredefinedAtom::Prototype)? {
                 let desc: Object = options
                     .get_own_property_desc_fn
-                    .call((value, "prototype"))?;
+                    .call((obj.clone(), "prototype"))?;
                 let writable: bool = desc.get(PredefinedAtom::Writable)?;
                 is_class = !writable;
             }
 
-            result.push_str(if is_class { "[class: " } else { "[function: " });
+            result.push_str(if is_class {
+                "[class "
+            } else {
+                match lexe_utils::class::internal_tag_for_value(&value) {
+                    "AsyncFunction" => "[AsyncFunction: ",
+                    "AsyncGeneratorFunction" => "[AsyncGeneratorFunction: ",
+                    "GeneratorFunction" => "[GeneratorFunction: ",
+                    _ => "[Function: ",
+                }
+            });
             result.push_str(&name);
             result.push(']');
         },
@@ -686,7 +738,7 @@ fn format_raw_inner<'js>(
             let state = promise.state();
             result.push_str("Promise {");
             let is_pending = matches!(state, PromiseState::Pending);
-            let apply_indentation = depth < 2 && !is_pending;
+            let apply_indentation = options.newline && depth < 2 && !is_pending;
             write_sep(result, false, apply_indentation, options.newline);
             if apply_indentation {
                 push_indentation(result, depth + 1);
@@ -824,8 +876,17 @@ fn format_raw_inner<'js>(
                 let message: String = obj.get(PredefinedAtom::Message)?;
                 let stack: Result<String> = obj.get(PredefinedAtom::Stack);
                 result.push_str(&name);
-                result.push_str(": ");
-                result.push_str(&message);
+                if let Ok(code) = obj.get::<_, String>("code") {
+                    if !code.is_empty() && !name.contains(&format!("[{code}]")) {
+                        result.push_str(" [");
+                        result.push_str(&code);
+                        result.push(']');
+                    }
+                }
+                if !message.is_empty() {
+                    result.push_str(": ");
+                    result.push_str(&message);
+                }
                 if color_enabled {
                     Color::BLACK.push(result);
                 }
@@ -886,6 +947,13 @@ fn format_raw_inner<'js>(
                         }
                         return Ok(());
                     },
+                    Some("Promise")
+                        if obj.get_prototype().is_some_and(|p| {
+                            get_class_name(p.as_value()).ok().flatten().as_deref() == Some("Object")
+                        }) =>
+                    {
+                        class_name = Some("Object [Promise]".to_string());
+                    },
                     None | Some("") | Some("Object") => {
                         class_name = None;
                     },
@@ -907,6 +975,14 @@ fn format_raw_inner<'js>(
             }
 
             if within_depth {
+                if lexe_utils::class::internal_tag_for_value(&value) == "Module" {
+                    result.push_str("[Module: null prototype] ");
+                } else if is_object
+                    && !unsafe { qjs::JS_IsProxy(value.as_raw()) }
+                    && obj.get_prototype().is_none()
+                {
+                    result.push_str("[Object: null prototype] ");
+                }
                 let mut is_typed_array = false;
                 if let Some(class_name) = class_name {
                     result.push_str(&class_name);
@@ -1034,16 +1110,40 @@ fn format_raw_string_inner(
         if color_enabled {
             Color::GREEN.push(result);
         }
-        result.push('\'');
-        if let Some((prefix, rem)) = truncated {
-            result.push_str(&prefix);
-            result.push('\'');
+        let text = truncated
+            .as_ref()
+            .map_or(value.as_str(), |(prefix, _)| prefix.as_str());
+        let quote = if text.contains('\'') && !text.contains('"') {
+            '"'
+        } else {
+            '\''
+        };
+        result.push(quote);
+        for c in text.chars() {
+            match c {
+                '\n' => result.push_str("\\n"),
+                '\r' => result.push_str("\\r"),
+                '\t' => result.push_str("\\t"),
+                '\x08' => result.push_str("\\b"),
+                '\x0c' => result.push_str("\\f"),
+                c if c == quote || c == '\\' => {
+                    result.push('\\');
+                    result.push(c);
+                },
+                c if c.is_control() => {
+                    use std::fmt::Write;
+                    let _ = write!(result, "\\x{:02X}", c as u32);
+                },
+                c => result.push(c),
+            }
+        }
+        result.push(quote);
+        if let Some((_, rem)) = truncated {
             if color_enabled {
                 Color::reset(result);
             }
             result.push_str("... ");
-            let mut buffer = itoa::Buffer::new();
-            result.push_str(buffer.format(rem));
+            result.push_str(itoa::Buffer::new().format(rem));
             result.push_str(if rem == 1 {
                 " more character"
             } else {
@@ -1051,8 +1151,6 @@ fn format_raw_string_inner(
             });
             return true;
         }
-        result.push_str(&value);
-        result.push('\'');
         false
     } else {
         result.push_str(&value);
@@ -1146,7 +1244,11 @@ fn collect_object_entries<'js>(
     // Each tuple is (sort_key, rendered_label, entry).
     let mut entries: Vec<(String, String, EntryKind<'js>)> = Vec::new();
     let get_desc = &options.get_own_property_desc_fn;
-    let sym_filter = Filter::new().symbol();
+    // rquickjs converts Atom -> Value through JS_AtomToString, losing
+    // symbol identity. Reflect.ownKeys preserves the keys for descriptors.
+    let keys: Vec<Value> = BasePrimordials::get(ctx)?
+        .function_own_keys
+        .call((obj.clone(),))?;
 
     if options.show_hidden {
         let object_ctor: Object = ctx.globals().get("Object")?;
@@ -1170,7 +1272,7 @@ fn collect_object_entries<'js>(
                 }
             }
         }
-        for sym in obj.own_keys::<Value>(sym_filter).flatten() {
+        for sym in keys {
             if let Some(sym_ref) = sym.as_symbol() {
                 let sym_label = format_symbol_label(sym_ref);
                 let enumerable = get_desc
@@ -1200,7 +1302,7 @@ fn collect_object_entries<'js>(
             let entry = inspect_property_entry(ctx, obj, key_js, Some(key.as_str()), None, options);
             entries.push((key.clone(), key, entry));
         }
-        for sym in obj.own_keys::<Value>(sym_filter).flatten() {
+        for sym in keys {
             if let Some(sym_ref) = sym.as_symbol() {
                 let enumerable = get_desc
                     .call::<_, Object>((obj.clone(), sym.clone()))
@@ -1382,8 +1484,13 @@ fn emit_container_items(
         .iter()
         .map(|s| s.split('\n').next().map_or(0, visible_width))
         .sum();
-    let single_line_width =
-        open.len() + 1 + items_width + items.len().saturating_sub(1) * 2 + 1 + close.len();
+    // Numeric compact mode reserves space for the delimiters and a prefix,
+    // as in util.inspect's isBelowBreakLength calculation.
+    let single_line_width = if options.compact.is_none() {
+        open.len() + items_width + items.len() * 2 + 10
+    } else {
+        open.len() + 1 + items_width + items.len().saturating_sub(1) * 2 + 1 + close.len()
+    };
     let has_multi_item_newline = items.len() > 1 && items.iter().any(|s| s.contains('\n'));
     let exceeds_break = options
         .break_length
@@ -1424,6 +1531,7 @@ fn emit_container_items(
 fn format_proxy<'js>(
     result: &mut String,
     value: Value<'js>,
+    target: Value<'js>,
     options: &FormatOptions<'js>,
     visited: &mut HashSet<usize>,
     depth: usize,
@@ -1453,13 +1561,9 @@ fn format_proxy<'js>(
     visited.insert(hash);
     let ctx = value.ctx().clone();
     let raw = value.as_raw();
-    let (target, handler) = unsafe {
-        let t = qjs::JS_GetProxyTarget(ctx.as_raw().as_ptr(), raw);
+    let handler = unsafe {
         let h = qjs::JS_GetProxyHandler(ctx.as_raw().as_ptr(), raw);
-        (
-            Value::from_raw(ctx.clone(), t),
-            Value::from_raw(ctx.clone(), h),
-        )
+        Value::from_raw(ctx.clone(), h)
     };
     let mut t_str = String::new();
     format_raw_inner(&mut t_str, target, options, visited, depth + 1)?;
@@ -1501,7 +1605,15 @@ fn write_object<'js>(
     let open = if is_array { "[" } else { "{" };
     let close = if is_array { "]" } else { "}" };
 
-    if !is_array && (options.show_hidden || options.sorted.is_some() || options.getters.is_some()) {
+    if !is_array
+        && (options.show_hidden
+            || options.sorted.is_some()
+            || options.getters.is_some()
+            || obj
+                .own_keys::<rquickjs::Atom>(Filter::new().symbol().enum_only())
+                .len()
+                > 0)
+    {
         let entries = collect_object_entries(obj.ctx(), obj, options)?;
         let mut rendered = Vec::with_capacity(entries.len());
         for (_sort_key, label, entry) in entries {
@@ -1526,53 +1638,9 @@ fn write_object<'js>(
         return Ok(());
     }
 
-    let mut keys = obj.keys();
-    let mut filter_functions = false;
-    if !is_array && keys.len() == 0 {
-        // Clear any pending exception from JS_GetOwnPropertyNames (e.g. on Proxy objects)
-        let ctx = obj.ctx();
-        ctx.catch();
-        // Try Object.keys() which correctly handles Proxy objects
-        let proxy_keys: Option<Vec<String>> = ctx
-            .globals()
-            .get::<_, Object>("Object")
-            .ok()
-            .and_then(|o| o.get::<_, Function>("keys").ok())
-            .and_then(|f| f.call::<_, Vec<String>>((obj.clone(),)).ok());
-        if let Some(pk) = proxy_keys {
-            if !pk.is_empty() {
-                let mut rendered = Vec::with_capacity(pk.len());
-                for key in pk.iter() {
-                    let value: Value = obj.get::<&str, _>(key.as_str())?;
-                    let numeric_key = key.parse::<f64>().is_ok();
-                    let mut item = String::new();
-                    let _ = format_raw_string_inner(
-                        &mut item,
-                        key.clone(),
-                        numeric_key,
-                        numeric_key & color_enabled,
-                        None,
-                    );
-                    if numeric_key && color_enabled {
-                        Color::reset(&mut item);
-                    }
-                    item.push(':');
-                    item.push(SPACING);
-                    format_raw_inner(&mut item, value, options, visited, depth + 1)?;
-                    rendered.push(item);
-                }
-                emit_container_items(result, open, close, &rendered, options, depth, false);
-                return Ok(());
-            }
-        }
-        if let Some(proto) = obj.get_prototype() {
-            if proto != options.object_prototype {
-                keys = proto.own_keys(options.object_filter);
-                filter_functions = true;
-            }
-        }
-    }
-
+    // Normal inspection only includes own enumerable keys. An empty
+    // instance must not trigger getters on a foreign realm's prototype.
+    let keys = obj.keys();
     let mut rendered: Vec<String> = Vec::new();
     let length = keys.len();
     if is_array && options.max_array_length == Some(0) && length > 0 {
@@ -1582,34 +1650,32 @@ fn write_object<'js>(
     } else {
         for (i, key) in keys.flatten().enumerate() {
             let value: Value = obj.get::<&String, _>(&key)?;
-            if !(value.is_function() && filter_functions) {
-                let numeric_key = key.parse::<f64>().is_ok();
-                let mut item = String::new();
-                if !is_array {
-                    let _ = format_raw_string_inner(
-                        &mut item,
-                        key,
-                        numeric_key,
-                        numeric_key & color_enabled,
-                        None,
-                    );
-                    if numeric_key && color_enabled {
-                        Color::reset(&mut item);
-                    }
-                    item.push(':');
-                    item.push(SPACING);
+            let numeric_key = key.parse::<f64>().is_ok();
+            let mut item = String::new();
+            if !is_array {
+                let _ = format_raw_string_inner(
+                    &mut item,
+                    key,
+                    numeric_key,
+                    numeric_key & color_enabled,
+                    None,
+                );
+                if numeric_key && color_enabled {
+                    Color::reset(&mut item);
                 }
+                item.push(':');
+                item.push(SPACING);
+            }
 
-                format_raw_inner(&mut item, value, options, visited, depth + 1)?;
-                rendered.push(item);
-                if is_array {
-                    if let Some(limit) = options.max_array_length {
-                        if i + 1 >= limit && i + 1 < length {
-                            let mut more = String::new();
-                            push_more_items(&mut more, length - (i + 1));
-                            rendered.push(more);
-                            break;
-                        }
+            format_raw_inner(&mut item, value, options, visited, depth + 1)?;
+            rendered.push(item);
+            if is_array {
+                if let Some(limit) = options.max_array_length {
+                    if i + 1 >= limit && i + 1 < length {
+                        let mut more = String::new();
+                        push_more_items(&mut more, length - (i + 1));
+                        rendered.push(more);
+                        break;
                     }
                 }
             }

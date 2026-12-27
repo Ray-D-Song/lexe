@@ -21,6 +21,20 @@ afterAll(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+it("continues a growing file at the bytes actually read after a short read", async () => {
+  const file = path.join(dir, "growing");
+  fs.writeFileSync(file, "xxabc");
+  const reader = fs.createReadStream(file, { start: 2, highWaterMark: 8 });
+  const chunks: string[] = [];
+  reader.on("data", chunk => {
+    chunks.push(chunk.toString());
+    if (chunks.length === 1) fs.appendFileSync(file, "defg");
+  });
+  await once(reader, "close");
+  expect(chunks).toEqual(["abc", "defg"]);
+  expect(reader.bytesRead).toBe(7);
+});
+
 it("exports ReadStream, WriteStream and Dir", () => {
   expect(typeof fs.ReadStream).toBe("function");
   expect(typeof fs.WriteStream).toBe("function");
@@ -363,6 +377,30 @@ it("propagates a flush failure and closes the owned descriptor", async () => {
     expect(() => fs.fstatSync(fd)).toThrow();
   } finally {
     fs.fsync = saved;
+  }
+});
+
+it("keeps watchFile snapshots separate from listener mutations and across deletion", async () => {
+  const file = path.join(dir, "watch-recreated");
+  const watcher = fs.watchFile(file, { bigint: true, interval: 10 }, () => {});
+  try {
+    const [absent, initial] = await once(watcher, "change");
+    expect(absent).not.toBe(initial);
+    expect([absent.nlink, initial.size]).toEqual([0n, 0n]);
+    absent.size = 42n;
+    fs.writeFileSync(file, "abc");
+    const [created, previous] = await once(watcher, "change");
+    expect([created.isFile(), created.size, previous.size]).toEqual([true, 3n, 0n]);
+    created.size = 99n;
+    fs.unlinkSync(file);
+    const [missing, before] = await once(watcher, "change");
+    expect([missing.nlink, before.size]).toEqual([0n, 3n]);
+    before.size = 87n;
+    fs.writeFileSync(file, "again");
+    const [recreated, prior] = await once(watcher, "change");
+    expect([recreated.size, prior.size, prior.isFile()]).toEqual([5n, 3n, true]);
+  } finally {
+    fs.unwatchFile(file);
   }
 });
 

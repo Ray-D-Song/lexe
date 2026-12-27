@@ -3,8 +3,35 @@ use lexe_timers::IdleTimeout;
 use lexe_utils::error::{invalid_arg, out_of_range};
 use rquickjs::{Class, Ctx, Function, Result, Value};
 
+use std::{cell::Cell, rc::Rc};
+
+pub(super) fn progress(
+    sent: Option<Rc<Cell<u64>>>,
+    pending: impl Fn() -> bool,
+) -> impl FnMut() -> bool {
+    let mut last = sent.as_ref().map_or(0, |count| count.get());
+    move || {
+        let current = sent.as_ref().map_or(last, |count| count.get());
+        let changed = current != last;
+        last = current;
+        changed && pending()
+    }
+}
+
+pub(super) fn session_progress(
+    limits: Option<&crate::session::Limits>,
+) -> impl FnMut() -> bool + 'static {
+    let buffered = limits.map(|l| l.buffered.clone());
+    progress(limits.map(|l| l.data_sent.clone()), move || {
+        buffered
+            .as_ref()
+            .is_some_and(|n| n.load(std::sync::atomic::Ordering::Acquire) > 0)
+    })
+}
+
 pub(super) fn set<'js, T: Emitter<'js>>(
     timer: &IdleTimeout,
+    progressed: impl FnMut() -> bool + 'js,
     ctx: &Ctx<'js>,
     target: Class<'js, T>,
     ms: Option<Value<'js>>,
@@ -19,7 +46,7 @@ pub(super) fn set<'js, T: Emitter<'js>>(
         }
     }
     let context = ctx.clone();
-    timer.arm(ctx, ms, move || {
+    timer.arm_with_progress(ctx, ms, progressed, move || {
         T::emit_str(target, &context, "timeout", vec![], false)
     });
     Ok(())

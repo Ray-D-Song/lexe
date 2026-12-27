@@ -6,6 +6,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use lexe_utils::{object::ObjectExt, provider::ProviderType};
 use rquickjs::{Ctx, Exception, Function, JsLifetime, Object, Result, Value};
 
+/// One optional dispatcher for node:v8 observers. They share the VM's
+/// Promise hook with async_hooks but do not require async-resource tracking.
+#[derive(Default)]
+pub struct PromiseObservers<'js>(pub std::cell::RefCell<Option<Function<'js>>>);
+
+unsafe impl<'js> JsLifetime<'js> for PromiseObservers<'js> {
+    type Changed<'to> = PromiseObservers<'to>;
+}
+
 /// Process-wide allocator for async-resource hook IDs.
 ///
 /// All counter-backed async resource providers (TickObject, Microtask,
@@ -104,7 +113,7 @@ pub fn invoke_async_hook(
         ProviderType::Resource(s) => &["Resource(", &s, ")"].concat(),
         // Userland provider types
         ProviderType::Immediate => "Immediate",
-        ProviderType::Interval => "Interval",
+        ProviderType::Interval => "Timeout",
         ProviderType::MessagePort => "MessagePort",
         ProviderType::Microtask => "Microtask",
         ProviderType::TickObject => "TickObject",
@@ -114,7 +123,7 @@ pub fn invoke_async_hook(
         ProviderType::GetAddrInfoReqWrap => "GETADDRINFOREQWRAP",
         ProviderType::GetNameInfoReqWrap => "GETNAMEINFOREQWRAP",
         ProviderType::PipeWrap => "PIPEWRAP",
-        ProviderType::StatWatcher => "STATWACHER",
+        ProviderType::StatWatcher => "STATWATCHER",
         ProviderType::TcpWrap => "TCPWRAP",
         ProviderType::TimerWrap => "TIMERWRAP",
         ProviderType::TlsWrap => "TLSWRAP",
@@ -126,6 +135,23 @@ pub fn invoke_async_hook(
         .get_optional::<_, Function>("invokeAsyncHook")?;
     if let Some(func) = &invoke_async_hook {
         func.call::<_, ()>((hook_, provider_, uid))?;
+    }
+    Ok(())
+}
+
+/// Timers and nextTick expose their identity even if the first hook is
+/// enabled in the callback. Keep the actual JS handle until destroy.
+pub fn init_async_resource<'js>(
+    ctx: &Ctx<'js>,
+    provider: &str,
+    uid: usize,
+    resource: Value<'js>,
+) -> Result<()> {
+    if let Some(dispatch) = ctx
+        .globals()
+        .get_optional::<_, Function>("invokeAsyncHook")?
+    {
+        dispatch.call::<_, ()>(("init", provider, uid, resource))?;
     }
     Ok(())
 }

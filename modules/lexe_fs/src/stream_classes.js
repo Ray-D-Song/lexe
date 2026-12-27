@@ -1,4 +1,4 @@
-(function (makeRead, makeWrite, validatePath, isHandle) {
+(function (makeRead, makeWrite, validatePath, isHandle, builtinRead, streamRead) {
   "use strict";
   const { Readable, Writable } = require("node:stream");
   const { Buffer } = require("node:buffer");
@@ -139,7 +139,7 @@
         if (opts.flush) check("fsync");
       }
     }
-    return factory(stream, path, opts, handle, openStream);
+    return factory(stream, path, opts, handle, openStream, builtinRead, streamRead);
   }
 
   // An overridden open() is responsible for the descriptor. Never open the

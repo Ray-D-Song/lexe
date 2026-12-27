@@ -11,6 +11,7 @@ import {
   AsyncResource,
   createHook,
   executionAsyncId,
+  executionAsyncResource,
 } from "node:async_hooks";
 
 // Drain all microtasks (queueMicrotask + process.nextTick) and one macrotask
@@ -225,7 +226,7 @@ describe("interval self-clear lifecycle", () => {
     let intervalId = -1;
     const hook = createHook({
       init(asyncId, type) {
-        if (type === "Interval" && intervalId === -1) {
+        if (type === "Timeout" && intervalId === -1) {
           intervalId = asyncId;
           events.push("init");
         }
@@ -260,7 +261,7 @@ describe("interval self-clear lifecycle", () => {
     let intervalId = -1;
     const hook = createHook({
       init(asyncId, type) {
-        if (type === "Interval" && intervalId === -1) intervalId = asyncId;
+        if (type === "Timeout" && intervalId === -1) intervalId = asyncId;
       },
       before(asyncId) {
         if (asyncId === intervalId) beforeId = executionAsyncId();
@@ -300,5 +301,63 @@ describe("interval self-clear lifecycle", () => {
     expect(storeDuringCallback).toBe("inner");
     // A leaked context stack would leave the store stuck at "inner".
     expect(als.getStore()).toBeUndefined();
+  });
+});
+
+describe("async provider identity", () => {
+  it("reports the same handle in init and the callback, including a cancelled immediate", async () => {
+    const resources = new Map<number, object>();
+    const destroyed: number[] = [];
+    const hook = createHook({
+      init(id, type, _trigger, value) {
+        if (type === "Timeout" || type === "Immediate") resources.set(id, value);
+      },
+      destroy(id) { if (resources.has(id)) destroyed.push(id); },
+    }).enable();
+    try {
+      const cancelled = setImmediate(() => { throw Error("cancelled immediate ran"); });
+      clearImmediate(cancelled);
+      const seen: object[] = [];
+      const timer = setInterval(() => {
+        seen.push(executionAsyncResource());
+        clearInterval(timer);
+      }, 1);
+      await drain();
+      expect([...resources.values()].slice(0, 2)).toEqual([cancelled, timer]);
+      expect(seen[0]).toBe(timer);
+      for (const id of [...resources.keys()].slice(0, 2)) {
+        expect(destroyed.filter(value => value === id)).toHaveLength(1);
+      }
+    } finally {
+      hook.disable();
+    }
+  });
+
+  it("defers hook changes until all nested init calls have returned", () => {
+    const events: string[] = [];
+    const listener = createHook({
+      init(_id, type) {
+        if (type !== "nested" && type !== "outer") return;
+        events.push(type);
+        listener.disable();
+        if (type === "outer") new AsyncResource("nested");
+      },
+    }).enable();
+    new AsyncResource("outer");
+    new AsyncResource("outer");
+    expect(events).toEqual(["outer", "nested"]);
+  });
+
+  it("keeps the real chained Promise as the active resource", async () => {
+    const p = Promise.resolve();
+    let resource: object | undefined;
+    const chained = p.then(() => { resource = executionAsyncResource(); });
+    const hook = createHook({ before() {} }).enable();
+    try {
+      await chained;
+      expect(resource).toBe(chained);
+    } finally {
+      hook.disable();
+    }
   });
 });

@@ -15,7 +15,7 @@ use rquickjs::{
     Function, IntoJs, Result, Value,
 };
 
-use crate::errors::{create_fs_error, defer_fs_callback, throw_fs_error};
+use crate::errors::{create_fs_error, throw_fs_error, FsCallback};
 
 #[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
 #[rquickjs::class]
@@ -224,15 +224,16 @@ pub fn readdir_callback<'js>(
     };
 
     let opts = process_options_and_create_directory_walker(&ctx, &path, Opt(options))?;
+    let callback = FsCallback::new(&ctx, callback)?;
     ctx.clone().spawn_exit_simple(async move {
         match read_entries(&path, opts).await {
             Ok(entries) => {
                 let value = entries.into_js(&ctx)?;
-                defer_fs_callback(&ctx, callback, None, Some(value))?;
+                callback.finish(&ctx, Ok(value))?;
             },
             Err(err) => {
                 let exception = create_fs_error(&ctx, err, "scandir", &path)?;
-                defer_fs_callback(&ctx, callback, Some(exception), None)?;
+                callback.finish(&ctx, Err(exception))?;
             },
         }
         Ok(())

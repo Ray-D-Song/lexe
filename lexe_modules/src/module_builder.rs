@@ -282,13 +282,19 @@ impl ModuleBuilder {
         {
             #[cfg(feature = "webassembly")]
             crate::modules::vm::set_wasm_initializer(crate::modules::webassembly::init);
-            builder = builder.with_module(crate::modules::vm::VmModule);
+            builder = builder
+                .with_module(crate::modules::vm::VmModule)
+                .with_global(crate::modules::vm::shadow::init);
         }
         #[cfg(feature = "webassembly")]
         {
             builder = builder
                 .with_global(crate::modules::webassembly::init)
                 .with_module(crate::modules::webassembly::wasi::WasiModule);
+            #[cfg(feature = "process")]
+            if lexe_process::has_exec_flag("--experimental-wasm-modules") {
+                builder = builder.with_global(crate::module::loader::install_source_imports);
+            }
         }
         #[cfg(feature = "worker-threads")]
         {
@@ -304,7 +310,9 @@ impl ModuleBuilder {
         }
         #[cfg(feature = "sqlite")]
         if config.sqlite_enabled {
-            builder = builder.with_node_only_module(crate::modules::sqlite::SqliteModule);
+            builder = builder
+                .with_global(crate::modules::sqlite::init_webstorage)
+                .with_node_only_module(crate::modules::sqlite::SqliteModule);
         } else {
             builder = builder.with_disabled_node_only_name("sqlite");
         }

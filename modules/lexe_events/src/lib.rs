@@ -23,7 +23,7 @@ use rquickjs::{
     function::Args,
     module::{Declarations, Exports, ModuleDef},
     prelude::{Func, Opt, Rest, This},
-    CatchResultExt, Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Result,
+    CatchResultExt, Class, Ctx, Exception, Function, JsLifetime, Object, Result,
     String as JsString, Symbol, Value,
 };
 use tracing::trace;
@@ -60,14 +60,12 @@ pub enum EventKey<'js> {
 }
 
 impl<'js> EventKey<'js> {
-    fn from_value(ctx: &Ctx, value: Value<'js>) -> Result<Self> {
-        if value.is_string() {
-            let key: String = value.get()?;
-            Ok(EventKey::String(key.into()))
-        } else {
-            let sym = value.into_symbol().ok_or("Not a symbol").or_throw(ctx)?;
-            Ok(EventKey::Symbol(sym))
+    fn from_value(_ctx: &Ctx, value: Value<'js>) -> Result<Self> {
+        if let Some(sym) = value.as_symbol() {
+            return Ok(EventKey::Symbol(sym.clone()));
         }
+        let key: rquickjs::Coerced<String> = value.get()?;
+        Ok(EventKey::String(key.0.into()))
     }
 }
 
@@ -90,8 +88,10 @@ static NEXT_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
 pub struct EventItem<'js> {
     id: u64,
     callback: Function<'js>,
+    raw: Option<Function<'js>>,
     once: bool,
     resist_stop: bool,
+    warned: bool,
     /// Shared with emit snapshots so recursive `emit` can mark a once listener
     /// as fired and outer snapshots skip a second call (Node onceWrapper).
     fired: Rc<Cell<bool>>,
@@ -427,7 +427,23 @@ where
         proto.set("setMaxListeners", Func::from(Self::set_max_listeners))?;
         proto.set("getMaxListeners", Func::from(Self::get_max_listeners))?;
         proto.set("removeAllListeners", Func::from(Self::remove_all_listeners))?;
-
+        for name in [
+            "addListener",
+            "removeListener",
+            "once",
+            "emit",
+            "eventNames",
+            "prependListener",
+            "prependOnceListener",
+            "listenerCount",
+            "listeners",
+            "rawListeners",
+            "setMaxListeners",
+            "getMaxListeners",
+            "removeAllListeners",
+        ] {
+            proto.get::<_, Function>(name)?.set_name(name)?;
+        }
         Ok(proto)
     }
 
@@ -456,6 +472,9 @@ where
 
             for item in items {
                 tracer.mark(&item.callback);
+                if let Some(raw) = &item.raw {
+                    tracer.mark(raw);
+                }
             }
         }
     }
@@ -467,25 +486,33 @@ where
         listener: Function<'js>,
     ) -> Result<Object<'js>> {
         let event = to_event(ctx, event)?;
-        Self::remove_event_listener(This(class_to_obj(this)?), ctx.clone(), event, listener)
+        Self::remove_event_listener(
+            This(class_to_obj(this)?),
+            ctx.clone(),
+            event,
+            Opt(Some(listener.into_value())),
+        )
     }
 
     fn remove_event_listener(
         this: This<Object<'js>>,
         ctx: Ctx<'js>,
         event: Value<'js>,
-        listener: Function<'js>,
+        listener: Opt<Value<'js>>,
     ) -> Result<Object<'js>> {
+        let listener = Self::checked_listener(&ctx, listener)?;
+        let key = EventKey::from_value(&ctx, event.clone())?;
         let events = Self::resolve_events_from(&ctx, &this)?;
         let mut events = events.write().or_throw(&ctx)?;
-
-        let key = EventKey::from_value(&ctx, event.clone())?;
         let mut removed_last = false;
         let mut removed_cb: Option<Function<'js>> = None;
         if let Some(index) = events.iter_mut().position(|(k, _)| k == &key) {
             let items = &mut events[index].1;
             // Node removes the *most recently* registered matching listener.
-            if let Some(pos) = items.iter().rposition(|item| item.callback == listener) {
+            if let Some(pos) = items
+                .iter()
+                .rposition(|item| item.callback == listener || item.raw.as_ref() == Some(&listener))
+            {
                 removed_cb = Some(items.remove(pos).callback);
                 if items.is_empty() {
                     events.remove(index);
@@ -534,12 +561,23 @@ where
         )
     }
 
+    fn checked_listener(ctx: &Ctx<'js>, value: Opt<Value<'js>>) -> Result<Function<'js>> {
+        value
+            .0
+            .as_ref()
+            .and_then(|v| v.as_function().cloned())
+            .ok_or_else(|| {
+                lexe_utils::error::invalid_arg(ctx, "listener", "function", value.0.as_ref())
+            })
+    }
+
     fn once(
         this: This<Object<'js>>,
         ctx: Ctx<'js>,
         event: Value<'js>,
-        listener: Function<'js>,
+        listener: Opt<Value<'js>>,
     ) -> Result<Object<'js>> {
+        let listener = Self::checked_listener(&ctx, listener)?;
         // Node's `once` is `this.on(event, _onceWrap(...))` — it routes through
         // `on` rather than around it, so a subclass override still runs. That
         // hook is load bearing: `readable-stream`'s `Readable.prototype.on`
@@ -586,8 +624,9 @@ where
         this: This<Object<'js>>,
         ctx: Ctx<'js>,
         event: Value<'js>,
-        listener: Function<'js>,
+        listener: Opt<Value<'js>>,
     ) -> Result<Object<'js>> {
+        let listener = Self::checked_listener(&ctx, listener)?;
         Self::add_event_listener(this, ctx, event, listener, false, false)
     }
 
@@ -595,8 +634,9 @@ where
         this: This<Object<'js>>,
         ctx: Ctx<'js>,
         event: Value<'js>,
-        listener: Function<'js>,
+        listener: Opt<Value<'js>>,
     ) -> Result<Object<'js>> {
+        let listener = Self::checked_listener(&ctx, listener)?;
         Self::add_event_listener(this, ctx, event, listener, true, false)
     }
 
@@ -604,8 +644,9 @@ where
         this: This<Object<'js>>,
         ctx: Ctx<'js>,
         event: Value<'js>,
-        listener: Function<'js>,
+        listener: Opt<Value<'js>>,
     ) -> Result<Object<'js>> {
+        let listener = Self::checked_listener(&ctx, listener)?;
         Self::add_event_listener(this, ctx, event, listener, true, true)
     }
 
@@ -660,9 +701,12 @@ where
             false,
         )?;
 
+        // Converting keys and reading user-visible properties can re-enter
+        // the emitter. Never do either with the listener table locked.
+        let key = EventKey::from_value(&ctx, event)?;
+        let max = Self::get_max_listeners(This(this.0.clone()), ctx.clone())?;
         let events = Self::resolve_events_from(&ctx, &this)?;
         let mut events = events.write().or_throw(&ctx)?;
-        let key = EventKey::from_value(&ctx, event)?;
         let mut is_new = false;
 
         let items = match events.iter_mut().find(|(k, _)| k == &key) {
@@ -674,7 +718,10 @@ where
             },
         };
 
+        let warned = items.len() > 1 && items[0].warned;
         let item = EventItem {
+            raw: None,
+            warned,
             id: NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed),
             callback: listener,
             once,
@@ -685,6 +732,28 @@ where
             items.push(item);
         } else {
             items.insert(0, item);
+        }
+        let count = items.len();
+        let warn = !warned && count > 1 && max > 0.0 && count as f64 > max;
+        if warn {
+            for item in items {
+                item.warned = true;
+            }
+        }
+        drop(events);
+        if warn {
+            let send: Function = ctx.eval(r#"(function (emitter, type, count, max) {
+                const proc = globalThis[Symbol.for("lexe.process")];
+                if (!proc?.emitWarning) return;
+                const name = emitter.constructor?.name || "EventEmitter";
+                const warning = new Error("Possible EventEmitter memory leak detected. " +
+                    count + " " + String(type) + " listeners added to [" + name +
+                    "]. MaxListeners is " + max + ". Use emitter.setMaxListeners() to increase limit");
+                proc.emitWarning(Object.assign(warning, {
+                    name: "MaxListenersExceededWarning", emitter, type, count,
+                }));
+            })"#)?;
+            send.call::<_, ()>((this.0.clone(), event_key_to_value(&ctx, &key)?, count, max))?;
         }
         if is_new {
             if let Some(class) = probe_class::<Self>(&ctx, &this.0) {
@@ -774,7 +843,7 @@ where
                 let call_args: Vec<Value<'js>> = args.iter().map(|arg| arg.to_owned()).collect();
                 let this_val = This(this.0.clone().into_value());
                 if defer {
-                    callback.defer((this_val, Rest(call_args)))?;
+                    lexe_utils::ctx::defer_call(&callback, (this_val, Rest(call_args)))?;
                 } else {
                     let ret: Value<'js> = callback.call((this_val, Rest(call_args)))?;
                     if !dom_dispatch {
@@ -804,6 +873,7 @@ where
                 once: was_once,
                 fired,
                 resist_stop,
+                ..
             } in callbacks
             {
                 if stopped && !resist_stop {
@@ -821,7 +891,7 @@ where
                 let call_args: Vec<Value<'js>> = args.iter().map(|arg| arg.to_owned()).collect();
                 let this_val = This(this.0.clone().into_value());
                 if defer {
-                    callback.defer((this_val, Rest(call_args)))?;
+                    lexe_utils::ctx::defer_call(&callback, (this_val, Rest(call_args)))?;
                 } else {
                     let ret: Value<'js> = callback.call((this_val, Rest(call_args)))?;
                     if !dom_dispatch {
@@ -984,7 +1054,9 @@ where
             .map_or(0, |(_, items)| match listener.0 {
                 Some(listener) => items
                     .iter()
-                    .filter(|item| item.callback == listener)
+                    .filter(|item| {
+                        item.callback == listener || item.raw.as_ref() == Some(&listener)
+                    })
                     .count(),
                 None => items.len(),
             }))
@@ -994,56 +1066,95 @@ where
     fn listeners(
         this: This<Object<'js>>,
         ctx: Ctx<'js>,
-        event: Value<'js>,
+        event: Opt<Value<'js>>,
     ) -> Result<Vec<Function<'js>>> {
         let events = Self::resolve_events_from(&ctx, &this)?;
-        let key = EventKey::from_value(&ctx, event)?;
+        let key = EventKey::from_value(
+            &ctx,
+            event.0.unwrap_or_else(|| Value::new_undefined(ctx.clone())),
+        )?;
         Ok(find_all_listeners(events, key))
     }
 
-    /// Node's `rawListeners`: like [`Self::listeners`] but exposing the wrapper
-    /// for `once` listeners. Returning the same functions is close enough for
-    /// the common uses (`removeListeners`, introspection).
+    /// Lazily materialize a stable callable wrapper for each once entry.
+    /// It shares the fired bit with native dispatch and re-entrant snapshots.
     fn raw_listeners(
         this: This<Object<'js>>,
         ctx: Ctx<'js>,
-        event: Value<'js>,
+        event: Opt<Value<'js>>,
     ) -> Result<Vec<Function<'js>>> {
-        Self::listeners(this, ctx, event)
+        let event = event.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+        let key = EventKey::from_value(&ctx, event.clone())?;
+        let events = Self::resolve_events_from(&ctx, &this)?;
+        let snapshot = {
+            let list = events.read().or_throw(&ctx)?;
+            let Some((_, items)) = list.iter().find(|(k, _)| k == &key) else {
+                return Ok(vec![]);
+            };
+            items.clone()
+        };
+        let mut raw = Vec::with_capacity(snapshot.len());
+        for item in snapshot {
+            if !item.once {
+                raw.push(item.callback);
+            } else if let Some(wrapper) = item.raw {
+                raw.push(wrapper);
+            } else {
+                let fired = item.fired;
+                let claim = Func::from(move || !fired.replace(true));
+                let factory: Function = ctx.eval(
+                    r#"((emitter, event, listener, claim) => {
+                  function onceWrapper(...args) {
+                    if (!claim()) return;
+                    emitter.removeListener(event, onceWrapper);
+                    return Reflect.apply(listener, emitter, args);
+                  }
+                  onceWrapper.listener = listener;
+                  return onceWrapper;
+                })"#,
+                )?;
+                let wrapper: Function =
+                    factory.call((this.0.clone(), event.clone(), item.callback, claim))?;
+                let mut list = events.write().or_throw(&ctx)?;
+                if let Some(entry) = list
+                    .iter_mut()
+                    .find(|(k, _)| k == &key)
+                    .and_then(|(_, items)| items.iter_mut().find(|v| v.id == item.id))
+                {
+                    entry.raw = Some(wrapper.clone());
+                }
+                raw.push(wrapper);
+            }
+        }
+        Ok(raw)
     }
 
-    /// `setMaxListeners(n)` — stores the value on the instance so
-    /// `getMaxListeners` can return it.
-    ///
-    /// Lexe does not emit `MaxListenersExceededWarning`, so this is bookkeeping
-    /// only; it exists because frameworks call `emitter.setMaxListeners(0)`
-    /// unconditionally during bootstrap (`merge-stream`, jest-worker, Next).
     fn set_max_listeners(
         this: This<Object<'js>>,
         ctx: Ctx<'js>,
-        n: Value<'js>,
+        n: Opt<Value<'js>>,
     ) -> Result<Object<'js>> {
-        let Some(n) = n.as_number() else {
-            return Err(Exception::throw_type(
+        let Some(value) = n.0.as_ref().and_then(|v| v.as_number()) else {
+            return Err(lexe_utils::error::invalid_arg(
                 &ctx,
-                "The \"n\" argument must be of type number",
+                "n",
+                "number",
+                n.0.as_ref(),
             ));
         };
-        if n.is_nan() || n < 0.0 {
-            return Err(Exception::throw_range(
-                &ctx,
-                "The value of \"n\" is out of range. It must be a non-negative number",
-            ));
+        if value.is_nan() || value < 0.0 {
+            return Err(lexe_utils::error::out_of_range(&ctx,
+                &format!("The value of \"n\" is out of range. It must be a non-negative number. Received {value}")));
         }
-        this.set("_maxListeners", (n as u32).into_js(&ctx)?)?;
-        Ok(this.0.clone())
+        this.set("_maxListeners", value)?;
+        Ok(this.0)
     }
 
     /// `getMaxListeners()` — the per-instance value, else `EventEmitter.defaultMaxListeners`.
-    fn get_max_listeners(this: This<Object<'js>>, ctx: Ctx<'js>) -> Result<u32> {
+    fn get_max_listeners(this: This<Object<'js>>, ctx: Ctx<'js>) -> Result<f64> {
         let stored: Value = this.get("_maxListeners")?;
         if let Some(n) = stored.as_number() {
-            return Ok(n as u32);
+            return Ok(n);
         }
         // Fall back to the constructor's `defaultMaxListeners` (10 unless the
         // application changed it).
@@ -1051,10 +1162,10 @@ where
         if let Some(ctor) = ctor.as_object() {
             let default: Value = ctor.get("defaultMaxListeners")?;
             if let Some(n) = default.as_number() {
-                return Ok(n as u32);
+                return Ok(n);
             }
         }
-        Ok(10)
+        Ok(10.0)
     }
 
     fn remove_all_listeners(
@@ -1112,7 +1223,7 @@ fn has_key<'js>(event_list: Arc<RwLock<EventList<'js>>>, key: EventKey<'js>) -> 
 }
 
 fn is_capture_rejections_enabled<'js>(ctx: &Ctx<'js>, this: &Object<'js>) -> Result<bool> {
-    let capture_sym = Symbol::new_global(ctx.clone(), "__lexeCaptureRejections")?;
+    let capture_sym = Symbol::new_global(ctx.clone(), "kCapture")?;
     let inst_val: Value<'js> = this.get(capture_sym)?;
     if let Some(b) = inst_val.as_bool() {
         return Ok(b);
@@ -1170,54 +1281,40 @@ fn attach_capture_rejection<'js>(
     event: &Value<'js>,
     args: &[Value<'js>],
 ) -> Result<()> {
-    let Some(ret_obj) = ret.as_object() else {
-        return Ok(());
-    };
-    let Ok(then_val) = ret_obj.get::<_, Value<'js>>("then") else {
-        return Ok(());
-    };
-    if then_val.as_function().is_none() {
+    if !ret.is_object() || !is_capture_rejections_enabled(ctx, this)? {
         return Ok(());
     }
-    if !is_capture_rejections_enabled(ctx, this)? {
-        return Ok(());
-    }
-
-    let handler: Function<'js> = ctx.eval(
-        r#"(function (emitter, ret, thenFn, event, args) {
-  const kRejection = Symbol.for("nodejs.rejection");
-  thenFn.call(ret, undefined, function (err) {
-    try {
-      if (event === "error") {
-        throw err;
-      }
-      const custom = emitter[kRejection];
-      if (typeof custom === "function") {
-        const res = custom.apply(emitter, [err, event].concat(args));
-        if (res && typeof res.then === "function") {
-          res.then(undefined, function (err2) {
-            if (typeof process !== "undefined" && typeof process.nextTick === "function") {
-              process.nextTick(function () { throw err2; });
-            } else {
-              queueMicrotask(function () { throw err2; });
+    let handler: Function = ctx.eval(
+        r#"(function (emitter, ret, event, args) {
+      try {
+        const then = ret.then;
+        if (typeof then !== "function") return;
+        Reflect.apply(then, ret, [undefined, (error) => {
+          const schedule = globalThis[Symbol.for("lexe.process")]?.nextTick ?? queueMicrotask;
+          schedule(() => {
+            const custom = emitter[Symbol.for("nodejs.rejection")];
+            if (typeof custom === "function") {
+              // The rejection of a custom handler is independent of the
+              // original promise. Let normal unhandledRejection policy run.
+              Reflect.apply(custom, emitter, [error, event, ...args]);
+              return;
+            }
+            const key = Symbol.for("kCapture");
+            const saved = emitter[key];
+            emitter[key] = false;
+            try { emitter.emit("error", error); }
+            finally {
+              if (saved === undefined) delete emitter[key];
+              else emitter[key] = saved;
             }
           });
-        }
-      } else {
-        emitter.emit("error", err);
+        }]);
+      } catch (error) {
+        emitter.emit("error", error);
       }
-    } catch (syncErr) {
-      if (typeof process !== "undefined" && typeof process.nextTick === "function") {
-        process.nextTick(function () { throw syncErr; });
-      } else {
-        queueMicrotask(function () { throw syncErr; });
-      }
-    }
-  });
-})"#,
+    })"#,
     )?;
-    let args_vec: Vec<Value<'js>> = args.to_vec();
-    handler.call::<_, ()>((this.clone(), ret.clone(), then_val, event.clone(), args_vec))?;
+    handler.call::<_, ()>((this.clone(), ret, event.clone(), args.to_vec()))?;
     Ok(())
 }
 
@@ -1257,22 +1354,22 @@ impl ModuleDef for EventsModule {
             .expect("Can't create EventEmitter constructor");
         EventEmitter::add_event_emitter_prototype(ctx)?;
 
-        let capture_sym = Symbol::new_global(ctx.clone(), "__lexeCaptureRejections")?;
+        let capture_sym = Symbol::new_global(ctx.clone(), "kCapture")?;
         let mut options = rquickjs::context::EvalOptions::default();
         options.filename = Some("node:events".into());
         let ee_factory: Function<'js> = ctx.eval_with_options(
-            r#"(function (nativeCtor, captureSym) {
+            r#"(function (nativeCtor, captureSym, validators) {
   function EventEmitter(options) {
+    if (EventEmitter.usingDomains && this) {
+      Object.defineProperty(this, "domain", {
+        value: process.domain ?? null, writable: true, configurable: true
+      });
+    }
     if (options !== undefined && options !== null && typeof options === "object") {
       const cr = options.captureRejections;
       if (cr !== undefined) {
         if (typeof cr !== "boolean") {
-          const err = new TypeError(
-            'The "options.captureRejections" property must be of type boolean. Received type ' +
-              typeof cr
-          );
-          err.code = "ERR_INVALID_ARG_TYPE";
-          throw err;
+          throw validators.invalidType("options.captureRejections", "of type boolean", cr);
         }
         Object.defineProperty(this, captureSym, {
           value: cr,
@@ -1285,11 +1382,42 @@ impl ModuleDef for EventsModule {
   }
 
   EventEmitter.prototype = nativeCtor.prototype;
+  // Keep the native listener table authoritative. Expose raw once wrappers
+  // and symbol keys on inspection without copying listeners on every emit.
+  const { eventNames, rawListeners } = EventEmitter.prototype;
+  function listenerView() {
+    const map = Object.create(null);
+    for (const key of eventNames.call(this)) {
+      const listeners = rawListeners.call(this, key);
+      map[key] = listeners.length === 1 ? listeners[0] : listeners;
+    }
+    return map;
+  }
+  for (const [name, getter] of [
+    ["_events", listenerView], ["_eventsCount", function () { return eventNames.call(this).length; }],
+  ]) {
+    Object.defineProperty(EventEmitter.prototype, name, {
+      configurable: true, get: getter, set(value) {
+        Object.defineProperty(this, name, { value, configurable: true, writable: true, enumerable: true });
+      },
+    });
+  }
   // Keep the JS dispatch site in listener stacks. Native callbacks alone
   // would attribute an exception in a listener to the caller of emit().
   const dispatch = EventEmitter.prototype.emit;
   const apply = Reflect.apply;
   EventEmitter.prototype.emit = function emit(event) {
+    if (EventEmitter.usingDomains && this.domain && this !== process) {
+      const domain = this.domain;
+      if (event === "error") {
+        if (this.listenerCount(event) > 0) return apply(dispatch, this, arguments);
+        return domain._emitError(this, arguments[1]);
+      }
+      domain.enter();
+      const result = apply(dispatch, this, arguments);
+      domain.exit();
+      return result;
+    }
     return apply(dispatch, this, arguments);
   };
   Object.defineProperty(nativeCtor.prototype, "constructor", {
@@ -1308,12 +1436,7 @@ impl ModuleDef for EventsModule {
     },
     set(value) {
       if (typeof value !== "boolean") {
-        const err = new TypeError(
-          'The "EventEmitter.captureRejections" argument must be of type boolean. Received type ' +
-            typeof value
-        );
-        err.code = "ERR_INVALID_ARG_TYPE";
-        throw err;
+        throw validators.invalidType("EventEmitter.captureRejections", "of type boolean", value);
       }
       defaultCaptureRejections = value;
     },
@@ -1330,6 +1453,8 @@ impl ModuleDef for EventsModule {
     #asyncResource;
     constructor(options) {
       let name;
+      if (new.target !== EventEmitterAsyncResource && options?.name === undefined && typeof options !== "string")
+        options = { ...options, name: new.target.name };
       let triggerAsyncId;
       let requireManualDestroy;
       let eeOpts;
@@ -1364,30 +1489,37 @@ impl ModuleDef for EventsModule {
         arOpts.requireManualDestroy = requireManualDestroy;
       }
       this.#asyncResource = new AsyncResource(name, arOpts);
+      Object.defineProperty(this.#asyncResource, "eventEmitter", { value: this });
+    }
+
+    static #resource(owner) {
+      if (!(#asyncResource in owner))
+        throw new TypeError("Cannot read private member #asyncResource from an object whose class did not declare it");
+      return owner.#asyncResource;
     }
 
     emit(event, ...args) {
-      return this.#asyncResource.runInAsyncScope(
+      return EventEmitterAsyncResource.#resource(this).runInAsyncScope(
         () => super.emit(event, ...args),
         this
       );
     }
 
     emitDestroy() {
-      this.#asyncResource.emitDestroy();
+      EventEmitterAsyncResource.#resource(this).emitDestroy();
       return this;
     }
 
     get asyncId() {
-      return this.#asyncResource.asyncId();
+      return EventEmitterAsyncResource.#resource(this).asyncId();
     }
 
     get triggerAsyncId() {
-      return this.#asyncResource.triggerAsyncId();
+      return EventEmitterAsyncResource.#resource(this).triggerAsyncId();
     }
 
     get asyncResource() {
-      return this.#asyncResource;
+      return EventEmitterAsyncResource.#resource(this);
     }
   }
 
@@ -1404,12 +1536,7 @@ impl ModuleDef for EventsModule {
         const cr = opts.captureRejections;
         if (cr !== undefined) {
           if (typeof cr !== "boolean") {
-            const err = new TypeError(
-              'The "options.captureRejections" property must be of type boolean. Received type ' +
-                typeof cr
-            );
-            err.code = "ERR_INVALID_ARG_TYPE";
-            throw err;
+            throw validators.invalidType("options.captureRejections", "of type boolean", cr);
           }
           Object.defineProperty(this, captureSym, {
             value: cr,
@@ -1429,7 +1556,11 @@ impl ModuleDef for EventsModule {
 })"#,
             options,
         )?;
-        let built: Object<'js> = ee_factory.call((native_ctor, capture_sym))?;
+        let built: Object<'js> = ee_factory.call((
+            native_ctor,
+            capture_sym,
+            lexe_utils::error::validators(ctx)?,
+        ))?;
         let ctor: Function<'js> = built.get("EventEmitter")?;
         let eear_ctor: Function<'js> = built.get("EventEmitterAsyncResource")?;
         let listener_count_fn: Function<'js> = ctor.get("listenerCount")?;
@@ -1494,14 +1625,14 @@ impl ModuleDef for EventsModule {
     let paused = false;
 
     function maybePause() {
-      if (!paused && queue.length >= highWaterMark && typeof emitter.pause === "function") {
+      if (!paused && queue.length > highWaterMark && typeof emitter.pause === "function") {
         paused = true;
         try { emitter.pause(); } catch (_) {}
       }
     }
 
     function maybeResume() {
-      if (paused && queue.length <= lowWaterMark && typeof emitter.resume === "function") {
+      if (paused && queue.length < lowWaterMark && typeof emitter.resume === "function") {
         paused = false;
         try { emitter.resume(); } catch (_) {}
       }
@@ -1605,6 +1736,12 @@ impl ModuleDef for EventsModule {
 
     return {
       [Symbol.asyncIterator]() { return this; },
+      [Symbol.for("nodejs.watermarkData")]: {
+        get size() { return queue.length; },
+        get low() { return lowWaterMark; },
+        get high() { return highWaterMark; },
+        get isPaused() { return paused; },
+      },
       next() {
         if (error) return Promise.reject(error);
         if (queue.length) {
@@ -1706,6 +1843,7 @@ impl ModuleDef for EventsModule {
   }
 
   function getEventListeners(emitter, name) {
+    if (name === undefined && typeof emitter?.addEventListener === "function") return [];
     if (typeof emitter?.listeners === "function") return emitter.listeners(name);
     const targetListeners = emitter?.[Symbol.for("lexe.event.listeners")];
     if (targetListeners) return targetListeners.call(emitter, name);
@@ -1724,8 +1862,22 @@ impl ModuleDef for EventsModule {
     throw invalidType('The "emitter" argument must be an EventEmitter or EventTarget');
   }
 
+  let defaultMaxListeners = 10;
+  Object.defineProperty(EventEmitter, "defaultMaxListeners", {
+    enumerable: true,
+    get: () => defaultMaxListeners,
+    set(value) {
+      if (typeof value !== "number")
+        throw invalidType('The "defaultMaxListeners" argument must be of type number');
+      if (!(value >= 0))
+        throw Object.assign(new RangeError('The value of "defaultMaxListeners" is out of range. It must be a non-negative number. Received ' + String(value)), { code: "ERR_OUT_OF_RANGE" });
+      defaultMaxListeners = value;
+    },
+  });
+
   function setMaxListeners(n = EventEmitter.defaultMaxListeners, ...targets) {
-    if (typeof n !== "number" || n !== n || n < 0) {
+    if (typeof n !== "number") throw invalidType('The "n" argument must be of type number');
+    if (n !== n || n < 0) {
       throw Object.assign(new RangeError('The value of "n" is out of range. It must be a non-negative number. Received ' + n),
                           {code: "ERR_OUT_OF_RANGE"});
     }
@@ -1808,7 +1960,6 @@ impl ModuleDef for EventsModule {
             "captureRejectionSymbol",
             ctx.eval::<Value, _>("Symbol.for('nodejs.rejection')")?,
         )?;
-        ctor.set("defaultMaxListeners", 10i32)?;
         exports.export(
             "errorMonitor",
             ctx.eval::<Value, _>("Symbol.for('events.errorMonitor')")?,
@@ -1832,7 +1983,12 @@ impl ModuleDef for EventsModule {
 
         // Kept on the runtime globals (not on `globalThis`) so prototype methods
         // can read `defaultMaxListeners` / `captureRejections` without threading through Rust.
-        ctx.globals().set("__lexeEventEmitterCtor", ctor.clone())?;
+        ctx.globals().prop(
+            "__lexeEventEmitterCtor",
+            rquickjs::object::Property::from(ctor.clone())
+                .configurable()
+                .writable(),
+        )?;
 
         exports.export(stringify!(EventEmitter), ctor.clone())?;
         exports.export("on", on_static)?;

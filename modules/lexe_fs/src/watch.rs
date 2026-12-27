@@ -149,6 +149,11 @@ impl<'js> FSWatcher<'js> {
             Self::add_event_listener_str(instance.clone(), &ctx, "change", listener, false, false)?;
         }
 
+        let request = lexe_async_hooks::NativeRequest::with_handle(
+            &ctx,
+            "FSEVENTWRAP",
+            instance.clone().into_value().into_object().unwrap(),
+        )?;
         let instance_for_task = instance.clone();
         let mut pending = std::collections::VecDeque::new();
         let ctx_for_task = ctx.clone();
@@ -204,6 +209,7 @@ impl<'js> FSWatcher<'js> {
                                     Some(name) => encoding.encode_path(&ctx_for_task, name)?,
                                     None => Value::new_null(ctx_for_task.clone()),
                                 };
+                                let _scope = request.enter()?;
                                 Self::emit_str(
                                     instance_for_task.clone(),
                                     &ctx_for_task,
@@ -214,6 +220,7 @@ impl<'js> FSWatcher<'js> {
                             },
                             WatchMessage::Error(message) => {
                                 let error = Exception::from_message(ctx_for_task.clone(), &message)?;
+                                let _scope = request.enter()?;
                                 Self::emit_str(
                                     instance_for_task.clone(),
                                     &ctx_for_task,

@@ -9,40 +9,31 @@ use ring::{digest, hmac};
 
 pub struct RingProvider;
 
+// Keep the incremental state, never a copy of the message. Cloning a
+// digest for Hash.copy() must use bounded memory even after a large stream.
 #[derive(Clone)]
 pub enum RingDigestType {
-    Sha1(RingDigest),
-    Sha256(RingDigest),
-    Sha384(RingDigest),
-    Sha512(RingDigest),
-    Md5(RingMd5),
+    Sha(digest::Context),
+    Md5(Md5Hasher),
 }
 
 pub enum RingHmacType {
-    Sha1(RingHmacSha1),
-    Sha256(RingHmacSha256),
-    Sha384(RingHmacSha384),
-    Sha512(RingHmacSha512),
+    Sha(hmac::Context),
+    Md5(::hmac::Hmac<Md5Hasher>),
 }
 
 impl SimpleDigest for RingDigestType {
     fn update(&mut self, data: &[u8]) {
         match self {
-            RingDigestType::Sha1(d) => d.update(data),
-            RingDigestType::Sha256(d) => d.update(data),
-            RingDigestType::Sha384(d) => d.update(data),
-            RingDigestType::Sha512(d) => d.update(data),
-            RingDigestType::Md5(d) => d.update(data),
+            Self::Sha(d) => d.update(data),
+            Self::Md5(d) => Digest::update(d, data),
         }
     }
 
     fn finalize(self) -> Vec<u8> {
         match self {
-            RingDigestType::Sha1(d) => d.finalize(),
-            RingDigestType::Sha256(d) => d.finalize(),
-            RingDigestType::Sha384(d) => d.finalize(),
-            RingDigestType::Sha512(d) => d.finalize(),
-            RingDigestType::Md5(d) => d.finalize(),
+            Self::Sha(d) => d.finish().as_ref().to_vec(),
+            Self::Md5(d) => d.finalize().to_vec(),
         }
     }
 }
@@ -50,99 +41,16 @@ impl SimpleDigest for RingDigestType {
 impl HmacProvider for RingHmacType {
     fn update(&mut self, data: &[u8]) {
         match self {
-            RingHmacType::Sha1(h) => h.update(data),
-            RingHmacType::Sha256(h) => h.update(data),
-            RingHmacType::Sha384(h) => h.update(data),
-            RingHmacType::Sha512(h) => h.update(data),
+            Self::Sha(h) => h.update(data),
+            Self::Md5(h) => ::hmac::Mac::update(h, data),
         }
     }
 
     fn finalize(self) -> Vec<u8> {
         match self {
-            RingHmacType::Sha1(h) => h.finalize(),
-            RingHmacType::Sha256(h) => h.finalize(),
-            RingHmacType::Sha384(h) => h.finalize(),
-            RingHmacType::Sha512(h) => h.finalize(),
+            Self::Sha(h) => h.sign().as_ref().to_vec(),
+            Self::Md5(h) => ::hmac::Mac::finalize(h).into_bytes().to_vec(),
         }
-    }
-}
-
-// Simple wrapper for Ring digest
-#[derive(Clone)]
-pub struct RingDigest {
-    algorithm: &'static digest::Algorithm,
-    data: Vec<u8>,
-}
-
-impl RingDigest {
-    fn new(algorithm: &'static digest::Algorithm) -> Self {
-        Self {
-            algorithm,
-            data: Vec::new(),
-        }
-    }
-}
-
-impl SimpleDigest for RingDigest {
-    fn update(&mut self, data: &[u8]) {
-        self.data.extend_from_slice(data);
-    }
-
-    fn finalize(self) -> Vec<u8> {
-        digest::digest(self.algorithm, &self.data).as_ref().to_vec()
-    }
-}
-
-// MD5 wrapper
-#[derive(Clone)]
-pub struct RingMd5(Md5Hasher);
-
-impl SimpleDigest for RingMd5 {
-    fn update(&mut self, data: &[u8]) {
-        Digest::update(&mut self.0, data);
-    }
-
-    fn finalize(self) -> Vec<u8> {
-        self.0.finalize().to_vec()
-    }
-}
-
-// HMAC implementations
-pub struct RingHmacSha1(hmac::Context);
-pub struct RingHmacSha256(hmac::Context);
-pub struct RingHmacSha384(hmac::Context);
-pub struct RingHmacSha512(hmac::Context);
-
-impl HmacProvider for RingHmacSha1 {
-    fn update(&mut self, data: &[u8]) {
-        self.0.update(data);
-    }
-    fn finalize(self) -> Vec<u8> {
-        self.0.sign().as_ref().to_vec()
-    }
-}
-impl HmacProvider for RingHmacSha256 {
-    fn update(&mut self, data: &[u8]) {
-        self.0.update(data);
-    }
-    fn finalize(self) -> Vec<u8> {
-        self.0.sign().as_ref().to_vec()
-    }
-}
-impl HmacProvider for RingHmacSha384 {
-    fn update(&mut self, data: &[u8]) {
-        self.0.update(data);
-    }
-    fn finalize(self) -> Vec<u8> {
-        self.0.sign().as_ref().to_vec()
-    }
-}
-impl HmacProvider for RingHmacSha512 {
-    fn update(&mut self, data: &[u8]) {
-        self.0.update(data);
-    }
-    fn finalize(self) -> Vec<u8> {
-        self.0.sign().as_ref().to_vec()
     }
 }
 
@@ -151,35 +59,30 @@ impl CryptoProvider for RingProvider {
     type Hmac = RingHmacType;
 
     fn digest(&self, algorithm: HashAlgorithm) -> Self::Digest {
-        match algorithm {
-            HashAlgorithm::Md5 => RingDigestType::Md5(RingMd5(Md5Hasher::new())),
-            HashAlgorithm::Sha1 => {
-                RingDigestType::Sha1(RingDigest::new(&digest::SHA1_FOR_LEGACY_USE_ONLY))
-            },
-            HashAlgorithm::Sha256 => RingDigestType::Sha256(RingDigest::new(&digest::SHA256)),
-            HashAlgorithm::Sha384 => RingDigestType::Sha384(RingDigest::new(&digest::SHA384)),
-            HashAlgorithm::Sha512 => RingDigestType::Sha512(RingDigest::new(&digest::SHA512)),
-        }
+        let algorithm = match algorithm {
+            HashAlgorithm::Md5 => return RingDigestType::Md5(Md5Hasher::new()),
+            HashAlgorithm::Sha1 => &digest::SHA1_FOR_LEGACY_USE_ONLY,
+            HashAlgorithm::Sha256 => &digest::SHA256,
+            HashAlgorithm::Sha384 => &digest::SHA384,
+            HashAlgorithm::Sha512 => &digest::SHA512,
+        };
+        RingDigestType::Sha(digest::Context::new(algorithm))
     }
 
     fn hmac(&self, algorithm: HashAlgorithm, key: &[u8]) -> Self::Hmac {
-        match algorithm {
+        use ::hmac::KeyInit;
+        let algorithm = match algorithm {
             HashAlgorithm::Md5 => {
-                panic!("HMAC-MD5 not supported by Ring provider");
+                return RingHmacType::Md5(
+                    ::hmac::Hmac::new_from_slice(key).expect("HMAC accepts keys of any length"),
+                )
             },
-            HashAlgorithm::Sha1 => RingHmacType::Sha1(RingHmacSha1(hmac::Context::with_key(
-                &hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key),
-            ))),
-            HashAlgorithm::Sha256 => RingHmacType::Sha256(RingHmacSha256(hmac::Context::with_key(
-                &hmac::Key::new(hmac::HMAC_SHA256, key),
-            ))),
-            HashAlgorithm::Sha384 => RingHmacType::Sha384(RingHmacSha384(hmac::Context::with_key(
-                &hmac::Key::new(hmac::HMAC_SHA384, key),
-            ))),
-            HashAlgorithm::Sha512 => RingHmacType::Sha512(RingHmacSha512(hmac::Context::with_key(
-                &hmac::Key::new(hmac::HMAC_SHA512, key),
-            ))),
-        }
+            HashAlgorithm::Sha1 => hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+            HashAlgorithm::Sha256 => hmac::HMAC_SHA256,
+            HashAlgorithm::Sha384 => hmac::HMAC_SHA384,
+            HashAlgorithm::Sha512 => hmac::HMAC_SHA512,
+        };
+        RingHmacType::Sha(hmac::Context::with_key(&hmac::Key::new(algorithm, key)))
     }
 
     fn ecdsa_sign(

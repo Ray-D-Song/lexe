@@ -15,6 +15,38 @@ use std::sync::{Arc, LazyLock, Mutex};
 use lexe_utils::driver_poll;
 use tokio::sync::{mpsc, Notify};
 
+// A self-directed signal can be sent in the last synchronous turn. Only
+// wait for signals with a live OS watcher; registering a listener alone
+// must never prevent natural exit. Unix may coalesce identical signals.
+#[cfg(unix)]
+static WATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(unix)]
+static SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(unix)]
+fn record_delivery(signal: i32) {
+    if let Some(mask) = 1u64.checked_shl(signal as u32) {
+        SENT.fetch_or(mask & WATCHED.load(Ordering::Acquire), Ordering::AcqRel);
+    }
+}
+
+#[cfg(unix)]
+pub async fn finish_self_signals() {
+    if SENT.load(Ordering::Acquire) == 0 || has_pending_signal() {
+        return;
+    }
+    // A host can block a signal independently of the JS listener. Do not
+    // strand process exit in that case.
+    if tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        SIGNAL_WAKE.notified(),
+    )
+    .await
+    .is_err()
+    {
+        SENT.store(0, Ordering::Release);
+    }
+}
+
 static SIGNAL_BRIDGE_STARTED: AtomicBool = AtomicBool::new(false);
 static PENDING_SIGNALS: LazyLock<Mutex<VecDeque<String>>> =
     LazyLock::new(|| Mutex::new(VecDeque::new()));
@@ -34,7 +66,14 @@ pub fn has_pending_signal() -> bool {
 
 /// Pop every signal that arrived since the last event-loop turn.
 pub fn take_pending_signals() -> Vec<String> {
-    PENDING_SIGNALS.lock().unwrap().drain(..).collect()
+    let names: Vec<String> = PENDING_SIGNALS.lock().unwrap().drain(..).collect();
+    #[cfg(unix)]
+    for name in &names {
+        if let Some(number) = lexe_utils::signals::signal_from_str(name) {
+            SENT.fetch_and(!(1u64 << number), Ordering::AcqRel);
+        }
+    }
+    names
 }
 
 // File writes already report EFBIG. Without a handler the kernel can
@@ -67,7 +106,11 @@ pub async fn install(
                 let names = listeners.read().unwrap();
                 names.contains(&name) || names.contains("signal")
             };
-            if !handled && !ignored_by_default(&name) && name != "SIGUSR2" {
+            #[cfg(feature = "base")]
+            let snapshot = name == "SIGUSR2" && crate::diagnostics_cli::snapshot_signal();
+            #[cfg(not(feature = "base"))]
+            let snapshot = false;
+            if !handled && !ignored_by_default(&name) && !snapshot {
                 lexe_process::lifecycle::terminate_by_default(&name);
             }
             PENDING_SIGNALS.lock().unwrap().push_back(name);
@@ -77,7 +120,10 @@ pub async fn install(
     });
 
     #[cfg(unix)]
-    spawn_unix_listeners(tx.clone(), interactive)?;
+    {
+        spawn_unix_listeners(tx.clone(), interactive)?;
+        lexe_process::observe_self_signals(record_delivery);
+    }
     #[cfg(windows)]
     if !interactive {
         spawn_ctrl_c_listener(tx.clone())?;
@@ -99,6 +145,9 @@ fn spawn_unix_listeners(
         tx: mpsc::UnboundedSender<String>,
     ) -> std::io::Result<()> {
         let mut stream = signal(kind)?;
+        if let Some(number) = lexe_utils::signals::signal_from_str(name) {
+            WATCHED.fetch_or(1u64 << number, Ordering::Release);
+        }
         tokio::spawn(async move {
             while stream.recv().await.is_some() {
                 if tx.send(name.into()).is_err() {
@@ -116,10 +165,8 @@ fn spawn_unix_listeners(
         return Ok(());
     }
 
-    #[cfg(feature = "base")]
-    if crate::diagnostics_cli::snapshot_signal() {
-        forward(SignalKind::user_defined2(), "SIGUSR2", tx.clone())?;
-    }
+    // SIGUSR2 is also a user signal when heap snapshots are disabled.
+    forward(SignalKind::user_defined2(), "SIGUSR2", tx.clone())?;
     forward(SignalKind::user_defined1(), "SIGUSR1", tx.clone())?;
     forward(SignalKind::interrupt(), "SIGINT", tx.clone())?;
     forward(SignalKind::terminate(), "SIGTERM", tx.clone())?;

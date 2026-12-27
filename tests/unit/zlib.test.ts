@@ -359,6 +359,33 @@ describe("unzip, crc32, streaming controls, and zlib options", () => {
     expect(Buffer.concat(out).toString()).toBe(plain);
   });
 
+  it("stops on a pipe destroyed by its first write after end", async () => {
+    const { Writable } = await import("node:stream");
+    const source = defaultImport.createGzip({ chunkSize: 64 });
+    let writes = 0;
+    const sink = new Writable({
+      write(_chunk, _encoding, done) {
+        writes++;
+        source.destroy();
+        setImmediate(done);
+      },
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        sink.on("error", reject);
+        source.on("error", reject);
+        source.once("close", resolve);
+        source.end(Buffer.alloc(1024 * 1024));
+        source.pipe(sink);
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(writes).toBe(1);
+    } finally {
+      source.destroy();
+      sink.destroy();
+    }
+  });
+
   it("changes the active compressor when params switches away from level zero", async () => {
     const zlib = defaultImport as unknown as typeof import("node:zlib");
     const enc = zlib.createDeflate({ level: 0 });
@@ -454,5 +481,50 @@ describe("unzip, crc32, streaming controls, and zlib options", () => {
     expect(toClose.bytesWritten).toBe(3);
     expect(zlib.Z_SYNC_FLUSH).toBe(zlib.constants.Z_SYNC_FLUSH);
     expect(zlib.Z_DEFAULT_COMPRESSION).toBe(zlib.constants.Z_DEFAULT_COMPRESSION);
+  });
+});
+
+describe("zlib constructor, output and finalization contracts", () => {
+  const zlib = defaultImport as any;
+
+  it("validates one-shot and stream arguments before processing any input", () => {
+    expect(zlib.Deflate() instanceof zlib.Deflate).toBe(true);
+    expect(Object.isFrozen(zlib.constants)).toBe(true);
+    for (const invoke of [
+      () => zlib.gzip("text"),
+      () => zlib.crc32(null),
+      () => zlib.inflateSync([]),
+      () => zlib.Deflate({ chunkSize: "128" }),
+      () => zlib.Gunzip({ objectMode: true }).write({}),
+    ]) {
+      expect(invoke).toThrow(TypeError);
+    }
+    expect(() => zlib.createGzip({ windowBits: 0 })).toThrow(RangeError);
+    expect(() => zlib.createBrotliCompress({ params: { 1: 5, "01": 4 } })).toThrow(RangeError);
+    const compressed = zlib.gzipSync("abcdef");
+    expect(zlib.gunzipSync(compressed.subarray(0, -4), {
+      windowBits: 0, finishFlush: zlib.constants.Z_SYNC_FLUSH,
+    }).toString()).toBe("abcdef");
+    expect(() => zlib.gunzipSync(compressed.subarray(0, -4))).toThrow();
+  });
+
+  it("ends on a trailing suffix, counts only decoded bytes and respects chunkSize", async () => {
+    const input = Buffer.alloc(8192, 97);
+    for (const [encode, decode] of [["deflate", "Inflate"], ["brotliCompress", "BrotliDecompress"]]) {
+      const packed = zlib[encode + "Sync"](input);
+      const stream = zlib["create" + decode]({ chunkSize: 256, readableHighWaterMark: 128 });
+      const chunks: Buffer[] = [];
+      const done = new Promise<void>((resolve, reject) => {
+        stream.on("end", resolve);
+        stream.on("error", reject);
+      });
+      stream.write(Buffer.concat([packed, Buffer.from("next")]));
+      stream.on("data", (chunk: Buffer) => chunks.push(chunk));
+      await done;
+      expect(stream.bytesWritten).toBe(packed.length);
+      expect(chunks.every(c => c.length <= 256)).toBe(true);
+      expect(Buffer.concat(chunks)).toEqual(input);
+      stream.destroy();
+    }
   });
 });

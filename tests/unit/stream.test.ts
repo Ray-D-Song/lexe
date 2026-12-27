@@ -126,13 +126,15 @@ describe("stream state predicates and helpers", () => {
 
   it("get/setDefaultHighWaterMark use object and byte modes", async () => {
     const S = await import("node:stream");
-    expect(S.getDefaultHighWaterMark()).toBe(16384);
+    const getDefault = S.getDefaultHighWaterMark as (objectMode?: boolean) => number;
+    expect(getDefault()).toBe(process.platform === "win32" ? 16 * 1024 : 64 * 1024);
     expect(S.getDefaultHighWaterMark(true)).toBe(16);
 
     S.setDefaultHighWaterMark(true, 32);
     expect(S.getDefaultHighWaterMark(true)).toBe(32);
+    expect(new S.Readable({ objectMode: true }).readableHighWaterMark).toBe(32);
     // Bytes mode is unaffected by the object-mode change.
-    expect(S.getDefaultHighWaterMark()).toBe(16384);
+    expect(getDefault()).toBe(process.platform === "win32" ? 16 * 1024 : 64 * 1024);
     S.setDefaultHighWaterMark(true, 16);
   });
 
@@ -270,4 +272,75 @@ describe("destroy() without an argument", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(suppressedCalls).toBe(0);
   });
+});
+
+it("aborts a readable when the default async iterator exits early", async () => {
+  const { Readable } = await import("node:stream");
+  const source = Readable.from([1, 2]);
+  const failure = new Promise<Error>((resolve) => source.once("error", resolve));
+  for await (const value of source) {
+    expect(value).toBe(1);
+    break;
+  }
+  expect(source.destroyed).toBe(true);
+  expect(((await failure) as NodeJS.ErrnoException).code).toBe("ABORT_ERR");
+});
+
+it("disposes an unfinished writable with an abort and preserves independent failures", async () => {
+  const { Writable, Readable } = await import("node:stream");
+  const write = new Writable();
+  await write[Symbol.asyncDispose]();
+  expect(write.destroyed).toBe(true);
+  expect(write.errored?.name).toBe("AbortError");
+  const source = new Readable({ destroy(_, callback) { callback(new Error("cleanup failed")); } });
+  await expect(source[Symbol.asyncDispose]()).rejects.toThrow("cleanup failed");
+});
+
+it("resumes after handing a prefix from once(readable) to a data listener", async () => {
+  const input = new defaultImport.PassThrough();
+  const output: Buffer[] = [];
+  const end = new Promise<void>((resolve, reject) => {
+    input.once("error", reject);
+    input.once("end", resolve);
+    input.once("readable", () => {
+      input.unshift(input.read(1));
+      input.on("data", (chunk) => output.push(chunk));
+    });
+  });
+  input.end("stream");
+  await end;
+  expect(Buffer.concat(output).toString()).toBe("stream");
+});
+
+it("stops pulling through transforms when a synchronous write fails and waits for teardown", async () => {
+  const { Readable, PassThrough, Writable, promises } = await import("node:stream");
+  const error = new Error("sink rejected data");
+  let extraReads = 0;
+  let failed = false;
+  const events: string[] = [];
+  const source = new Readable({
+    read() {
+      if (failed) extraReads++;
+      this.push(extraReads < 20 ? "chunk" : null);
+    },
+    destroy(reason, done) {
+      setImmediate(() => {
+        events.push("source closed");
+        done(reason);
+      });
+    },
+  });
+  const sink = new Writable({
+    write(_chunk, _encoding, done) {
+      failed = true;
+      done(error);
+      events.push("write returned");
+    },
+  });
+  sink.on("error", () => events.push("error"));
+  const failure = await promises.pipeline(source, new PassThrough(), new PassThrough(), sink)
+    .then(() => undefined, reason => reason);
+  expect(failure).toBe(error);
+  expect(extraReads).toBe(0);
+  expect(events).toEqual(["write returned", "error", "source closed"]);
 });

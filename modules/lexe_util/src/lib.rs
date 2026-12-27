@@ -13,7 +13,7 @@ use rquickjs::{
     module::{Declarations, Exports, ModuleDef},
     object::Property,
     prelude::Rest,
-    qjs, ArrayBuffer, Class, Ctx, Exception, Function, Object, Result, Symbol, Value,
+    ArrayBuffer, Class, Ctx, Function, Object, Result, Symbol, Value,
 };
 use std::collections::HashMap;
 use text_decoder::TextDecoder;
@@ -397,8 +397,9 @@ fn get_or_create_types_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 /// `getSystemErrorName`/`getSystemErrorMessage` reject non-negative codes with
 /// `ERR_OUT_OF_RANGE`; `MIMEType` lowercases type/subtype but keeps parameter
 /// case, and `toString()` drops the space after `;`.
-const UTIL_EXTRAS_JS: &str = r#"(function () {
+const UTIL_EXTRAS_JS: &str = r#"(function (validators) {
   "use strict";
+  const {invalidType,outOfRange}=validators;
 
   // --- MIME ---------------------------------------------------------------
   const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -406,6 +407,7 @@ const UTIL_EXTRAS_JS: &str = r#"(function () {
   const MIME_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
   function invalidMime(part) {
     const error = new TypeError("Invalid MIME " + part);
+    Object.defineProperty(error, "toString", { value() { return this.name + " [" + this.code + "]: " + this.message; }, configurable: true, writable: true });
     error.code = "ERR_INVALID_MIME_SYNTAX";
     return error;
   }
@@ -469,8 +471,8 @@ const UTIL_EXTRAS_JS: &str = r#"(function () {
       if (slash === -1) {
         throw invalidMime("type");
       }
-      const type = essence.slice(0, slash).trim().toLowerCase();
-      const subtype = essence.slice(slash + 1).trim().toLowerCase();
+      const type = essence.slice(0, slash).replace(/^[\t \n\r]+/, "").toLowerCase();
+      const subtype = essence.slice(slash + 1).replace(/[\t \n\r]+$/, "").toLowerCase();
       if (!TOKEN.test(type) || !TOKEN.test(subtype)) {
         throw invalidMime("type");
       }
@@ -627,57 +629,92 @@ const UTIL_EXTRAS_JS: &str = r#"(function () {
   }
 
   // --- diff ---------------------------------------------------------------
-  // Port of Node's `internal/util/inspect.diff`: a Myers-free simple LCS walk
-  // that emits `[operation, text]` pairs, which is the documented shape.
+  // A linear-space LCS split keeps large diffs from allocating a matrix of
+  // string lengths. String inputs are indexed as UTF-16 code units.
   function diff(actual, expected) {
-    if (actual === expected) return [[0, actual]];
-    const actualLines = String(actual).split(/(\n)/);
-    const expectedLines = String(expected).split(/(\n)/);
-
-    // Longest common subsequence table over lines.
-    const rows = actualLines.length + 1;
-    const cols = expectedLines.length + 1;
-    const lcs = new Array(rows);
-    for (let i = 0; i < rows; i++) lcs[i] = new Int32Array(cols);
-    for (let i = actualLines.length - 1; i >= 0; i--) {
-      for (let j = expectedLines.length - 1; j >= 0; j--) {
-        lcs[i][j] = actualLines[i] === expectedLines[j]
-          ? lcs[i + 1][j + 1] + 1
-          : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
-      }
+    function validate(name, v) {
+      if (typeof v === "string") return;
+      if (!Array.isArray(v)) throw invalidType(name, "of type string", v);
+      for (let i=0; i<v.length; i++)
+        if (typeof v[i] !== "string") throw invalidType(name+"["+i+"]", "of type string", v[i]);
     }
-
+    validate("actual", actual);
+    validate("expected", expected);
     const result = [];
-    let i = 0;
-    let j = 0;
-    while (i < actualLines.length && j < expectedLines.length) {
-      if (actualLines[i] === expectedLines[j]) {
-        result.push([0, actualLines[i]]);
-        i++;
-        j++;
-      } else if (lcs[i + 1][j] >= lcs[i][j + 1]) {
-        result.push([1, actualLines[i]]);
-        i++;
-      } else {
-        result.push([-1, expectedLines[j]]);
-        j++;
+    if (actual === expected) return result;
+    function score(start, stop, b, n, step) {
+      const row = new Uint32Array(n+1);
+      for (let i=start; i!==stop; i+=step) {
+        let prev = 0;
+        for (let j=1; j<=n; j++) {
+          const old = row[j];
+          row[j] = actual[i] === expected[b + (j-1)*step] ? prev+1 : Math.max(old,row[j-1]);
+          prev = old;
+        }
       }
+      return row;
     }
-    while (i < actualLines.length) result.push([1, actualLines[i++]]);
-    while (j < expectedLines.length) result.push([-1, expectedLines[j++]]);
+    function split(lo, mid, hi, b, n) {
+      const left = score(lo, mid, b, n, 1);
+      const right = score(hi-1, mid-1, b+n-1, n, -1);
+      let best = -1, at = b;
+      for(let j=0; j<=n; ++j) {
+        const size = left[j] + right[n-j];
+        if(size>best) {best=size;at=b+j;}
+      }
+      return at;
+    }
+    function walk(a, end, b, stop) {
+      while (a<end && b<stop && actual[a]===expected[b]) {
+        result.push([0,actual[a++]]);
+        ++b;
+      }
+      const tail=end;
+      while (a<end && b<stop && actual[end-1]===expected[stop-1]) {--end;--stop;}
+      if (end-a>1 && b<stop) {
+        const mid=a+Math.floor((end-a)/2);
+        const pivot=split(a,mid,end,b,stop-b);
+        walk(a,mid,b,pivot);
+        walk(mid,end,pivot,stop);
+      } else {
+        if (a<end && b<stop) {
+          const pos=expected.indexOf(actual[a],b);
+          if(pos>=b && pos<stop){
+            while(b<pos) result.push([-1,expected[b++]]);
+            result.push([0,actual[a++]]);
+            ++b;
+          }
+        }
+        while(a<end) result.push([1,actual[a++]]);
+        while(b<stop) result.push([-1,expected[b++]]);
+      }
+      for(let i=end;i<tail;i++)result.push([0,actual[i]]);
+    }
+    walk(0,actual.length,0,expected.length);
     return result;
   }
 
   // --- call sites ---------------------------------------------------------
-  function getCallSites(frames) {
-    const limit = frames === undefined ? 10 : frames;
+  function getCallSites(frames, options) {
+    if (frames !== null && typeof frames === "object" && !Array.isArray(frames) && options === undefined) {
+      options=frames;
+      frames=undefined;
+    }
+    if (frames === undefined) frames=10;
+    if (typeof frames !== "number") throw invalidType("frameCount","of type number",frames);
+    if (!(frames >= 1 && frames <= 200)) throw outOfRange("frameCount",">= 1 && <= 200",frames);
+    if(options !== undefined && (!options || typeof options!=="object" || Array.isArray(options)))
+      throw invalidType("options","of type object",options);
+    if(options?.sourceMap !== undefined && typeof options.sourceMap !== "boolean")
+      throw invalidType("options.sourceMap","of type boolean",options.sourceMap);
+    const limit=Math.trunc(frames);
     const previousLimit = Error.stackTraceLimit;
     Error.stackTraceLimit = limit + 2;
     // Capture a plain stack rather than using `captureStackTrace(holder, fn)`:
     // the filtered form trims everything up to `fn`, and since this helper is
     // the innermost frame it would leave nothing at all.
-    const stack = new Error().stack || "";
-    Error.stackTraceLimit = previousLimit;
+    let stack;
+    try { stack = new Error().stack || ""; } finally { Error.stackTraceLimit = previousLimit; }
     const sites = [];
     const lines = stack.split("\n");
     for (let i = 1; i < lines.length; i++) {
@@ -686,9 +723,17 @@ const UTIL_EXTRAS_JS: &str = r#"(function () {
       if (!match) continue;
       // Skip this helper's own frame.
       if (match[1] === "getCallSites" || match[1] === "getCallSite") continue;
-      const scriptName = match[2];
-      const lineNumber = Number(match[3]);
-      const column = Number(match[4]);
+      let scriptName = match[2];
+      let lineNumber = Number(match[3]);
+      let column = Number(match[4]);
+      if ((options?.sourceMap ?? process.sourceMapsEnabled) && !/^(?:lexe:|node:|\[eval\])/.test(scriptName)) {
+        const origin = process.getBuiltinModule("module")?.findSourceMap(scriptName)?.findOrigin(lineNumber, column);
+        if (origin?.fileName) {
+          scriptName = origin.fileName.startsWith("file:") ? process.getBuiltinModule("url").fileURLToPath(origin.fileName) : origin.fileName;
+          lineNumber = origin.lineNumber;
+          column = origin.columnNumber;
+        }
+      }
       sites.push({
         functionName: match[1] || "<anonymous>",
         scriptName,
@@ -702,8 +747,13 @@ const UTIL_EXTRAS_JS: &str = r#"(function () {
     return sites;
   }
 
-  function getCallSite(frames) {
-    return getCallSites(frames);
+  let warnedSite = false;
+  function getCallSite(...args) {
+    if (!warnedSite) {
+      warnedSite=true;
+      process.emitWarning("The `util.getCallSite` API has been renamed to `util.getCallSites()`.", "ExperimentalWarning");
+    }
+    return getCallSites(...args);
   }
 
   function isArray(ar) {
@@ -829,6 +879,7 @@ const UTIL_EXTRAS_JS: &str = r#"(function () {
 
   // --- _extend ------------------------------------------------------------
   function _extend(target, source) {
+    if (source === null || typeof source !== "object") return target;
     for (const key of Object.keys(source)) target[key] = source[key];
     return target;
   }
@@ -850,7 +901,7 @@ const UTIL_EXTRAS_JS: &str = r#"(function () {
     callbackify,
     _extend,
   };
-})()"#;
+})"#;
 
 /// Add `inspect.colors`, `inspect.styles` and `inspect.defaultOptions`.
 ///
@@ -884,7 +935,7 @@ fn attach_inspect_metadata<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result
     showProxy: false,
     maxArrayLength: 100,
     maxStringLength: 10000,
-    breakLength: 128,
+    breakLength: 80,
     compact: 3,
     sorted: false,
     getters: false,
@@ -904,7 +955,10 @@ fn attach_inspect_metadata<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result
 
 /// `MIMEType` / `MIMEParams`, plus the `util` entries that were missing.
 fn install_util_extras<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result<()> {
-    let extras: Object = ctx.eval(UTIL_EXTRAS_JS)?;
+    let validators = lexe_utils::error::validators(ctx)?;
+    let extras: Object = ctx
+        .eval::<Function, _>(UTIL_EXTRAS_JS)?
+        .call((validators,))?;
     for name in [
         "MIMEType",
         "MIMEParams",
@@ -929,19 +983,35 @@ fn install_util_extras<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result<()>
 }
 
 fn create_deprecate<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
-    // Phase 1: identity wrapper with Node-compatible TypeError on bad args.
-    // Runtime deprecation warnings are intentionally not emitted yet.
-    ctx.eval(
-        r#"(function () {
+    ctx.eval::<Function, _>(
+        r#"(function ({ invalidType, validateFunction }) {
+  const warned = new Set();
+  const proc = globalThis.process;
   return function deprecate(fn, message, code) {
-    if (typeof fn !== "function") {
-      throw new TypeError('The "fn" argument must be of type function. Received type ' + typeof fn);
+    validateFunction(fn,"fn");
+    if (code !== undefined && typeof code !== "string") {
+      throw invalidType("code","of type string",code);
     }
-    // Keep this, arguments, return value, and function identity unchanged.
-    return fn;
+    if (proc?.noDeprecation) return fn;
+    let seen = false;
+    function deprecated(...args) {
+      if (!seen) {
+        seen=true;
+        if (code === undefined || !warned.has(code)) {
+          if (code !== undefined) warned.add(code);
+          proc?.emitWarning(message,"DeprecationWarning",code,deprecated);
+        }
+      }
+      if (new.target) return Reflect.construct(fn,args,new.target);
+      return Reflect.apply(fn,this,args);
+    }
+    Object.setPrototypeOf(deprecated,fn);
+    if (fn.prototype) deprecated.prototype=fn.prototype;
+    return deprecated;
   };
-})()"#,
-    )
+})"#,
+    )?
+    .call((lexe_utils::error::validators(ctx)?,))
 }
 
 /// States for the dotenv / `util.parseEnv` state machine (Node 24.3).
@@ -1193,34 +1263,28 @@ pub fn parse_env_content(content: &str) -> HashMap<String, String> {
     store
 }
 
-fn parse_env_js<'js>(ctx: Ctx<'js>, content: Value<'js>) -> Result<Object<'js>> {
-    let content = content.as_string().ok_or_else(|| {
-        let ty = if content.is_null() {
-            "null".to_string()
-        } else if content.is_undefined() {
-            "undefined".to_string()
-        } else if content.is_bool() {
-            "boolean".to_string()
-        } else if content.as_number().is_some() {
-            "number".to_string()
-        } else if content.is_object() {
-            "object".to_string()
-        } else {
-            "unknown".to_string()
-        };
-        Exception::throw_type(
-            &ctx,
-            &format!("The \"content\" argument must be of type string. Received type {ty}"),
-        )
-    })?;
+fn parse_env_js<'js>(
+    ctx: Ctx<'js>,
+    content: rquickjs::prelude::Opt<Value<'js>>,
+) -> Result<Object<'js>> {
+    let value = content.0.as_ref();
+    let content = value
+        .and_then(Value::as_string)
+        .ok_or_else(|| lexe_utils::error::invalid_arg(&ctx, "content", "string", value))?;
     let content = content.to_string()?;
     let pairs = parse_env_content(&content);
 
-    // Null-prototype object (Object.create(null)).
     let obj = Object::new(ctx.clone())?;
-    obj.set_prototype(None)?;
     for (k, v) in pairs {
-        obj.set(k, v)?;
+        if k != "__proto__" {
+            obj.prop(
+                k,
+                rquickjs::object::Property::from(v)
+                    .enumerable()
+                    .configurable()
+                    .writable(),
+            )?;
+        }
     }
     Ok(obj)
 }
@@ -1604,50 +1668,7 @@ fn create_style_text<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
     )
 }
 
-/// Map QuickJS predefined `JSClassID` values (`quickjs.c`) to canonical internal tags.
-fn internal_tag_for_value(value: &Value<'_>) -> &'static str {
-    let class_id = unsafe { qjs::JS_GetClassID(value.as_raw()) };
-    match class_id {
-        4 => "Number",
-        5 => "String",
-        6 => "Boolean",
-        7 => "Symbol",
-        8 | 9 => "Arguments",
-        10 => "Date",
-        11 => "Module",
-        17 => "GeneratorFunction",
-        19 => "RegExp",
-        20 => "ArrayBuffer",
-        21 => "SharedArrayBuffer",
-        22 => "Uint8ClampedArray",
-        23 => "Int8Array",
-        24 => "Uint8Array",
-        25 => "Int16Array",
-        26 => "Uint16Array",
-        27 => "Int32Array",
-        28 => "Uint32Array",
-        29 => "BigInt64Array",
-        30 => "BigUint64Array",
-        31 => "Float16Array",
-        32 => "Float32Array",
-        33 => "Float64Array",
-        34 => "DataView",
-        35 => "BigInt",
-        36 => "Map",
-        37 => "Set",
-        38 => "WeakMap",
-        39 => "WeakSet",
-        44 => "Map Iterator",
-        45 => "Set Iterator",
-        49 => "Generator",
-        51 => "Proxy",
-        52 => "Promise",
-        55 => "AsyncFunction",
-        59 => "AsyncGeneratorFunction",
-        60 => "AsyncGenerator",
-        _ => "",
-    }
-}
+use lexe_utils::class::internal_tag_for_value;
 
 fn install_type_predicates(ctx: &Ctx<'_>) -> Result<()> {
     let globals = ctx.globals();

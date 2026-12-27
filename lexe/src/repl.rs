@@ -37,7 +37,11 @@ async fn process_input(ctx: &Ctx<'_>, input: &str, tty: bool) -> String {
     match async {
         let promise = ctx.eval_with_options::<Promise, _>(input.as_bytes(), options)?;
         let future = promise.into_future::<Object>();
-        let value = future.await?.get(PredefinedAtom::Value)?;
+        let value: rquickjs::Value = future.await?.get(PredefinedAtom::Value)?;
+        if value.is_string() {
+            use crate::base::libs::logging::{format_inspect, FormatOptions};
+            return format_inspect(ctx, value, &mut FormatOptions::new(ctx, tty, true)?);
+        }
         format_values(ctx, Rest(vec![value]), tty, true)
     }
     .await
@@ -62,6 +66,19 @@ impl Drop for RawMode {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
     }
+}
+
+/// Explicit -i also supports a pipe. Read one line at a time so that a
+/// parent waiting for the next prompt need not close its writing end.
+pub(crate) async fn run_piped(ctx: &AsyncContext) -> Result<(), Error> {
+    ctx.with(|ctx| {
+        ctx.eval::<(), _>(r#"
+          process.stdout.write('Welcome to Node.js ' + process.version + '.\nType ".help" for more information.\n');
+          require('node:repl').start({ useGlobal: true, terminal: false, breakEvalOnSigint: true,
+            [Symbol.for('lexe.repl.standalone')]: true })
+            .once('exit', () => process.stdin.unref());
+        "#)
+    }).await
 }
 
 pub(crate) async fn run_repl(ctx: &AsyncContext) -> Result<(), Error> {
@@ -273,7 +290,7 @@ mod tests {
                 BasePrimordials::init(&ctx).unwrap();
                 let output = process_input(&ctx, "throw new Error('err')", false).await;
 
-                assert_eq!(output, "Error: err\n  at <eval> (eval_script:1:10)");
+                assert_eq!(output, "Error: err\n  at <eval> (eval_script:1:7)");
 
                 let output = process_input(&ctx, "Promise.reject(1)", false).await;
 

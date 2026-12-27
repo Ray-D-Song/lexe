@@ -36,7 +36,20 @@ const ASSERT_EXPORTS: &[&str] = &[
 fn build_assert<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let mut options = rquickjs::context::EvalOptions::default();
     options.filename = Some("node:assert".into());
-    ctx.eval_with_options(ASSERT_JS, options)
+    let factory: rquickjs::Function = ctx.eval_with_options(ASSERT_JS, options)?;
+    let plain = rquickjs::Function::new(ctx.clone(), |value: Value| {
+        unsafe extern "C" {
+            fn JS_LexePlainTypedArray(obj: rquickjs::qjs::JSValue) -> std::ffi::c_int;
+        }
+        // SAFETY: QuickJS checks the class before accessing the live
+        // object's shape. No getters, allocations or ownership transfer.
+        unsafe { JS_LexePlainTypedArray(value.as_raw()) != 0 }
+    })?;
+    let equal = rquickjs::Function::new(
+        ctx.clone(),
+        |a: rquickjs::TypedArray<u8>, b: rquickjs::TypedArray<u8>| a.as_bytes() == b.as_bytes(),
+    )?;
+    factory.call((plain, equal))
 }
 
 fn declare_assert_exports(declare: &Declarations) -> Result<()> {

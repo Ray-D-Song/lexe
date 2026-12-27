@@ -15,15 +15,35 @@ use rquickjs::{
     qjs, Ctx, Error, Exception, Function, JsLifetime, Module, Object, Result, Value,
 };
 
+/// The CLI's watch child reports loaded files. Embedders install no observer.
+static LOADED: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+pub fn observe_loaded_files(observer: fn(&str)) {
+    let _ = LOADED.set(observer);
+}
+
+fn file_loaded(specifier: &str) {
+    if let Some(observer) = LOADED.get() {
+        observer(
+            specifier
+                .trim_start_matches(crate::CJS_IMPORT_PREFIX)
+                .trim_start_matches(crate::CJS_LOADER_PREFIX),
+        );
+    }
+}
+
 pub mod compile_cache;
 mod current_module;
 pub mod extensions;
 pub mod facade;
+pub(crate) mod hooks;
 pub mod import_load;
 pub mod loader;
 pub mod register_worker;
 mod require;
 pub mod resolver;
+#[cfg(feature = "vm")]
+mod shadow;
 pub mod ts_strip;
 
 use crate::CJS_IMPORT_PREFIX;
@@ -68,6 +88,9 @@ impl ModuleNames<'_> {
 
     pub fn get_list(&self) -> HashSet<String> {
         let mut list = self.ordinary.clone();
+        if list.contains("util") {
+            list.insert("sys".into());
+        }
         for name in &self.enabled_node_only {
             list.insert(format!("node:{name}"));
         }
@@ -78,6 +101,9 @@ impl ModuleNames<'_> {
     }
 
     pub fn is_builtin(&self, request: &str) -> bool {
+        if matches!(request, "sys" | "node:sys") {
+            return self.ordinary.contains("util");
+        }
         let request = request.trim_end_matches('/');
         if let Some(bare) = request.strip_prefix("node:") {
             if self.disabled_node_only.contains(bare) {
@@ -110,6 +136,9 @@ impl ModuleNames<'_> {
     }
 
     pub fn resolve_builtin(&self, request: &str) -> Option<String> {
+        if matches!(request, "sys" | "node:sys") && self.ordinary.contains("util") {
+            return Some("util".into());
+        }
         let request = request.trim_end_matches('/');
         if let Some(bare) = request.strip_prefix("node:") {
             if self.disabled_node_only.contains(bare) {
@@ -139,6 +168,10 @@ pub struct RequireState<'js> {
     pub exports: HashMap<Rc<str>, Value<'js>>,
     pub progress: HashMap<Rc<str>, Object<'js>>,
     pub current_module: Option<Object<'js>>,
+    pub requiring_esm: HashSet<Rc<str>>,
+    #[cfg(feature = "process")]
+    pub(super) warned_typescript: [bool; 2],
+    pub(super) warned_typeless: HashSet<Box<str>>,
 }
 
 unsafe impl<'js> JsLifetime<'js> for RequireState<'js> {
@@ -154,8 +187,11 @@ struct Hook<'js> {
 #[derive(JsLifetime)]
 pub struct ModuleHookState<'js> {
     next_id: u64,
+    dispatch: Option<Function<'js>>,
     hook_ids: Vec<u64>,
+    initializing_builtin: bool,
     hooks: Vec<Hook<'js>>,
+    imported_cjs: Option<rquickjs::Symbol<'js>>,
     pub worker: Option<register_worker::HooksWorkerClient>,
 }
 
@@ -169,8 +205,11 @@ impl ModuleHookState<'_> {
     fn new() -> Self {
         Self {
             next_id: 1,
+            dispatch: None,
             hook_ids: Vec::new(),
+            initializing_builtin: false,
             hooks: Vec::new(),
+            imported_cjs: None,
             worker: None,
         }
     }
@@ -180,6 +219,11 @@ impl ModuleHookState<'_> {
 pub(crate) struct ModuleCache<'js> {
     pub(crate) esm: HashMap<Rc<str>, Module<'js>>,
     pub(crate) next_inline: u64,
+    pub(crate) hook_formats: HashMap<String, String>,
+    // Successful file resolutions are scoped to the requesting module.
+    pub(crate) esm_resolutions: HashMap<Box<str>, HashMap<Box<str>, Rc<str>>>,
+    pub(crate) load_errors: HashMap<Rc<str>, Value<'js>>,
+    pub(crate) cjs_lexer: Option<Function<'js>>,
 }
 
 unsafe impl<'js> JsLifetime<'js> for ModuleCache<'js> {
@@ -188,7 +232,11 @@ unsafe impl<'js> JsLifetime<'js> for ModuleCache<'js> {
 
 pub struct ModuleModule;
 
-fn is_builtin(ctx: Ctx<'_>, name: String) -> Result<bool> {
+fn is_builtin(ctx: Ctx<'_>, name: rquickjs::function::Opt<Value<'_>>) -> Result<bool> {
+    let Some(name) = name.0.as_ref().and_then(Value::as_string) else {
+        return Ok(false);
+    };
+    let name = name.to_string()?;
     let module_names = ctx
         .userdata::<ModuleNames>()
         .ok_or_else(|| Exception::throw_reference(&ctx, "is_builtin is not supported"))?;
@@ -388,65 +436,42 @@ pub fn shutdown_context_state<'js>(ctx: &Ctx<'js>) -> Result<()> {
         }
     }
 
-    let _: usize = ctx.eval(
-        r#"
-        (() => {
-            try {
-                const req = globalThis.require;
-                if (req?.cache) {
-                    for (const key of Object.keys(req.cache)) {
-                        const entry = req.cache[key];
-                        if (entry?.exports) {
-                            for (const exportKey of Object.keys(entry.exports)) {
-                                try {
-                                    entry.exports[exportKey] = undefined;
-                                } catch (_err) {
-                                    // ignore non-configurable export properties
-                                }
-                            }
-                            entry.exports = null;
-                        }
-                        if (entry) {
-                            try {
-                                entry.children = [];
-                            } catch (_err) {
-                                // ignore read-only children
-                            }
-                            try {
-                                entry.parent = null;
-                            } catch (_err) {
-                                // ignore read-only parent
-                            }
-                        }
-                        delete req.cache[key];
-                    }
+    // Only the module tables are ours. Never walk or mutate user exports
+    // during teardown. Their properties may be accessors or proxy traps, and
+    // the application can replace require, Object.keys or iterator methods.
+    if let Some(binding) = ctx.userdata::<RefCell<facade::ModuleFacadeState>>() {
+        let tables = {
+            let state = binding.borrow();
+            [state.cache.clone(), state.extensions.clone()]
+        };
+        for table in tables {
+            let keys: Vec<_> = table.keys::<rquickjs::Atom>().collect::<Result<_>>()?;
+            for key in keys {
+                if table.remove(key).is_err() {
+                    // A non-configurable property is released with the table.
+                    ctx.catch();
                 }
-                if (req?.extensions) {
-                    for (const key of Object.keys(req.extensions)) {
-                        delete req.extensions[key];
-                    }
-                }
-                globalThis.require = undefined;
-                globalThis.module = undefined;
-                globalThis.exports = undefined;
-            } catch (_err) {
-                // Best-effort: require may already be torn down during N-API shutdown.
             }
-            return 0;
-        })()
-        "#,
-    )?;
+        }
+    }
+    let global = ctx.globals();
+    for key in ["require", "module", "exports"] {
+        if global.remove(key).is_err() {
+            ctx.catch();
+        }
+    }
 
     if let Some(binding) = ctx.userdata::<RefCell<RequireState>>() {
         let mut state = binding.borrow_mut();
         state.cache.clear();
         state.exports.clear();
         state.progress.clear();
+        state.requiring_esm.clear();
         state.current_module = None;
     }
 
     if let Some(binding) = ctx.userdata::<RefCell<ModuleCache>>() {
-        binding.borrow_mut().esm.clear();
+        *binding.borrow_mut() = ModuleCache::default();
     }
 
     compile_cache::flush_dirty_to_disk(false);
@@ -454,6 +479,7 @@ pub fn shutdown_context_state<'js>(ctx: &Ctx<'js>) -> Result<()> {
     if let Some(binding) = ctx.userdata::<RefCell<ModuleHookState>>() {
         let worker_opt = {
             let mut state = binding.borrow_mut();
+            state.dispatch = None;
             state.hook_ids.clear();
             state.hooks.clear();
             state.worker.take()
@@ -571,7 +597,13 @@ pub fn init(ctx: &Ctx) -> Result<()> {
         None,
     )?;
     module_instance.prop("exports", exports_accessor)?;
-    globals.prop("module", module_instance)?;
+    // Script-level lexical declarations may shadow the CommonJS globals.
+    globals.prop(
+        "module",
+        rquickjs::object::Property::from(module_instance)
+            .configurable()
+            .writable(),
+    )?;
     globals.prop("exports", exports_accessor)?;
 
     Ok(())

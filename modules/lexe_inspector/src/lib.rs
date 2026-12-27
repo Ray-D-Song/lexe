@@ -1,20 +1,26 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-//! In-process Node `inspector` memory profiling; no remote debugger endpoint.
-//!
-//! `url()` remains undefined. Session implements only in-process HeapProfiler
-//! operations; unsupported protocol domains return ERR_INSPECTOR_NOT_AVAILABLE.
+//! In-process memory profiling plus discovery of an opt-in CLI endpoint.
+//! Session remains local and supports a subset of the HeapProfiler domain.
 
 use lexe_utils::module::{export_default, ModuleInfo};
 use rquickjs::{
     module::{Declarations, Exports, ModuleDef},
     prelude::Func,
-    Ctx, Function, Result, Undefined, Value,
+    Ctx, Function, IntoJs, Result, Value,
 };
 
-/// Always `undefined`: Lexe has not started a Node Inspector endpoint.
-fn url(ctx: Ctx<'_>) -> Result<Value<'_>> {
-    Ok(Undefined.into_value(ctx))
+#[derive(rquickjs::JsLifetime)]
+struct Endpoint(String);
+
+pub fn set_url(ctx: &Ctx<'_>, endpoint: String) {
+    let _ = ctx.store_userdata(Endpoint(endpoint));
+}
+
+fn url<'js>(ctx: Ctx<'js>) -> Result<Value<'js>> {
+    ctx.userdata::<Endpoint>()
+        .map(|s| s.0.clone())
+        .into_js(&ctx)
 }
 
 const SESSION_JS: &str = r#"(function () {

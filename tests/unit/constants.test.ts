@@ -136,3 +136,10 @@ it("require('constants') does not depend on user-overridable Object.isExtensible
     Object.isExtensible = original;
   }
 });
+
+it("keeps the selected cipher list on crypto.constants and the core default on both modules", () => {
+  expect("defaultCipherList" in constants).toBe(false);
+  const cryptoConstants = require("node:crypto").constants;
+  expect(cryptoConstants.defaultCoreCipherList).toBe(defaultCoreCipherList);
+  expect(cryptoConstants.defaultCipherList).toBe(require("node:tls").DEFAULT_CIPHERS);
+});

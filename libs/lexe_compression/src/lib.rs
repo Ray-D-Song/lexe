@@ -80,6 +80,16 @@ pub mod brotli {
         BrotliEncoder::new(r)
     }
 
+    pub fn encoder_with_quality<R: BufRead>(r: R, level: u8) -> std::io::Result<BrotliEncoder<R>> {
+        use brotlic::{BrotliEncoderOptions, Quality};
+        let quality = Quality::new(level).map_err(|err| std::io::Error::other(err.to_string()))?;
+        let encoder = BrotliEncoderOptions::new()
+            .quality(quality)
+            .build()
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        Ok(BrotliEncoder::with_encoder(encoder, r))
+    }
+
     pub fn decoder<R: BufRead>(r: R) -> BrotliDecoder<R> {
         BrotliDecoder::new(r)
     }
@@ -93,6 +103,10 @@ pub mod brotli {
 
     pub fn encoder<R: Read>(r: R) -> BrotliEncoder<R> {
         BrotliEncoder::new(r, 8_096, 11, 22)
+    }
+
+    pub fn encoder_with_quality<R: Read>(r: R, level: u8) -> std::io::Result<BrotliEncoder<R>> {
+        Ok(BrotliEncoder::new(r, 8_096, u32::from(level), 22))
     }
 
     pub fn decoder<R: Read>(r: R) -> BrotliDecoder<R> {

@@ -51,6 +51,52 @@ fn main() -> StdResult<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Bake the same immutable startup scripts into every VM in this build.
+/// Their bytecode is independent of the user's environment and heap.
+fn generate_startup_snapshot(out_dir: &str, ctx: &Context) -> StdResult<(), Box<dyn Error>> {
+    use rquickjs::qjs;
+    use std::ffi::CString;
+
+    let mut data = b"LXSTART\x01".to_vec();
+    data.extend_from_slice(&0u32.to_le_bytes());
+    for path in ["src/global_properties.js", "src/rejections.js"] {
+        rerun_if_changed!(path);
+        let source = CString::new(fs::read(path)?)?;
+        let script = ctx.with(|ctx| unsafe {
+            let raw = ctx.as_raw().as_ptr();
+            let flags = qjs::JS_EVAL_TYPE_GLOBAL
+                | qjs::JS_EVAL_FLAG_STRICT
+                | qjs::JS_EVAL_FLAG_COMPILE_ONLY;
+            let compiled = qjs::JS_Eval(
+                raw,
+                source.as_ptr(),
+                source.as_bytes().len() as qjs::size_t,
+                c"eval_script".as_ptr(),
+                flags as i32,
+            );
+            if qjs::JS_IsException(compiled) {
+                return Err(format!("Error compiling {path}: {:?}", ctx.catch()));
+            }
+            let mut len = 0;
+            let ptr =
+                qjs::JS_WriteObject(raw, &mut len, compiled, qjs::JS_WRITE_OBJ_BYTECODE as i32);
+            qjs::JS_FreeValue(raw, compiled);
+            if ptr.is_null() {
+                return Err(format!("Error serializing {path}: {:?}", ctx.catch()));
+            }
+            let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+            qjs::js_free(raw, ptr.cast());
+            Ok(bytes)
+        })?;
+        if data.len() == 12 {
+            data[8..].copy_from_slice(&u32::try_from(script.len())?.to_le_bytes());
+        }
+        data.extend_from_slice(&script);
+    }
+    fs::write(Path::new(out_dir).join("snapshot.blob"), data)?;
+    Ok(())
+}
+
 fn generate_bytecode_cache(out_dir: &str) -> StdResult<(), Box<dyn Error>> {
     let resolver = (DummyResolver,);
     let loader = (DummyLoader,);
@@ -59,6 +105,7 @@ fn generate_bytecode_cache(out_dir: &str) -> StdResult<(), Box<dyn Error>> {
     rt.set_loader(resolver, loader);
     let ctx = Context::full(&rt)?;
 
+    generate_startup_snapshot(out_dir, &ctx)?;
     let bytecode_cache_path = Path::new(&out_dir).join("bytecode_cache.rs");
     let mut bytecode_cache_file = BufWriter::new(File::create(bytecode_cache_path)?);
 

@@ -180,6 +180,48 @@ describe("dns and dns/promises Node.js parity", () => {
     expect(() => resolver.setLocalAddress("::1", "::2")).toThrow(TypeError);
   });
 
+  it("takes a sparse server list once and shares changes only within an isolate", async () => {
+    const resolver = new DP.Resolver();
+    const list = ["127.0.0.1", , "", "192.0.2.8"];
+    Object.defineProperty(list, 2, { get() {
+      list.length = 3;
+      return "::1";
+    } });
+    resolver.setServers(list);
+    expect(resolver.getServers()).toEqual(["127.0.0.1", "::1"]);
+    expect(() => resolver.setServers(["127.0.0.1", null])).toThrow('"servers[1]"');
+    expect(resolver.getServers()).toEqual(["127.0.0.1", "::1"]);
+
+    const { Worker } = await import("node:worker_threads");
+    const before = [D.getServers(), D.getDefaultResultOrder()];
+    const worker = new Worker(`
+      const dns = require("node:dns");
+      dns.setServers(["192.0.2.33"]);
+      dns.setDefaultResultOrder("ipv6first");
+      require("node:worker_threads").parentPort.postMessage([
+        dns.promises.getServers(), dns.promises.getDefaultResultOrder()
+      ]);
+    `, { eval: true });
+    const outcome = await new Promise((resolve, reject) => {
+      worker.once("message", resolve);
+      worker.once("error", reject);
+    });
+    expect(outcome).toEqual([["192.0.2.33"], "ipv6first"]);
+    expect([D.getServers(), D.getDefaultResultOrder()]).toEqual(before);
+  });
+
+  it("validates promise arguments synchronously and completes empty lookups asynchronously", async () => {
+    expect(() => DP.lookup({}, {})).toThrow(TypeError);
+    expect(() => DP.lookupService("127.0.0.1", -1)).toThrow(RangeError);
+    expect(() => DP.lookup("localhost", { hints: -1 })).toThrow(TypeError);
+    expect(await DP.lookup(null)).toEqual({ address: null, family: 4 });
+    expect(await DP.lookup("", { all: true })).toEqual([]);
+    let synchronous = true;
+    const result = new Promise(resolve => D.lookup(null, 6, (...args: unknown[]) => resolve([synchronous, ...args])));
+    synchronous = false;
+    expect(await result).toEqual([false, null, null, 6]);
+  });
+
   it("supports getDefaultResultOrder / setDefaultResultOrder and lookup hints", async () => {
     const prevOrder = D.getDefaultResultOrder();
     try {
@@ -323,11 +365,11 @@ describe("dns and dns/promises Node.js parity", () => {
         );
       } else if (qtype === 6) {
         const tail = Buffer.alloc(20);
-        tail.writeUInt32BE(20261125, 0);
+        tail.writeUInt32BE(0xfedcba98, 0);
         tail.writeInt32BE(3600, 4);
         tail.writeInt32BE(600, 8);
         tail.writeInt32BE(86400, 12);
-        tail.writeUInt32BE(300, 16);
+        tail.writeUInt32BE(0x80000000, 16);
         const rdata = Buffer.concat([
           encodeDomainName("ns1.mock.test"),
           encodeDomainName("admin.mock.test"),
@@ -430,11 +472,11 @@ describe("dns and dns/promises Node.js parity", () => {
       expect(await rp.resolveSoa("example.test")).toEqual({
         nsname: "ns1.mock.test",
         hostmaster: "admin.mock.test",
-        serial: 20261125,
+        serial: 0xfedcba98,
         refresh: 3600,
         retry: 600,
         expire: 86400,
-        minttl: 300,
+        minttl: 0x80000000,
       });
       expect(await rp.resolveNaptr("example.test")).toEqual([
         {

@@ -55,6 +55,7 @@ unsafe impl Send for ContextMeta {}
 #[derive(JsLifetime, Trace)]
 #[rquickjs::class]
 struct CustomImportBinding<'js> {
+    missing_flag: bool,
     callback: Function<'js>,
     referencing: Value<'js>,
 }
@@ -87,6 +88,8 @@ pub struct RuntimeVmState {
     promise_unwrap_helper: qjs::JSValue,
     module_unwrap_fn: Option<qjs::JSValue>,
     next_context_id: u64,
+    warned_measure: bool,
+    warned_loader: bool,
     next_module_id: u64,
     child_contexts: HashMap<u64, ContextMeta>,
     child_ctx_ptrs: HashMap<usize, bool>,
@@ -159,7 +162,13 @@ pub fn ensure_runtime_state(ctx: &Ctx<'_>) -> Result<*mut qjs::JSRuntime> {
                 dontContextify: Symbol("vm_context_no_contextify"),
                 defaultLoader: Symbol("vm_dynamic_import_main_context_default"),
                 objectProto: Object.prototype,
-                promiseUnwrap: (res, unwrapFn) => unwrapFn ? Promise.resolve(res).then(unwrapFn) : Promise.resolve(res),
+                promiseUnwrap: (res, unwrapFn, sourcePhase) => {
+                    const promise = Promise.resolve(res);
+                    if (sourcePhase) return promise.then(() => {
+                        throw new SyntaxError("Source phase import object is not defined for module");
+                    });
+                    return unwrapFn ? promise.then(unwrapFn) : promise;
+                },
             };
         })()"#,
     )?;
@@ -204,6 +213,8 @@ pub fn ensure_runtime_state(ctx: &Ctx<'_>) -> Result<*mut qjs::JSRuntime> {
             promise_unwrap_helper,
             module_unwrap_fn: None,
             next_context_id: 1,
+            warned_measure: false,
+            warned_loader: false,
             next_module_id: 0,
             child_contexts: HashMap::new(),
             child_ctx_ptrs: HashMap::new(),
@@ -396,8 +407,15 @@ pub fn move_port_to_context_js<'js>(
         .map_err(|_| unsafe { transfer_exception(meta.raw_ctx, &ctx) })?;
     let bridge_raw = into_raw_value(bridge);
     let bridge_in_target: Value = unsafe { Value::from_raw(target_ctx.clone(), bridge_raw) };
+    // A vm sandbox has no global DOMException. Construct a clone error
+    // using its native class so the prototype chain belongs to that realm.
+    fn clone_error<'js>(ctx: Ctx<'js>, message: String) -> Result<Value<'js>> {
+        lexe_utils::error::new_dom_exception(&ctx, &message, "DataCloneError")
+    }
+    let clone_error = Function::new(target_ctx.clone(), clone_error)
+        .map_err(|_| unsafe { transfer_exception(meta.raw_ctx, &ctx) })?;
     let port_val: Value = factory
-        .call((bridge_in_target,))
+        .call((bridge_in_target, clone_error))
         .map_err(|_| unsafe { transfer_exception(meta.raw_ctx, &ctx) })?;
     let port_raw = into_raw_value(port_val);
     Ok(unsafe { Value::from_raw(ctx, port_raw) })
@@ -580,7 +598,7 @@ pub fn create_context_with_prefix<'js>(
     option_prefix: &str,
 ) -> Result<Value<'js>> {
     let rt = ensure_runtime_state(ctx)?;
-    let opts = parse_create_context_options(ctx, options, option_prefix)?;
+    let opts = parse_create_context_options(ctx, options.clone(), option_prefix)?;
 
     let (sandbox, is_dont_contextify) = match context_object {
         None => (Object::new(ctx.clone())?.into_value(), false),
@@ -602,13 +620,44 @@ pub fn create_context_with_prefix<'js>(
         },
     };
 
+    // Indirect eval has no referencing script. Its loader belongs to the
+    // context itself, even when eval is invoked by a later promise job.
+    let import = if option_prefix.is_empty() {
+        if let Some(options) = options.as_ref().and_then(Value::as_object) {
+            let option = options.get("importModuleDynamically")?;
+            let spec = parse_dynamic_import_option(
+                ctx,
+                &option,
+                &sandbox,
+                "options.importModuleDynamically",
+            )?;
+            Some(import_binding(ctx, spec, true)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let child_raw = unsafe { qjs::JS_NewContext(rt) };
     let Some(child_nonnull) = NonNull::new(child_raw) else {
         return Err(Error::Allocation);
     };
     let child_ctx = unsafe { Ctx::from_raw(child_nonnull) };
 
-    if let Err(err) = install_child_globals(&child_ctx, opts.codegen_wasm) {
+    let install = install_child_globals(&child_ctx, opts.codegen_wasm).and_then(|()| {
+        if let Some(binding) = import {
+            let host = unsafe { qjs::JS_GetContextHostData(child_raw) };
+            if unsafe { qjs::JS_IsException(host) } {
+                return Err(Error::Exception);
+            }
+            let host = unsafe { Value::from_raw(ctx.clone(), host) };
+            host.as_object()
+                .ok_or(Error::Unknown)?
+                .set("vmImport", binding)?;
+        }
+        Ok(())
+    });
+    if let Err(err) = install {
         let transferred = if matches!(err, Error::Exception) {
             unsafe { transfer_exception(child_raw, ctx) }
         } else {
@@ -686,7 +735,7 @@ pub fn create_context_with_prefix<'js>(
     Ok(returned_obj)
 }
 
-fn install_child_globals(child_ctx: &Ctx<'_>, codegen_wasm: bool) -> Result<()> {
+pub(crate) fn install_child_globals(child_ctx: &Ctx<'_>, codegen_wasm: bool) -> Result<()> {
     lexe_utils::atomics::install(child_ctx)?;
     #[cfg(feature = "lexe_intl")]
     lexe_intl::init(child_ctx)?;
@@ -694,6 +743,8 @@ fn install_child_globals(child_ctx: &Ctx<'_>, codegen_wasm: bool) -> Result<()> 
     // sandbox. Create the functions inside this realm, with no host references.
     child_ctx.eval::<(), _>(r#"(() => {
         delete globalThis[Symbol.toStringTag];
+        for (const key of ["performance", "queueMicrotask", "DOMException", "atob", "btoa", "InternalError"])
+            delete globalThis[key];
         const makeConsole = () => {
             const sink = {};
             for (const name of [
@@ -800,7 +851,7 @@ fn install_proxy_global<'parent, 'child>(
     host_proto_raw: qjs::JSValue,
 ) -> Result<qjs::JSValue> {
     let setup_res: Result<Function<'child>> = child_ctx.eval(
-        r#"(function __lexe_vm_setup(rawGlobal, sandbox, hostObjectProto) {
+        r#"(function __lexe_vm_setup(rawGlobal, sandbox, hostObjectProto, host) {
             const childObjectProto = Object.prototype;
             const ChildSet = Set;
             const setHas = Set.prototype.has;
@@ -827,6 +878,11 @@ fn install_proxy_global<'parent, 'child>(
                 return null;
             }
 
+            const declarations = new ChildSet();
+            host.vmBinding = (key, declare) => {
+                if (declare) setAdd.call(declarations, key);
+                return !declare && findSandboxProtoOwner(key) !== null;
+            };
             let proxy;
             proxy = new Proxy(rawGlobal, {
                 get(target, prop, receiver) {
@@ -835,7 +891,8 @@ fn install_proxy_global<'parent, 'child>(
                         return rawDesc.value;
                     }
                     if (hasOwn(sandbox, prop)) {
-                        return rGet(sandbox, prop, receiver === proxy ? sandbox : receiver);
+                        const value = rGet(sandbox, prop, receiver === proxy ? sandbox : receiver);
+                        return value === sandbox ? proxy : value;
                     }
                     if (rawDesc) {
                         if (rawDesc.get || rawDesc.set) {
@@ -845,7 +902,8 @@ fn install_proxy_global<'parent, 'child>(
                     }
                     const owner = findSandboxProtoOwner(prop);
                     if (owner !== null) {
-                        return rGet(owner, prop, receiver === proxy ? sandbox : receiver);
+                        const value = rGet(owner, prop, receiver === proxy ? sandbox : receiver);
+                        return value === sandbox ? proxy : value;
                     }
                     return rGet(rawGlobal, prop, receiver === proxy ? rawGlobal : receiver);
                 },
@@ -861,9 +919,6 @@ fn install_proxy_global<'parent, 'child>(
                 },
                 has(target, prop) {
                     if (hasOwn(sandbox, prop) || hasOwn(rawGlobal, prop)) {
-                        return true;
-                    }
-                    if (findSandboxProtoOwner(prop) !== null) {
                         return true;
                     }
                     return rHas(rawGlobal, prop);
@@ -904,6 +959,16 @@ fn install_proxy_global<'parent, 'child>(
                 deleteProperty(target, prop) {
                     const rawDesc = rDesc(rawGlobal, prop);
                     if (rawDesc && !rawDesc.configurable) {
+                        return false;
+                    }
+                    if (setHas.call(declarations, prop)) {
+                        // Deleting the outer property must not erase the
+                        // realm's non-deletable var binding.
+                        const desc = rDesc(sandbox, prop);
+                        if (desc && desc.configurable) {
+                            rDel(sandbox, prop);
+                            rDef(rawGlobal, prop, { ...desc, configurable: false });
+                        }
                         return false;
                     }
                     let ok = true;
@@ -997,7 +1062,12 @@ fn install_proxy_global<'parent, 'child>(
         )
     };
 
-    let res = setup_fn.call::<_, Value<'child>>((raw_global_val, sb_dup, proto_dup));
+    let host = unsafe { qjs::JS_GetContextHostData(child_raw) };
+    if unsafe { qjs::JS_IsException(host) } {
+        return Err(unsafe { transfer_exception(child_raw, parent_ctx) });
+    }
+    let host = unsafe { Value::from_raw(child_ctx.clone(), host) };
+    let res = setup_fn.call::<_, Value<'child>>((raw_global_val, sb_dup, proto_dup, host));
     match res {
         Ok(proxy_val) => Ok(into_raw_value(proxy_val)),
         Err(Error::Exception) => Err(unsafe { transfer_exception(child_raw, parent_ctx) }),
@@ -1030,12 +1100,36 @@ pub fn drain_child_microtasks_if_needed(
     }
 }
 
+fn warn_experimental(
+    ctx: &Ctx<'_>,
+    feature: &str,
+    slot: fn(&mut RuntimeVmState) -> &mut bool,
+) -> Result<()> {
+    let rt = ensure_runtime_state(ctx)?;
+    {
+        let mut states = runtime_states().lock().unwrap();
+        let state = states.get_mut(&(rt as usize)).ok_or(Error::Unknown)?;
+        if std::mem::replace(slot(state), true) {
+            return Ok(());
+        }
+    }
+    if let Some(process) = ctx.globals().get::<_, Option<Object>>("process")? {
+        if let Some(warn) = process.get::<_, Option<Function>>("emitWarning")? {
+            let message =
+                format!("vm.{feature} is an experimental feature and might change at any time");
+            warn.call::<_, ()>((This(process), message, "ExperimentalWarning"))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn measure_memory_js<'js>(ctx: Ctx<'js>, options: Opt<Value<'js>>) -> Result<Value<'js>> {
     measure_memory_impl(ctx, options.0)
 }
 
 pub fn measure_memory_impl<'js>(ctx: Ctx<'js>, options: Option<Value<'js>>) -> Result<Value<'js>> {
     let rt = ensure_runtime_state(&ctx)?;
+    warn_experimental(&ctx, "measureMemory", |state| &mut state.warned_measure)?;
     let mut mode = "summary".to_string();
     let mut eager = false;
 
@@ -1096,18 +1190,51 @@ pub fn measure_memory_impl<'js>(ctx: Ctx<'js>, options: Option<Value<'js>>) -> R
     let usage = unsafe { usage.assume_init() };
     let estimate = (usage.memory_used_size.max(0)) as f64;
 
-    let make_mem = |ctx: &Ctx<'js>, est: f64| -> Result<Object<'js>> {
+    let make_mem = |est: f64, shared: f64| -> Result<Object<'js>> {
         let obj = Object::new(ctx.clone())?;
         obj.set("jsMemoryEstimate", est)?;
-        obj.set("jsMemoryRange", vec![est, est])?;
+        obj.set("jsMemoryRange", vec![est, est + shared])?;
         Ok(obj)
     };
 
     let result = Object::new(ctx.clone())?;
-    result.set("total", make_mem(&ctx, estimate)?)?;
+    result.set("total", make_mem(estimate, 0.0)?)?;
     if mode == "detailed" {
-        result.set("current", make_mem(&ctx, estimate)?)?;
-        result.set("other", Vec::<Value<'js>>::new())?;
+        let mut realms = vec![ctx.as_raw().as_ptr()];
+        {
+            let states = runtime_states().lock().unwrap();
+            let state = states.get(&(rt as usize)).ok_or(Error::Unknown)?;
+            if state.main_ctx.0 != realms[0] {
+                realms.push(state.main_ctx.0);
+            }
+            let mut children: Vec<_> = state.child_contexts.iter().collect();
+            children.sort_unstable_by_key(|(id, _)| **id);
+            for (_, child) in children {
+                if child.raw_ctx != realms[0] && child.alive.load(Ordering::Acquire) {
+                    realms.push(child.raw_ctx);
+                }
+            }
+        }
+        let mut sizes = vec![0_i64; realms.len()];
+        // All contexts remain rooted in RuntimeVmState. The native scan
+        // neither runs user code nor takes the VM registry lock.
+        if !unsafe {
+            qjs::JS_ComputeRealmSizes(
+                rt,
+                realms.as_ptr(),
+                realms.len() as qjs::size_t,
+                sizes.as_mut_ptr(),
+            )
+        } {
+            return Err(Error::Allocation);
+        }
+        let shared = (estimate - sizes.iter().sum::<i64>() as f64).max(0.0);
+        result.set("current", make_mem(sizes[0] as f64, shared)?)?;
+        let other = sizes[1..]
+            .iter()
+            .map(|n| make_mem(*n as f64, shared))
+            .collect::<Result<Vec<_>>>()?;
+        result.set("other", other)?;
     }
     let wasm = Object::new(ctx.clone())?;
     wasm.set("code", 0.0_f64)?;
@@ -1148,17 +1275,28 @@ pub fn parse_dynamic_import_option<'js>(
 
 // The bytecode owns the callback and its referrer. Both participate in GC,
 // including the cycle when compileFunction is itself the referrer.
-pub fn import_binding<'js>(ctx: &Ctx<'js>, spec: DynamicImportSpec<'js>) -> Result<Value<'js>> {
+pub fn import_binding<'js>(
+    ctx: &Ctx<'js>,
+    spec: DynamicImportSpec<'js>,
+    require_flag: bool,
+) -> Result<Value<'js>> {
     ensure_runtime_state(ctx)?;
     match spec {
         DynamicImportSpec::Missing => Ok(Value::new_null(ctx.clone())),
-        DynamicImportSpec::MainContextDefaultLoader => Ok(Value::new_bool(ctx.clone(), true)),
+        DynamicImportSpec::MainContextDefaultLoader => {
+            warn_experimental(ctx, "USE_MAIN_CONTEXT_DEFAULT_LOADER", |state| {
+                &mut state.warned_loader
+            })?;
+            Ok(Value::new_bool(ctx.clone(), true))
+        },
         DynamicImportSpec::Custom {
             callback,
             referencing,
         } => Ok(Class::instance(
             ctx.clone(),
             CustomImportBinding {
+                missing_flag: require_flag
+                    && !lexe_process::has_exec_flag("--experimental-vm-modules"),
                 callback,
                 referencing,
             },
@@ -1251,6 +1389,7 @@ unsafe extern "C" fn vm_dynamic_import_hook(
     binding: qjs::JSValue,
     specifier: qjs::JSValue,
     attributes: qjs::JSValue,
+    source_phase: bool,
     loader_ctx: *mut *mut qjs::JSContext,
     opaque: *mut c_void,
 ) -> qjs::JSValue {
@@ -1260,6 +1399,18 @@ unsafe extern "C" fn vm_dynamic_import_hook(
     let custom = binding
         .as_object()
         .and_then(Class::<CustomImportBinding>::from_object);
+    if custom
+        .as_ref()
+        .is_some_and(|binding| binding.borrow().missing_flag)
+    {
+        let err = crate::errors::make_coded_error(
+            &caller_ctx,
+            crate::errors::ErrorKind::TypeError,
+            Some("ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING_FLAG"),
+            "A dynamic import callback was invoked without --experimental-vm-modules",
+        );
+        return qjs::JS_Throw(ctx, into_raw_value(err));
+    }
     let action = {
         let states = runtime_states().lock().unwrap();
         let Some(state) = states.get(&(rt as usize)) else {
@@ -1338,12 +1489,20 @@ unsafe extern "C" fn vm_dynamic_import_hook(
             }
 
             let ufn_arg = module_unwrap_fn.unwrap_or(qjs::JS_UNDEFINED);
-            let mut wrap_args = [res, ufn_arg];
+            let mut wrap_args = [
+                res,
+                ufn_arg,
+                if source_phase {
+                    qjs::JS_TRUE
+                } else {
+                    qjs::JS_FALSE
+                },
+            ];
             let wrapped = qjs::JS_Call(
                 cb_ctx,
                 promise_unwrap_helper,
                 qjs::JS_UNDEFINED,
-                2,
+                3,
                 wrap_args.as_mut_ptr(),
             );
             qjs::JS_FreeValue(cb_ctx, res);

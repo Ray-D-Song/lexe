@@ -1,7 +1,10 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Node-compatible `createCipheriv` and `createDecipheriv` (`aes-{128,192,256}-{gcm,cbc,ctr}`).
+//! Node-compatible `createCipheriv` and `createDecipheriv`.
+
+mod packet;
+mod wrap;
 
 use aes::{
     cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit, KeyIvInit, StreamCipher},
@@ -24,33 +27,84 @@ use crate::key_object::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CipherMode {
     Gcm,
+    Ccm,
+    Ocb,
     Cbc,
+    Ecb,
     Ctr,
+    Kw,
+    Kwp,
     ChaCha20Poly1305,
 }
 
 #[derive(Clone, Copy)]
 struct CipherSpec {
-    bits: usize,
     mode: CipherMode,
+    bits: usize,
+    nid: i32,
+    name: &'static str,
+    alias: &'static str,
 }
-
-fn parse_cipher_spec(alg: &str) -> std::result::Result<CipherSpec, String> {
-    let lower = alg.trim().to_ascii_lowercase();
-    let (bits, mode) = match lower.as_str() {
-        "aes-128-gcm" => (128, CipherMode::Gcm),
-        "aes-192-gcm" => (192, CipherMode::Gcm),
-        "aes-256-gcm" => (256, CipherMode::Gcm),
-        "aes-128-cbc" => (128, CipherMode::Cbc),
-        "aes-192-cbc" => (192, CipherMode::Cbc),
-        "aes-256-cbc" => (256, CipherMode::Cbc),
-        "aes-128-ctr" => (128, CipherMode::Ctr),
-        "aes-192-ctr" => (192, CipherMode::Ctr),
-        "aes-256-ctr" => (256, CipherMode::Ctr),
-        "chacha20-poly1305" => (256, CipherMode::ChaCha20Poly1305),
-        _ => return Err(format!("Unknown cipher: {alg}")),
+impl CipherSpec {
+    fn metadata(self) -> (&'static str, usize, usize) {
+        match self.mode {
+            CipherMode::Cbc => ("cbc", 16, 16),
+            CipherMode::Ecb => ("ecb", 16, 0),
+            CipherMode::Ctr => ("ctr", 1, 16),
+            CipherMode::Kw => ("wrap", 8, 8),
+            CipherMode::Kwp => ("wrap", 8, 4),
+            CipherMode::Gcm => ("gcm", 1, 12),
+            CipherMode::Ccm => ("ccm", 1, 12),
+            CipherMode::Ocb => ("ocb", 16, 12),
+            CipherMode::ChaCha20Poly1305 => ("stream", 0, 12),
+        }
+    }
+}
+macro_rules! cipher_specs {
+    ($(($mode:ident,$bits:literal,$nid:literal,$name:literal,$alias:literal)),+ $(,)?) => {
+        pub(crate) const CIPHERS: &[&str]=&[$($alias,$name),+];
+        const SPECS: &[CipherSpec]=&[$(CipherSpec{mode:CipherMode::$mode,bits:$bits,nid:$nid,name:$name,alias:$alias}),+];
+    }
+}
+cipher_specs! {
+    (Cbc,128,419,"aes-128-cbc", "aes-128-cbc"),
+    (Cbc,192,423,"aes-192-cbc", "aes-192-cbc"),
+    (Cbc,256,427,"aes-256-cbc", "aes-256-cbc"),
+    (Ctr,128,904,"aes-128-ctr", "aes-128-ctr"),
+    (Ctr,192,905,"aes-192-ctr", "aes-192-ctr"),
+    (Ctr,256,906,"aes-256-ctr", "aes-256-ctr"),
+    (Gcm,128,895,"id-aes128-gcm", "aes-128-gcm"),
+    (Gcm,192,898,"id-aes192-gcm", "aes-192-gcm"),
+    (Gcm,256,901,"id-aes256-gcm", "aes-256-gcm"),
+    (Ecb,128,418,"aes-128-ecb", "aes-128-ecb"),
+    (Ecb,192,422,"aes-192-ecb", "aes-192-ecb"),
+    (Ecb,256,426,"aes-256-ecb", "aes-256-ecb"),
+    (Ccm,128,896,"id-aes128-ccm", "aes-128-ccm"),
+    (Ccm,192,899,"id-aes192-ccm", "aes-192-ccm"),
+    (Ccm,256,902,"id-aes256-ccm", "aes-256-ccm"),
+    (Ocb,128,958,"aes-128-ocb", "aes-128-ocb"),
+    (Ocb,192,959,"aes-192-ocb", "aes-192-ocb"),
+    (Ocb,256,960,"aes-256-ocb", "aes-256-ocb"),
+    (Kw,128,788,"id-aes128-wrap","aes128-wrap"),
+    (Kw,192,789,"id-aes192-wrap","aes192-wrap"),
+    (Kw,256,790,"id-aes256-wrap","aes256-wrap"),
+    (Kwp,128,897,"id-aes128-wrap-pad","id-aes128-wrap-pad"),
+    (Kwp,192,900,"id-aes192-wrap-pad","id-aes192-wrap-pad"),
+    (Kwp,256,903,"id-aes256-wrap-pad","id-aes256-wrap-pad"),
+    (ChaCha20Poly1305,256,1018,"chacha20-poly1305","chacha20-poly1305"),
+}
+fn cipher_spec(name: &str) -> Option<CipherSpec> {
+    let lower = name.to_ascii_lowercase();
+    let name = match lower.as_str() {
+        "aes128" => "aes-128-cbc",
+        "aes192" => "aes-192-cbc",
+        "aes256" => "aes-256-cbc",
+        name => name,
     };
-    Ok(CipherSpec { bits, mode })
+    SPECS
+        .iter()
+        .find(|s| s.alias == name || s.name == name)
+        .copied()
 }
 
 enum AesBlockCipher {
@@ -268,6 +322,7 @@ struct GcmState {
     ctr: AesGcmCtr,
     ghash: Option<GHashAcc>,
     tag_mask: [u8; 16],
+    explicit_tag_len: bool,
     tag_len: usize,
     computed_tag: Option<Vec<u8>>,
     expected_tag: Option<Vec<u8>>,
@@ -343,6 +398,7 @@ impl GcmState {
             ctr,
             ghash: Some(GHashAcc::new(h)),
             tag_mask,
+            explicit_tag_len: true,
             tag_len,
             computed_tag: None,
             expected_tag: None,
@@ -463,9 +519,11 @@ impl ChaCha20Poly1305State {
 
 enum CipherEngine {
     Gcm(GcmState),
-    Cbc {
+    Packet(packet::Packet),
+    Wrap(wrap::Wrapper),
+    Block {
         aes: AesBlockCipher,
-        prev: [u8; 16],
+        prev: Option<[u8; 16]>,
         pending: Vec<u8>,
         auto_padding: bool,
     },
@@ -484,18 +542,35 @@ impl CipherEngine {
             return Err("Invalid key length".to_string());
         }
         match spec.mode {
+            CipherMode::Kw | CipherMode::Kwp => Ok(Self::Wrap(wrap::Wrapper::new(
+                key,
+                iv,
+                spec.mode == CipherMode::Kwp,
+            )?)),
             CipherMode::Gcm => {
                 let tag_len = auth_tag_len.unwrap_or(16);
-                if !(4..=16).contains(&tag_len) {
+                if !matches!(tag_len, 4 | 8 | 12..=16) {
                     return Err(format!("Invalid authentication tag length: {tag_len}"));
                 }
-                Ok(Self::Gcm(GcmState::new(key, iv, tag_len)?))
+                let mut g = GcmState::new(key, iv, tag_len)?;
+                g.explicit_tag_len = auth_tag_len.is_some();
+                Ok(Self::Gcm(g))
             },
-            CipherMode::Cbc => {
-                let prev: [u8; 16] = iv
-                    .try_into()
-                    .map_err(|_| "Invalid initialization vector".to_string())?;
-                Ok(Self::Cbc {
+            CipherMode::Ccm | CipherMode::Ocb => Ok(Self::Packet(packet::Packet::new(
+                spec.mode,
+                key,
+                iv,
+                auth_tag_len,
+            )?)),
+            CipherMode::Ecb | CipherMode::Cbc => {
+                let prev = match spec.mode {
+                    CipherMode::Ecb if iv.is_empty() => None,
+                    CipherMode::Cbc => {
+                        Some(iv.try_into().map_err(|_| "Invalid initialization vector")?)
+                    },
+                    _ => return Err("Invalid initialization vector".into()),
+                };
+                Ok(Self::Block {
                     aes: AesBlockCipher::new(key)?,
                     prev,
                     pending: Vec::with_capacity(16),
@@ -510,7 +585,7 @@ impl CipherEngine {
             },
             CipherMode::ChaCha20Poly1305 => {
                 let tag_len = auth_tag_len.unwrap_or(16);
-                if !(1..=16).contains(&tag_len) {
+                if tag_len != 16 {
                     return Err(format!("Invalid authentication tag length: {tag_len}"));
                 }
                 Ok(Self::ChaCha20Poly1305(ChaCha20Poly1305State::new(
@@ -522,6 +597,8 @@ impl CipherEngine {
 
     fn encrypt_update(&mut self, data: &[u8]) -> std::result::Result<Vec<u8>, String> {
         match self {
+            Self::Wrap(w) => w.update(data, false),
+            Self::Packet(p) => p.update(data),
             Self::Gcm(g) => {
                 let mut out = data.to_vec();
                 g.ctr.apply(&mut out)?;
@@ -541,7 +618,7 @@ impl CipherEngine {
                 c.apply(&mut out)?;
                 Ok(out)
             },
-            Self::Cbc {
+            Self::Block {
                 aes, prev, pending, ..
             } => {
                 pending.extend_from_slice(data);
@@ -549,11 +626,15 @@ impl CipherEngine {
                 let mut out = Vec::with_capacity(full_blocks * 16);
                 for &chunk in pending[..full_blocks * 16].as_chunks::<16>().0 {
                     let mut blk: [u8; 16] = chunk;
-                    for (b, &p) in blk.iter_mut().zip(prev.iter()) {
-                        *b ^= p;
+                    if let Some(prev) = prev.as_ref() {
+                        for (b, &p) in blk.iter_mut().zip(prev.iter()) {
+                            *b ^= p;
+                        }
                     }
                     aes.encrypt_block(&mut blk);
-                    *prev = blk;
+                    if let Some(last) = prev.as_mut() {
+                        *last = blk;
+                    }
                     out.extend_from_slice(&blk);
                 }
                 pending.drain(..full_blocks * 16);
@@ -564,6 +645,7 @@ impl CipherEngine {
 
     fn encrypt_final(&mut self) -> std::result::Result<Vec<u8>, String> {
         match self {
+            Self::Packet(p) => p.finish(false),
             Self::Gcm(g) => {
                 let ghash = g
                     .ghash
@@ -587,8 +669,8 @@ impl CipherEngine {
                 c.computed_tag = Some(tag[..c.tag_len].to_vec());
                 Ok(Vec::new())
             },
-            Self::Ctr(_) => Ok(Vec::new()),
-            Self::Cbc {
+            Self::Ctr(_) | Self::Wrap(_) => Ok(Vec::new()),
+            Self::Block {
                 aes,
                 prev,
                 pending,
@@ -604,11 +686,15 @@ impl CipherEngine {
                 let mut blk = [pad_len as u8; 16];
                 blk[..pending.len()].copy_from_slice(pending);
                 pending.clear();
-                for (b, &p) in blk.iter_mut().zip(prev.iter()) {
-                    *b ^= p;
+                if let Some(prev) = prev.as_ref() {
+                    for (b, &p) in blk.iter_mut().zip(prev.iter()) {
+                        *b ^= p;
+                    }
                 }
                 aes.encrypt_block(&mut blk);
-                *prev = blk;
+                if let Some(last) = prev.as_mut() {
+                    *last = blk;
+                }
                 Ok(blk.to_vec())
             },
         }
@@ -616,6 +702,8 @@ impl CipherEngine {
 
     fn decrypt_update(&mut self, data: &[u8]) -> std::result::Result<Vec<u8>, String> {
         match self {
+            Self::Wrap(w) => w.update(data, true),
+            Self::Packet(p) => p.update(data),
             Self::Gcm(g) => {
                 if let Some(ref mut ghash) = g.ghash {
                     ghash.update_ciphertext(data);
@@ -635,27 +723,27 @@ impl CipherEngine {
                 c.apply(&mut out)?;
                 Ok(out)
             },
-            Self::Cbc {
+            Self::Block {
                 aes,
                 prev,
                 pending,
                 auto_padding,
             } => {
                 pending.extend_from_slice(data);
-                let hold_back = if *auto_padding && pending.len() >= 16 {
-                    16
-                } else {
-                    0
-                };
+                let hold_back = if *auto_padding { 1 } else { 0 };
                 let process_bytes = ((pending.len().saturating_sub(hold_back)) / 16) * 16;
                 let mut out = Vec::with_capacity(process_bytes);
                 for &ct in pending[..process_bytes].as_chunks::<16>().0 {
                     let mut pt = ct;
                     aes.decrypt_block(&mut pt);
-                    for (p, &pv) in pt.iter_mut().zip(prev.iter()) {
-                        *p ^= pv;
+                    if let Some(prev) = prev.as_ref() {
+                        for (p, &pv) in pt.iter_mut().zip(prev.iter()) {
+                            *p ^= pv;
+                        }
                     }
-                    *prev = ct;
+                    if let Some(last) = prev.as_mut() {
+                        *last = ct;
+                    }
                     out.extend_from_slice(&pt);
                 }
                 pending.drain(..process_bytes);
@@ -666,6 +754,7 @@ impl CipherEngine {
 
     fn decrypt_final(&mut self) -> std::result::Result<Vec<u8>, String> {
         match self {
+            Self::Packet(p) => p.finish(true),
             Self::Gcm(g) => {
                 let expected = g.expected_tag.as_ref().ok_or_else(|| {
                     "Unsupported state or unable to authenticate data".to_string()
@@ -704,8 +793,8 @@ impl CipherEngine {
                     .map_err(|_| "Unsupported state or unable to authenticate data".to_string())?;
                 Ok(Vec::new())
             },
-            Self::Ctr(_) => Ok(Vec::new()),
-            Self::Cbc {
+            Self::Ctr(_) | Self::Wrap(_) => Ok(Vec::new()),
+            Self::Block {
                 aes,
                 prev,
                 pending,
@@ -724,10 +813,14 @@ impl CipherEngine {
                 pending.clear();
                 let mut pt = ct;
                 aes.decrypt_block(&mut pt);
-                for (p, &pv) in pt.iter_mut().zip(prev.iter()) {
-                    *p ^= pv;
+                if let Some(prev) = prev.as_ref() {
+                    for (p, &pv) in pt.iter_mut().zip(prev.iter()) {
+                        *p ^= pv;
+                    }
                 }
-                *prev = ct;
+                if let Some(last) = prev.as_mut() {
+                    *last = ct;
+                }
                 let pad_len = pt[15] as usize;
                 if pad_len == 0
                     || pad_len > 16
@@ -813,6 +906,9 @@ impl Cipheriv {
                 return Err(Exception::throw_message(&ctx, "Cipher already finalized"));
             }
             match &mut inner.engine {
+                CipherEngine::Packet(p) => {
+                    p.aad(aad).map_err(|e| Exception::throw_message(&ctx, &e))?
+                },
                 CipherEngine::Gcm(g) => {
                     if let Some(ref mut ghash) = g.ghash {
                         ghash
@@ -845,6 +941,16 @@ impl Cipheriv {
     #[qjs(rename = "getAuthTag")]
     pub fn get_auth_tag<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         match &self.engine {
+            CipherEngine::Packet(p) => encode_bytes_to_output(
+                &ctx,
+                p.tag.clone().ok_or_else(|| {
+                    Exception::throw_message(
+                        &ctx,
+                        "Invalid state: call final() before getAuthTag()",
+                    )
+                })?,
+                None,
+            ),
             CipherEngine::Gcm(g) => match &g.computed_tag {
                 Some(tag) => encode_bytes_to_output(&ctx, tag.clone(), None),
                 None => Err(Exception::throw_message(
@@ -877,7 +983,7 @@ impl Cipheriv {
             if inner.finalized {
                 return Err(Exception::throw_message(&ctx, "Cipher already finalized"));
             }
-            if let CipherEngine::Cbc {
+            if let CipherEngine::Block {
                 auto_padding: ap, ..
             } = &mut inner.engine
             {
@@ -960,6 +1066,9 @@ impl Decipheriv {
                 return Err(Exception::throw_message(&ctx, "Decipher already finalized"));
             }
             match &mut inner.engine {
+                CipherEngine::Packet(p) => {
+                    p.aad(aad).map_err(|e| Exception::throw_message(&ctx, &e))?
+                },
                 CipherEngine::Gcm(g) => {
                     if let Some(ref mut ghash) = g.ghash {
                         ghash
@@ -1002,13 +1111,20 @@ impl Decipheriv {
                 return Err(Exception::throw_message(&ctx, "Decipher already finalized"));
             }
             match &mut inner.engine {
+                CipherEngine::Packet(p) => p
+                    .set_tag(tag)
+                    .map_err(|e| Exception::throw_message(&ctx, &e))?,
                 CipherEngine::Gcm(g) => {
-                    if !(4..=16).contains(&tag.len()) {
+                    if g.expected_tag.is_some()
+                        || !matches!(tag.len(), 4 | 8 | 12..=16)
+                        || (g.explicit_tag_len && tag.len() != g.tag_len)
+                    {
                         return Err(Exception::throw_message(
                             &ctx,
                             "Invalid authentication tag length",
                         ));
                     }
+                    g.tag_len = tag.len();
                     g.expected_tag = Some(tag);
                 },
                 CipherEngine::ChaCha20Poly1305(c) => {
@@ -1042,7 +1158,7 @@ impl Decipheriv {
             if inner.finalized {
                 return Err(Exception::throw_message(&ctx, "Decipher already finalized"));
             }
-            if let CipherEngine::Cbc {
+            if let CipherEngine::Block {
                 auto_padding: ap, ..
             } = &mut inner.engine
             {
@@ -1060,10 +1176,11 @@ fn resolve_key_and_iv<'js>(
     iv: Value<'js>,
     options: Option<Value<'js>>,
 ) -> Result<CipherEngine> {
-    let spec = parse_cipher_spec(&algorithm).map_err(|e| Exception::throw_message(ctx, &e))?;
+    let spec = cipher_spec(&algorithm)
+        .ok_or_else(|| Exception::throw_message(ctx, &format!("Unknown cipher: {algorithm}")))?;
     let key_bytes = if let Ok(ko) = Class::<KeyObject>::from_js(ctx, key.clone()) {
         match &ko.borrow().material {
-            KeyMaterial::Secret(b) => b.clone(),
+            KeyMaterial::Secret(b) => b.to_vec(),
             _ => {
                 return Err(Exception::throw_type(
                     ctx,
@@ -1139,203 +1256,49 @@ pub fn get_cipher_info<'js>(
     name_or_nid: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
-    struct Info {
-        mode: &'static str,
-        name: &'static str,
-        nid: i32,
-        block_size: Option<i32>,
-        iv_len: usize,
-        key_len: usize,
-    }
-    const INFOS: &[(&str, Info)] = &[
-        (
-            "aes-128-cbc",
-            Info {
-                mode: "cbc",
-                name: "aes-128-cbc",
-                nid: 419,
-                block_size: Some(16),
-                iv_len: 16,
-                key_len: 16,
-            },
-        ),
-        (
-            "aes-192-cbc",
-            Info {
-                mode: "cbc",
-                name: "aes-192-cbc",
-                nid: 423,
-                block_size: Some(16),
-                iv_len: 16,
-                key_len: 24,
-            },
-        ),
-        (
-            "aes-256-cbc",
-            Info {
-                mode: "cbc",
-                name: "aes-256-cbc",
-                nid: 427,
-                block_size: Some(16),
-                iv_len: 16,
-                key_len: 32,
-            },
-        ),
-        (
-            "aes-128-ctr",
-            Info {
-                mode: "ctr",
-                name: "aes-128-ctr",
-                nid: 904,
-                block_size: Some(1),
-                iv_len: 16,
-                key_len: 16,
-            },
-        ),
-        (
-            "aes-192-ctr",
-            Info {
-                mode: "ctr",
-                name: "aes-192-ctr",
-                nid: 905,
-                block_size: Some(1),
-                iv_len: 16,
-                key_len: 24,
-            },
-        ),
-        (
-            "aes-256-ctr",
-            Info {
-                mode: "ctr",
-                name: "aes-256-ctr",
-                nid: 906,
-                block_size: Some(1),
-                iv_len: 16,
-                key_len: 32,
-            },
-        ),
-        (
-            "aes-128-gcm",
-            Info {
-                mode: "gcm",
-                name: "id-aes128-gcm",
-                nid: 895,
-                block_size: Some(1),
-                iv_len: 12,
-                key_len: 16,
-            },
-        ),
-        (
-            "id-aes128-gcm",
-            Info {
-                mode: "gcm",
-                name: "id-aes128-gcm",
-                nid: 895,
-                block_size: Some(1),
-                iv_len: 12,
-                key_len: 16,
-            },
-        ),
-        (
-            "aes-192-gcm",
-            Info {
-                mode: "gcm",
-                name: "id-aes192-gcm",
-                nid: 898,
-                block_size: Some(1),
-                iv_len: 12,
-                key_len: 24,
-            },
-        ),
-        (
-            "id-aes192-gcm",
-            Info {
-                mode: "gcm",
-                name: "id-aes192-gcm",
-                nid: 898,
-                block_size: Some(1),
-                iv_len: 12,
-                key_len: 24,
-            },
-        ),
-        (
-            "aes-256-gcm",
-            Info {
-                mode: "gcm",
-                name: "id-aes256-gcm",
-                nid: 901,
-                block_size: Some(1),
-                iv_len: 12,
-                key_len: 32,
-            },
-        ),
-        (
-            "id-aes256-gcm",
-            Info {
-                mode: "gcm",
-                name: "id-aes256-gcm",
-                nid: 901,
-                block_size: Some(1),
-                iv_len: 12,
-                key_len: 32,
-            },
-        ),
-        (
-            "chacha20-poly1305",
-            Info {
-                mode: "stream",
-                name: "chacha20-poly1305",
-                nid: 1018,
-                block_size: None,
-                iv_len: 12,
-                key_len: 32,
-            },
-        ),
-    ];
-
-    let found = if let Some(s) = name_or_nid.as_string() {
-        let lower = s.to_string()?.trim().to_ascii_lowercase();
-        INFOS.iter().find(|(k, _)| *k == lower).map(|(_, v)| v)
-    } else if let Some(n) = name_or_nid.as_number() {
-        let nid = n as i32;
-        INFOS.iter().find(|(_, v)| v.nid == nid).map(|(_, v)| v)
+    let found = if let Some(name) = name_or_nid.as_string() {
+        cipher_spec(&name.to_string()?)
     } else {
-        return Err(Exception::throw_type(
-            &ctx,
-            "The \"nameOrNid\" argument must be of type string or number",
-        ));
+        SPECS
+            .iter()
+            .find(|s| name_or_nid.as_number() == Some(s.nid as f64))
+            .copied()
     };
-
-    let Some(info) = found else {
+    let Some(spec) = found else {
         return Ok(Value::new_undefined(ctx));
     };
-
-    if let Some(opt_val) = options.0 {
-        if !opt_val.is_undefined() && !opt_val.is_null() {
-            let obj = opt_val.into_object().ok_or_else(|| {
-                Exception::throw_type(&ctx, "The \"options\" argument must be of type object")
-            })?;
-            if let Some(kl) = obj.get_optional::<_, usize>("keyLength")? {
-                if kl != info.key_len {
-                    return Ok(Value::new_undefined(ctx));
-                }
+    let (mode, block, mut iv_len) = spec.metadata();
+    if let Some(o) = options.0.and_then(Value::into_object) {
+        if o.get_optional::<_, i32>("keyLength")?
+            .is_some_and(|n| n != (spec.bits / 8) as i32)
+        {
+            return Ok(Value::new_undefined(ctx));
+        }
+        if let Some(n) = o.get_optional::<_, i32>("ivLength")? {
+            // Algorithm metadata follows the Node NID registry. The provider
+            // enforces its own nonce restrictions when a key is initialized.
+            let ok = match spec.mode {
+                CipherMode::Ccm => (7..=13).contains(&n),
+                CipherMode::Ocb => (1..=15).contains(&n),
+                CipherMode::Gcm => n > 0,
+                _ => n == iv_len as i32,
+            };
+            if !ok {
+                return Ok(Value::new_undefined(ctx));
             }
-            if let Some(il) = obj.get_optional::<_, usize>("ivLength")? {
-                if il != info.iv_len {
-                    return Ok(Value::new_undefined(ctx));
-                }
-            }
+            iv_len = n as usize;
         }
     }
-
     let obj = Object::new(ctx.clone())?;
-    obj.set("mode", info.mode)?;
-    obj.set("name", info.name)?;
-    obj.set("nid", info.nid)?;
-    if let Some(bs) = info.block_size {
-        obj.set("blockSize", bs)?;
+    obj.set("mode", mode)?;
+    obj.set("name", spec.name)?;
+    obj.set("nid", spec.nid)?;
+    if block > 0 {
+        obj.set("blockSize", block)?;
     }
-    obj.set("ivLength", info.iv_len)?;
-    obj.set("keyLength", info.key_len)?;
+    if iv_len > 0 {
+        obj.set("ivLength", iv_len)?;
+    }
+    obj.set("keyLength", spec.bits / 8)?;
     obj.into_js(&ctx)
 }

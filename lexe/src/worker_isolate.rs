@@ -5,12 +5,11 @@ use lexe_process::lifecycle::WorkerExit;
 use std::sync::Arc;
 
 use lexe_core::modules::module::register_worker::{
-    set_module_hooks_worker_runner, HookLoadOutput, HookResolveOutput, HookSourceData,
-    HooksRequest, ModuleHooksWorkerStart, NextReply, RegisterOutcome, WorkerRpcMsg,
+    set_module_hooks_worker_runner, HookResponse, HooksRequest, ModuleHooksWorkerStart,
 };
 use lexe_core::modules::module_builder::{ModuleBuilder, ModuleBuilderConfig};
 use lexe_core::vm::{Vm, VmOptions};
-use lexe_utils::clone_wire::{deserialize, CloneWirePayload};
+use lexe_utils::clone_wire::{deserialize, serialize};
 use lexe_utils::error::WorkerError;
 use lexe_worker_threads::{
     attach_thread_inbox, set_worker_isolate_runner, set_worker_thread_id, unregister_thread_inbox,
@@ -59,35 +58,33 @@ fn run_worker_isolate(start: WorkerIsolateStart) {
 async fn run_worker_isolate_async(
     start: WorkerIsolateStart,
 ) -> Result<(i32, Option<WorkerError>), WorkerError> {
+    lexe_process::set_worker_args(
+        start.thread_id,
+        start.argv,
+        start.exec_argv,
+        start.env_flags,
+    );
     let mut preloads = Vec::new();
-    // Node's CommonJS worker eval path exposes execArgv without running the
-    // entry-module preloads. File and data URL entries use the module loader.
-    if !start.eval {
-        let mut flags = start.env_flags.iter().chain(&start.exec_argv);
-        while let Some(flag) = flags.next() {
-            let specifier = if flag == "--import" {
-                flags.next().map(String::as_str)
-            } else {
-                flag.strip_prefix("--import=")
-            };
-            if let Some(specifier) = specifier {
-                let url = if specifier.starts_with('.')
-                    || std::path::Path::new(specifier).is_absolute()
-                {
-                    let file = std::env::current_dir()
-                        .map_err(|e| e.to_string())?
-                        .join(specifier);
-                    Url::from_file_path(file)
-                        .map_err(|_| "Invalid worker preload path".to_string())?
-                        .to_string()
-                } else {
-                    specifier.to_owned()
-                };
-                preloads.push(url);
-            }
+    let mut requires = Vec::new();
+    lexe_process::visit_exec_options(|name, value| {
+        let Some(value) = value else { return };
+        match name {
+            "-r" | "--require" => requires.push(value.to_owned()),
+            // The CommonJS worker eval path skips module preloads.
+            "--import" if !start.eval => preloads.push(value.to_owned()),
+            _ => {},
+        }
+    });
+    for specifier in &mut preloads {
+        if specifier.starts_with('.') || std::path::Path::new(specifier).is_absolute() {
+            let file = std::env::current_dir()
+                .map_err(|e| e.to_string())?
+                .join(&*specifier);
+            *specifier = Url::from_file_path(file)
+                .map_err(|_| "Invalid worker preload path".to_string())?
+                .to_string();
         }
     }
-    lexe_process::set_worker_args(start.argv, start.exec_argv, start.env_flags);
     let sqlite_enabled = !lexe_process::has_exec_flag("--no-experimental-sqlite");
     let vm_opts = VmOptions {
         sqlite_enabled,
@@ -106,10 +103,16 @@ async fn run_worker_isolate_async(
         .await
         .map_err(|e| WorkerError::init_failed(e.to_string()))?;
 
+    #[cfg(not(target_family = "wasm"))]
+    vm.ctx
+        .with(|ctx| crate::node_cli::initialize_isolate(&ctx, start.thread_id))
+        .await
+        .map_err(|e| WorkerError::init_failed(e.to_string()))?;
+
     // The mailbox cannot interrupt synchronous JS or a pending entry module.
     // Monitor the same cancellation request in all three execution phases.
     let mut terminate = start.terminate;
-    let mut bootstrap_cancel = terminate.clone();
+    let bootstrap_cancel = terminate.clone();
     let alive_ref = vm
         .ctx
         .with(|ctx| {
@@ -121,11 +124,15 @@ async fn run_worker_isolate_async(
         .await;
 
     let rt_key = alive_ref.rt();
+    let _ = start
+        .performance
+        .set(lexe_utils::perf::WorkerPerformance::start(rt_key));
     let tasks = lexe_utils::event_loop::WorkerTasks::new(rt_key);
     let exit = Arc::new(WorkerExit::new(tasks.clone()));
     let init_exit = exit.clone();
     let interrupt = terminate.clone();
     let cancel_tasks = tasks.clone();
+    let interrupt_exit = Arc::clone(&exit);
     let init_tasks = tasks.clone();
     vm.runtime
         .set_interrupt_handler(Some(Box::new(move || {
@@ -133,6 +140,9 @@ async fn run_worker_isolate_async(
             // queue, even while AsyncRuntime::idle still owns the scheduler.
             if *interrupt.borrow() {
                 cancel_tasks.stop();
+            } else if unsafe { rquickjs::qjs::JS_WorkerHeapExhausted(rt_key as *mut _) } {
+                // rt_key is the owner of this synchronous interrupt handler.
+                interrupt_exit.out_of_memory();
             }
             cancel_tasks.stopped()
         })))
@@ -147,7 +157,9 @@ async fn run_worker_isolate_async(
 
     let init_result: Result<(), WorkerError> = vm
         .ctx
-        .async_with(async move |ctx| {
+        .with(move |ctx| {
+            if *bootstrap_cancel.borrow() { return Ok(()); }
+            let _turn = lexe_utils::perf::ActiveTurnGuard::enter(rt_key);
             let to_main = to_main_init;
             ctx.store_userdata(Arc::clone(&init_exit))
                 .map_err(|_| "could not install worker process state".to_string())?;
@@ -264,36 +276,63 @@ async fn run_worker_isolate_async(
                     let bytes = (old_mb * 1024.0 * 1024.0) as usize;
                     unsafe {
                         let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
-                        rquickjs::qjs::JS_SetMemoryLimit(rt, bytes as _);
+                        let interval = resource_limits.max_young_generation_size_mb
+                            .filter(|&mb| mb.is_finite() && mb > 0.0)
+                            .map_or(0, |mb| (mb * 1024.0 * 1024.0) as usize);
+                        rquickjs::qjs::JS_SetWorkerMemoryLimit(rt, bytes as _, interval as _);
                     }
                 }
             }
 
+            let set_entry=|name:String| {
+                let _=ctx.store_userdata(lexe_core::modules::module::extensions::EntryPath(name));
+            };
             let body = if start.eval {
-                let c_script = std::ffi::CString::new(start.script.as_str())
-                    .map_err(|e| format!("invalid NUL byte in worker script: {e}"))?;
-                let is_esm = unsafe {
-                    rquickjs::qjs::JS_DetectModule(c_script.as_ptr(), start.script.len() as _)
-                };
-                if is_esm {
+                use lexe_core::modules::module::{extensions::can_parse_eval, ts_strip::strip_file};
+                let input = lexe_process::exec_option("--input-type");
+                let mode = input.as_deref();
+                let mut source = start.script;
+                let accepts_types = mode.is_some_and(|t| t.ends_with("-typescript")) ||
+                    (mode.is_none() && !lexe_process::has_exec_flag("--no-experimental-strip-types")
+                        && !can_parse_eval(&ctx, &source).catch(&ctx)?);
+                if accepts_types {
+                    source = strip_file(&ctx, "[worker eval]", &source).catch(&ctx)?;
+                }
+                let module_syntax = !lexe_process::has_exec_flag("--no-experimental-detect-module")
+                    && !can_parse_eval(&ctx, &source).catch(&ctx)?;
+                if mode.is_some_and(|v| v.starts_with("commonjs"))
+                    && module_syntax
+                    && source.trim_start().starts_with("import ")
+                {
+                    Err::<(), _>(rquickjs::Exception::throw_syntax(
+                        &ctx, "Cannot use import statement outside a module"
+                    )).catch(&ctx)?;
+                }
+                if mode.map_or(module_syntax, |v| v.starts_with("module")) {
                     let data_url =
-                        format!("data:text/javascript;base64,{}", encode_base64(start.script.as_bytes()));
+                        format!("data:text/javascript;base64,{}", encode_base64(source.as_bytes()));
+                    set_entry(data_url.clone());
                     format!("await import({data_url:?});")
                 } else {
-                    start.script.clone()
+                    source
                 }
             } else if lexe_utils::string::is_data_url(&start.script) {
+                set_entry(start.script.clone());
                 format!("await import({:?});", start.script)
             } else {
                 let script_path = resolve_script(&ctx, &start.script)?;
                 let import_url = Url::from_file_path(&script_path)
                     .map_err(|_| format!("Path is not absolute: {script_path}"))?;
+                set_entry(script_path);
                 format!("await import({:?});", import_url.as_str())
             };
 
             let bootstrap = format!(
                 r#"
 globalThis.workerData = globalThis.__lexeWorkerBootstrapData;
+// Install the receiver before advertising readiness. Messages arriving
+// before an imported entry attaches a listener stay in the parent queue.
+require("node:worker_threads");
 if (typeof globalThis.__lexeSetWorkerData === "function") {{
   globalThis.__lexeSetWorkerData(globalThis.workerData);
 }}
@@ -301,36 +340,43 @@ delete globalThis.__lexeWorkerBootstrapData;
 (function () {{
   const snap = globalThis.__lexeWorkerEnvironmentSnapshot;
   if (snap && typeof snap === "object") {{
-    const m = (globalThis.__lexeWorkerEnvBootstrap = new Map());
-    for (const [k, v] of Object.entries(snap)) m.set(k, v);
+    globalThis.__lexeWorkerApplyEnvironmentSnapshot(snap);
   }}
   delete globalThis.__lexeWorkerEnvironmentSnapshot;
 }})();
 {stdio_setup}
+for (const key of Object.keys(globalThis)) {{
+  if (key === "workerData" || key.startsWith("__lexeWorker"))
+    Object.defineProperty(globalThis, key, {{ enumerable: false }});
+}}
 "#
             );
 
             ctx.eval::<(), _>(bootstrap).catch(&ctx).map_err(|e| WorkerError::init_failed(e.to_string()))?;
 
+            ctx.eval::<(), _>(include_str!("worker_process.js")).catch(&ctx)?;
             // Report readiness before user code can post a message or exit.
             let _ = to_main.send(WorkerToMain::Online);
-            let run = async {
-                let sources = preloads.into_iter().map(|specifier| format!("await import({specifier:?})"))
-                    .chain(std::iter::once(body));
-                for source in sources {
-                    let mut opts = rquickjs::context::EvalOptions::default();
-                    opts.promise = true;
-                    ctx.eval_with_options::<Promise, _>(source, opts)
-                        .catch(&ctx)?.into_future::<()>().await.catch(&ctx)?;
-                }
-                Ok::<_, WorkerError>(())
-            };
-            tokio::select! {
-                biased;
-                _ = bootstrap_cancel.wait_for(|quit| *quit) => {},
-                _ = init_exit.wait() => {},
-                result = run => result?,
+            if !requires.is_empty() {
+                lexe_core::modules::module::facade::preload(&ctx, &requires).catch(&ctx)?;
             }
+            // Keep imports in order. Wait through the same rejection tracker
+            // as the CLI so an entry can exchange messages while suspended.
+            let mut source = String::new();
+            for specifier in preloads {
+                source.push_str(&format!("await import({specifier:?});\n"));
+            }
+            if lexe_process::has_exec_flag("--frozen-intrinsics") {
+                source.push_str(include_str!("freeze_intrinsics.js"));
+                source.push_str(";\n");
+            }
+            source.push_str(&body);
+            let mut opts = rquickjs::context::EvalOptions::default();
+            opts.promise = true;
+            opts.filename = Some("[worker eval]".into());
+            opts.strict = lexe_process::has_exec_flag("--use-strict");
+            let entry = ctx.eval_with_options::<Promise, _>(source, opts).catch(&ctx)?;
+            Vm::track_entry(&ctx, entry).catch(&ctx)?;
             Ok(())
         })
         .await;
@@ -371,6 +417,16 @@ delete globalThis.__lexeWorkerBootstrapData;
                         if let Err(err) = lexe_process::lifecycle::emit_before_exit(&ctx).catch(&ctx) {
                             exit.fail(&ctx, err.into());
                         }
+                        while !exit.requested() && ctx.execute_pending_job() {}
+                        if lexe_utils::event_loop::has_refed_handles(rt_key) {
+                            lexe_worker_threads::resume_workers(&ctx);
+                        } else if !exit.requested() && Vm::entry_pending(&ctx).unwrap_or(false) {
+                            if let Ok(proc) = ctx.globals().get::<_,Object>("process") {
+                                if proc.get::<_,Option<i32>>("exitCode").ok().flatten().is_none() {
+                                    let _ = proc.set("exitCode", 13);
+                                }
+                            }
+                        }
                     }).await;
                     if !lexe_utils::event_loop::has_refed_handles(rt_key) {
                         break;
@@ -406,7 +462,7 @@ delete globalThis.__lexeWorkerBootstrapData;
             let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
             let _ = lexe_timers::discard_all_timers_on_process_exit(&ctx, rt);
             rquickjs::qjs::JS_DiscardPendingJobsForContext(ctx.as_raw().as_ptr());
-            rquickjs::qjs::JS_SetMemoryLimit(rt, 0);
+            rquickjs::qjs::JS_SetWorkerMemoryLimit(rt, 0, 0);
         })
         .await;
     vm.shutdown().await;
@@ -414,6 +470,7 @@ delete globalThis.__lexeWorkerBootstrapData;
 }
 
 async fn handle_main_event(vm: &Vm, ev: Option<MainToWorker>) -> bool {
+    let _turn = lexe_utils::perf::ActiveTurnGuard::enter(vm.js_runtime_key());
     match ev {
         Some(MainToWorker::HeapSnapshot { filename, response }) => {
             #[cfg(feature = "base")]
@@ -554,6 +611,7 @@ fn run_module_hooks_worker(start: ModuleHooksWorkerStart) {
 }
 
 async fn run_module_hooks_worker_async(mut start: ModuleHooksWorkerStart) {
+    let thread_id = lexe_worker_threads::start_internal_thread();
     let vm_opts = VmOptions {
         module_builder: ModuleBuilder::with_config(ModuleBuilderConfig {
             sqlite_enabled: false,
@@ -575,509 +633,156 @@ async fn run_module_hooks_worker_async(mut start: ModuleHooksWorkerStart) {
         },
     };
 
-    let init_err = vm
+    let initial = vm
         .ctx
         .with(|ctx| {
-            lexe_worker_threads::init(&ctx).map_err(|e| e.to_string())?;
-            ctx.eval::<(), _>(
-                r#"
-                globalThis.__lexeHooksRegistry = new Map();
-                globalThis.__lexeNextHookId = 1;
-                "#,
-            )
-            .map_err(|e| e.to_string())?;
-            Ok::<_, String>(())
+            unsafe {
+                rquickjs::qjs::JS_SetWorkerId(
+                    rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()),
+                    thread_id,
+                );
+            }
+            init_loader_worker(&ctx)
+                .catch(&ctx)
+                .map_err(|err| err.to_string())
         })
         .await;
-    if let Err(err) = init_err {
-        let _ = start.ready_tx.send(Err(err));
+    if let Err(error) = initial {
+        let _ = start.ready_tx.send(Err(error));
         vm.shutdown().await;
         return;
     }
-
     let _ = start.ready_tx.send(Ok(()));
-
-    let mut has_pending = true;
+    let mut active = false;
     loop {
-        tokio::select! {
-            _ = vm.idle(), if has_pending => {
-                has_pending = false;
+        let request = tokio::select! {
+            item=start.from_main.recv()=>item,
+            _=vm.idle(),if active=>{active=false; continue;}
+        };
+        let Some(HooksRequest::Invoke {
+            kind,
+            input,
+            data,
+            reply,
+        }) = request
+        else {
+            break;
+        };
+        let (done, mut output) = tokio::sync::oneshot::channel();
+        let dispatched = vm
+            .ctx
+            .with(|ctx| {
+                let result = deserialize(&ctx, &data)
+                    .and_then(|data| dispatch_loader(&ctx, kind, input, data, done));
+                result.catch(&ctx).map_err(|e| e.to_string())
+            })
+            .await;
+        let response = if let Err(error) = dispatched {
+            HookResponse::Error(error)
+        } else {
+            // A bare Promise is not an event-loop reference. If idle wins
+            // without a callback, propagate a pending import to the caller.
+            tokio::select! {
+                result=&mut output=>result.unwrap_or(HookResponse::Unsettled),
+                _=vm.idle()=>output.try_recv().unwrap_or(HookResponse::Unsettled),
             }
-            req = start.from_main.recv() => {
-                match req {
-                    None | Some(HooksRequest::Shutdown) => break,
-                    Some(req) => {
-                        dispatch_hooks_request(&vm, req).await;
-                        has_pending = true;
-                    },
-                }
-            }
-        }
+        };
+        let _ = reply.send(response);
+        active = true;
     }
-
-    let _ = vm.idle().await;
+    // The loader's open ports must not hold the application's shutdown.
     vm.shutdown().await;
 }
 
-fn worker_err_msg(ctx: &rquickjs::Ctx<'_>, err: rquickjs::Error) -> String {
-    if ctx.has_exception() {
-        let exc = ctx.catch();
-        if let Some(obj) = exc.as_object() {
-            if let Ok(msg) = obj.get::<_, String>("message") {
-                return msg;
-            }
+fn init_loader_worker<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+    use lexe_core::modules::module::{facade, loader, resolver};
+    use rquickjs::function::Opt;
+    ctx.globals().prop(
+        "__lexeInternalThread",
+        rquickjs::object::Property::from(true),
+    )?;
+    ctx.store_userdata(lexe_core::modules::module::register_worker::InternalLoader)?;
+    let mut requires = Vec::new();
+    lexe_process::visit_exec_options(|key, value| {
+        if let ("-r" | "--require", Some(file)) = (key, value) {
+            requires.push(file.to_owned());
         }
-        return format!("{exc:?}");
-    }
-    err.to_string()
-}
-
-async fn dispatch_hooks_request(vm: &Vm, req: HooksRequest) {
-    vm.ctx
-        .with(|ctx| match req {
-            HooksRequest::Register {
-                hook_url,
-                data_wire,
-                reply,
-            } => {
-                let c = ctx.clone();
-                ctx.spawn(async move {
-                    let res = handle_worker_register(&c, hook_url, data_wire).await;
-                    let _ = reply.send(res);
-                });
-            },
-            HooksRequest::Resolve {
-                hook_id,
-                specifier,
-                parent_url,
-                conditions,
-                import_attributes,
-                rpc_tx,
-            } => {
-                let c = ctx.clone();
-                ctx.spawn(async move {
-                    let res = handle_worker_resolve(
-                        &c,
-                        hook_id,
-                        specifier,
-                        parent_url,
-                        conditions,
-                        import_attributes,
-                        rpc_tx.clone(),
-                    )
-                    .await;
-                    let _ = rpc_tx.send(WorkerRpcMsg::ResolveDone(res));
-                });
-            },
-            HooksRequest::Load {
-                hook_id,
-                url,
-                format,
-                import_attributes,
-                rpc_tx,
-            } => {
-                let c = ctx.clone();
-                ctx.spawn(async move {
-                    let res = handle_worker_load(
-                        &c,
-                        hook_id,
-                        url,
-                        format,
-                        import_attributes,
-                        rpc_tx.clone(),
-                    )
-                    .await;
-                    let _ = rpc_tx.send(WorkerRpcMsg::LoadDone(res));
-                });
-            },
-            HooksRequest::Shutdown => {},
-        })
-        .await;
-}
-
-async fn handle_worker_register<'js>(
-    ctx: &rquickjs::Ctx<'js>,
-    hook_url: String,
-    data_wire: CloneWirePayload,
-) -> Result<RegisterOutcome, String> {
-    let data = deserialize(ctx, &data_wire).map_err(|e| e.to_string())?;
-    ctx.globals()
-        .set("__lexeHookInitData", data)
-        .map_err(|e| worker_err_msg(ctx, e))?;
-
-    let body = format!(
-        r#"
-        (async () => {{
-            const mod = await import({hook_url:?});
-            const initData = globalThis.__lexeHookInitData;
-            delete globalThis.__lexeHookInitData;
-            if (typeof mod.initialize === "function") {{
-                await mod.initialize(initData);
-            }}
-            const id = globalThis.__lexeNextHookId++;
-            globalThis.__lexeHooksRegistry.set(id, {{
-                resolve: typeof mod.resolve === "function" ? mod.resolve : null,
-                load: typeof mod.load === "function" ? mod.load : null,
-            }});
-            return {{
-                hookId: id,
-                hasResolve: typeof mod.resolve === "function",
-                hasLoad: typeof mod.load === "function",
-            }};
-        }})()
-        "#
-    );
-
-    let promise = ctx
-        .eval::<Promise<'js>, _>(body)
-        .map_err(|e| worker_err_msg(ctx, e))?;
-    let out_val: rquickjs::Value<'js> = promise
-        .into_future()
-        .await
-        .map_err(|e| worker_err_msg(ctx, e))?;
-    let obj = out_val
-        .as_object()
-        .ok_or_else(|| "Register script did not return metadata object".to_string())?;
-    let hook_id = obj.get::<_, u64>("hookId").map_err(|e| e.to_string())?;
-    let has_resolve = obj
-        .get::<_, bool>("hasResolve")
-        .map_err(|e| e.to_string())?;
-    let has_load = obj.get::<_, bool>("hasLoad").map_err(|e| e.to_string())?;
-    Ok(RegisterOutcome {
-        hook_id,
-        has_resolve,
-        has_load,
-    })
-}
-
-async fn handle_worker_resolve<'js>(
-    ctx: &rquickjs::Ctx<'js>,
-    hook_id: u64,
-    specifier: String,
-    parent_url: String,
-    conditions: Vec<String>,
-    import_attributes: Vec<(String, String)>,
-    rpc_tx: std::sync::mpsc::SyncSender<WorkerRpcMsg>,
-) -> Result<HookResolveOutput, String> {
-    let context = Object::new(ctx.clone()).map_err(|e| e.to_string())?;
-    context
-        .set("parentURL", parent_url.clone())
-        .map_err(|e| e.to_string())?;
-    let cond_arr = rquickjs::Array::new(ctx.clone()).map_err(|e| e.to_string())?;
-    for (i, c) in conditions.iter().enumerate() {
-        cond_arr.set(i, c.as_str()).map_err(|e| e.to_string())?;
-    }
-    context
-        .set("conditions", cond_arr)
-        .map_err(|e| e.to_string())?;
-    let attrs_obj = Object::new(ctx.clone()).map_err(|e| e.to_string())?;
-    for (k, v) in import_attributes {
-        attrs_obj.set(k, v).map_err(|e| e.to_string())?;
-    }
-    context
-        .set("importAttributes", attrs_obj)
-        .map_err(|e| e.to_string())?;
-
-    let rpc_for_next = rpc_tx;
-    let next_resolve = Function::new(
+    });
+    let resolve = Function::new(
         ctx.clone(),
-        move |call_ctx: rquickjs::Ctx<'js>,
-              next_spec: String,
-              next_ctx: rquickjs::function::Opt<Object<'js>>|
-              -> rquickjs::Result<rquickjs::Value<'js>> {
-            let mut next_parent = None;
-            let mut next_conds = None;
-            let mut next_attrs = None;
-            if let Some(ref nc) = next_ctx.0 {
-                if let Ok(Some(p)) = nc.get::<_, Option<String>>("parentURL") {
-                    next_parent = Some(p);
-                }
-                if let Ok(arr) = nc.get::<_, rquickjs::Array>("conditions") {
-                    let mut v = Vec::with_capacity(arr.len());
-                    for item in arr.iter::<String>().flatten() {
-                        v.push(item);
-                    }
-                    next_conds = Some(v);
-                }
-                if let Ok(aobj) = nc.get::<_, Object>("importAttributes") {
-                    let mut v = Vec::new();
-                    for (k, val) in aobj.props::<String, String>().flatten() {
-                        v.push((k, val));
-                    }
-                    next_attrs = Some(v);
-                }
-            }
-
-            let rpc = rpc_for_next.clone();
-            let (promise, resolve, reject) = call_ctx.promise()?;
-            let c = call_ctx.clone();
-            call_ctx.spawn(async move {
-                let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-                if rpc
-                    .send(WorkerRpcMsg::CallNextResolve {
-                        specifier: next_spec,
-                        parent_url: next_parent,
-                        conditions: next_conds,
-                        import_attributes: next_attrs,
-                        reply: reply_tx,
-                    })
-                    .is_err()
-                {
-                    let err = rquickjs::Exception::throw_message(&c, "Main thread channel closed");
-                    let _ = reject.call::<_, ()>((err.to_string(),));
-                    return;
-                }
-                match tokio::task::spawn_blocking(move || reply_rx.recv()).await {
-                    Ok(Ok(NextReply::Resolve(Ok(out)))) => {
-                        if let Ok(obj) = Object::new(c.clone()) {
-                            if let Some(u) = out.url {
-                                let _ = obj.set("url", u);
-                            }
-                            if let Some(f) = out.format {
-                                let _ = obj.set("format", f);
-                            }
-                            let _ = obj.set("shortCircuit", out.short_circuit);
-                            let _ = resolve.call::<_, ()>((obj,));
-                        }
-                    },
-                    Ok(Ok(NextReply::Resolve(Err(msg)))) => {
-                        if let Ok(err_ctor) = c
-                            .globals()
-                            .get::<_, rquickjs::function::Constructor>("Error")
-                        {
-                            if let Ok(err_obj) = err_ctor.construct::<_, Object>((msg,)) {
-                                let _ = reject.call::<_, ()>((err_obj,));
-                            }
-                        }
-                    },
-                    _ => {
-                        if let Ok(err_ctor) = c
-                            .globals()
-                            .get::<_, rquickjs::function::Constructor>("Error")
-                        {
-                            if let Ok(err_obj) =
-                                err_ctor.construct::<_, Object>(("nextResolve channel failed",))
-                            {
-                                let _ = reject.call::<_, ()>((err_obj,));
-                            }
-                        }
-                    },
-                }
-            });
-            Ok(promise.into_value())
+        |ctx: Ctx<'js>,
+         specifier: String,
+         parent: Opt<Option<String>>|
+         -> rquickjs::Result<Object<'js>> {
+            let parent = parent
+                .0
+                .flatten()
+                .unwrap_or_else(|| resolver::path_or_url_to_file_url(""));
+            let url = resolver::default_esm_resolve(&ctx, &specifier, &parent)?;
+            let result = Object::new(ctx)?;
+            loader::set_resolve_format(&result, &url, false)?;
+            result.set("url", url)?;
+            Ok(result)
         },
-    )
-    .map_err(|e| e.to_string())?;
-
-    let reg: Object = ctx
-        .globals()
-        .get("__lexeHooksRegistry")
-        .map_err(|e| e.to_string())?;
-    let entry: Object = reg
-        .get::<_, Function>("get")
-        .map_err(|e| e.to_string())?
-        .call((rquickjs::prelude::This(reg), hook_id))
-        .map_err(|e| worker_err_msg(ctx, e))?;
-    let resolve_fn: Function = entry.get("resolve").map_err(|e| e.to_string())?;
-    let ret: rquickjs::Value<'js> = resolve_fn
-        .call((specifier, context, next_resolve))
-        .map_err(|e| worker_err_msg(ctx, e))?;
-    let awaited = if let Ok(p) = rquickjs::Promise::from_value(ret.clone()) {
-        p.into_future::<rquickjs::Value<'js>>()
-            .await
-            .map_err(|e| worker_err_msg(ctx, e))?
-    } else {
-        ret
-    };
-    let obj = awaited
-        .as_object()
-        .ok_or_else(|| "resolve hook must return an object".to_string())?;
-    Ok(HookResolveOutput {
-        url: obj
-            .get::<_, Option<String>>("url")
-            .map_err(|e| e.to_string())?,
-        format: obj
-            .get::<_, Option<String>>("format")
-            .map_err(|e| e.to_string())?,
-        short_circuit: obj
-            .get::<_, Option<bool>>("shortCircuit")
-            .map_err(|e| e.to_string())?
-            .unwrap_or(false),
-    })
+    )?;
+    let factory: Function = ctx.eval(include_str!("async_loader.js"))?;
+    let dispatch: Function = factory.call((resolve, Func::from(loader::worker_default_load)))?;
+    ctx.globals().prop(
+        "__lexeDispatchLoader",
+        rquickjs::object::Property::from(dispatch),
+    )?;
+    facade::preload(ctx, &requires)
 }
 
-async fn handle_worker_load<'js>(
-    ctx: &rquickjs::Ctx<'js>,
-    hook_id: u64,
-    url: String,
-    format: Option<String>,
-    import_attributes: Vec<(String, String)>,
-    rpc_tx: std::sync::mpsc::SyncSender<WorkerRpcMsg>,
-) -> Result<HookLoadOutput, String> {
-    let context = Object::new(ctx.clone()).map_err(|e| e.to_string())?;
-    if let Some(fmt) = format {
-        context.set("format", fmt).map_err(|e| e.to_string())?;
-    }
-    let attrs_obj = Object::new(ctx.clone()).map_err(|e| e.to_string())?;
-    for (k, v) in import_attributes {
-        attrs_obj.set(k, v).map_err(|e| e.to_string())?;
-    }
-    context
-        .set("importAttributes", attrs_obj)
-        .map_err(|e| e.to_string())?;
-
-    let rpc_for_next = rpc_tx;
-    let next_load = Function::new(
+fn dispatch_loader<'js>(
+    ctx: &Ctx<'js>,
+    kind: &str,
+    input: String,
+    data: rquickjs::Value<'js>,
+    done: tokio::sync::oneshot::Sender<HookResponse>,
+) -> rquickjs::Result<()> {
+    use rquickjs::function::Opt;
+    let dispatch: Function = ctx.globals().get("__lexeDispatchLoader")?;
+    let sender = std::cell::Cell::new(Some(done));
+    let complete = Function::new(
         ctx.clone(),
-        move |call_ctx: rquickjs::Ctx<'js>,
-              next_url: String,
-              next_ctx: rquickjs::function::Opt<Object<'js>>|
-              -> rquickjs::Result<rquickjs::Value<'js>> {
-            let mut next_fmt = None;
-            let mut next_attrs = None;
-            if let Some(ref nc) = next_ctx.0 {
-                if let Ok(Some(f)) = nc.get::<_, Option<String>>("format") {
-                    next_fmt = Some(f);
-                }
-                if let Ok(aobj) = nc.get::<_, Object>("importAttributes") {
-                    let mut v = Vec::new();
-                    for (k, val) in aobj.props::<String, String>().flatten() {
-                        v.push((k, val));
-                    }
-                    next_attrs = Some(v);
-                }
+        move |ctx: Ctx<'js>,
+              success: bool,
+              value: rquickjs::Value<'js>,
+              code: Opt<Option<String>>| {
+            if let Some(done) = sender.take() {
+                let result = match serialize(&ctx, value.clone(), Opt(None)).catch(&ctx) {
+                    Ok(value) => HookResponse::Complete {
+                        success,
+                        value,
+                        code: code.0.flatten(),
+                    },
+                    Err(err) if !success => {
+                        // Symbols, functions and objects containing them cannot
+                        // cross a structured clone boundary. Preserve a useful
+                        // representation of the originally thrown value.
+                        let display = lexe_core::libs::logging::format_values(
+                            &ctx,
+                            rquickjs::function::Rest(vec![value]),
+                            false,
+                            false,
+                        )
+                        .and_then(|s| rquickjs::IntoJs::into_js(s, &ctx))
+                        .and_then(|s| serialize(&ctx, s, Opt(None)));
+                        match display {
+                            Ok(value) => HookResponse::Complete {
+                                success: false,
+                                value,
+                                code: None,
+                            },
+                            Err(_) => HookResponse::Error(err.to_string()),
+                        }
+                    },
+                    Err(err) => HookResponse::Error(err.to_string()),
+                };
+                let _ = done.send(result);
             }
-
-            let rpc = rpc_for_next.clone();
-            let (promise, resolve, reject) = call_ctx.promise()?;
-            let c = call_ctx.clone();
-            call_ctx.spawn(async move {
-                let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-                if rpc
-                    .send(WorkerRpcMsg::CallNextLoad {
-                        url: next_url,
-                        format: next_fmt,
-                        import_attributes: next_attrs,
-                        reply: reply_tx,
-                    })
-                    .is_err()
-                {
-                    if let Ok(err_ctor) = c
-                        .globals()
-                        .get::<_, rquickjs::function::Constructor>("Error")
-                    {
-                        if let Ok(err_obj) =
-                            err_ctor.construct::<_, Object>(("Main thread channel closed",))
-                        {
-                            let _ = reject.call::<_, ()>((err_obj,));
-                        }
-                    }
-                    return;
-                }
-                match tokio::task::spawn_blocking(move || reply_rx.recv()).await {
-                    Ok(Ok(NextReply::Load(Ok(out)))) => {
-                        if let Ok(obj) = Object::new(c.clone()) {
-                            if let Some(f) = out.format {
-                                let _ = obj.set("format", f);
-                            }
-                            let _ = obj.set("shortCircuit", out.short_circuit);
-                            if let Some(src) = out.source {
-                                match src {
-                                    HookSourceData::String(s) => {
-                                        let _ = obj.set("source", s);
-                                    },
-                                    HookSourceData::Bytes(b) => {
-                                        if let Ok(ab) =
-                                            rquickjs::ArrayBuffer::new_copy(c.clone(), &b)
-                                        {
-                                            let _ = obj.set("source", ab);
-                                        }
-                                    },
-                                }
-                            }
-                            let _ = resolve.call::<_, ()>((obj,));
-                        }
-                    },
-                    Ok(Ok(NextReply::Load(Err(msg)))) => {
-                        if let Ok(err_ctor) = c
-                            .globals()
-                            .get::<_, rquickjs::function::Constructor>("Error")
-                        {
-                            if let Ok(err_obj) = err_ctor.construct::<_, Object>((msg,)) {
-                                let _ = reject.call::<_, ()>((err_obj,));
-                            }
-                        }
-                    },
-                    _ => {
-                        if let Ok(err_ctor) = c
-                            .globals()
-                            .get::<_, rquickjs::function::Constructor>("Error")
-                        {
-                            if let Ok(err_obj) =
-                                err_ctor.construct::<_, Object>(("nextLoad channel failed",))
-                            {
-                                let _ = reject.call::<_, ()>((err_obj,));
-                            }
-                        }
-                    },
-                }
-            });
-            Ok(promise.into_value())
         },
-    )
-    .map_err(|e| e.to_string())?;
-
-    let reg: Object = ctx
-        .globals()
-        .get("__lexeHooksRegistry")
-        .map_err(|e| e.to_string())?;
-    let entry: Object = reg
-        .get::<_, Function>("get")
-        .map_err(|e| e.to_string())?
-        .call((rquickjs::prelude::This(reg), hook_id))
-        .map_err(|e| worker_err_msg(ctx, e))?;
-    let load_fn: Function = entry.get("load").map_err(|e| e.to_string())?;
-    let ret: rquickjs::Value<'js> = load_fn
-        .call((url, context, next_load))
-        .map_err(|e| worker_err_msg(ctx, e))?;
-    let awaited = if let Ok(p) = rquickjs::Promise::from_value(ret.clone()) {
-        p.into_future::<rquickjs::Value<'js>>()
-            .await
-            .map_err(|e| worker_err_msg(ctx, e))?
-    } else {
-        ret
-    };
-    let obj = awaited
-        .as_object()
-        .ok_or_else(|| "load hook must return an object".to_string())?;
-    let format = obj
-        .get::<_, Option<String>>("format")
-        .map_err(|e| e.to_string())?;
-    let short_circuit = obj
-        .get::<_, Option<bool>>("shortCircuit")
-        .map_err(|e| e.to_string())?
-        .unwrap_or(false);
-    let source = if let Ok(src_val) = obj.get::<_, rquickjs::Value>("source") {
-        if src_val.is_undefined() || src_val.is_null() {
-            None
-        } else if let Some(s) = src_val.as_string() {
-            Some(HookSourceData::String(
-                s.to_string().map_err(|e| e.to_string())?,
-            ))
-        } else {
-            let bytes =
-                lexe_utils::bytes::ObjectBytes::from(ctx, &src_val).map_err(|e| e.to_string())?;
-            Some(HookSourceData::Bytes(
-                bytes.as_bytes(ctx).map_err(|e| e.to_string())?.to_vec(),
-            ))
-        }
-    } else {
-        None
-    };
-
-    Ok(HookLoadOutput {
-        format,
-        short_circuit,
-        source,
-    })
+    )?;
+    dispatch.call((kind, input, data, complete))
 }

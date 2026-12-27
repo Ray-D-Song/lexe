@@ -1,59 +1,43 @@
 use lexe_url::url_class::URL;
-use lexe_utils::bytes::ObjectBytes;
 use rquickjs::{Class, Ctx, Object, Result, TypedArray, Value};
 
-use crate::error::{throw_invalid_arg_type, throw_invalid_arg_value};
+use crate::error::throw_type_error_code;
 
 pub fn parse_path<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Vec<u8>> {
-    if let Some(s) = value.as_string() {
-        let s = s.to_string()?;
-        if s.contains('\0') {
-            return Err(throw_invalid_arg_value(
+    let invalid = || {
+        throw_type_error_code(
+            ctx,
+            "ERR_INVALID_ARG_TYPE",
+            "The \"path\" argument must be a string, Uint8Array, or URL without null bytes.",
+        )
+    };
+    let bytes = if let Some(s) = value.as_string() {
+        s.to_string()?.into_bytes()
+    } else if let Ok(url) = Class::<URL>::from_value(&value) {
+        if url.borrow().protocol() != "file:" {
+            return Err(throw_type_error_code(
                 ctx,
-                "path cannot contain NUL bytes",
+                "ERR_INVALID_URL_SCHEME",
+                "The URL must be of scheme file:",
             ));
         }
-        return Ok(s.into_bytes());
+        // Use the same decoding and path checks as node:url. In particular,
+        // validate NUL bytes after decoding percent escapes.
+        lexe_url::file_url_to_path(
+            ctx.clone(),
+            rquickjs::function::Opt(Some(value)),
+            rquickjs::function::Opt(None),
+        )?
+        .into_bytes()
+    } else if let Ok(view) = TypedArray::<u8>::from_value(value) {
+        view.as_bytes().ok_or_else(invalid)?.to_vec()
+    } else {
+        return Err(invalid());
+    };
+    if bytes.contains(&0) {
+        return Err(invalid());
     }
-
-    if let Some(obj) = value.as_object() {
-        if let Some(url_inst) = Class::<URL>::from_object(obj) {
-            let url = url_inst.borrow();
-            let protocol = url.protocol();
-            if protocol != "file:" {
-                return Err(throw_invalid_arg_value(
-                    ctx,
-                    "Only file: URLs are supported",
-                ));
-            }
-            let path = url.pathname();
-            if path.contains('\0') {
-                return Err(throw_invalid_arg_value(
-                    ctx,
-                    "path cannot contain NUL bytes",
-                ));
-            }
-            return Ok(path.into_bytes());
-        }
-
-        if let Some(bytes) = ObjectBytes::from_array_buffer_view(obj)? {
-            let slice = bytes.as_bytes(ctx)?;
-            if slice.contains(&0) {
-                return Err(throw_invalid_arg_value(
-                    ctx,
-                    "path cannot contain NUL bytes",
-                ));
-            }
-            return Ok(slice.to_vec());
-        }
-    }
-
-    Err(throw_invalid_arg_type(
-        ctx,
-        "path",
-        "string, Uint8Array, or file: URL",
-        &js_type_name(&value),
-    ))
+    Ok(bytes)
 }
 
 pub fn js_type_name(value: &Value<'_>) -> String {

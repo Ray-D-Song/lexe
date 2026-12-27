@@ -35,6 +35,10 @@ fn percent_decode(input: &[u8]) -> Vec<u8> {
 }
 
 pub fn parse_data_url_js(specifier: &str) -> std::result::Result<String, String> {
+    decode_data_url(specifier, false)
+}
+
+fn decode_data_url(specifier: &str, json: bool) -> std::result::Result<String, String> {
     if !is_data_url(specifier) {
         return Err("Not a data: URL".to_string());
     }
@@ -61,14 +65,16 @@ pub fn parse_data_url_js(specifier: &str) -> std::result::Result<String, String>
 
     if let Some(m) = mime {
         let lower = m.to_ascii_lowercase();
-        if !matches!(
-            lower.as_str(),
-            "text/javascript"
-                | "application/javascript"
-                | "text/ecmascript"
-                | "application/ecmascript"
-                | "text/jscript"
-        ) {
+        if !(json && lower == "application/json")
+            && !matches!(
+                lower.as_str(),
+                "text/javascript"
+                    | "application/javascript"
+                    | "text/ecmascript"
+                    | "application/ecmascript"
+                    | "text/jscript"
+            )
+        {
             return Err(format!("Unsupported data: URL MIME type: {m}"));
         }
     }
@@ -94,12 +100,13 @@ pub struct DataUrlResolver;
 impl Resolver for DataUrlResolver {
     fn resolve(
         &mut self,
-        _ctx: &Ctx<'_>,
+        ctx: &Ctx<'_>,
         _base: &str,
         name: &str,
-        _attr: Option<ImportAttributes<'_>>,
+        attr: Option<ImportAttributes<'_>>,
     ) -> Result<String> {
         if is_data_url(name) {
+            lexe_modules::module::resolver::validate_import_attributes(ctx, name, attr.as_ref())?;
             return Ok(name.to_string());
         }
         Err(Error::new_resolving("", name))
@@ -114,14 +121,36 @@ impl Loader for DataUrlLoader {
         &mut self,
         ctx: &Ctx<'js>,
         name: &str,
-        _attr: Option<ImportAttributes<'js>>,
+        attr: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js>> {
         if !is_data_url(name) {
             return Err(Error::new_loading(name));
         }
-        let source =
-            parse_data_url_js(name).map_err(|msg| Error::new_loading_message(name, msg))?;
-        let module = Module::declare(ctx.clone(), name, source)?;
+        lexe_modules::module::resolver::validate_import_attributes(ctx, name, attr.as_ref())?;
+        let json = name[5..]
+            .split([';', ','])
+            .next()
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+        let mut source = decode_data_url(name, json)
+            .map_err(|message| rquickjs::Exception::throw_type(ctx, &message))?;
+        if json {
+            let text = source.trim_start_matches('\u{feff}');
+            if text.starts_with('"') && !text[1..].contains('"') {
+                return Err(rquickjs::Exception::throw_syntax(
+                    ctx,
+                    &format!(
+                        "Unterminated string in JSON at position {}",
+                        text.encode_utf16().count()
+                    ),
+                ));
+            }
+            let mut wrapper = String::from("export default JSON.parse(\"");
+            crate::libs::json::escape::escape_json_string(&mut wrapper, text.as_bytes());
+            wrapper.push_str("\");");
+            source = wrapper;
+        }
+        let module =
+            lexe_modules::module::compile_cache::declare_user_esm(ctx, name, source.as_bytes())?;
         if let Ok(meta) = module.meta() {
             let _ = lexe_modules::module::resolver::populate_import_meta(ctx, &meta, name);
         }

@@ -29,20 +29,14 @@ impl ModuleDef for DgramModule {
             Socket::add_event_emitter_prototype(ctx)?;
 
             if let Some(proto) = Class::<Socket>::prototype(ctx)? {
-                let install_dispose: Function = ctx.eval(
-                    r#"(function (proto) {
-  proto[Symbol.asyncDispose] = function () {
-    return new Promise((resolve) => {
-      try {
-        this.close(resolve);
-      } catch (_) {
-        resolve();
-      }
-    });
-  };
-})"#,
-                )?;
-                install_dispose.call::<_, ()>((proto,))?;
+                let install: Function = ctx.eval(include_str!("socket.js"))?;
+                install.call::<_, ()>((
+                    proto,
+                    Func::from(Socket::state),
+                    Func::from(Socket::receiving),
+                    Func::from(Socket::stop_receiving),
+                    lexe_utils::error::validators(ctx)?,
+                ))?;
             }
 
             default.set(

@@ -1,14 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::{
-    borrow::Cow,
-    cell::RefCell,
-    collections::HashMap,
-    fs,
-    path::{Path, PathBuf},
-    rc::Rc,
-    sync::Mutex,
-};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap, fs, path::Path, rc::Rc, sync::Mutex};
 
 use lexe_utils::io::is_supported_ext;
 use once_cell::sync::Lazy;
@@ -20,6 +12,7 @@ use simd_json::{
     prelude::{ValueAsScalar, ValueIntoString, ValueObjectAccessAsScalar},
     tape, Tape,
 };
+use std::path::PathBuf;
 use tracing::trace;
 
 use crate::module::extensions::{resolve_extension_candidates, static_extension_candidates};
@@ -60,6 +53,7 @@ type NodeModulePaths = HashMap<Box<str>, Option<NodePathList>>;
 static NODE_MODULES_PATHS_CACHE: Lazy<Mutex<NodeModulePaths>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
+#[cfg(windows)]
 fn home_dir() -> Option<PathBuf> {
     #[cfg(not(target_family = "wasm"))]
     {
@@ -71,21 +65,19 @@ fn home_dir() -> Option<PathBuf> {
     }
 }
 
-static HOME_NODE_MODULES: Lazy<Vec<Box<str>>> = Lazy::new(|| {
-    // Add global folders
-    let mut paths = Vec::with_capacity(2);
-    if let Some(home) = home_dir() {
-        let home_node_modules = home.join(".node_modules");
-        let home_node_libraries = home.join(".node_libraries");
-        if home_node_modules.is_dir() {
-            paths.push(Box::from(home_node_modules.to_string_lossy()));
-        }
-        if home_node_libraries.is_dir() {
-            paths.push(Box::from(home_node_libraries.to_string_lossy()));
-        }
-    }
-    paths
-});
+/// Search paths are captured at bootstrap or Module._initPaths(), independently
+/// of subsequent mutations to Module.globalPaths or process.env.
+pub(crate) fn global_paths(ctx: &Ctx<'_>) -> Rc<Vec<String>> {
+    ctx.userdata::<RefCell<crate::module::facade::ModuleFacadeState>>()
+        .map(|s| s.borrow().global_paths.clone())
+        .unwrap_or_default()
+}
+pub(crate) fn is_relative(specifier: &str) -> bool {
+    matches!(specifier, "." | "..")
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || (cfg!(windows) && (specifier.starts_with(".\\") || specifier.starts_with("..\\")))
+}
 
 static FILESYSTEM_ROOT: Lazy<Box<str>> = Lazy::new(|| {
     #[cfg(unix)]
@@ -115,7 +107,145 @@ static FILESYSTEM_ROOT: Lazy<Box<str>> = Lazy::new(|| {
 #[derive(Debug, Default)]
 pub struct PackageResolver;
 
-#[allow(clippy::manual_strip)]
+fn esm_error<T>(ctx: &Ctx<'_>, code: &str, message: String, url: Option<&str>) -> Result<T> {
+    let ctor: rquickjs::function::Constructor = ctx.globals().get("Error")?;
+    let error: rquickjs::Object = ctor.construct((message,))?;
+    lexe_utils::error::set_code(&error, code)?;
+    if let Some(url) = url {
+        error.prop(
+            "url",
+            rquickjs::object::Property::from(url)
+                .enumerable()
+                .configurable()
+                .writable(),
+        )?;
+    }
+    Err(ctx.throw(error.into_value()))
+}
+
+fn import_hint(ctx: &Ctx<'_>, specifier: &str, base: &str) -> String {
+    let hint = match require_resolve(ctx, specifier, base, None, false) {
+        Ok(hint)
+            if Path::new(hint.as_ref()).is_file()
+                && lexe_utils::permissions::has("fs.read", Some(&hint)) =>
+        {
+            hint
+        },
+        Err(e) if e.is_exception() => {
+            let _ = ctx.catch();
+            return String::new();
+        },
+        _ => return String::new(),
+    };
+    let Ok(file) = url::Url::from_file_path(hint.as_ref()) else {
+        return String::new();
+    };
+    let display = if is_relative(specifier) {
+        let Ok(from) = url::Url::from_file_path(base) else {
+            return String::new();
+        };
+        let Some(path) = from.make_relative(&file) else {
+            return String::new();
+        };
+        if path.starts_with("../") {
+            path
+        } else {
+            format!("./{path}")
+        }
+    } else if specifier.starts_with("file:") {
+        file.to_string()
+    } else if let Some((_, package)) = file.path().rsplit_once("/node_modules/") {
+        if package.contains('/') {
+            package.to_owned()
+        } else {
+            file.path().to_owned()
+        }
+    } else {
+        file.path().to_owned()
+    };
+    if display == specifier {
+        String::new()
+    } else {
+        format!("\nDid you mean to import \"{display}\"?")
+    }
+}
+
+fn esm_file(
+    ctx: &Ctx<'_>,
+    file: &str,
+    base: &str,
+    specifier: &str,
+    parent: &str,
+) -> Result<String> {
+    let url = crate::module::resolver::path_or_url_to_file_url(file);
+    // A prior import from this referrer keeps its identity after an
+    // unlink. A different referrer must resolve against the current FS.
+    let cached = ctx
+        .userdata::<RefCell<crate::module::ModuleCache>>()
+        .and_then(|cache| {
+            cache
+                .borrow()
+                .esm_resolutions
+                .get(parent)?
+                .get(specifier)
+                .cloned()
+        });
+    if let Some(key) = cached {
+        if super::loader::get_live_cached_module(ctx, &key, &key).is_some() {
+            return Ok(key.to_string());
+        }
+    }
+    let path = Path::new(file);
+    if path.is_dir() {
+        let mut message = format!(
+            "Directory import '{file}' is not supported resolving ES modules imported from {base}"
+        );
+        message.push_str(&import_hint(ctx, specifier, base));
+        return esm_error(ctx, "ERR_UNSUPPORTED_DIR_IMPORT", message, Some(&url));
+    }
+    if !path.is_file() {
+        return esm_error(
+            ctx,
+            "ERR_MODULE_NOT_FOUND",
+            format!(
+                "Cannot find module '{file}' imported from {base}{}",
+                import_hint(ctx, specifier, base)
+            ),
+            Some(&url),
+        );
+    }
+    let ext = file_extname(file);
+    if !matches!(
+        ext,
+        "" | ".js" | ".cjs" | ".mjs" | ".ts" | ".cts" | ".mts" | ".json" | ".wasm" | ".node"
+    ) && !file.ends_with(lexe_utils::io::BYTECODE_FILE_EXT)
+        && (!ctx
+            .userdata::<crate::module::extensions::EntryPath>()
+            .is_some_and(|entry| entry.0 == file)
+            || matches!(
+                read_package_scope_type(file).map_err(|e| e.throw(ctx))?,
+                PackageScopeType::Module
+            ))
+    {
+        return esm_error(
+            ctx,
+            "ERR_UNKNOWN_FILE_EXTENSION",
+            format!("Unknown file extension \"{ext}\" for {file}"),
+            None,
+        );
+    }
+    let resolved = require_resolve(ctx, file, base, None, true)?.into_owned();
+    if let Some(cache) = ctx.userdata::<RefCell<crate::module::ModuleCache>>() {
+        cache
+            .borrow_mut()
+            .esm_resolutions
+            .entry(parent.into())
+            .or_default()
+            .insert(specifier.into(), resolved.as_str().into());
+    }
+    Ok(resolved)
+}
+
 impl Resolver for PackageResolver {
     fn resolve(
         &mut self,
@@ -138,27 +268,119 @@ impl Resolver for PackageResolver {
             .unwrap_or_else(|| base.to_string());
 
         trace!("Try resolve '{}' from '{}'", name, base_fs);
-        // Normal path requests retain the fast path and existing extension
-        // lookup. URL decorations only participate in module identity.
-        let url = if name.starts_with("file:") || name.contains(['%', '?', '#']) {
-            file_specifier_url(name, base)
-        } else {
-            None
-        };
-        if let Some(url) = url {
-            if let Some((path, suffix)) = file_url_to_path_and_query(url.as_str()) {
-                let resolved = require_resolve(ctx, &path, &base_fs, None, true)?.into_owned();
-                validate_import_attributes(ctx, &resolved, attr.as_ref())?;
-                if let Some(suffix) = suffix {
-                    let mut key = crate::module::resolver::path_or_url_to_file_url(&resolved);
-                    key.push_str(&suffix);
-                    return Ok(key);
-                }
-                return Ok(resolved);
-            }
+        if name.starts_with("node:") {
+            crate::module::facade::unknown_builtin_module(ctx, name)?;
         }
-        let resolved = require_resolve(ctx, name, &base_fs, None, true)?.into_owned();
+        let mut key_suffix = None;
+        let resolved = if let Some(url) = file_specifier_url(name, base) {
+            if !cfg!(windows)
+                && url
+                    .host_str()
+                    .is_some_and(|host| !host.is_empty() && host != "localhost")
+            {
+                return esm_error(ctx,"ERR_INVALID_FILE_URL_HOST",format!("File URL host must be \"localhost\" or empty: {url} imported from {base_fs}"),None);
+            }
+            let lower = url.path().to_ascii_lowercase();
+            if lower.contains("%2f") || lower.contains("%5c") {
+                return esm_error(ctx,"ERR_INVALID_MODULE_SPECIFIER",format!("Invalid module \"{url}\" must not include encoded \"/\" or \"\\\" characters imported from {base_fs}"),None);
+            }
+            let Some((file, suffix)) = file_url_to_path_and_query(url.as_str()) else {
+                return esm_error(
+                    ctx,
+                    "ERR_INVALID_FILE_URL_PATH",
+                    format!("Invalid file URL {url}"),
+                    None,
+                );
+            };
+            key_suffix = suffix;
+            esm_file(ctx, &file, &base_fs, name, base)?
+        } else if is_relative(name) || path::is_absolute(name) {
+            if lexe_utils::string::is_data_url(base) && is_relative(name) {
+                return esm_error(ctx,"ERR_UNSUPPORTED_RESOLVE_REQUEST",format!("Failed to resolve module specifier \"{name}\" from \"{base}\": Invalid relative URL or base scheme is not hierarchical."),None);
+            }
+            let file = path::resolve_path([path::dirname(&base_fs).as_str(), name].iter())?;
+            esm_file(ctx, &file, &base_fs, name, base)?
+        } else {
+            if let Ok(url) = url::Url::parse(name) {
+                return esm_error(ctx,"ERR_UNSUPPORTED_ESM_URL_SCHEME",format!("Only URLs with a scheme in: file, data, and node are supported by the default ESM loader. Received protocol '{}:'",url.scheme()),None);
+            }
+            let (package, _) = split_package(name);
+            if !name.starts_with('#')
+                && (package.contains(['%', '\\'])
+                    || package.starts_with('.')
+                    || package.starts_with('@') && !package.contains('/'))
+            {
+                return esm_error(ctx,"ERR_INVALID_MODULE_SPECIFIER",format!("Invalid module \"{name}\" is not a valid package name imported from {base_fs}"),None);
+            }
+            match require_resolve(ctx, name, &base_fs, None, true) {
+                Ok(file) => file.into_owned(),
+                Err(e) if e.is_resolving() => {
+                    return esm_error(
+                        ctx,
+                        "ERR_MODULE_NOT_FOUND",
+                        format!(
+                            "Cannot find package '{package}' imported from {base_fs}{}",
+                            import_hint(ctx, name, &base_fs)
+                        ),
+                        None,
+                    )
+                },
+                Err(e) if e.is_exception() => {
+                    let error = ctx.catch();
+                    if let Some(obj) = error.as_object() {
+                        if obj
+                            .get::<_, String>("code")
+                            .is_ok_and(|s| s == "ERR_INVALID_PACKAGE_CONFIG")
+                        {
+                            let mut message: String = obj.get("message")?;
+                            if message.ends_with("package.json.") {
+                                message.pop();
+                                obj.set(
+                                    "message",
+                                    format!("{message} while importing \"{name}\" from {base_fs}."),
+                                )?;
+                            }
+                        }
+                    }
+                    return Err(ctx.throw(error));
+                },
+                Err(e) => return Err(e),
+            }
+        };
+        let target = resolved
+            .strip_prefix(CJS_LOADER_PREFIX)
+            .unwrap_or(&resolved);
+        if path::is_absolute(target)
+            && !Path::new(target).is_file()
+            && super::loader::get_live_cached_module(ctx, target, target).is_none()
+        {
+            let url = crate::module::resolver::path_or_url_to_file_url(target);
+            if Path::new(target).is_dir() {
+                return esm_error(ctx,"ERR_UNSUPPORTED_DIR_IMPORT",format!("Directory import '{target}' is not supported resolving ES modules imported from {base_fs}"),Some(&url));
+            }
+            return esm_error(
+                ctx,
+                "ERR_MODULE_NOT_FOUND",
+                format!("Cannot find module '{target}' imported from {base_fs}"),
+                Some(&url),
+            );
+        }
+        if ctx
+            .userdata::<std::cell::RefCell<crate::module::RequireState>>()
+            .is_some_and(|s| s.borrow().progress.contains_key(resolved.as_str()))
+            && detect_file_format(&resolved).is_ok_and(|fmt| fmt.is_cjs())
+        {
+            return Err(crate::module::import_load::cycle_error(
+                ctx,
+                &format!("Cannot import CommonJS Module {name} in a cycle. (from {base_fs})"),
+            ));
+        }
         validate_import_attributes(ctx, &resolved, attr.as_ref())?;
+        if let Some(suffix) = key_suffix {
+            let mut key = crate::module::resolver::path_or_url_to_file_url(&resolved);
+            key.push_str(&suffix);
+            return Ok(key);
+        }
         Ok(resolved)
     }
 }
@@ -188,18 +410,8 @@ pub fn require_resolve_with_options<'a>(
     // trim schema
     let x = x.trim_start_matches("file://");
 
-    // resolve symlink
-    let y = if let Ok(path) = Path::new(y).read_link() {
-        if path.is_absolute() {
-            path.to_string_lossy().to_string()
-        } else {
-            [y, "/../", path.to_string_lossy().as_ref()].concat()
-        }
-    } else {
-        y.to_string()
-    };
-    let y = y.as_str();
-
+    // The parent already carries its resolved identity. Reading its symlink
+    // again would undo --preserve-symlinks-main and change createRequire bases.
     trace!("require_resolve(x, y):({}, {})", x, y);
 
     // 1'. If X is a bytecode cache,
@@ -214,9 +426,18 @@ pub fn require_resolve_with_options<'a>(
     let is_supported_ext = is_supported_ext(ext_name);
 
     let x_is_absolute = path::is_absolute(x);
-    let x_starts_with_current_dir = x.starts_with("./");
-    let x_starts_with_parent_dir = x.starts_with("..");
+    let relative = is_relative(x);
 
+    #[cfg(feature = "process")]
+    if x_is_absolute
+        && lexe_process::has_exec_flag("--preserve-symlinks-main")
+        && ctx
+            .userdata::<crate::module::extensions::EntryPath>()
+            .is_some_and(|entry| entry.0 == x)
+        && Path::new(x).is_file()
+    {
+        return Ok(x.into());
+    }
     if x_is_absolute && is_supported_ext && Path::new(x).is_file() {
         return resolved_by_file_exists(x.into());
     }
@@ -242,58 +463,33 @@ pub fn require_resolve_with_options<'a>(
         path::resolve_path([&dirname_y].iter())?
     };
 
-    // 3. If X begins with './' or '/' or '../'
-    if x_starts_with_current_dir || x_is_absolute || x_starts_with_parent_dir {
-        if let Some(paths) = options_paths.as_ref() {
-            if x_starts_with_current_dir || x_starts_with_parent_dir {
-                let suffix = if x_starts_with_current_dir {
-                    &x[2..]
-                } else {
-                    x
-                };
-                for base in paths {
-                    let y_plus_x = Rc::new([base.as_str(), "/", suffix].concat());
-                    if let Some(path) =
-                        continue_on_unresolved_option(load_as_file(ctx, y_plus_x.clone(), is_esm))?
-                    {
-                        trace!("+- Resolved by `LOAD_AS_FILE` (paths): {}", path);
-                        return to_abs_path(path);
-                    }
-                    if let Some(path) =
-                        continue_on_unresolved_option(load_as_directory(ctx, y_plus_x, is_esm))?
-                    {
-                        trace!("+- Resolved by `LOAD_AS_DIRECTORY` (paths): {}", path);
-                        return to_abs_path(path);
-                    }
+    if relative || x_is_absolute {
+        // Resolve lexically before stat: a parent directory may have been
+        // removed and '..' need not correspond to an existing directory.
+        let dir_only = x.ends_with('/') || matches!(x.rsplit('/').next(), Some("." | ".."));
+        let bases = if x_is_absolute {
+            vec![dirname_y]
+        } else {
+            options_paths.unwrap_or_else(|| vec![dirname_y])
+        };
+        for base in bases {
+            let candidate = Rc::new(path::resolve_path([base.as_str(), x].iter())?);
+            if !dir_only {
+                if !is_esm && crate::module::facade::virtual_file(ctx, &candidate)? {
+                    return Ok(rc_string_to_cow(candidate));
+                }
+                if let Some(file) =
+                    continue_on_unresolved_option(load_as_file(ctx, candidate.clone(), is_esm))?
+                {
+                    return to_abs_path(file);
                 }
             }
+            if let Some(file) =
+                continue_on_unresolved_option(load_as_directory(ctx, candidate, is_esm, x))?
+            {
+                return to_abs_path(file);
+            }
         }
-
-        let y_plus_x = if x_is_absolute {
-            x.into()
-        } else if x_starts_with_current_dir {
-            [&dirname_y, "/", &x[2..]].concat()
-        } else {
-            [&dirname_y, "/", x].concat()
-        };
-
-        let y_plus_x = Rc::new(y_plus_x);
-
-        // a. LOAD_AS_FILE(Y + X)
-        if let Some(path) =
-            continue_on_unresolved_option(load_as_file(ctx, y_plus_x.clone(), is_esm))?
-        {
-            trace!("+- Resolved by `LOAD_AS_FILE`: {}", path);
-            return to_abs_path(path);
-        }
-        // b. LOAD_AS_DIRECTORY(Y + X)
-        if let Some(path) = continue_on_unresolved_option(load_as_directory(ctx, y_plus_x, is_esm))?
-        {
-            trace!("+- Resolved by `LOAD_AS_DIRECTORY`: {}", path);
-            return to_abs_path(path);
-        }
-
-        // c. THROW "not found"
         return Err(Error::new_resolving(y.to_owned(), x.to_owned()));
     }
 
@@ -314,28 +510,37 @@ pub fn require_resolve_with_options<'a>(
     // 6. LOAD_NODE_MODULES(X, dirname(Y))
     if let Some(paths) = options_paths.as_ref() {
         let mut search_paths = Vec::new();
-        if x_starts_with_current_dir || x_is_absolute || x_starts_with_parent_dir {
-            search_paths.clone_from(paths);
-        } else {
-            for path in paths {
-                if let Ok(mut nm_paths) = node_module_paths(path) {
-                    search_paths.append(&mut nm_paths);
-                }
-            }
+        for path in paths {
+            search_paths.extend(node_module_paths(path)?);
+        }
+        if !is_esm && !paths.is_empty() {
+            search_paths.extend(global_paths(ctx).iter().cloned());
         }
         if let Some(path) = load_from_search_paths(ctx, x, &search_paths, is_esm)? {
             trace!("+- Resolved by `LOAD_FROM_SEARCH_PATHS`: {}", path);
-            return Ok(path);
+            return if path.starts_with(CJS_LOADER_PREFIX) {
+                Ok(path)
+            } else {
+                to_abs_path(path)
+            };
         }
     } else if let Some(path) = load_node_modules(ctx, x, dirname_y, is_esm)? {
-        trace!("+- Resolved by `LOAD_NODE_MODULES`: {}", path);
-        return Ok(path);
+        return if path.starts_with(CJS_LOADER_PREFIX) {
+            Ok(path)
+        } else {
+            to_abs_path(path)
+        };
     }
 
-    // 6.5. LOAD_AS_FILE(X)
-    if let Ok(Some(path)) = load_as_file(ctx, Rc::new(x.to_owned()), is_esm) {
-        trace!("+- Resolved by `LOAD_AS_FILE`: {}", path);
-        return to_abs_path(path);
+    // Lexe also supports direct filename requests for files in the cwd.
+    // Explicit search roots always constrain lookup, including an empty list.
+    if !is_esm
+        && options_paths.is_none()
+        && (is_supported_ext || ext_name == ".json")
+        && !x.contains('/')
+        && Path::new(x).is_file()
+    {
+        return to_abs_path(Cow::Borrowed(x));
     }
 
     // 7. THROW "not found"
@@ -354,6 +559,10 @@ fn to_abs_path(path: Cow<'_, str>) -> Result<Cow<'_, str>> {
     } else {
         path::resolve_path_with_separator([path.as_ref()], true)?
     };
+    #[cfg(feature = "process")]
+    if lexe_process::has_exec_flag("--preserve-symlinks") {
+        return Ok(normalized.into());
+    }
     // Follow symlinks (realpath) matching Node.js default module resolution so
     // pnpm / Bun isolated node_modules stores resolve transitive dependencies
     // from the real package directory rather than the symlink literal.
@@ -534,6 +743,7 @@ fn load_as_directory<'a>(
     ctx: &Ctx<'_>,
     x: Rc<String>,
     is_esm: bool,
+    request: &str,
 ) -> Result<Option<Cow<'a, str>>> {
     trace!("|  load_as_directory(x): {}", x);
 
@@ -546,7 +756,7 @@ fn load_as_directory<'a>(
         // b. If "main" is a falsy value, GOTO 2.
         if let Some(main) = package_json.as_value().get_str("main") {
             // c. let M = X + (json main field)
-            let m = Rc::new([&x, "/", main].concat());
+            let m = Rc::new(path::resolve_path([x.as_str(), main].iter())?);
             // d. LOAD_AS_FILE(M)
             if let Some(path) = continue_on_unresolved_option(load_as_file(ctx, m.clone(), is_esm))?
             {
@@ -554,14 +764,36 @@ fn load_as_directory<'a>(
                 return Ok(Some(path));
             }
             // e. LOAD_INDEX(M)
-            if let Some(path) = continue_on_unresolved_option(load_index(ctx, m, is_esm))? {
+            if let Some(path) = continue_on_unresolved_option(load_index(ctx, m.clone(), is_esm))? {
                 trace!("|  load_as_directory(1.e): {}", path);
                 return Ok(Some(path));
             }
-            // f. LOAD_INDEX(X) DEPRECATED
+            if let Some(index) = continue_on_unresolved_option(load_index(ctx, x.clone(), is_esm))?
+            {
+                if !main.is_empty() {
+                    if let Ok(process) = ctx.globals().get::<_, rquickjs::Object>("process") {
+                        let warn: Function = process.get("emitWarning")?;
+                        let message=format!("Invalid 'main' field in '{file}' of '{main}'. Please either fix that or report it to the module author");
+                        warn.call::<_, ()>((
+                            rquickjs::function::This(process),
+                            message,
+                            "DeprecationWarning",
+                            "DEP0128",
+                        ))?;
+                    }
+                }
+                return Ok(Some(index));
+            }
 
-            // g. THROW "not found"
-            return Err(Error::new_resolving("", x.to_string()));
+            if !main.is_empty() {
+                let ctor: rquickjs::function::Constructor = ctx.globals().get("Error")?;
+                let message=format!("Cannot find module '{m}'. Please verify that the package.json has a valid \"main\" entry");
+                let error: rquickjs::Object = ctor.construct((message,))?;
+                error.set("code", "MODULE_NOT_FOUND")?;
+                error.set("path", file)?;
+                error.set("requestPath", request)?;
+                return Err(ctx.throw(error.into_value()));
+            }
         }
     }
 
@@ -694,6 +926,29 @@ fn search_node_modules_dir<'a>(
         trace!("|  load_node_modules(2.a): {}", path);
         return Ok(Some(path));
     }
+    if is_esm {
+        let (name, subpath) = split_package(x);
+        let root = Path::new(dir).join(name);
+        if !root.is_dir() {
+            return Ok(None);
+        }
+        if !subpath.is_empty() {
+            // Without exports a package subpath is still a URL, not a
+            // CommonJS extension or directory search.
+            let root =
+                url::Url::from_directory_path(root).map_err(|_| Error::new_resolving(dir, x))?;
+            let url = root
+                .join(subpath.trim_start_matches('/'))
+                .map_err(|_| Error::new_resolving(dir, x))?;
+            let file = url
+                .to_file_path()
+                .map_err(|_| Error::new_resolving(dir, x))?;
+            if !file.is_file() {
+                return Err(Error::new_resolving(dir, x));
+            }
+            return to_abs_path(Cow::Owned(file.to_string_lossy().into_owned())).map(Some);
+        }
+    }
     let dir_slash_x = Rc::new([dir, "/", x].concat());
     if let Some(path) =
         continue_on_unresolved_option(load_as_file(ctx, dir_slash_x.clone(), is_esm))?
@@ -701,7 +956,8 @@ fn search_node_modules_dir<'a>(
         trace!("|  load_node_modules(2.b): {}", path);
         return Ok(Some(path));
     }
-    if let Some(path) = continue_on_unresolved_option(load_as_directory(ctx, dir_slash_x, is_esm))?
+    if let Some(path) =
+        continue_on_unresolved_option(load_as_directory(ctx, dir_slash_x, is_esm, x))?
     {
         trace!("|  load_node_modules(2.c): {}", path);
         return Ok(Some(path));
@@ -726,10 +982,8 @@ fn load_node_modules<'a>(
         }
     }
 
-    for dir in HOME_NODE_MODULES.iter() {
-        if let Some(path) = search_node_modules_dir(ctx, dir, x, is_esm)? {
-            return Ok(Some(path));
-        }
+    if !is_esm {
+        return load_from_search_paths(ctx, x, &global_paths(ctx), false);
     }
 
     Ok(None)
@@ -757,6 +1011,8 @@ enum Target<'a> {
     Unmatched,
     Blocked,
     Invalid,
+    InvalidMatch,
+    InvalidConfig,
 }
 
 fn package_error<T>(ctx: &Ctx<'_>, code: &str, message: String) -> Result<T> {
@@ -777,9 +1033,14 @@ fn valid_package_path(target: &str) -> bool {
     let Some(relative) = target.strip_prefix("./") else {
         return false;
     };
-    !relative
-        .split(['/', '\\'])
-        .any(|s| matches!(s, "." | "..") || s.eq_ignore_ascii_case("node_modules"))
+    valid_segments(relative)
+}
+
+fn valid_segments(path: &str) -> bool {
+    path.split(['/', '\\']).all(|segment| {
+        let decoded = percent_encoding::percent_decode_str(segment).decode_utf8_lossy();
+        !matches!(decoded.as_ref(), "." | "..") && !decoded.eq_ignore_ascii_case("node_modules")
+    })
 }
 
 fn node_addons_enabled() -> bool {
@@ -788,6 +1049,25 @@ fn node_addons_enabled() -> bool {
         return false;
     }
     LEXE_PLATFORM.as_str() == "node"
+}
+
+fn matches_condition(condition: &str) -> bool {
+    #[cfg(feature = "process")]
+    {
+        let mut matches = false;
+        lexe_process::visit_exec_options(|flag, v| {
+            if matches!(flag, "--conditions" | "-C") && v == Some(condition) {
+                matches = true
+            }
+        });
+        matches
+            || (condition == "module-sync"
+                && !lexe_process::has_exec_flag("--no-experimental-require-module"))
+    }
+    #[cfg(not(feature = "process"))]
+    {
+        condition == "module-sync"
+    }
 }
 
 fn resolve_target<'a>(
@@ -830,13 +1110,30 @@ fn resolve_target<'a>(
         return fallback;
     }
     if let Some(conditions) = value.as_object() {
+        if conditions.keys().any(|key| {
+            key.parse::<u32>()
+                .is_ok_and(|n| n != u32::MAX && n.to_string() == key)
+        }) {
+            return Target::InvalidConfig;
+        }
         let mode = if is_esm { "import" } else { "require" };
-        for (condition, child) in conditions.iter() {
+        // JSON.parse keeps the position of the first occurrence and
+        // replaces the value when a key is repeated. The tape retains both.
+        for (index, (condition, mut child)) in conditions.iter().enumerate() {
             if condition == LEXE_PLATFORM.as_str()
                 || condition == mode
                 || (condition == "node-addons" && node_addons_enabled())
-                || matches!(condition, "default" | "module-sync")
+                || condition == "default"
+                || matches_condition(condition)
             {
+                if let Some(last) = conditions
+                    .iter()
+                    .skip(index + 1)
+                    .filter_map(|(key, value)| (key == condition).then_some(value))
+                    .last()
+                {
+                    child = last;
+                }
                 let target = resolve_target(child, is_esm, imports, capture, depth + 1);
                 if !matches!(target, Target::Unmatched) {
                     return target;
@@ -862,14 +1159,17 @@ fn match_package_map<'a>(
     {
         return resolve_target(map, is_esm, false, None, 0);
     }
-    if key.ends_with('/') {
-        return Target::Unmatched;
-    }
     let Some(obj) = map.as_object() else {
         return Target::Unmatched;
     };
-    if let Some(target) = obj.get(key) {
-        return resolve_target(target, is_esm, imports, None, 0);
+    if !key.ends_with('/') && !key.contains('*') {
+        if let Some(target) = obj
+            .iter()
+            .filter_map(|(name, value)| (name == key).then_some(value))
+            .last()
+        {
+            return resolve_target(target, is_esm, imports, None, 0);
+        }
     }
     // Pick the most specific key before resolving its target. An explicit
     // null or unmatched condition must not fall back to a wider pattern.
@@ -885,12 +1185,20 @@ fn match_package_map<'a>(
         })
         .max_by_key(|(specificity, _, _)| *specificity);
     match best {
+        Some((_, _, capture)) if !valid_segments(capture) => Target::InvalidMatch,
         Some((_, target, capture)) => resolve_target(target, is_esm, imports, Some(capture), 0),
         None => Target::Unmatched,
     }
 }
 
 fn load_package_imports(ctx: &Ctx<'_>, x: &str, dir: &str, is_esm: bool) -> Result<String> {
+    if x == "#" || x.starts_with("#/") {
+        return package_error(
+            ctx,
+            "ERR_INVALID_MODULE_SPECIFIER",
+            format!("Invalid module \"{x}\" is not a valid internal imports specifier name"),
+        );
+    }
     if let Some(path) = find_the_closest_package_scope(dir) {
         let mut buf = Vec::new();
         let pkg = parse_package_json(ctx, &path, &mut buf)?;
@@ -916,16 +1224,23 @@ fn load_package_imports(ctx: &Ctx<'_>, x: &str, dir: &str, is_esm: bool) -> Resu
                         return require_resolve(ctx, &target, &path, None, is_esm)
                             .map(Cow::into_owned);
                     },
+                    Target::InvalidMatch=>return package_error(ctx,"ERR_INVALID_MODULE_SPECIFIER",format!("Invalid module \"{x}\" request is not a valid match in pattern in {path}")),
+                    Target::InvalidConfig=>return package_error(ctx,"ERR_INVALID_PACKAGE_CONFIG",format!("Invalid package config {path}. Numeric condition keys are not supported.")),
                     Target::Invalid => {
                         return package_error(
                             ctx,
                             "ERR_INVALID_PACKAGE_TARGET",
-                            format!("Invalid imports target for '{x}' in {path}"),
+                            format!("Invalid \"imports\" target for '{x}' in {path}"),
                         )
                     },
                     _ => break,
                 }
             }
+        }
+    }
+    if !is_esm && find_the_closest_package_scope(dir).is_none() {
+        if let Some(file) = load_node_modules(ctx, x, dir.into(), false)? {
+            return Ok(to_abs_path(file)?.into_owned());
         }
     }
     package_error(
@@ -950,8 +1265,17 @@ fn package_exports_resolve<'a>(
 ) -> std::result::Result<(Cow<'a, str>, bool), &'static str> {
     let json = package.as_value();
     let target = if let Some(exports) = json.get("exports").filter(|v| v.as_null().is_none()) {
+        if let Some(object) = exports.as_object() {
+            if object.keys().any(|k| k.starts_with('.'))
+                && object.keys().any(|k| !k.starts_with('.'))
+            {
+                return Err("ERR_INVALID_PACKAGE_CONFIG");
+            }
+        }
         match match_package_map(exports, key, is_esm, false) {
             Target::Path(path) => path,
+            Target::InvalidMatch => return Err("ERR_INVALID_MODULE_SPECIFIER"),
+            Target::InvalidConfig => return Err("ERR_INVALID_PACKAGE_CONFIG"),
             Target::Invalid => return Err("ERR_INVALID_PACKAGE_TARGET"),
             _ => return Err("ERR_PACKAGE_PATH_NOT_EXPORTED"),
         }
@@ -980,7 +1304,31 @@ fn package_file(
     is_cjs: bool,
     mapped: bool,
 ) -> Result<String> {
-    let file = [config.trim_end_matches("package.json"), target].concat();
+    let file = if mapped {
+        let base =
+            url::Url::from_file_path(config).map_err(|_| Error::new_resolving(config, target))?;
+        let url = base
+            .join(target)
+            .map_err(|_| Error::new_resolving(config, target))?;
+        let encoded = url.path().to_ascii_lowercase();
+        if encoded.contains("%2f") || encoded.contains("%5c") {
+            return package_error(
+                ctx,
+                "ERR_INVALID_MODULE_SPECIFIER",
+                format!(
+                    "Invalid module \"{url}\" must not include encoded \"/\" or \"\\\" characters"
+                ),
+            );
+        }
+        let file = url
+            .to_file_path()
+            .map_err(|_| Error::new_resolving(config, target))?;
+        file.to_string_lossy().into_owned()
+    } else if path::is_absolute(target) {
+        target.to_string()
+    } else {
+        [config.trim_end_matches("package.json"), target].concat()
+    };
     let file = if mapped {
         Cow::Owned(file)
     } else {
@@ -1010,6 +1358,34 @@ fn resolve_package_entry(
 ) -> Result<String> {
     let key = format!(".{subpath}");
     match package_exports_resolve(package, &key, is_esm) {
+        Ok((target,cjs)) if is_esm && !has_exports_field(package)=>{
+            let json=package.as_value();
+            let main=json.get_str("main").filter(|s|!s.is_empty());
+            let dir=Path::new(config).parent().unwrap_or_else(||Path::new("."));
+            let mut path=dir.join(&*target);
+            let inferred=main.is_none() || !path.is_file();
+            // Legacy entry points try .js/.json/.node and an index, then
+            // fall back to the root index even if "main" was specified.
+            if !path.is_file(){
+                let base=path.to_string_lossy();
+                let candidates=[".js",".json",".node"].into_iter().map(|ext|std::path::PathBuf::from(format!("{base}{ext}")))
+                    .chain([&path,dir].into_iter().flat_map(|dir|["index.js","index.json","index.node"].map(|name|dir.join(name))));
+                let found=candidates.into_iter().find(|file|file.is_file());
+                if let Some(found)=found{path=found;}
+            }
+            let file=path.to_string_lossy();
+            let cjs=if inferred{is_cjs_for_target(&file,package.as_value().get_str("type")!=Some("module"))}else{cjs};
+            if !cjs && inferred && path.is_file() {
+                if let Ok(process)=ctx.globals().get::<_,rquickjs::Object>("process"){
+                    let warn:Function=process.get("emitWarning")?;
+                    let msg=if let Some(main)=main{
+                        format!("Package {config} has a \"main\" field set to \"{main}\", excluding the full filename and extension to the resolved file at \"{file}\".")
+                    }else{format!("No \"main\" or \"exports\" field defined in the package.json for {config} resolving the main entry point \"{file}\". Default \"index\" lookups for the main are deprecated for ES modules.")};
+                    warn.call::<_,()>((rquickjs::function::This(process),msg,"DeprecationWarning","DEP0151"))?;
+                }
+            }
+            package_file(ctx,config,&file,true,cjs,false)
+        },
         Ok((target, cjs)) => package_file(
             ctx,
             config,
@@ -1023,8 +1399,11 @@ fn resolve_package_entry(
             code,
             match code {
                 "ERR_INVALID_PACKAGE_TARGET" => {
-                    format!("Invalid exports target for '{key}' in {config}")
+                    format!("Invalid \"exports\" target for '{key}' in {config}. Package targets must start with \"./\"")
                 },
+                "ERR_INVALID_MODULE_SPECIFIER"=>format!("Invalid module \"{key}\" request is not a valid match in pattern in {config}"),
+                "ERR_INVALID_PACKAGE_CONFIG"=>format!("Invalid package config {config}. \"exports\" cannot contain some keys starting with '.' and some not. The exports object must either be an object of package subpath keys or an object of main entry condition name keys only."),
+                _ if key=="."=>format!("No \"exports\" main defined in {config}"),
                 _ => format!("Package subpath '{key}' is not defined by \"exports\" in {config}"),
             },
         ),
@@ -1129,7 +1508,11 @@ impl PackageFormatError {
                 format!("Invalid package config {path}.")
             },
         };
-        Exception::throw_type(ctx, &msg)
+        lexe_utils::error::with_code(
+            ctx,
+            Exception::throw_type(ctx, &msg),
+            "ERR_INVALID_PACKAGE_CONFIG",
+        )
     }
 }
 
@@ -1243,7 +1626,15 @@ impl DetectedFormat {
     pub(crate) fn allow_esm_loader_fallback(self) -> bool {
         match self {
             Self::Esm => true,
-            Self::Cjs { allow_esm_detect } => allow_esm_detect,
+            Self::Cjs { allow_esm_detect } => {
+                #[cfg(feature = "process")]
+                if allow_esm_detect
+                    && lexe_process::has_exec_flag("--no-experimental-detect-module")
+                {
+                    return false;
+                }
+                allow_esm_detect
+            },
         }
     }
 }

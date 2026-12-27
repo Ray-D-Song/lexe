@@ -34,7 +34,7 @@ use lexe_utils::result::ResultExt;
 use rquickjs::{
     module::{Declarations, Exports, ModuleDef},
     prelude::{Async, Func, Opt},
-    Array, BigInt, Class, Ctx, Exception, Function, IntoJs, Object, Result, Value,
+    BigInt, Class, Ctx, Exception, Function, IntoJs, Object, Result, Value,
 };
 
 use self::access::{access, access_callback, access_sync};
@@ -597,9 +597,11 @@ const FS_WATCH_FILE_JS: &str = r#"(function (statSync, zeroedStats, checkedPath)
   class StatWatcher extends EventEmitter {
     constructor(bigint) {
       super();
+      this._resource = globalThis.invokeAsyncHook
+        ? new (require("node:async_hooks").AsyncResource)("STATWATCHER", { requireManualDestroy: true })
+        : null;
       this._bigint = Boolean(bigint);
       this._timer = null;
-      this._prev = null;
       this._stopped = false;
     }
 
@@ -609,7 +611,15 @@ const FS_WATCH_FILE_JS: &str = r#"(function (statSync, zeroedStats, checkedPath)
       if (this._timer) clearInterval(this._timer);
       this._timer = null;
       statWatchers.delete(this._path);
-      process.nextTick(() => this.emit("stop"));
+      process.nextTick(() => {
+        this._resource?.emitDestroy();
+        this.emit("stop");
+      });
+    }
+
+    _change(curr, prev) {
+      if (this._resource) this._resource.runInAsyncScope(this.emit, this, "change", curr, prev);
+      else this.emit("change", curr, prev);
     }
 
     ref() {
@@ -629,16 +639,12 @@ const FS_WATCH_FILE_JS: &str = r#"(function (statSync, zeroedStats, checkedPath)
 
   const statWatchers = new Map();
 
-  function safeStat(filename, bigint) {
-    const res = statSync(filename, { bigint: Boolean(bigint), throwIfNoEntry: false });
-    if (res !== undefined) return res;
-    return zeroedStats(Boolean(bigint));
-  }
-
   function statsChanged(a, b) {
     return (
       a.mtimeMs !== b.mtimeMs ||
       a.ctimeMs !== b.ctimeMs ||
+      a.mtimeNs !== b.mtimeNs ||
+      a.ctimeNs !== b.ctimeNs ||
       a.size !== b.size ||
       a.ino !== b.ino ||
       a.mode !== b.mode ||
@@ -671,20 +677,28 @@ const FS_WATCH_FILE_JS: &str = r#"(function (statSync, zeroedStats, checkedPath)
     if (!watcher) {
       watcher = new StatWatcher(bigint);
       watcher._path = resolved;
-      watcher._prev = safeStat(resolved, bigint);
-      if (Number(watcher._prev.nlink) === 0) {
+      const read = () => statSync(resolved, { bigint, throwIfNoEntry: false });
+      // Keep the most recent successful stat across a disappearance. A
+      // listener can mutate its Stats, so it must never see the poll state.
+      const snapshot = stats => stats === undefined
+        ? zeroedStats(bigint)
+        : { __proto__: Object.getPrototypeOf(stats), ...stats };
+      let last = read();
+      let missing = last === undefined;
+      if (missing) {
         process.nextTick(() => {
-          if (!watcher._stopped) watcher.emit("change", watcher._prev, watcher._prev);
+          if (!watcher._stopped) watcher._change(zeroedStats(bigint), zeroedStats(bigint));
         });
       }
       watcher._timer = setInterval(() => {
         if (watcher._stopped) return;
-        const curr = safeStat(resolved, watcher._bigint);
-        const prev = watcher._prev;
-        if (statsChanged(curr, prev)) {
-          watcher._prev = curr;
-          watcher.emit("change", curr, prev);
-        }
+        const curr = read();
+        if (curr === undefined && missing) return;
+        if (curr !== undefined && !missing && !statsChanged(curr, last)) return;
+        const prev = last;
+        missing = curr === undefined;
+        if (!missing) last = curr;
+        watcher._change(snapshot(curr), snapshot(prev));
       }, interval);
       if (!persistent && watcher._timer && typeof watcher._timer.unref === "function") {
         watcher._timer.unref();
@@ -718,21 +732,35 @@ const FS_WATCH_FILE_JS: &str = r#"(function (statSync, zeroedStats, checkedPath)
 fn ensure_fs_base_classes_registered<'js>(ctx: &Ctx<'js>) -> Result<()> {
     let globals = ctx.globals();
 
-    Class::<Dirent>::define(&globals)?;
+    // Only the module exports these constructors. Initializing the class
+    // prototypes must not create globalThis.FileHandle (or Dirent).
+    let holder = Object::new(ctx.clone())?;
+    Class::<Dirent>::define(&holder)?;
     file_transfer::register();
-    Class::<FileHandle>::define(&globals)?;
+    Class::<FileHandle>::define(&holder)?;
+    file_transfer::install(ctx)?;
 
     if !globals.contains_key("FSWatcher")? {
         let fs_watcher_ctor = Class::<FSWatcher>::create_constructor(ctx)?
             .expect("Can't create FSWatcher constructor");
-        globals.set("FSWatcher", fs_watcher_ctor)?;
+        globals.prop(
+            "FSWatcher",
+            rquickjs::object::Property::from(fs_watcher_ctor)
+                .configurable()
+                .writable(),
+        )?;
         FSWatcher::add_event_emitter_prototype(ctx)?;
     }
 
     if !globals.contains_key("__lexeFsDirClass")? {
         let base_classes: Object = ctx.eval(FS_BASE_CLASSES_JS)?;
         let dir_ctor: Function = base_classes.get("Dir")?;
-        globals.set("__lexeFsDirClass", dir_ctor)?;
+        globals.prop(
+            "__lexeFsDirClass",
+            rquickjs::object::Property::from(dir_ctor)
+                .configurable()
+                .writable(),
+        )?;
     }
 
     Ok(())
@@ -825,10 +853,6 @@ impl ModuleDef for FsModule {
         declare.declare("close")?;
         declare.declare("closeSync")?;
         declare.declare("constants")?;
-        declare.declare("F_OK")?;
-        declare.declare("R_OK")?;
-        declare.declare("W_OK")?;
-        declare.declare("X_OK")?;
         declare.declare("copyFile")?;
         declare.declare("copyFileSync")?;
         declare.declare("cp")?;
@@ -913,10 +937,7 @@ impl ModuleDef for FsModule {
         declare.declare("writevSync")?;
 
         declare.declare("Stats")?;
-        declare.declare("BigIntStats")?;
         declare.declare("Dirent")?;
-        declare.declare("FileHandle")?;
-        declare.declare("FSWatcher")?;
         declare.declare("ReadStream")?;
         declare.declare("WriteStream")?;
         declare.declare("FileReadStream")?;
@@ -1006,7 +1027,12 @@ impl ModuleDef for FsModule {
             default.set("lstat", Function::new(ctx.clone(), lstat_callback)?)?;
             default.set("lstatSync", Func::from(lstat_fn_sync))?;
             default.set("watch", Function::new(ctx.clone(), watch)?)?;
-            default.set("FSWatcher", fs_watcher_ctor)?;
+            default.prop(
+                "FSWatcher",
+                rquickjs::object::Property::from(fs_watcher_ctor)
+                    .configurable()
+                    .writable(),
+            )?;
             default.set("chmodSync", Func::from(chmod_sync))?;
             // Node keeps these names on the namespace for feature detection.
             if chmod::HAS_LCHMOD {
@@ -1038,12 +1064,22 @@ impl ModuleDef for FsModule {
             default.set("realpath", realpath_fn)?;
 
             default.set("Stats", stats.stats)?;
-            default.set("BigIntStats", stats.bigints)?;
+            default.prop(
+                "BigIntStats",
+                rquickjs::object::Property::from(stats.bigints)
+                    .configurable()
+                    .writable(),
+            )?;
             if let Some(ctor) = dirent_ctor {
                 default.set("Dirent", ctor)?;
             }
             if let Some(ctor) = file_handle_ctor {
-                default.set("FileHandle", ctor)?;
+                default.prop(
+                    "FileHandle",
+                    rquickjs::object::Property::from(ctor)
+                        .configurable()
+                        .writable(),
+                )?;
             }
 
             let dir_ctor: Function = globals.get("__lexeFsDirClass")?;
@@ -1055,6 +1091,8 @@ impl ModuleDef for FsModule {
                 ctx.eval::<Function, _>(write_stream::CREATE_WRITE_STREAM_IMPL_JS)?,
                 Func::from(path_argument),
                 Func::from(|value: Value| Class::<FileHandle>::from_value(&value).is_ok()),
+                default.get::<_, Function>("read")?,
+                Func::from(fd_async::read_stream_callback),
             ))?;
             for name in ["createReadStream", "createWriteStream"] {
                 default.set(name, fs_stream_classes.get::<_, Function>(name)?)?;
@@ -1104,7 +1142,15 @@ impl ModuleDef for FsModule {
     return function(...args) {
       if (called) return;
       called = true;
-      callback(...args);
+      try {
+        callback(...args);
+      } catch (error) {
+        // The promise is an implementation detail of these callback APIs.
+        // Route a throw while its async resource and domain are still active.
+        const fatal = globalThis.process?.[Symbol.for("lexe.fatalException")];
+        if (!fatal) throw error;
+        fatal(error, "uncaughtException");
+      }
     };
   }
 
@@ -1187,7 +1233,12 @@ impl ModuleDef for FsModule {
 
   function exists(path, callback) {
     validateCallback(callback);
-    queueMicrotask(() => callback(existsSyncFn(path)));
+    try {
+      io.access(path, (error) => callback(!error));
+    } catch {
+      // The legacy exists() API converts validation errors to false too.
+      callback(false);
+    }
   }
 
   exists[Symbol.for("nodejs.util.promisify.custom")] = (path) =>
@@ -1217,7 +1268,11 @@ impl ModuleDef for FsModule {
     exists,
     glob,
     _toUnixTimestamp: checked.time,
-    readFile: wrap((path, opts) => checked.read(path, opts)),
+    readFile(path, options, callback) {
+      if (typeof options === "function") { callback = options; options = undefined; }
+      validateCallback(callback);
+      checked.read(path, options, callback);
+    },
     writeFile: wrap((path, data, opts) => checked.write(false, path, data, opts)),
     appendFile: wrap((path, data, opts) => checked.write(true, path, data, opts)),
     unlink: wrap((path) => fsp.unlink(checked.path(path, "path"))),
@@ -1341,14 +1396,13 @@ impl ModuleDef for FsModule {
             }
         }
         write_file::FlushHooks::install(ctx, &module)?;
-        lexe_utils::module::export_object(exports, module.clone())?;
-        // Named exports above are snapshots. Only reads of deprecated aliases
-        // on the default fs object should trigger the runtime warning.
+        // Only enumerable properties become ESM named exports. Install the
+        // legacy accessors first so taking the snapshot cannot read them.
         let aliases: Function = ctx.eval(r#"(fs => {
           let warned = false;
           for (const name of ["F_OK", "R_OK", "W_OK", "X_OK"]) {
             const value = fs[name];
-            Object.defineProperty(fs, name, { get() {
+            Object.defineProperty(fs, name, { enumerable: false, configurable: false, get() {
               if (!warned) {
                 warned = true;
                 process.emitWarning("fs." + name + " is deprecated, use fs.constants." + name + " instead",
@@ -1358,7 +1412,8 @@ impl ModuleDef for FsModule {
             } });
           }
         })"#)?;
-        aliases.call((module,))
+        aliases.call::<_, ()>((module.clone(),))?;
+        lexe_utils::module::export_object(exports, module)
     }
 }
 
@@ -1467,7 +1522,7 @@ async fn open_as_blob<'js>(
 ) -> Result<Value<'js>> {
     let resolved = path_from_value(&ctx, path)?;
     lexe_utils::permissions::ensure_fs_read(&ctx, &resolved)?;
-    let bytes = tokio::fs::read(&resolved)
+    let file = tokio::fs::File::open(&resolved)
         .await
         .map_err(|err| crate::errors::throw_fs_error(&ctx, err, "open", &resolved))?;
     let mime_type = options
@@ -1476,18 +1531,9 @@ async fn open_as_blob<'js>(
         .and_then(|o| o.get::<_, Option<String>>("type").ok().flatten())
         .unwrap_or_default();
 
-    let blob_ctor_val: Value = ctx.globals().get("Blob")?;
-    let Some(blob_ctor) = blob_ctor_val.as_constructor().cloned() else {
-        return Err(Exception::throw_message(&ctx, "Blob is not registered"));
-    };
-    let buf = lexe_buffer::Buffer(bytes).into_js(&ctx)?;
-    let parts = Array::new(ctx.clone())?;
-    parts.set(0, buf)?;
-    let blob_opts = Object::new(ctx.clone())?;
-    if !mime_type.is_empty() {
-        blob_opts.set("type", mime_type)?;
-    }
-    blob_ctor.construct((parts, blob_opts))
+    let blob = lexe_buffer::Blob::from_file(file.into_std().await, mime_type)
+        .map_err(|err| crate::errors::throw_fs_error(&ctx, err, "fstat", &resolved))?;
+    blob.into_js(&ctx)
 }
 
 fn statfs_impl<'js>(ctx: &Ctx<'js>, path: &str, bigint: bool) -> Result<Object<'js>> {

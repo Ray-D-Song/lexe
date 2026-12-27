@@ -243,6 +243,30 @@ describe("worker_threads MessageChannel", () => {
 });
 
 describe("worker_threads Worker spawn", () => {
+  it("transfers a stream and delivers repeated pulls without an extra live handle", async () => {
+    const { Worker } = await import("node:worker_threads");
+    const source = new ReadableStream({
+      start(c) { c.enqueue(1); c.enqueue(2); c.close(); },
+    });
+    const worker = new Worker(`
+      const { parentPort, workerData } = require("node:worker_threads");
+      (async () => {
+        const result = [];
+        for await (const item of workerData) result.push(item);
+        parentPort.postMessage(result);
+      })();
+    `, { eval: true, workerData: source, transferList: [source] });
+    expect(source.locked).toBe(true);
+    const messages: unknown[] = [];
+    const exit = await new Promise<number>((resolve, reject) => {
+      worker.on("message", data => messages.push(data));
+      worker.once("error", reject);
+      worker.once("exit", resolve);
+    });
+    expect(exit).toBe(0);
+    expect(messages).toEqual([[1, 2]]);
+  });
+
   it("keeps user argv separate and awaits preloads for module workers", async () => {
     const { Worker } = await import("node:worker_threads");
     const preload = "data:text/javascript,globalThis.preloaded=await%20Promise.resolve(7)";
@@ -749,6 +773,14 @@ describe("worker_threads Worker spawn", () => {
         moved
       );
       expect(isVmObject).toBe(true);
+      const checkError = vm.runInContext(`(port) => {
+        try { port.postMessage(globalThis); }
+        catch (error) {
+          return error instanceof Error && error.name === "DataCloneError" &&
+            error.constructor.name === "DOMException" && typeof DOMException === "undefined";
+        }
+      }`, ctx);
+      expect(checkError(moved)).toBe(true);
       expect(moved instanceof MessagePort).toBe(false);
       expect(Object.getPrototypeOf(moved)?.constructor?.name).toBe("MessagePort");
 
@@ -864,4 +896,70 @@ it("accepts file names with a Unicode character crossing the data URL prefix bou
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
   }
+});
+
+it("delivers a transfer-list port in MessageEvent.ports and drains messages before close", async () => {
+  const { port1, port2 } = new MessageChannel();
+  const inner = new MessageChannel();
+  try {
+    const received: unknown[] = [];
+    const closed = new Promise<void>(resolve => port2.once("close", resolve));
+    port2.onmessage = ({ data, ports }) => {
+      received.push([data, ports.length]);
+      if (ports.length) {
+        ports[0].postMessage("from peer");
+        ports[0].close();
+      }
+    };
+    port1.postMessage(undefined, [inner.port1]);
+    port1.postMessage(null);
+    port1.close();
+    await closed;
+    expect(received).toEqual([[undefined, 1], [null, 0]]);
+    expect(receiveMessageOnPort(inner.port2)?.message).toBe("from peer");
+  } finally {
+    port1.close();
+    port2.close();
+    inner.port1.close();
+    inner.port2.close();
+  }
+});
+
+it("buffers startup messages and forwards a failed worker entry before exit", async () => {
+  const { Worker } = await import("node:worker_threads");
+  const worker = new Worker(`
+    const { parentPort } = require("node:worker_threads");
+    parentPort.once("message", value => {
+      parentPort.postMessage(value);
+      throw Object.assign(new Error("worker failed"), { code: "ENTRY_FAILED" });
+    });
+  `, { eval: true });
+  const events: unknown[] = [];
+  worker.on("message", value => events.push(value));
+  worker.on("error", (error: any) => events.push(error.code));
+  const exit = new Promise<number>(resolve => worker.on("exit", resolve));
+  worker.postMessage("early");
+  expect(await exit).toBe(1);
+  expect(events).toEqual(["early", "ENTRY_FAILED"]);
+  await expect(worker.getHeapSnapshot()).rejects.toThrow("Worker instance not running");
+});
+
+it("keeps a shared WebAssembly memory alive after its creating worker exits", async () => {
+  const { Worker } = await import("node:worker_threads");
+  const worker = new Worker(`
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true });
+    new Uint8Array(memory.buffer)[1] = 12;
+    require('node:worker_threads').parentPort.postMessage(memory);
+  `, { eval: true });
+  const exit = new Promise<number>(resolve => worker.on("exit", resolve));
+  const memory = await new Promise<{ buffer: SharedArrayBuffer }>((resolve, reject) => {
+    worker.on("message", resolve);
+    worker.on("error", reject);
+  });
+  expect(await exit).toBe(0);
+  expect(memory.buffer).toBeInstanceOf(SharedArrayBuffer);
+  const alias = structuredClone(memory);
+  expect(new Uint8Array(alias.buffer)[1]).toBe(12);
+  new Uint8Array(memory.buffer)[1]++;
+  expect(new Uint8Array(alias.buffer)[1]).toBe(13);
 });

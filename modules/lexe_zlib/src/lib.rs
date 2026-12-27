@@ -225,290 +225,7 @@ const LEGACY_CONSTANTS: &[&str] = &[
     "Z_DEFAULT_LEVEL",
 ];
 
-/// Builds the streaming half of `node:zlib` on top of `stream.Transform`.
-///
-/// `build(createEncoder)` receives the Rust encoder constructor
-/// (`new (encoding, level) => { push(chunk), finish() }`) and returns the
-/// factories, classes and `constants`.
-const STREAM_GLUE_JS: &str = r#"(function () {
-  "use strict";
-
-  function constants() {
-    // Node exposes zlib mode/flush/strategy constants; callers mostly pass them
-    // straight back, so stable numeric values are enough.
-    const c = {
-      DEFLATE: 1,
-      INFLATE: 2,
-      GZIP: 3,
-      GUNZIP: 4,
-      DEFLATERAW: 5,
-      INFLATERAW: 6,
-      UNZIP: 7,
-      ZLIB_VERNUM: 4880,
-      Z_NO_FLUSH: 0,
-      Z_PARTIAL_FLUSH: 1,
-      Z_SYNC_FLUSH: 2,
-      Z_FULL_FLUSH: 3,
-      Z_FINISH: 4,
-      Z_BLOCK: 5,
-      Z_TREES: 6,
-      Z_OK: 0,
-      Z_STREAM_END: 1,
-      Z_NEED_DICT: 2,
-      Z_ERRNO: -1,
-      Z_STREAM_ERROR: -2,
-      Z_DATA_ERROR: -3,
-      Z_MEM_ERROR: -4,
-      Z_BUF_ERROR: -5,
-      Z_VERSION_ERROR: -6,
-      Z_NO_COMPRESSION: 0,
-      Z_BEST_SPEED: 1,
-      Z_BEST_COMPRESSION: 9,
-      Z_DEFAULT_COMPRESSION: -1,
-      Z_DEFAULT_STRATEGY: 0,
-      Z_FILTERED: 1,
-      Z_HUFFMAN_ONLY: 2,
-      Z_RLE: 3,
-      Z_FIXED: 4,
-      Z_MIN_WINDOWBITS: 8,
-      Z_MAX_WINDOWBITS: 15,
-      Z_DEFAULT_WINDOWBITS: 15,
-      Z_MIN_CHUNK: 64,
-      Z_MAX_CHUNK: Infinity,
-      Z_DEFAULT_CHUNK: 16384,
-      Z_MIN_MEMLEVEL: 1,
-      Z_MAX_MEMLEVEL: 9,
-      Z_DEFAULT_MEMLEVEL: 8,
-      Z_MIN_LEVEL: -1,
-      Z_MAX_LEVEL: 9,
-      Z_DEFAULT_LEVEL: -1,
-      BROTLI_OPERATION_PROCESS: 0,
-      BROTLI_OPERATION_FLUSH: 1,
-      BROTLI_OPERATION_FINISH: 2,
-      BROTLI_OPERATION_EMIT_METADATA: 3,
-      BROTLI_PARAM_MODE: 0,
-      BROTLI_PARAM_QUALITY: 1,
-      BROTLI_PARAM_SIZE_HINT: 5,
-      BROTLI_MIN_QUALITY: 0,
-      BROTLI_MAX_QUALITY: 11,
-      BROTLI_DEFAULT_QUALITY: 11,
-    };
-    return c;
-  }
-
-  function build(createEncoder, createDecoder, api) {
-    const { Transform } = require("node:stream");
-
-    const completed = Symbol();
-    const flushKind = Symbol();
-    function makeTransform(encoding, decompress) {
-      return class extends Transform {
-        constructor(options, state, consumed) {
-          super(options || {});
-          this._encoding = encoding;
-          this._decompress = decompress;
-          this._options = options || {};
-          this._handle = state === completed ? null : decompress
-            ? createDecoder(encoding, this._options)
-            : createEncoder(encoding, this._options);
-          this._finished = state === completed;
-          this._closed = false;
-          this._bytesWritten = state === completed ? consumed : 0;
-        }
-
-        get bytesWritten() {
-          return this._handle ? this._handle.bytesWritten() : this._bytesWritten;
-        }
-
-        _transform(chunk, _enc, cb) {
-          this._pump(chunk, cb);
-        }
-
-        _read(size) {
-          const cb = this._resumeDecode;
-          if (!cb) return super._read(size);
-          this._resumeDecode = null;
-          this._pump(undefined, cb);
-        }
-
-        _pump(chunk, cb) {
-          try {
-            if (!this._handle) {
-              throw new Error("zlib handle is closed");
-            }
-            const kind = chunk && chunk[flushKind];
-            let out = chunk === undefined ? this._handle.push()
-              : kind === undefined ? this._handle.push(chunk) : this._handle.flush(kind);
-            for (;;) {
-              const ready = !out.length || this.push(out);
-              if (!this._handle || !this._handle.hasMoreOutput()) break;
-              // Retain the current write callback until the consumer asks
-              // for more. No output is produced while the reader is paused.
-              if (!ready) {
-                this._resumeDecode = cb;
-                return;
-              }
-              out = this._handle.push();
-            }
-            // Keep Writable from completing a buffered flush recursively
-            // before the callback of the write that released backpressure.
-            process.nextTick(cb);
-          } catch (err) {
-            cb(err);
-          }
-        }
-
-        _flush(cb) {
-          try {
-            if (!this._finished && this._handle) {
-              this._finished = true;
-              this._bytesWritten = this._handle.bytesWritten();
-              const tail = this._handle.finish();
-              if (tail && tail.length > 0) {
-                this.push(tail);
-              }
-            }
-            cb();
-          } catch (err) {
-            cb(err);
-          }
-        }
-
-        _destroy(err, cb) {
-          const pending = this._resumeDecode;
-          this._resumeDecode = null;
-          if (this._handle) {
-            this._bytesWritten = this._handle.bytesWritten();
-            this._handle.close();
-            this._handle = null;
-          }
-          this._closed = true;
-          if (pending) pending(err);
-          cb(err);
-        }
-
-        flush(kind, cb) {
-          if (typeof kind === "function") {
-            cb = kind;
-            kind = undefined;
-          }
-          if (kind === undefined) {
-            kind = this._encoding === "br" ? 1 : 3;
-          }
-          if (this.writableFinished) {
-            if (typeof cb === "function") process.nextTick(cb);
-          } else if (this.writableEnded) {
-            if (typeof cb === "function") this.once("end", cb);
-          } else {
-            // A flush belongs in the write queue. This preserves ordering
-            // across cork/uncork and lets Writable emit drain before cb.
-            const marker = Buffer.alloc(0);
-            marker[flushKind] = kind;
-            this.write(marker, "", cb);
-          }
-        }
-
-        params(level, strategy, cb) {
-          if (typeof level !== "number" || typeof strategy !== "number") {
-            throw new TypeError("The \"level\" and \"strategy\" arguments must be numbers");
-          }
-          if (!this._handle || !this._handle.alive()) {
-            if (typeof cb === "function") queueMicrotask(cb);
-            return;
-          }
-          try {
-            const out = this._handle.params(level, strategy);
-            if (out && out.length > 0) {
-              this.push(out);
-            }
-            if (typeof cb === "function") queueMicrotask(cb);
-          } catch (err) {
-            if (typeof cb === "function") {
-              queueMicrotask(() => cb(err));
-            } else {
-              this.destroy(err);
-            }
-          }
-        }
-
-        reset() {
-          if (this._closed || this.destroyed) return;
-          if (this._handle && this._handle.alive()) {
-            this._handle.reset();
-          } else {
-            const prev = this._bytesWritten;
-            this._handle = this._decompress
-              ? createDecoder(this._encoding, this._options)
-              : createEncoder(this._encoding, this._options);
-            this._bytesWritten = prev;
-          }
-          this._finished = false;
-        }
-
-        close(cb) {
-          if (this._closed || this.destroyed) {
-            if (typeof cb === "function") queueMicrotask(cb);
-            return;
-          }
-          if (typeof cb === "function") {
-            this.once("close", cb);
-          }
-          this.destroy();
-        }
-      };
-    }
-
-    const classes = {
-      Gzip: makeTransform("gzip", false),
-      Gunzip: makeTransform("gzip", true),
-      Deflate: makeTransform("deflate", false),
-      Inflate: makeTransform("deflate", true),
-      DeflateRaw: makeTransform("deflate-raw", false),
-      InflateRaw: makeTransform("deflate-raw", true),
-      Unzip: makeTransform("unzip", true),
-      BrotliCompress: makeTransform("br", false),
-      BrotliDecompress: makeTransform("br", true),
-      ZstdCompress: makeTransform("zstd", false),
-      ZstdDecompress: makeTransform("zstd", true),
-    };
-
-    const factories = {
-      createGzip: (options) => new classes.Gzip(options),
-      createGunzip: (options) => new classes.Gunzip(options),
-      createDeflate: (options) => new classes.Deflate(options),
-      createInflate: (options) => new classes.Inflate(options),
-      createDeflateRaw: (options) => new classes.DeflateRaw(options),
-      createInflateRaw: (options) => new classes.InflateRaw(options),
-      createUnzip: (options) => new classes.Unzip(options),
-      createBrotliCompress: (options) => new classes.BrotliCompress(options),
-      createBrotliDecompress: (options) => new classes.BrotliDecompress(options),
-      createZstdCompress: (options) => new classes.ZstdCompress(options),
-      createZstdDecompress: (options) => new classes.ZstdDecompress(options),
-    };
-
-    // Reuse the actual Transform class for info.engine, without allocating a
-    // second native codec or running the input through it a second time.
-    for (const [name, Engine] of Object.entries(classes)) {
-      Object.defineProperty(Engine, "name", { value: name, configurable: true });
-      const key = name[0].toLowerCase() + name.slice(1);
-      const sync = api[key + "Sync"], asyncFn = api[key];
-      const finish = result => Buffer.isBuffer(result) ? result : {
-        buffer: result.buffer,
-        engine: new Engine(undefined, completed, result.bytesWritten),
-      };
-      api[key + "Sync"] = (input, opts) => finish(sync(input, opts));
-      api[key] = (input, opts, callback) => {
-        if (typeof opts === "function") return asyncFn(input, opts);
-        if (typeof callback !== "function") return asyncFn(input, opts, callback);
-        return asyncFn(input, opts, (err, result) =>
-          err ? callback(err) : callback(null, finish(result)));
-      };
-    }
-    return Object.assign({}, classes, factories);
-  }
-
-  return { build, constants };
-})()"#;
+const STREAM_GLUE_JS: &str = include_str!("streams.js");
 
 impl ModuleDef for ZlibModule {
     fn declare(declare: &Declarations) -> Result<()> {
@@ -611,7 +328,12 @@ impl ModuleDef for ZlibModule {
             let create_decoder = Function::new(ctx.clone(), create_decoder_js)?;
             let glue: Object = ctx.eval(STREAM_GLUE_JS)?;
             let build = glue.get::<_, Function>("build")?;
-            let api: Object = build.call((create_class, create_decoder, default.clone()))?;
+            let api: Object = build.call((
+                create_class,
+                create_decoder,
+                default.clone(),
+                lexe_utils::error::validators(ctx)?,
+            ))?;
             for &name in STREAM_FACTORIES {
                 let factory: Function = api.get(name)?;
                 default.set(name, factory)?;
@@ -637,9 +359,17 @@ impl ModuleDef for ZlibModule {
   "-4": "Z_MEM_ERROR", "-5": "Z_BUF_ERROR", "-6": "Z_VERSION_ERROR"
 })"#,
             )?;
-            default.set("codes", codes)?;
+            default.prop(
+                "codes",
+                rquickjs::object::Property::from(codes).enumerable(),
+            )?;
             constants::apply_constants(&constants_obj, default)?;
-            default.set("constants", constants_obj)?;
+            let freeze: Function = ctx.eval("Object.freeze")?;
+            freeze.call::<_, ()>((constants_obj.clone(),))?;
+            default.prop(
+                "constants",
+                rquickjs::object::Property::from(constants_obj).enumerable(),
+            )?;
 
             Ok(())
         })

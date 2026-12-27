@@ -3,15 +3,15 @@
 use lexe_utils::module::{export_default, ModuleInfo};
 use rquickjs::{
     module::{Declarations, Exports, ModuleDef},
-    prelude::{Async, Func},
+    prelude::{Async, Func, Opt},
     Class, Ctx, Function, Object, Result, Value,
 };
 
 use crate::lookup::{
-    get_default_result_order, lookup, lookup_service_callback, lookup_service_promise,
-    set_default_result_order, shared_promises_lookup, DNS_ADDRCONFIG, DNS_ALL, DNS_V4MAPPED,
+    get_default_result_order, lookup, lookup_promise, lookup_service_callback,
+    lookup_service_promise, set_default_result_order, DNS_ADDRCONFIG, DNS_ALL, DNS_V4MAPPED,
 };
-use crate::resolver::{default_resolver_state, NativeResolver};
+use crate::resolver::NativeResolver;
 
 mod lookup;
 mod resolver;
@@ -47,13 +47,13 @@ const DNS_ERROR_CONSTANTS: [(&str, &str); 24] = [
 const DNS_JS_FACTORY: &str = r#"(function (
   NativeResolver,
   defaultHandle,
-  lookupPromise,
-  lookupServicePromise,
+  lookups,
   getDefaultResultOrder,
   setDefaultResultOrder
 ) {
   "use strict";
 
+  const { lookupPromise, lookupServicePromise, lookupCallback, serviceCallback } = lookups;
   const VALID_RRTYPES = new Set([
     "A", "AAAA", "ANY", "CAA", "CNAME", "MX", "NAPTR",
     "NS", "PTR", "SOA", "SRV", "TLSA", "TXT",
@@ -65,15 +65,33 @@ const DNS_JS_FACTORY: &str = r#"(function (
     return err;
   }
 
-  function validateHostname(hostname) {
-    if (typeof hostname !== "string") {
-      throw makeCodedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "hostname" argument must be of type string');
+  function wrongType(name, expected, value) {
+    let actual;
+    if (value == null) actual = String(value);
+    else if (typeof value === "function") actual = "function " + value.name;
+    else if (typeof value === "object" && value.constructor?.name) actual = "an instance of " + value.constructor.name;
+    else {
+      const inspected = typeof value === "number" || typeof value === "boolean"
+        ? String(value) : require("node:util").inspect(value, { depth: -1 });
+      actual = typeof value === "object" ? inspected : `type ${typeof value} (${inspected})`;
     }
+    throw makeCodedError(TypeError, "ERR_INVALID_ARG_TYPE",
+      `The "${name}" argument must be ${expected}. Received ${actual}`);
+  }
+
+  function validateHostname(hostname) {
+    if (typeof hostname !== "string") wrongType("name", "of type string", hostname);
+  }
+
+  function lookupName(host) {
+    if (!host) return "";
+    if (typeof host !== "string") wrongType("hostname", "of type string", host);
+    return host;
   }
 
   function validateRrtype(rrtype) {
     if (typeof rrtype !== "string") {
-      throw makeCodedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "rrtype" argument must be of type string');
+      wrongType("rrtype", "of type string", rrtype);
     }
     if (!VALID_RRTYPES.has(rrtype)) {
       throw makeCodedError(TypeError, "ERR_INVALID_ARG_VALUE", `The argument 'rrtype' is invalid. Received '${rrtype}'`);
@@ -82,7 +100,7 @@ const DNS_JS_FACTORY: &str = r#"(function (
 
   function validateCallback(cb) {
     if (typeof cb !== "function") {
-      throw makeCodedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "callback" argument must be of type function');
+      wrongType("callback", "of type function", cb);
     }
   }
 
@@ -113,11 +131,21 @@ const DNS_JS_FACTORY: &str = r#"(function (
     }
 
     getServers() {
-      return this._handle.getServers();
+      return this._handle.getServers() ?? [];
     }
 
     setServers(servers) {
-      this._handle.setServers(servers);
+      if (!Array.isArray(servers)) wrongType("servers", "an instance of Array", servers);
+      // Snapshot the length, but check each property just before reading it:
+      // sparse lists and getters which shrink the input are both valid.
+      const list = [];
+      for (let i = 0, n = servers.length; i < n; i++) {
+        if (!(i in servers)) continue;
+        const server = servers[i];
+        if (typeof server !== "string") wrongType(`servers[${i}]`, "of type string", server);
+        list.push(server);
+      }
+      this._handle.setServers(list);
     }
 
     setLocalAddress(ipv4, ipv6) {
@@ -231,7 +259,8 @@ const DNS_JS_FACTORY: &str = r#"(function (
     ["resolveTlsa", "TLSA"],
     ["resolveTxt", "TXT"],
   ]) {
-    CallbackResolver.prototype[method] = function (hostname, cb) {
+    CallbackResolver.prototype[method] = function (hostname, options, cb) {
+      if (typeof options === "function") cb = options;
       validateHostname(hostname);
       validateCallback(cb);
       this._handle.query(hostname, rrtype, false).then(
@@ -250,8 +279,14 @@ const DNS_JS_FACTORY: &str = r#"(function (
 
   const promises = {
     Resolver: PromisesResolver,
-    lookup: lookupPromise,
-    lookupService: lookupServicePromise,
+    lookup(hostname, options) {
+      return lookupPromise(lookupName(hostname), options);
+    },
+    lookupService(address, port) {
+      if (arguments.length !== 2) throw makeCodedError(TypeError, "ERR_MISSING_ARGS",
+        'The "address" and "port" arguments must be specified');
+      return lookupServicePromise(address, port);
+    },
     getDefaultResultOrder,
     setDefaultResultOrder,
     getServers: () => defaultPromiseResolver.getServers(),
@@ -274,23 +309,34 @@ const DNS_JS_FACTORY: &str = r#"(function (
   };
 
   const callbacks = {
+    lookup(hostname, options, callback) {
+      hostname = lookupName(hostname);
+      if (typeof options === "function") { callback = options; options = undefined; }
+      validateCallback(callback);
+      return lookupCallback(hostname, options, callback);
+    },
+    lookupService(address, port, callback) {
+      if (arguments.length !== 3) throw makeCodedError(TypeError, "ERR_MISSING_ARGS",
+        'The "address", "port", and "callback" arguments must be specified');
+      return serviceCallback(address, port, callback);
+    },
     Resolver: CallbackResolver,
     getServers: () => defaultCallbackResolver.getServers(),
     setServers: (servers) => defaultCallbackResolver.setServers(servers),
     resolve: (hostname, rrtypeOrCb, cb) => defaultCallbackResolver.resolve(hostname, rrtypeOrCb, cb),
     resolve4: (hostname, optsOrCb, cb) => defaultCallbackResolver.resolve4(hostname, optsOrCb, cb),
     resolve6: (hostname, optsOrCb, cb) => defaultCallbackResolver.resolve6(hostname, optsOrCb, cb),
-    resolveAny: (hostname, cb) => defaultCallbackResolver.resolveAny(hostname, cb),
-    resolveCaa: (hostname, cb) => defaultCallbackResolver.resolveCaa(hostname, cb),
-    resolveCname: (hostname, cb) => defaultCallbackResolver.resolveCname(hostname, cb),
-    resolveMx: (hostname, cb) => defaultCallbackResolver.resolveMx(hostname, cb),
-    resolveNaptr: (hostname, cb) => defaultCallbackResolver.resolveNaptr(hostname, cb),
-    resolveNs: (hostname, cb) => defaultCallbackResolver.resolveNs(hostname, cb),
-    resolvePtr: (hostname, cb) => defaultCallbackResolver.resolvePtr(hostname, cb),
-    resolveSoa: (hostname, cb) => defaultCallbackResolver.resolveSoa(hostname, cb),
-    resolveSrv: (hostname, cb) => defaultCallbackResolver.resolveSrv(hostname, cb),
-    resolveTlsa: (hostname, cb) => defaultCallbackResolver.resolveTlsa(hostname, cb),
-    resolveTxt: (hostname, cb) => defaultCallbackResolver.resolveTxt(hostname, cb),
+    resolveAny: (hostname, options, cb) => defaultCallbackResolver.resolveAny(hostname, options, cb),
+    resolveCaa: (hostname, options, cb) => defaultCallbackResolver.resolveCaa(hostname, options, cb),
+    resolveCname: (hostname, options, cb) => defaultCallbackResolver.resolveCname(hostname, options, cb),
+    resolveMx: (hostname, options, cb) => defaultCallbackResolver.resolveMx(hostname, options, cb),
+    resolveNaptr: (hostname, options, cb) => defaultCallbackResolver.resolveNaptr(hostname, options, cb),
+    resolveNs: (hostname, options, cb) => defaultCallbackResolver.resolveNs(hostname, options, cb),
+    resolvePtr: (hostname, options, cb) => defaultCallbackResolver.resolvePtr(hostname, options, cb),
+    resolveSoa: (hostname, options, cb) => defaultCallbackResolver.resolveSoa(hostname, options, cb),
+    resolveSrv: (hostname, options, cb) => defaultCallbackResolver.resolveSrv(hostname, options, cb),
+    resolveTlsa: (hostname, options, cb) => defaultCallbackResolver.resolveTlsa(hostname, options, cb),
+    resolveTxt: (hostname, options, cb) => defaultCallbackResolver.resolveTxt(hostname, options, cb),
     reverse: (ip, cb) => defaultCallbackResolver.reverse(ip, cb),
   };
 
@@ -311,12 +357,12 @@ fn shared_dns_objects<'js>(ctx: &Ctx<'js>) -> Result<(Object<'js>, Object<'js>)>
     let native_resolver_ctor = Class::<NativeResolver>::create_constructor(ctx)?
         .expect("NativeResolver must have constructor");
 
-    let default_handle = Class::instance(
-        ctx.clone(),
-        NativeResolver::from_state(default_resolver_state()),
-    )?;
-    let promises_lookup = shared_promises_lookup(ctx)?;
-    let promises_lookup_service = Function::new(ctx.clone(), Async(lookup_service_promise))?;
+    let default_handle = Class::instance(ctx.clone(), NativeResolver::new(Opt(None), Opt(None)))?;
+    let lookups = Object::new(ctx.clone())?;
+    lookups.set("lookupPromise", Func::from(Async(lookup_promise)))?;
+    lookups.set("lookupServicePromise", Func::from(lookup_service_promise))?;
+    lookups.set("lookupCallback", Func::from(lookup))?;
+    lookups.set("serviceCallback", Func::from(lookup_service_callback))?;
     let get_order_fn = Function::new(ctx.clone(), get_default_result_order)?;
     let set_order_fn = Function::new(ctx.clone(), set_default_result_order)?;
 
@@ -324,8 +370,7 @@ fn shared_dns_objects<'js>(ctx: &Ctx<'js>) -> Result<(Object<'js>, Object<'js>)>
     let bundle: Object = factory.call((
         native_resolver_ctor,
         default_handle,
-        promises_lookup,
-        promises_lookup_service,
+        lookups,
         get_order_fn,
         set_order_fn,
     ))?;
@@ -396,8 +441,9 @@ impl ModuleDef for DnsModule {
             default.set("V4MAPPED", DNS_V4MAPPED)?;
             default.set("ALL", DNS_ALL)?;
 
-            default.set("lookup", Func::from(lookup))?;
-            default.set("lookupService", Func::from(lookup_service_callback))?;
+            for key in ["lookup", "lookupService"] {
+                default.set(key, callbacks.get::<_, Value>(key)?)?;
+            }
             default.set(
                 "getDefaultResultOrder",
                 Func::from(get_default_result_order),

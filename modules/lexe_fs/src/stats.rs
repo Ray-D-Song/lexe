@@ -15,7 +15,7 @@ use rquickjs::{
 };
 use tokio::fs;
 
-use crate::errors::{create_fs_error, defer_fs_callback, throw_fs_error};
+use crate::errors::{create_fs_error, throw_fs_error, FsCallback};
 
 // The Stats implementation is very much based on Unix. The Windows implementation
 // tries its best to mimic the implementation of libuv since it is the standard.
@@ -527,15 +527,16 @@ pub fn stat_callback<'js>(ctx: Ctx<'js>, path: Value<'js>, args: Rest<Value<'js>
     let (options, callback) = parse_stat_callback_args(&ctx, args)?;
     let opts = parse_stat_options(options);
 
+    let callback = FsCallback::new(&ctx, callback)?;
     ctx.clone().spawn_exit_simple(async move {
         match metadata_impl(&path, true).await {
             Ok(metadata) => {
                 let stats = metadata_to_stats(&ctx, metadata, opts.bigint)?;
-                defer_fs_callback(&ctx, callback, None, Some(stats))?;
+                callback.finish(&ctx, Ok(stats))?;
             },
             Err(err) => {
                 let exception = create_fs_error(&ctx, err, "stat", &path)?;
-                defer_fs_callback(&ctx, callback, Some(exception), None)?;
+                callback.finish(&ctx, Err(exception))?;
             },
         }
         Ok(())
@@ -550,15 +551,16 @@ pub fn lstat_callback<'js>(ctx: Ctx<'js>, path: Value<'js>, args: Rest<Value<'js
     let (options, callback) = parse_stat_callback_args(&ctx, args)?;
     let opts = parse_stat_options(options);
 
+    let callback = FsCallback::new(&ctx, callback)?;
     ctx.clone().spawn_exit_simple(async move {
         match metadata_impl(&path, false).await {
             Ok(metadata) => {
                 let stats = metadata_to_stats(&ctx, metadata, opts.bigint)?;
-                defer_fs_callback(&ctx, callback, None, Some(stats))?;
+                callback.finish(&ctx, Ok(stats))?;
             },
             Err(err) => {
                 let exception = create_fs_error(&ctx, err, "lstat", &path)?;
-                defer_fs_callback(&ctx, callback, Some(exception), None)?;
+                callback.finish(&ctx, Err(exception))?;
             },
         }
         Ok(())

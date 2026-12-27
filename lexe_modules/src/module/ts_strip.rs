@@ -11,8 +11,7 @@
 //! - `mode: "transform"`: additionally lowers `enum`/`const enum`, `namespace`, and constructor
 //!   parameter properties, and emits optional V3 inline source maps (`sourceMap: true`).
 
-use std::collections::HashSet;
-
+use lexe_utils::js_lexer::{prev_allows_regex, tokenize, Tok, TokKind};
 use rquickjs::{function::Constructor, function::Opt, Ctx, Object, Result, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +41,7 @@ impl Default for StripOptions {
 pub struct TsStripError {
     pub code: &'static str,
     pub is_syntax: bool,
+    span: Option<std::ops::Range<usize>>,
     pub message: String,
 }
 
@@ -50,11 +50,21 @@ impl TsStripError {
         Self {
             code: "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX",
             is_syntax: true,
+            span: None,
             message: msg.into(),
         }
     }
 
+    fn at(mut self, start: usize, end: usize) -> Self {
+        self.span = Some(start..end);
+        self
+    }
+
     pub fn throw(&self, ctx: &Ctx<'_>) -> rquickjs::Error {
+        self.throw_at(ctx, "", "")
+    }
+
+    fn throw_at(&self, ctx: &Ctx<'_>, filename: &str, source: &str) -> rquickjs::Error {
         let ctor_name = if self.is_syntax {
             "SyntaxError"
         } else {
@@ -63,6 +73,34 @@ impl TsStripError {
         if let Ok(ctor) = ctx.globals().get::<_, Constructor>(ctor_name) {
             if let Ok(err) = ctor.construct::<_, Object>((self.message.as_str(),)) {
                 let _ = err.set("code", self.code);
+                if let Some(span) = &self.span {
+                    if let Some(prefix) = source.get(..span.start) {
+                        let line = prefix.matches('\n').count() + 1;
+                        let before = prefix.rsplit('\n').next().unwrap_or("");
+                        let text = source[span.start - before.len()..]
+                            .lines()
+                            .next()
+                            .unwrap_or("");
+                        let indent = before
+                            .chars()
+                            .map(|ch| if ch == '\t' { ch } else { ' ' })
+                            .collect::<String>();
+                        let marker = "^".repeat(
+                            source[span.clone()]
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .chars()
+                                .count()
+                                .max(1),
+                        );
+                        let stack = format!(
+                            "{filename}:{line}\n{text}\n{indent}{marker}\n\n{ctor_name} [{}]: {}",
+                            self.code, self.message
+                        );
+                        let _ = err.set("stack", stack);
+                    }
+                }
                 return ctx.throw(err.into_value());
             }
         }
@@ -108,6 +146,8 @@ pub fn strip_typescript_types<'js>(
     code: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<String> {
+    #[cfg(feature = "process")]
+    warn_typescript(&ctx, false)?;
     let Some(code_js) = code.as_string() else {
         return Err(throw_code_type_error(
             &ctx,
@@ -208,369 +248,6 @@ pub fn strip_typescript_types<'js>(
     strip_ts(&source, &opts).map_err(|e| e.throw(&ctx))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TokKind {
-    Ident,
-    Number,
-    String,
-    TemplateHead,   // `...${
-    TemplateMiddle, // }...${
-    TemplateTail,   // }...` or `...`
-    Regex,
-    Punct,
-}
-
-#[derive(Debug, Clone)]
-struct Tok {
-    kind: TokKind,
-    start: usize,
-    end: usize,
-    line_break_before: bool,
-}
-
-fn is_id_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80
-}
-
-fn is_id_continue(b: u8) -> bool {
-    is_id_start(b) || b.is_ascii_digit()
-}
-
-fn prev_allows_regex(prev: Option<&Tok>, src: &str) -> bool {
-    let Some(t) = prev else {
-        return true;
-    };
-    let text = &src[t.start..t.end];
-    match t.kind {
-        TokKind::Ident => matches!(
-            text,
-            "return"
-                | "throw"
-                | "case"
-                | "delete"
-                | "void"
-                | "typeof"
-                | "yield"
-                | "await"
-                | "new"
-                | "in"
-                | "instanceof"
-                | "of"
-                | "else"
-                | "do"
-                | "export"
-                | "default"
-                | "extends"
-                | "satisfies"
-                | "as"
-        ),
-        TokKind::TemplateHead | TokKind::TemplateMiddle => true,
-        TokKind::Punct => !matches!(text, ")" | "]" | "}" | "++" | "--"),
-        TokKind::Number | TokKind::String | TokKind::TemplateTail | TokKind::Regex => false,
-    }
-}
-
-fn tokenize(src: &str) -> Vec<Tok> {
-    let b = src.as_bytes();
-    let len = b.len();
-    let mut i = 0;
-    let mut tokens: Vec<Tok> = Vec::new();
-    let mut line_break = false;
-    // Stack tracking nested `${ ... }` template interpolation brace depth.
-    let mut template_brace_stack: Vec<usize> = Vec::new();
-    let mut current_brace_depth = 0usize;
-
-    if src.starts_with("#!") {
-        while i < len && b[i] != b'\n' {
-            i += 1;
-        }
-    }
-
-    while i < len {
-        let ch = b[i];
-
-        if ch == b'\n' || ch == b'\r' {
-            line_break = true;
-            i += 1;
-            continue;
-        }
-        if ch.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-
-        // Comments
-        if ch == b'/' && i + 1 < len {
-            if b[i + 1] == b'/' {
-                i += 2;
-                while i < len && b[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if b[i + 1] == b'*' {
-                i += 2;
-                while i + 1 < len && !(b[i] == b'*' && b[i + 1] == b'/') {
-                    if b[i] == b'\n' {
-                        line_break = true;
-                    }
-                    i += 1;
-                }
-                i = (i + 2).min(len);
-                continue;
-            }
-        }
-
-        // Strings
-        if ch == b'\'' || ch == b'"' {
-            let start = i;
-            let quote = ch;
-            i += 1;
-            while i < len {
-                if b[i] == b'\\' {
-                    i = (i + 2).min(len);
-                } else if b[i] == quote {
-                    i += 1;
-                    break;
-                } else {
-                    if b[i] == b'\n' {
-                        line_break = true;
-                    }
-                    i += 1;
-                }
-            }
-            tokens.push(Tok {
-                kind: TokKind::String,
-                start,
-                end: i,
-                line_break_before: line_break,
-            });
-            line_break = false;
-            continue;
-        }
-
-        // Template literal start
-        if ch == b'`' {
-            let start = i;
-            i += 1;
-            let mut is_head = false;
-            while i < len {
-                if b[i] == b'\\' {
-                    i = (i + 2).min(len);
-                } else if b[i] == b'$' && i + 1 < len && b[i + 1] == b'{' {
-                    i += 2;
-                    is_head = true;
-                    template_brace_stack.push(current_brace_depth);
-                    break;
-                } else if b[i] == b'`' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            tokens.push(Tok {
-                kind: if is_head {
-                    TokKind::TemplateHead
-                } else {
-                    TokKind::TemplateTail
-                },
-                start,
-                end: i,
-                line_break_before: line_break,
-            });
-            line_break = false;
-            continue;
-        }
-
-        // Closing brace that may resume a template literal
-        if ch == b'}' {
-            if let Some(&saved_depth) = template_brace_stack.last() {
-                if current_brace_depth == saved_depth {
-                    template_brace_stack.pop();
-                    let start = i;
-                    i += 1;
-                    let mut is_middle = false;
-                    while i < len {
-                        if b[i] == b'\\' {
-                            i = (i + 2).min(len);
-                        } else if b[i] == b'$' && i + 1 < len && b[i + 1] == b'{' {
-                            i += 2;
-                            is_middle = true;
-                            template_brace_stack.push(current_brace_depth);
-                            break;
-                        } else if b[i] == b'`' {
-                            i += 1;
-                            break;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    tokens.push(Tok {
-                        kind: if is_middle {
-                            TokKind::TemplateMiddle
-                        } else {
-                            TokKind::TemplateTail
-                        },
-                        start,
-                        end: i,
-                        line_break_before: line_break,
-                    });
-                    line_break = false;
-                    continue;
-                }
-            }
-            current_brace_depth = current_brace_depth.saturating_sub(1);
-            let start = i;
-            i += 1;
-            tokens.push(Tok {
-                kind: TokKind::Punct,
-                start,
-                end: i,
-                line_break_before: line_break,
-            });
-            line_break = false;
-            continue;
-        }
-
-        if ch == b'{' {
-            current_brace_depth += 1;
-        }
-
-        // RegExp literal
-        if ch == b'/' && prev_allows_regex(tokens.last(), src) {
-            let start = i;
-            i += 1;
-            let mut in_class = false;
-            while i < len {
-                if b[i] == b'\\' {
-                    i = (i + 2).min(len);
-                } else if b[i] == b'[' {
-                    in_class = true;
-                    i += 1;
-                } else if b[i] == b']' {
-                    in_class = false;
-                    i += 1;
-                } else if b[i] == b'/' && !in_class {
-                    i += 1;
-                    while i < len && b[i].is_ascii_alphabetic() {
-                        i += 1;
-                    }
-                    break;
-                } else if b[i] == b'\n' {
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            tokens.push(Tok {
-                kind: TokKind::Regex,
-                start,
-                end: i,
-                line_break_before: line_break,
-            });
-            line_break = false;
-            continue;
-        }
-
-        // Identifier / keyword (including `#private`)
-        if is_id_start(ch) || (ch == b'#' && i + 1 < len && is_id_start(b[i + 1])) {
-            let start = i;
-            i += 1;
-            while i < len && is_id_continue(b[i]) {
-                i += 1;
-            }
-            tokens.push(Tok {
-                kind: TokKind::Ident,
-                start,
-                end: i,
-                line_break_before: line_break,
-            });
-            line_break = false;
-            continue;
-        }
-
-        // Numbers
-        if ch.is_ascii_digit() || (ch == b'.' && i + 1 < len && b[i + 1].is_ascii_digit()) {
-            let start = i;
-            i += 1;
-            while i < len
-                && (b[i].is_ascii_alphanumeric()
-                    || b[i] == b'_'
-                    || b[i] == b'.'
-                    || ((b[i] == b'+' || b[i] == b'-') && (b[i - 1] == b'e' || b[i - 1] == b'E')))
-            {
-                i += 1;
-            }
-            tokens.push(Tok {
-                kind: TokKind::Number,
-                start,
-                end: i,
-                line_break_before: line_break,
-            });
-            line_break = false;
-            continue;
-        }
-
-        // Multi-char punctuators
-        let start = i;
-        let rest = &b[i..];
-        let step = if rest.starts_with(b"...")
-            || rest.starts_with(b"===")
-            || rest.starts_with(b"!==")
-            || rest.starts_with(b">>>")
-            || rest.starts_with(b"**=")
-            || rest.starts_with(b"<<=")
-            || rest.starts_with(b">>=")
-            || rest.starts_with(b"&&=")
-            || rest.starts_with(b"||=")
-            || rest.starts_with(b"??=")
-        {
-            3
-        } else if rest.len() >= 2
-            && matches!(
-                &rest[..2],
-                b"=>"
-                    | b"=="
-                    | b"!="
-                    | b"<="
-                    | b">="
-                    | b"++"
-                    | b"--"
-                    | b"&&"
-                    | b"||"
-                    | b"??"
-                    | b"?."
-                    | b"**"
-                    | b"<<"
-                    | b">>"
-                    | b"+="
-                    | b"-="
-                    | b"*="
-                    | b"/="
-                    | b"%="
-                    | b"&="
-                    | b"|="
-                    | b"^="
-            )
-        {
-            2
-        } else {
-            1
-        };
-        i += step;
-        tokens.push(Tok {
-            kind: TokKind::Punct,
-            start,
-            end: i,
-            line_break_before: line_break,
-        });
-        line_break = false;
-    }
-
-    tokens
-}
-
 #[derive(Debug, Clone)]
 enum Edit {
     Blank {
@@ -581,7 +258,14 @@ enum Edit {
         start: usize,
         end: usize,
         text: String,
+        // Offsets in replacement text paired with original source offsets.
+        origins: Vec<(usize, usize)>,
     },
+}
+
+struct Namespace<'a> {
+    name: &'a str,
+    repeated: std::collections::HashSet<&'a str>,
 }
 
 struct Stripper<'a> {
@@ -621,7 +305,12 @@ impl<'a> Stripper<'a> {
     }
 
     fn replace(&mut self, start: usize, end: usize, text: String) {
-        self.edits.push(Edit::Replace { start, end, text });
+        self.edits.push(Edit::Replace {
+            start,
+            end,
+            text,
+            origins: vec![(0, start)],
+        });
     }
 
     /// Skip matching `( ... )`, `[ ... ]`, or `{ ... }`. Returns index AFTER closing delim.
@@ -750,7 +439,11 @@ impl<'a> Stripper<'a> {
                 _ => {},
             }
             let at_top = paren == 0 && bracket == 0 && brace == 0 && angle == 0 && templates == 0;
-            if at_top && i > start && self.toks[i].line_break_before {
+            if at_top
+                && i > start
+                && self.toks[i].line_break_before
+                && !matches!(self.text(i), "|" | "&")
+            {
                 let prev = self.text(i - 1);
                 let curr = self.text(i);
                 let continues = matches!(
@@ -855,11 +548,11 @@ impl<'a> Stripper<'a> {
                     "{" => brace += 1,
                     "}" => brace = brace.saturating_sub(1),
                     "<" if paren == 0 && bracket == 0 && brace == 0 => angle += 1,
-                    ">" if paren == 0 && bracket == 0 && brace == 0 => {
+                    close @ (">" | ">>" | ">>>") if paren == 0 && bracket == 0 && brace == 0 => {
                         if angle == 0 {
                             break;
                         }
-                        angle -= 1;
+                        angle = angle.saturating_sub(close.len());
                     },
                     _ => {},
                 }
@@ -889,7 +582,11 @@ impl<'a> Stripper<'a> {
 
         while i < self.toks.len() {
             let at_top = paren == 0 && bracket == 0 && brace == 0 && angle == 0;
-            if at_top && i > start && self.toks[i].line_break_before {
+            if at_top
+                && i > start
+                && self.toks[i].line_break_before
+                && !matches!(self.text(i), "|" | "&")
+            {
                 let prev = self.text(i - 1);
                 if !matches!(
                     prev,
@@ -915,8 +612,8 @@ impl<'a> Stripper<'a> {
                         brace -= 1;
                     },
                     "<" if paren == 0 && bracket == 0 && brace == 0 => angle += 1,
-                    ">" if paren == 0 && bracket == 0 && brace == 0 => {
-                        angle = angle.saturating_sub(1);
+                    close @ (">" | ">>" | ">>>") if paren == 0 && bracket == 0 && brace == 0 => {
+                        angle = angle.saturating_sub(close.len());
                     },
                     _ => {},
                 }
@@ -937,7 +634,7 @@ impl<'a> Stripper<'a> {
         start: usize,
         end: usize,
         in_class_body: bool,
-        mut namespace_exports: Option<&mut HashSet<String>>,
+        namespace: Option<&Namespace<'_>>,
     ) -> std::result::Result<(), TsStripError> {
         let mut i = start;
         while i < end {
@@ -1038,6 +735,17 @@ impl<'a> Stripper<'a> {
                 || (matches!(self.text(i - 1), "export" | "default")
                     && (i < 2 || !self.is_punct(i - 2, ".")));
 
+            if kw == "module"
+                && at_stmt_start
+                && i + 1 < end
+                && self.toks[i + 1].kind == TokKind::Ident
+                && self.is_punct(i + 2, "{")
+            {
+                return Err(TsStripError::unsupported(
+                    "`module` keyword is not supported. Use `namespace` instead.",
+                )
+                .at(self.toks[i].start, self.toks[i + 1].end));
+            }
             // `import`
             if kw == "import" && at_stmt_start {
                 if self.is_ident(i + 1, "type") && (i + 2 < end && !self.is_punct(i + 2, "from")) {
@@ -1103,11 +811,47 @@ impl<'a> Stripper<'a> {
                     i = self.strip_import_export_braces(i + 1, end);
                     continue;
                 }
-                if let Some(ref mut ns_exports) = namespace_exports {
-                    // Inside `namespace N { export const x = 1; export function f() {} }`
-                    if let Some(after) = self.record_namespace_export(i, end, ns_exports)? {
-                        i = after;
-                        continue;
+                if let Some(scope) = namespace {
+                    let name = scope.name;
+                    let decl = i + 1 + usize::from(self.is_ident(i + 1, "async"));
+                    if decl + 1 < end
+                        && (self.is_ident(decl, "function") || self.is_ident(decl, "class"))
+                    {
+                        let id = self.text(decl + 1);
+                        let mut j = decl + 2;
+                        while j < end && !self.is_punct(j, "{") {
+                            j = if self.is_punct(j, "(") {
+                                self.skip_balanced(j)
+                            } else {
+                                j + 1
+                            };
+                        }
+                        let body = (j < end).then_some(j);
+                        if let Some(open) = body {
+                            let after = self.skip_balanced(open);
+                            let at = self.toks[after - 1].end;
+                            self.blank(self.toks[i].start, self.toks[i + 1].start);
+                            self.replace(at, at, format!("\n    {name}.{id} = {id};"));
+                        }
+                    }
+                    if i + 2 < end
+                        && matches!(self.text(i + 1), "const" | "let" | "var")
+                        && self.toks[i + 2].kind == TokKind::Ident
+                        && !self.is_ident(i + 2, "enum")
+                    {
+                        self.export_variables(i, end, scope);
+                    } else if self.is_ident(i + 1, "enum")
+                        || self.is_ident(i + 1, "const") && self.is_ident(i + 2, "enum")
+                    {
+                        let enum_idx = i + 1 + usize::from(self.is_ident(i + 1, "const"));
+                        if enum_idx + 1 < end {
+                            let id = self.text(enum_idx + 1);
+                            let after = self.transform_enum(i, enum_idx, end)?;
+                            let at = self.toks[after - 1].end;
+                            self.replace(at, at, format!("\n    {name}.{id} = {id};"));
+                            i = after;
+                            continue;
+                        }
                     }
                 }
             }
@@ -1143,10 +887,10 @@ impl<'a> Stripper<'a> {
             {
                 if self.mode == StripMode::Strip {
                     return Err(TsStripError::unsupported(
-                        "TypeScript namespace is not supported in strip-only mode",
+                        "TypeScript namespace declaration is not supported in strip-only mode",
                     ));
                 }
-                i = self.transform_namespace(i, end)?;
+                i = self.transform_namespace(i, end, namespace)?;
                 continue;
             }
 
@@ -1188,7 +932,9 @@ impl<'a> Stripper<'a> {
             // `expr as Type` / `expr satisfies Type`
             if (kw == "as" || kw == "satisfies") && i > start && !self.toks[i].line_break_before {
                 let prev_txt = self.text(i - 1);
-                if prev_txt != "." && prev_txt != "{" && prev_txt != "," {
+                // Namespace imports and re-exports use * as name. This is
+                // a binding, not a TypeScript assertion expression.
+                if !matches!(prev_txt, "." | "{" | "," | "*") {
                     let type_end = self.scan_type_end(i + 1, false);
                     if type_end > i + 1 {
                         self.blank(self.toks[i].start, self.toks[type_end - 1].end);
@@ -1299,6 +1045,16 @@ impl<'a> Stripper<'a> {
                 return Ok(stmt_end);
             }
             return Ok(stmt_start);
+        }
+        if kw == "declare"
+            && self.is_ident(kw_idx + 1, "module")
+            && kw_idx + 2 < end
+            && self.toks[kw_idx + 2].kind == TokKind::Ident
+        {
+            return Err(TsStripError::unsupported(
+                "`module` keyword is not supported. Use `namespace` instead.",
+            )
+            .at(self.toks[kw_idx + 1].start, self.toks[kw_idx + 2].end));
         }
         if kw == "declare"
             && kw_idx + 1 < end
@@ -1641,7 +1397,7 @@ impl<'a> Stripper<'a> {
             if is_param_prop {
                 if self.mode == StripMode::Strip {
                     return Err(TsStripError::unsupported(
-                        "TypeScript parameter properties are not supported in strip-only mode",
+                        "TypeScript parameter property is not supported in strip-only mode",
                     ));
                 }
                 if let Some(ms) = mod_start {
@@ -1852,10 +1608,68 @@ impl<'a> Stripper<'a> {
         Ok(body_close)
     }
 
+    // Leave lexically referenced exports as real local declarations. This
+    // preserves closures, shorthand keys and shadowing without rewriting
+    // references inside function bodies, comments or template strings.
+    fn export_variables(&mut self, export: usize, end: usize, scope: &Namespace<'_>) {
+        let first = export + 2;
+        let name = scope.name;
+        let kind = self.text(export + 1);
+        let stop = self.scan_statement_end(first).min(end);
+        let mut vars = vec![first];
+        let mut j = first;
+        while j < stop {
+            if self.is_punct(j, "(") || self.is_punct(j, "[") || self.is_punct(j, "{") {
+                j = self.skip_balanced(j);
+                continue;
+            }
+            if self.is_punct(j, "<") {
+                if let Some(after) = self.try_skip_angles(j, false) {
+                    j = after;
+                    continue;
+                }
+            }
+            if self.is_punct(j, ",") && j + 1 < stop && self.toks[j + 1].kind == TokKind::Ident {
+                vars.push(j + 1);
+                self.handle_var_decl(j + 1, stop);
+            }
+            j += 1;
+        }
+        let id = self.text(first);
+        if vars.len() == 1 && !scope.repeated.contains(id) {
+            // A standalone export needs only a property assignment.
+            self.edits.push(Edit::Replace {
+                start: self.toks[export].start,
+                end: self.toks[first].start,
+                text: format!("\n    {name}."),
+                origins: Vec::new(),
+            });
+            return;
+        }
+        self.blank(self.toks[export].start, self.toks[export + 1].start);
+        let mut assignments = String::new();
+        if !self.is_punct(stop - 1, ";") {
+            assignments.push(';');
+        }
+        for idx in vars {
+            let id = self.text(idx);
+            if kind == "const" {
+                assignments.push_str(&format!("\n    {name}.{id} = {id};"));
+            } else {
+                assignments.push_str(&format!(
+                    "\n    Object.defineProperty({name}, \"{id}\", {{ enumerable: true, configurable: true, get: () => {id}, set: _{id} => {{ {id} = _{id}; }} }});"
+                ));
+            }
+        }
+        let at = self.toks[stop - 1].end;
+        self.replace(at, at, assignments);
+    }
+
     fn transform_namespace(
         &mut self,
         ns_kw: usize,
         end: usize,
+        parent: Option<&Namespace<'_>>,
     ) -> std::result::Result<usize, TsStripError> {
         let name_idx = ns_kw + 1;
         if name_idx + 1 >= end || !self.is_punct(name_idx + 1, "{") {
@@ -1864,43 +1678,69 @@ impl<'a> Stripper<'a> {
         let name = self.text(name_idx).to_string();
         let open = name_idx + 1;
         let close = self.skip_balanced(open);
-        let mut exports = HashSet::new();
-        self.process_range(open + 1, close - 1, false, Some(&mut exports))?;
+        let end_token = &self.toks[close - 1];
+        if !self.is_punct(close - 1, "}") {
+            return Err(TsStripError {
+                code: "ERR_INVALID_TYPESCRIPT_SYNTAX",
+                is_syntax: true,
+                span: None,
+                message: "Expected '}' at the end of the namespace declaration".into(),
+            });
+        }
+        let close_start = end_token.start;
+        let close_end = end_token.end;
+        let mut seen = std::collections::HashSet::new();
+        let mut scope = Namespace {
+            name: &name,
+            repeated: Default::default(),
+        };
+        for j in open + 1..close - 1 {
+            if self.toks[j].kind == TokKind::Ident && !seen.insert(self.text(j)) {
+                scope.repeated.insert(self.text(j));
+            }
+        }
+        self.process_range(open + 1, close - 1, false, Some(&scope))?;
 
-        let prefix = format!("(function({name}) {{");
-        let suffix = format!("}})({name} || ({name} = {{}}));\nvar {name};");
-        self.replace(self.toks[ns_kw].start, self.toks[open].end, prefix);
-        self.replace(self.toks[close - 1].start, self.toks[close - 1].end, suffix);
+        let name_pos = self.toks[name_idx].start;
+        let mut start = self.toks[ns_kw].start;
+        let exported = ns_kw > 0 && self.is_ident(ns_kw - 1, "export");
+        if exported {
+            start = self.toks[ns_kw - 1].start;
+        }
+        let line_start = self.src[..start].rfind('\n').map_or(0, |i| i + 1);
+        if self.src[line_start..start].trim().is_empty() {
+            start = line_start;
+        }
+        self.edits.push(Edit::Replace {
+            start,
+            end: self.toks[open].end,
+            text: format!("(function({name}) {{"),
+            origins: vec![("(function(".len(), name_pos)],
+        });
+        let binding = if exported && parent.is_none() {
+            "export var"
+        } else {
+            "var"
+        };
+        let initial = match parent.filter(|_| exported) {
+            Some(outer) => format!(
+                "{}.{} || ({}.{} = {{}})",
+                outer.name, name, outer.name, name
+            ),
+            None => "{}".to_owned(),
+        };
+        let first = "\n})(".len();
+        self.edits.push(Edit::Replace {
+            start: close_start,
+            end: close_end,
+            text: format!("\n}})({name} || ({name} = {initial}));\n{binding} {name};"),
+            origins: vec![
+                (1, close_start),
+                (first, name_pos),
+                (first + name.len() + " || (".len(), name_pos),
+            ],
+        });
         Ok(close)
-    }
-
-    fn record_namespace_export(
-        &mut self,
-        export_kw: usize,
-        end: usize,
-        _exports: &mut HashSet<String>,
-    ) -> std::result::Result<Option<usize>, TsStripError> {
-        if export_kw + 1 >= end {
-            return Ok(None);
-        }
-        let next = export_kw + 1;
-        if matches!(self.text(next), "const" | "let" | "var") && next + 1 < end {
-            let id = self.text(next + 1).to_string();
-            // Find parent namespace parameter from enclosing transform? Keep simple: assign `export` -> drop `export` and attach assignment?
-            // Simpler & valid for single bindings `export const x = 1;`:
-            let after_var = next + 2;
-            let mut j = after_var;
-            while j < end && !self.is_punct(j, "=") && !self.is_punct(j, ";") {
-                j += 1;
-            }
-            if j < end && self.is_punct(j, "=") {
-                // Find namespace name by walking backwards to the active namespace token?
-                // Since `namespace N {` wrapped as `(function(N) {`, we don't have `N` directly here unless passed,
-                // so record and replace only if namespace name matches via `self`:
-                let _ = id;
-            }
-        }
-        Ok(None)
     }
 
     fn apply_edits(self) -> String {
@@ -1916,7 +1756,9 @@ impl<'a> Stripper<'a> {
                         }
                     }
                 },
-                Edit::Replace { start, end, text } => {
+                Edit::Replace {
+                    start, end, text, ..
+                } => {
                     replaces.push((start, end, text));
                 },
             }
@@ -1930,21 +1772,280 @@ impl<'a> Stripper<'a> {
         }
         out
     }
+
+    /// Unlike strip-only mode, a transform can insert, delete, or move
+    /// tokens across lines. Track source offsets as each span is emitted.
+    fn render(mut self, map: bool) -> (String, String) {
+        for (i, token) in self.toks.iter().enumerate() {
+            if token.kind == TokKind::Punct && self.text(i) == "=>" {
+                let start = self.src[..token.start].trim_end_matches([' ', '\t']).len();
+                let end =
+                    self.src.len() - self.src[token.end..].trim_start_matches([' ', '\t']).len();
+                self.edits.push(Edit::Replace {
+                    start,
+                    end,
+                    text: "=>".into(),
+                    origins: Vec::new(),
+                });
+            }
+        }
+        self.edits.sort_by_key(|edit| match edit {
+            Edit::Blank { start, end } | Edit::Replace { start, end, .. } => (*start, *end),
+        });
+        let mut out = String::with_capacity(self.src.len());
+        let mut mappings = Vec::new();
+        let mut tokens = self.toks.iter().peekable();
+        let mut offset = 0;
+        // The final empty edit flushes the unchanged tail.
+        self.edits.push(Edit::Blank {
+            start: self.src.len(),
+            end: self.src.len(),
+        });
+        for edit in self.edits {
+            let (start, end) = match &edit {
+                Edit::Blank { start, end } | Edit::Replace { start, end, .. } => (*start, *end),
+            };
+            if start < offset {
+                continue;
+            }
+            if map {
+                while let Some(t) = tokens.next_if(|t| t.start < start) {
+                    if t.start >= offset
+                        && (t.kind != TokKind::Punct || &self.src[t.start..t.end] == "(")
+                    {
+                        mappings.push((out.len() + t.start - offset, t.start));
+                    }
+                }
+            }
+            out.push_str(&self.src[offset..start]);
+            if let Edit::Replace { text, origins, .. } = edit {
+                if map {
+                    mappings.extend(origins.into_iter().map(|(at, pos)| (out.len() + at, pos)));
+                }
+                out.push_str(&text);
+            }
+            offset = end;
+        }
+
+        // Discard blank lines left by erased declarations, but retain
+        // whitespace inside multiline tokens, including template literals.
+        let tokens = tokenize(&out);
+        let mut token = tokens.iter().peekable();
+        let mut compact = String::with_capacity(out.len());
+        let mut positions = mappings.iter_mut().peekable();
+        let mut start = 0;
+        for line in out.split_inclusive('\n') {
+            while token.peek().is_some_and(|t| t.end <= start) {
+                token.next();
+            }
+            let inside = token.peek().is_some_and(|t| t.start < start);
+            let end = start + line.len();
+            while let Some(point) = positions.next_if(|p| p.0 < end) {
+                point.0 -= start - compact.len();
+            }
+            if inside || !line.trim().is_empty() {
+                compact.push_str(line);
+            }
+            start = end;
+        }
+        if !compact.is_empty() && !compact.ends_with('\n') {
+            compact.push('\n');
+        }
+        let mappings = encode_mappings(self.src, &compact, &mappings);
+        (compact, mappings)
+    }
+}
+
+#[cfg(feature = "process")]
+fn warn_typescript(ctx: &Ctx<'_>, transform: bool) -> Result<()> {
+    let Some(state) = ctx.userdata::<std::cell::RefCell<super::RequireState>>() else {
+        return Ok(());
+    };
+    let first = !std::mem::replace(
+        &mut state.borrow_mut().warned_typescript[usize::from(transform)],
+        true,
+    );
+    drop(state);
+    if first {
+        if let Some(process) = ctx.globals().get::<_, Option<Object>>("process")? {
+            let emit: rquickjs::Function = process.get("emitWarning")?;
+            let name = if transform {
+                "Transform Types"
+            } else {
+                "stripTypeScriptTypes"
+            };
+            let message = format!("{name} is an experimental feature and might change at any time");
+            emit.call::<_, ()>((
+                rquickjs::function::This(process),
+                message,
+                "ExperimentalWarning",
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+/// Pick the eval grammar before running anything. A valid JS expression
+/// such as a < b > (c) must retain its original meaning, and an exception
+/// thrown by user code must never trigger a second execution.
+pub fn prepare_eval<'a>(
+    ctx: &Ctx<'_>,
+    filename: &str,
+    source: &'a str,
+    mode: Option<&str>,
+) -> Result<(std::borrow::Cow<'a, str>, bool)> {
+    use super::extensions::parses_as;
+    use std::borrow::Cow;
+    let original = Cow::Borrowed(source);
+    if let Some(kind) = mode {
+        let module = kind.starts_with("module");
+        if !kind.ends_with("-typescript") {
+            return Ok((original, module));
+        }
+        let stripped = strip_file(ctx, filename, source)?;
+        if !parses_as(ctx, &stripped, module)? && !parses_as(ctx, &stripped, !module)? {
+            return Err(TsStripError {
+                code: "ERR_INVALID_TYPESCRIPT_SYNTAX",
+                is_syntax: true,
+                span: None,
+                message: "Invalid TypeScript syntax".into(),
+            }
+            .throw(ctx));
+        }
+        return Ok((Cow::Owned(stripped), module));
+    }
+    let module = ["import", "export", "await"]
+        .iter()
+        .any(|word| source.contains(word));
+    let types = source.contains([':', '<', '?'])
+        || [
+            " as ",
+            "type ",
+            "interface ",
+            "enum ",
+            "namespace ",
+            "declare ",
+            " satisfies ",
+        ]
+        .iter()
+        .any(|word| source.contains(word));
+    if (!module && !types) || parses_as(ctx, source, false)? {
+        return Ok((original, false));
+    }
+    if !types || (module && parses_as(ctx, source, true)?) {
+        return Ok((original, module));
+    }
+    let stripped = match strip_file(ctx, filename, source) {
+        Ok(code) => code,
+        Err(err) if err.is_exception() => {
+            let exception = ctx.catch();
+            if exception
+                .as_object()
+                .and_then(|obj| obj.get::<_, String>("name").ok())
+                .as_deref()
+                == Some("SyntaxError")
+            {
+                // Unsupported TS in ambiguous input reports the original
+                // JavaScript error, just like a failed module parse.
+                return Ok((original, module));
+            }
+            return Err(ctx.throw(exception));
+        },
+        Err(err) => return Err(err),
+    };
+    if stripped != source {
+        if parses_as(ctx, &stripped, false)? {
+            return Ok((Cow::Owned(stripped), false));
+        }
+        if module && parses_as(ctx, &stripped, true)? {
+            return Ok((Cow::Owned(stripped), true));
+        }
+    }
+    Ok((original, module))
+}
+
+/// Execute TypeScript with the launch policy, independently of requests to
+/// module.stripTypeScriptTypes(), whose mode is always explicit.
+pub fn strip_file(ctx: &Ctx<'_>, filename: &str, source: &str) -> Result<String> {
+    #[cfg(feature = "process")]
+    if !lexe_process::has_exec_flag("--experimental-transform-types")
+        && lexe_process::has_exec_flag("--no-experimental-strip-types")
+    {
+        return Ok(source.to_owned());
+    }
+    if filename
+        .split(['/', '\\'])
+        .any(|part| part == "node_modules")
+    {
+        return Err(TsStripError {
+            code: "ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING",
+            is_syntax: false,
+            span: None,
+            message: format!("Stripping types is currently unsupported for files under node_modules, for \"{filename}\""),
+        }.throw(ctx));
+    }
+    if source.contains('@')
+        && tokenize(source)
+            .iter()
+            .any(|t| t.kind == TokKind::Punct && &source[t.start..t.end] == "@")
+    {
+        return Err(rquickjs::Exception::throw_syntax(
+            ctx,
+            "Invalid or unexpected token",
+        ));
+    }
+    #[cfg(feature = "process")]
+    if lexe_process::has_exec_flag("--experimental-transform-types") {
+        use std::cell::RefCell;
+        warn_typescript(ctx, true)?;
+        let maps = lexe_process::source_maps_default();
+        let opts = StripOptions {
+            mode: StripMode::Transform,
+            source_map: maps,
+            ..Default::default()
+        };
+        let (code, mapping) =
+            super::compile_cache::transform_cached(filename, source, maps, || {
+                transform(source, &opts)
+            })
+            .map_err(|e| e.throw_at(ctx, filename, source))?;
+        if !maps {
+            return Ok(code);
+        }
+        let cache = ctx
+            .userdata::<RefCell<super::facade::ModuleFacadeState>>()
+            .map(|state| state.borrow().cache_source_map.clone());
+        if let Some(cache) = cache {
+            let url = super::resolver::path_or_url_to_file_url(filename);
+            cache.call::<_, ()>((url, mapping))?;
+        }
+        return Ok(code);
+    }
+    strip_ts(source, &StripOptions::default()).map_err(|e| e.throw_at(ctx, filename, source))
+}
+
+fn transform(
+    src: &str,
+    opts: &StripOptions,
+) -> std::result::Result<(String, String), TsStripError> {
+    let mut stripper = Stripper::new(src, opts.mode);
+    stripper.process()?;
+    Ok(if opts.mode == StripMode::Strip {
+        (stripper.apply_edits(), String::new())
+    } else {
+        stripper.render(opts.source_map)
+    })
 }
 
 pub fn strip_ts(src: &str, opts: &StripOptions) -> std::result::Result<String, TsStripError> {
-    let mut stripper = Stripper::new(src, opts.mode);
-    stripper.process()?;
-    let mut out = stripper.apply_edits();
-
-    // Handle `export const/function` inside `namespace N` cleanly on `transform` output when present
-    if opts.mode == StripMode::Transform && out.contains("(function(") {
-        out = rewrite_namespace_exports(&out);
-    }
-
+    let (mut out, mappings) = transform(src, opts)?;
     if opts.source_map {
         let source_name = opts.source_url.as_deref().unwrap_or("");
-        let sm_json = build_identity_source_map(source_name, &out);
+        let mut escaped = String::new();
+        lexe_json::escape::escape_json_string(&mut escaped, source_name.as_bytes());
+        let sm_json = format!(
+            r#"{{"version":3,"sources":["{escaped}"],"names":[],"mappings":"{mappings}"}}"#
+        );
         let b64 = base64_encode(sm_json.as_bytes());
         if !out.ends_with('\n') {
             out.push('\n');
@@ -1964,31 +2065,6 @@ pub fn strip_ts(src: &str, opts: &StripOptions) -> std::result::Result<String, T
     Ok(out)
 }
 
-fn rewrite_namespace_exports(src: &str) -> String {
-    let mut out = src.to_string();
-    // Lightweight pass for `(function(N) { export const/let/var K = ...; })`
-    let mut pos = 0;
-    while let Some(idx) = out[pos..].find("(function(") {
-        let abs = pos + idx;
-        if let Some(close_name) = out[abs + 10..].find(") {") {
-            let ns_name = out[abs + 10..abs + 10 + close_name].trim().to_string();
-            let body_start = abs + 10 + close_name + 3;
-            let end_marker = format!("}})({ns_name} || ({ns_name} = {{}}));");
-            if let Some(rel_end) = out[body_start..].find(&end_marker) {
-                let body_end = body_start + rel_end;
-                let body = out[body_start..body_end].to_string();
-                let mut replaced = body;
-                for kw in ["export const ", "export let ", "export var "] {
-                    replaced = replaced.replace(kw, &format!("{ns_name}."));
-                }
-                out.replace_range(body_start..body_end, &replaced);
-            }
-        }
-        pos = abs + 10;
-    }
-    out
-}
-
 fn vlq_encode_signed(val: isize, out: &mut String) {
     const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut v = if val < 0 { ((-val) << 1) + 1 } else { val << 1 } as usize;
@@ -2005,20 +2081,72 @@ fn vlq_encode_signed(val: isize, out: &mut String) {
     }
 }
 
-fn build_identity_source_map(source_name: &str, generated: &str) -> String {
-    let line_count = generated.lines().count().max(1);
-    let mut mappings = String::new();
-    for line in 0..line_count {
-        if line > 0 {
-            mappings.push(';');
+/// Source maps use zero-based UTF-16 columns. A byte offset is enough to
+/// identify an edit, but not to describe a location in a JavaScript string.
+struct LineIndex {
+    starts: Vec<usize>,
+    excess: Vec<(usize, usize)>,
+}
+
+impl LineIndex {
+    fn new(src: &str) -> Self {
+        let mut starts = vec![0];
+        let mut excess = Vec::new();
+        let mut delta = 0;
+        for (offset, ch) in src.char_indices() {
+            if ch == '\n'
+                || ch == '\u{2028}'
+                || ch == '\u{2029}'
+                || (ch == '\r' && !src[offset + 1..].starts_with('\n'))
+            {
+                starts.push(offset + ch.len_utf8());
+            }
+            if !ch.is_ascii() {
+                delta += ch.len_utf8() - ch.len_utf16();
+                excess.push((offset, delta));
+            }
         }
-        vlq_encode_signed(0, &mut mappings); // gen col 0
-        vlq_encode_signed(0, &mut mappings); // src file idx 0
-        vlq_encode_signed(if line == 0 { 0 } else { 1 }, &mut mappings); // src line delta
-        vlq_encode_signed(0, &mut mappings); // src col 0
+        Self { starts, excess }
     }
-    let escaped = source_name.replace('\\', "\\\\").replace('"', "\\\"");
-    format!(r#"{{"version":3,"sources":["{escaped}"],"names":[],"mappings":"{mappings}"}}"#)
+
+    fn position(&self, at: usize) -> (usize, usize) {
+        let line = self.starts.partition_point(|&start| start <= at) - 1;
+        let units = |i| {
+            let n = self.excess.partition_point(|&(offset, _)| offset < i);
+            i - if n == 0 { 0 } else { self.excess[n - 1].1 }
+        };
+        (line, units(at) - units(self.starts[line]))
+    }
+}
+
+fn encode_mappings(src: &str, out: &str, points: &[(usize, usize)]) -> String {
+    if points.is_empty() {
+        return String::new();
+    }
+    let source = LineIndex::new(src);
+    let generated = LineIndex::new(out);
+    let mut mappings = String::new();
+    let (mut prev_line, mut prev_col) = (0, 0);
+    let (mut prev_src, mut prev_src_col) = (0, 0);
+    for &(dest, orig) in points {
+        let (line, col) = generated.position(dest);
+        let (src_line, src_col) = source.position(orig);
+        if line != prev_line {
+            for _ in prev_line..line {
+                mappings.push(';');
+            }
+            prev_col = 0;
+        } else if !mappings.is_empty() {
+            mappings.push(',');
+        }
+        vlq_encode_signed((col - prev_col) as isize, &mut mappings);
+        vlq_encode_signed(0, &mut mappings);
+        vlq_encode_signed(src_line as isize - prev_src as isize, &mut mappings);
+        vlq_encode_signed(src_col as isize - prev_src_col as isize, &mut mappings);
+        (prev_line, prev_col) = (line, col);
+        (prev_src, prev_src_col) = (src_line, src_col);
+    }
+    mappings
 }
 
 fn base64_encode(input: &[u8]) -> String {

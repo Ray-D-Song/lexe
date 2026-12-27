@@ -62,7 +62,7 @@ describe("lexe compile", async () => {
     expect(runResult.status).toEqual(0);
   });
 
-  it("can compile and run throws", async () => {
+  it("preserves the uncaught primitive diagnostic and exit status in bytecode", async () => {
     const tmpOutput = `${tmpDir}/throws.lbt`;
 
     const compileResult = await compile("fixtures/throw.js", tmpOutput);
@@ -70,11 +70,13 @@ describe("lexe compile", async () => {
     expect(compileResult.stderr).toEqual("");
     expect(compileResult.signal).toEqual(undefined);
 
-    const runResult = await run(tmpOutput);
-
-    expect(runResult.stdout).toEqual("");
-    expect(runResult.stderr).toEqual("42\n");
-    expect(runResult.status).toEqual(1);
+    const source = await run("fixtures/throw.js");
+    expect(source).toEqual({
+      stdout: "",
+      stderr: "Uncaught exception\n42\n",
+      status: 1,
+    });
+    expect(await run(tmpOutput)).toEqual(source);
   });
 
   it("can create a self-contained executable", async () => {
@@ -110,4 +112,28 @@ describe("lexe compile", async () => {
   afterAll(async () => {
     await fs.rmdir(tmpDir, { recursive: true });
   });
+});
+
+it("writes a standalone Lexe SEA payload and protects its input files", async () => {
+  const dir = await fs.mkdtemp(`${tmpdir()}/lexe-sea-`);
+  try {
+    const main = `${dir}/entry.js`;
+    const config = `${dir}/config.json`;
+    const output = `${dir}/app.blob`;
+    const asset = `${dir}/data.txt`;
+    await fs.writeFile(main, 'console.log("hello")');
+    await fs.writeFile(asset, "embedded sample");
+    const generate = async (out: string) => {
+      await fs.writeFile(config, JSON.stringify({ main, output: out, assets: { data: asset } }));
+      return spawnCapture(process.execPath, ["--experimental-sea-config", config]);
+    };
+    expect((await generate(output)).code).toBe(0);
+    const blob = await fs.readFile(output);
+    expect(blob.subarray(0, 5).toString()).toBe("lsea1");
+    expect(blob.includes(Buffer.from("embedded sample"))).toBe(true);
+    expect((await generate(main)).code).not.toBe(0);
+    expect(await fs.readFile(main, "utf8")).toBe('console.log("hello")');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });

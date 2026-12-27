@@ -380,6 +380,40 @@ describe("node:http2 parity", () => {
     }
   });
 
+  it("keeps a promised response alive when the listener closes before push headers", async () => {
+    const server = createServer();
+    let sendAsset: () => void;
+    server.on("stream", stream => {
+      (stream as http2.ServerHttp2Stream).pushStream({ ":path": "/style.css" }, (err, pushed) => {
+        if (err) throw err;
+        sendAsset = () => pushed.end("style");
+        stream.end("index");
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as { port: number };
+    const client = connect(`http://127.0.0.1:${port}`);
+    try {
+      const asset = new Promise<string>((resolve, reject) => {
+        client.once("stream", pushed => {
+          const data: Buffer[] = [];
+          pushed.on("data", (chunk: Buffer) => data.push(chunk));
+          pushed.once("end", () => resolve(Buffer.concat(data).toString()));
+          pushed.once("error", reject);
+        });
+      });
+      const page = requestText(client, "/").then(body => {
+        server.close();
+        setImmediate(sendAsset);
+        return body;
+      });
+      expect(await Promise.all([page, asset])).toEqual(["index", "style"]);
+    } finally {
+      client.destroy();
+      if (server.listening) server.close();
+    }
+  });
+
   it("supports server push via pushStream and createPushResponse, and respects enablePush: false", async () => {
     const server = createServer((req, res) => {
       if (req.url === "/push-compat") {
@@ -393,9 +427,15 @@ describe("node:http2 parity", () => {
       }
 
       if (req.url === "/push-disabled") {
-        req.stream.pushStream({ ":path": "/denied.txt" }, (err) => {
-          res.end(err ? err.code || "ERR" : "unexpected-ok");
-        });
+        expect(req.stream.pushAllowed).toBe(false);
+        try {
+          req.stream.pushStream({ ":path": "/denied.txt" }, () => {
+            throw new Error("Disabled push must fail synchronously");
+          });
+          res.end("unexpected-ok");
+        } catch (error) {
+          res.end((error as NodeJS.ErrnoException).code!);
+        }
         return;
       }
 

@@ -217,7 +217,7 @@ fn compile_source_text_module<'js>(
         }
     }
 
-    let binding = import_binding(ctx, spec)?;
+    let binding = import_binding(ctx, spec, false)?;
     let id_cstr = validated_cstring(ctx, "options.identifier", &identifier)?;
     let (context_obj, target_ctx, ctx_alive, microtask_mode_after_eval) =
         resolve_module_context(ctx, context_opt, "options.context")?;
@@ -582,6 +582,12 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                     return Err(throw_vm_module_different_context(&ctx));
                 }
                 let rc = unsafe { qjs::JS_SetModuleReqModule(b.module_ptr, idx, dep_b.module_ptr) };
+                if rc == -2 {
+                    return Err(rquickjs::Exception::throw_syntax(
+                        &ctx,
+                        "Source phase import object is not defined for module",
+                    ));
+                }
                 if rc < 0 {
                     return Err(Error::Unknown);
                 }

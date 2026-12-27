@@ -25,7 +25,6 @@ use lexe_tls::{
 };
 use lexe_utils::{
     accept::{classify_accept_error, AcceptBackoff, AcceptErrorAction},
-    bytes::ObjectBytes,
     event_loop::{self, EventLoopRef},
     object::ObjectExt,
     perf::{self, PerfEntryKind},
@@ -51,6 +50,7 @@ use crate::{
 
 #[rquickjs::class]
 pub struct ServerHttp2Session<'js> {
+    pub(crate) limits: Option<crate::session::Limits>,
     idle: IdleTimeout,
     emitter: EventEmitter<'js>,
     socket: Value<'js>,
@@ -102,6 +102,7 @@ impl<'js> ServerHttp2Session<'js> {
                 idle: IdleTimeout::default(),
                 emitter: EventEmitter::new(),
                 socket,
+                limits: None,
                 encrypted,
                 alpn_protocol,
                 closed: Arc::new(AtomicBool::new(false)),
@@ -168,7 +169,8 @@ impl<'js> ServerHttp2Session<'js> {
     ) -> Result<Class<'js, Self>> {
         let idle = this.borrow().idle.clone();
         if !this.borrow().closed() {
-            crate::timeout::set(&idle, &ctx, this.0.clone(), msecs.0, cb.0)?;
+            let progress = crate::timeout::session_progress(this.borrow().limits.as_ref());
+            crate::timeout::set(&idle, progress, &ctx, this.0.clone(), msecs.0, cb.0)?;
         }
         Ok(this.0)
     }
@@ -197,8 +199,7 @@ impl<'js> ServerHttp2Session<'js> {
         let already = {
             let mut borrow = this.borrow_mut();
             borrow.idle.cancel();
-            let prev = borrow.closed.swap(true, Ordering::AcqRel);
-            borrow.destroyed.store(true, Ordering::Release);
+            let prev = borrow.destroyed.swap(true, Ordering::AcqRel);
             borrow.loop_ref.unreference();
             if let Some(tx) = borrow.close_tx.take() {
                 let _ = tx.send(true);
@@ -548,14 +549,12 @@ impl H2Responder {
     }
 }
 
-fn build_h2_response_head(status: u16, headers: Vec<(String, String)>) -> HttpResponse<()> {
-    let mut builder = HttpResponse::builder().status(status);
-    for (name, value) in headers {
-        if !name.starts_with(':') {
-            builder = builder.header(name, value);
-        }
-    }
-    builder.body(()).unwrap_or_else(|_| HttpResponse::new(()))
+fn build_h2_response_head(status: u16, headers: http::HeaderMap) -> HttpResponse<()> {
+    let mut response = HttpResponse::new(());
+    *response.status_mut() =
+        http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
+    *response.headers_mut() = headers;
+    response
 }
 
 fn spawn_pushed_respond(
@@ -610,11 +609,15 @@ async fn drive_server_respond(
             ServerStreamMsg::Head {
                 status,
                 headers,
+                order,
                 end_stream,
             } => {
                 if send_stream.is_none() {
                     resp_status = status;
-                    let resp = build_h2_response_head(status, headers);
+                    let mut resp = build_h2_response_head(status, headers);
+                    if let Some(fields) = order {
+                        resp.extensions_mut().insert(fields);
+                    }
                     match responder.send_response(resp, end_stream) {
                         Ok(s) => {
                             if end_stream {
@@ -689,28 +692,20 @@ async fn drive_server_respond(
                     let _ = reply_tx.send(Err(e.to_string()));
                 },
             },
-            ServerStreamMsg::ResetAfterWrite(body) => {
-                if let Some(ref mut s) = send_stream {
-                    // send_reset discards unsent HEADERS. The owner is dropped
-                    // once h2 has sent the DATA or discarded it on failure.
-                    struct LastWrite {
-                        body: Bytes,
-                        _done: oneshot::Sender<()>,
+            ServerStreamMsg::ResetAfterWrite(body, code, pending) => {
+                if let Some(ref mut stream) = send_stream {
+                    // send_reset discards queued HEADERS and DATA. Wait for
+                    // the final slice to leave h2, or the peer to cancel it.
+                    if !body.is_empty() {
+                        let _ = send_h2_bytes(stream, &body, false).await;
                     }
-                    impl AsRef<[u8]> for LastWrite {
-                        fn as_ref(&self) -> &[u8] {
-                            &self.body
-                        }
-                    }
-                    let (tx, rx) = oneshot::channel();
-                    let data = Bytes::from_owner(LastWrite { body, _done: tx });
-                    if send_h2_bytes(s, &data, false).await.is_ok() {
-                        drop(data);
-                        let _ = rx.await;
-                        s.send_reset(h2::Reason::INTERNAL_ERROR);
+                    drop(body);
+                    tokio::select! {
+                        _ = pending.wait_empty() => stream.send_reset(code.into()),
+                        _ = std::future::poll_fn(|cx| stream.poll_reset(cx)) => {},
                     }
                 } else {
-                    responder.send_reset(h2::Reason::INTERNAL_ERROR);
+                    responder.send_reset(code.into());
                 }
                 break;
             },
@@ -815,10 +810,70 @@ where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let builder = control.server_builder();
+    session.borrow_mut().limits = Some(control.limits.clone());
     let mut transport = control.wrap(io);
+    transport.split_frames =
+        session.borrow().activity.is_duplex() && control.padding != h2::ext::Padding::None;
     // Subscribe before a session listener can synchronously close the server.
     let mut srv_close_rx = server.as_ref().map(|s| s.borrow().close_tx.subscribe());
-    let mut connection = match builder.handshake::<_, Bytes>(&mut transport).await {
+    control.connected()?;
+    if let Some(ref srv) = server {
+        let timeout = srv.borrow().timeout.clone();
+        let timeout = if let Some(big) = timeout.as_big_int() {
+            big.clone().to_i64()?.max(0) as u64
+        } else {
+            timeout.as_number().unwrap_or(0.0) as u64
+        }
+        .min(i32::MAX as u64);
+        if timeout > 0 {
+            let target = session.clone();
+            let listener = srv.clone();
+            let context = ctx.clone();
+            let progress = crate::timeout::session_progress(session.borrow().limits.as_ref());
+            session
+                .borrow()
+                .idle
+                .arm_with_progress(&ctx, timeout, progress, move || {
+                    if target.borrow().has_listener_str("timeout") {
+                        ServerHttp2Session::emit_str(target, &context, "timeout", vec![], false)
+                    } else if listener.borrow().has_listener_str("timeout") {
+                        Http2Server::emit_str(
+                            listener,
+                            &context,
+                            "timeout",
+                            vec![target.into_value()],
+                            false,
+                        )
+                    } else {
+                        ServerHttp2Session::destroy(This(target), context, Opt(None)).map(|_| ())
+                    }
+                });
+        }
+        let _ = Http2Server::emit_str(
+            srv.clone(),
+            &ctx,
+            "session",
+            vec![session.clone().into_value()],
+            false,
+        );
+    }
+
+    // Until the peer sends a preface there is no h2 connection to poll.
+    // Still honor session timeouts, close() and an early server shutdown.
+    let loop_ref = session.borrow().loop_ref.clone();
+    let activity = session.borrow().activity.clone();
+    let mut connection = match tokio::select! {
+        biased;
+        _ = close_rx.recv() => { finish_server_session(&ctx, &session); return Ok(()); },
+        _ = async {
+            match srv_close_rx.as_mut() {
+                Some(rx) => { let _ = rx.recv().await; }
+                None => std::future::pending().await,
+            }
+        } => { finish_server_session(&ctx, &session); return Ok(()); },
+        result = builder.handshake::<_, Bytes>(&mut transport) => result,
+        idle = activity.idle(&ctx, loop_ref.clone()) => { finish_server_session(&ctx, &session); return idle; },
+    } {
         Ok(conn) => conn,
         Err(e) => {
             let msg = e.to_string();
@@ -855,51 +910,18 @@ where
         },
     };
 
-    control.connected()?;
-    if let Some(ref srv) = server {
-        let timeout = srv.borrow().timeout.clone();
-        let timeout = if let Some(big) = timeout.as_big_int() {
-            big.clone().to_i64()?.max(0) as u64
-        } else {
-            timeout.as_number().unwrap_or(0.0) as u64
-        }
-        .min(i32::MAX as u64);
-        if timeout > 0 {
-            let target = session.clone();
-            let listener = srv.clone();
-            let context = ctx.clone();
-            session.borrow().idle.arm(&ctx, timeout, move || {
-                if target.borrow().has_listener_str("timeout") {
-                    ServerHttp2Session::emit_str(target, &context, "timeout", vec![], false)
-                } else if listener.borrow().has_listener_str("timeout") {
-                    Http2Server::emit_str(
-                        listener,
-                        &context,
-                        "timeout",
-                        vec![target.into_value()],
-                        false,
-                    )
-                } else {
-                    ServerHttp2Session::destroy(This(target), context, Opt(None)).map(|_| ())
-                }
-            });
-        }
-        let _ = Http2Server::emit_str(
-            srv.clone(),
-            &ctx,
-            "session",
-            vec![session.clone().into_value()],
-            false,
-        );
-    }
-
-    let loop_ref = session.borrow().loop_ref.clone();
-    let activity = session.borrow().activity.clone();
+    connection.set_padding(control.padding);
     let mut graceful_closing = false;
+    let mut sent_goaway = false;
     let (readers, _) = watch::channel(());
 
     loop {
         control.deliver()?;
+        if let Some((id, reason, data)) = control.goaway() {
+            connection.send_goaway(id, reason, data);
+            graceful_closing = true;
+            sent_goaway = true;
+        }
         if let Some(window) = control.target_change() {
             connection.set_target_window_size(window);
         }
@@ -909,9 +931,6 @@ where
             // before the connection flushes the last response.
             biased;
             _ = control.ready() => {},
-            _ = activity.idle(loop_ref.clone()) => {
-                break;
-            }
             _ = async {
                 if let Some(ref mut rx) = srv_close_rx {
                     let _ = rx.recv().await;
@@ -929,9 +948,10 @@ where
                     connection.abrupt_shutdown(h2::Reason::NO_ERROR);
                 }
             }
-            close_cmd = close_rx.recv(), if !graceful_closing => {
+            close_cmd = close_rx.recv(), if !sent_goaway => {
                 match close_cmd {
                     Some(true) | None => break,
+                    Some(false) if graceful_closing => {},
                     Some(false) => {
                         graceful_closing = true;
                         connection.graceful_shutdown();
@@ -942,6 +962,7 @@ where
                 control.deliver()?;
                 match accepted {
                     Some(Ok((request, respond))) => {
+                        if session.borrow().destroyed.load(Ordering::Acquire) { continue; }
                         dispatch_stream(
                             &ctx,
                             server.as_ref(),
@@ -980,9 +1001,11 @@ where
                     },
                 }
             }
+            idle = activity.idle(&ctx, loop_ref.clone()), if !sent_goaway => { idle?; break; },
         }
     }
 
+    control.report(&ctx)?;
     finish_server_session(&ctx, &session);
     Ok(())
 }
@@ -991,7 +1014,10 @@ fn finish_server_session<'js>(ctx: &Ctx<'js>, session: &Class<'js, ServerHttp2Se
     let already = {
         let mut borrow = session.borrow_mut();
         borrow.idle.cancel();
-        let prev = borrow.closed.swap(true, Ordering::AcqRel);
+        let prev = borrow.destroyed.swap(true, Ordering::AcqRel);
+        if !prev {
+            borrow.closed.store(true, Ordering::Release);
+        }
         borrow.close_tx = None;
         borrow.loop_ref.unreference();
         prev
@@ -1006,7 +1032,7 @@ fn dispatch_stream<'js>(
     server: Option<&Class<'js, Http2Server<'js>>>,
     session: &Class<'js, ServerHttp2Session<'js>>,
     request: http::Request<h2::RecvStream>,
-    respond: h2::server::SendResponse<Bytes>,
+    mut respond: h2::server::SendResponse<Bytes>,
     mut reader: watch::Receiver<()>,
 ) -> Result<()> {
     let (parts, mut recv) = request.into_parts();
@@ -1036,18 +1062,48 @@ fn dispatch_stream<'js>(
         .uri
         .authority()
         .map(|a| a.as_str().to_string())
-        .unwrap_or_else(|| "localhost".into());
-
+        .unwrap_or_default();
+    let protocol = parts
+        .extensions
+        .get::<h2::ext::Protocol>()
+        .map(|p| p.as_str());
+    let order = parts
+        .extensions
+        .get::<h2::ext::PseudoOrder>()
+        .copied()
+        .unwrap_or_default();
+    let mut raw = Vec::new();
+    for key in order.names() {
+        let value = match key {
+            ":method" => method.as_str(),
+            ":scheme" => scheme.as_str(),
+            ":authority" => authority.as_str(),
+            ":path" => path.as_str(),
+            ":protocol" => protocol.unwrap_or_default(),
+            _ => continue,
+        };
+        raw.push(key.to_owned());
+        raw.push(value.to_owned());
+    }
+    if let Some(limits) = &session.borrow().limits {
+        if !limits.accepts(
+            &parts.headers,
+            raw.len() / 2,
+            raw.iter().map(String::len).sum(),
+        ) {
+            respond.send_reset(h2::Reason::ENHANCE_YOUR_CALM);
+            return Ok(());
+        }
+    }
+    let strict = crate::headers::strict(session)?;
+    let (headers, raw) =
+        crate::headers::decode(ctx, &parts.headers, strict, raw, parts.extensions.get())?;
+    for name in order.names().enumerate() {
+        headers.set(name.1, raw[name.0 * 2 + 1].as_str())?;
+    }
     let (server_tx, server_rx) = mpsc::unbounded_channel();
-    let stream = Http2Stream::new_server_stream(
-        ctx,
-        method,
-        path,
-        scheme,
-        authority,
-        &parts.headers,
-        server_tx,
-    )?;
+    let stream =
+        Http2Stream::new_server_stream(ctx, method, path, scheme, authority, headers, server_tx)?;
 
     stream.borrow_mut().session_idle = session.borrow().idle.clone();
     stream.borrow().activity();
@@ -1058,12 +1114,17 @@ fn dispatch_stream<'js>(
         Some(recv.stream_id().as_u32()),
         None,
     )?;
+    let raw = raw.into_js(ctx)?;
+    stream.set(
+        rquickjs::Symbol::new_global(ctx.clone(), crate::headers::RAW)?,
+        raw.clone(),
+    )?;
     let stream_headers = stream.borrow().headers.clone();
+    stream.set("endAfterHeaders", recv.is_end_stream())?;
     let flags_val = (if recv.is_end_stream() { 5i32 } else { 4 }).into_js(ctx)?;
-    let send_handle = tokio::spawn(drive_server_respond(
-        H2Responder::Stream(respond),
-        server_rx,
-    ));
+    // Drive response and upload in the same task. In-memory transports
+    // have no referenced OS handle to wait for a separate writer task.
+    let send = drive_server_respond(H2Responder::Stream(respond), server_rx);
 
     let dispatched = (|| -> Result<()> {
         let _scope = Http2Stream::enter(&stream, ctx)?;
@@ -1071,30 +1132,25 @@ fn dispatch_stream<'js>(
             stream.clone().into_value(),
             stream_headers.into_value(),
             flags_val,
+            raw,
         ];
         ServerHttp2Session::emit_str(session.clone(), ctx, "stream", args.clone(), false)?;
         if let Some(srv) = server {
             Http2Server::emit_str(srv.clone(), ctx, "stream", args, false)?;
         }
-        let request_listener = match server {
-            Some(srv) => srv.borrow().has_listener_str("request"),
-            None => session.borrow().has_listener_str("request"),
+        let receiver = match server {
+            Some(srv) => srv
+                .get::<_, Option<Object>>(rquickjs::Symbol::new_global(
+                    ctx.clone(),
+                    "lexe.http2.server",
+                )?)?
+                .unwrap_or_else(|| srv.clone().into_inner()),
+            None => session.clone().into_inner(),
         };
-        if request_listener {
-            let (req, res) =
-                crate::compat::wrap_request_response(ctx, stream.clone(), stream.clone())?;
-            if let Some(srv) = server {
-                Http2Server::emit_str(srv.clone(), ctx, "request", vec![req, res], false)?;
-            } else {
-                ServerHttp2Session::emit_str(
-                    session.clone(),
-                    ctx,
-                    "request",
-                    vec![req, res],
-                    false,
-                )?;
-            }
-        }
+        let options = server
+            .map(|srv| server_options(ctx, srv, None))
+            .transpose()?;
+        crate::compat::wrap_request_response(ctx, stream.clone(), options, receiver)?;
         Ok(())
     })()
     .catch(ctx);
@@ -1102,6 +1158,10 @@ fn dispatch_stream<'js>(
         // Reset only this stream. A process-level exception handler may
         // recover and keep using the rest of the session.
         let reset = Http2Stream::handler_failed(&stream, ctx);
+        ctx.spawn_exit_simple(async move {
+            send.await;
+            Ok(())
+        });
         lexe_context::report_callback_error(ctx, err);
         return reset;
     }
@@ -1109,8 +1169,18 @@ fn dispatch_stream<'js>(
     let ctx_s = ctx.clone();
     ctx.spawn_exit_simple(async move {
         let deliver = async {
-            let (bytes_read, _) = pump_h2_recv_stream(&ctx_s, &stream, &mut recv, None).await?;
-            let (resp_status, bytes_sent, reset) = send_handle.await.unwrap_or((200, 0, Some(2)));
+            let receive = pump_h2_recv_stream(&ctx_s, &stream, &mut recv, None);
+            tokio::pin!(receive);
+            tokio::pin!(send);
+            // A paused upload is waiting for JS demand, but the transport
+            // still observes RST_STREAM and flow-control failures.
+            let (bytes_read, (resp_status, bytes_sent, reset)) = tokio::select! {
+                biased;
+                read = &mut receive => (read?.0, send.await),
+                outcome = &mut send => {
+                    (if outcome.2.is_some() { 0 } else { receive.await?.0 }, outcome)
+                }
+            };
             if let Some(code) = reset {
                 Http2Stream::reset_by_peer(&stream, &ctx_s, code)?;
             } else {
@@ -1228,49 +1298,15 @@ fn start_handshake<'js>(
             (HandshakeSocket::Duplex, false, None)
         };
 
-    let mut pre_buffered = Vec::new();
-    if let Some(sock_obj) = socket
-        .as_object()
-        .filter(|_| !matches!(target, HandshakeSocket::Duplex))
-    {
-        let mut buffered_len = sock_obj
-            .get::<_, Option<usize>>("readableLength")
-            .ok()
-            .flatten()
-            .unwrap_or(0);
-        if buffered_len > 0 {
-            if let Ok(read_fn) = sock_obj.get::<_, Function>("read") {
-                while buffered_len > 0 {
-                    let Ok(chunk) = read_fn.call::<_, Value>((This(sock_obj.clone()),)) else {
-                        break;
-                    };
-                    if chunk.is_null() || chunk.is_undefined() {
-                        break;
-                    }
-                    if let Ok(ob) = ObjectBytes::from(&ctx, &chunk) {
-                        if let Ok(bytes) = ob.into_bytes(&ctx) {
-                            pre_buffered.extend_from_slice(&bytes);
-                        }
-                    }
-                    buffered_len = sock_obj
-                        .get::<_, Option<usize>>("readableLength")
-                        .ok()
-                        .flatten()
-                        .unwrap_or(0);
-                }
-            }
-        }
-        if let Ok(pause_fn) = sock_obj.get::<_, Function>("pause") {
-            let _ = pause_fn.call::<_, Value>((This(sock_obj.clone()),));
-        }
-    }
+    // take_transport atomically transfers the JS readable prefix and
+    // the native halves. Reading the prefix here would emit duplicate data.
     match &target {
         HandshakeSocket::Duplex => {},
-        HandshakeSocket::Tls(tls_cls) => {
-            TlsSocket::pause_reading(This(tls_cls.clone()));
+        HandshakeSocket::Tls(handle) => {
+            TlsSocket::pause_reading(This(handle.clone()));
         },
-        HandshakeSocket::Net(net_cls) => {
-            NetSocket::pause_reading(This(net_cls.clone()));
+        HandshakeSocket::Net(handle) => {
+            NetSocket::pause_reading(This(handle.clone()));
         },
     }
 
@@ -1377,22 +1413,13 @@ fn start_handshake<'js>(
             HandshakeSocket::Tls(tls_cls) => {
                 let (reader, writer, prefix) =
                     TlsSocket::begin_http2_handoff(&ctx2, tls_cls).await?;
-                if !pre_buffered.is_empty() {
-                    pre_buffered.extend_from_slice(&prefix);
-                } else {
-                    pre_buffered = prefix;
-                }
-                let io = PrefixedSplitIo::new(pre_buffered, reader, writer);
+                let io = PrefixedSplitIo::new(prefix, reader, writer);
                 serve_h2_io(ctx2, server, session, io, close_rx, control).await
             },
             HandshakeSocket::Net(net_cls) => {
+                let _connection = net_cls.borrow_mut().track_handoff();
                 let (reader, writer, prefix) = NetSocket::begin_handoff(&ctx2, net_cls).await?;
-                if !pre_buffered.is_empty() {
-                    pre_buffered.extend_from_slice(&prefix);
-                } else {
-                    pre_buffered = prefix;
-                }
-                let io = PrefixedSplitIo::new(pre_buffered, reader, writer);
+                let io = PrefixedSplitIo::new(prefix, reader, writer);
                 serve_h2_io(ctx2, server, session, io, close_rx, control).await
             },
         }
@@ -1547,8 +1574,13 @@ impl ModuleDef for Http2Module {
                 default.clone(),
                 Class::<crate::client::ClientHttp2Session>::prototype(ctx)?.unwrap(),
                 Class::<ServerHttp2Session>::prototype(ctx)?.unwrap(),
-                codec,
+                codec.clone(),
+                lexe_utils::error::validators(ctx)?,
             ))?;
+            let install: Function = ctx.eval(include_str!("client.js"))?;
+            install.call::<_, ()>((default.clone(), lexe_utils::error::validators(ctx)?))?;
+            let install: Function = ctx.eval(include_str!("server.js"))?;
+            install.call::<_, ()>((default.clone(), lexe_utils::error::validators(ctx)?, codec))?;
             crate::constants::define_constants(ctx, default)?;
             default.set(
                 "sensitiveHeaders",

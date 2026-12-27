@@ -21,11 +21,49 @@ use super::{
 #[derive(JsLifetime)]
 pub struct ModuleFacadeState<'js> {
     pub constructor: Constructor<'js>,
+    pub(crate) native_stat: Function<'js>,
+    pub(crate) cycle: Function<'js>,
+    pub(crate) make_require: Function<'js>,
+    pub(crate) cache_source_map: Function<'js>,
+    pub(crate) global_paths: std::rc::Rc<Vec<String>>,
     pub cache: Object<'js>,
     pub extensions: Object<'js>,
     pub native_js_handler: Function<'js>,
     pub native_json_handler: Function<'js>,
     pub native_node_handler: Function<'js>,
+}
+
+#[derive(JsLifetime, Default)]
+struct PreloadState(std::cell::Cell<bool>);
+
+fn is_preloading(ctx: Ctx<'_>) -> bool {
+    ctx.userdata::<PreloadState>().is_some_and(|s| s.0.get())
+}
+
+/// Share the normal loader and cache. Nested requires see isPreloading,
+/// including when the same module is later accessed through its exports.
+pub fn preload(ctx: &Ctx<'_>, files: &[String]) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let filename = match std::env::current_dir() {
+        Ok(dir) => dir.join("[preload]").to_string_lossy().into_owned(),
+        Err(_) => canonical_parent_filename(ctx, None)?,
+    };
+    let parent = module_constructor(ctx.clone(), Opt(Some(filename)), Opt(None))?;
+    parent.set("id", "internal/preload")?;
+    let _ = ctx.store_userdata(PreloadState::default());
+    if let Some(s) = ctx.userdata::<PreloadState>() {
+        s.0.set(true);
+    }
+    let result = files.iter().try_for_each(|file| {
+        super::require::require_from_module(ctx.clone(), parent.clone(), file.clone(), true)
+            .map(|_| ())
+    });
+    if let Some(s) = ctx.userdata::<PreloadState>() {
+        s.0.set(false);
+    }
+    result
 }
 
 pub fn unknown_builtin_module(ctx: &Ctx<'_>, request: &str) -> Result<()> {
@@ -87,7 +125,16 @@ pub fn canonical_parent_filename(ctx: &Ctx<'_>, parent: Option<Object<'_>>) -> R
     if path::is_absolute(name) {
         return Ok(path::normalize(name));
     }
-    resolve_path([name].iter())
+    match resolve_path([name].iter()) {
+        // A shell may have removed its current directory before invoking
+        // us. Eval and preloading absolute paths still need a synthetic parent.
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut synthetic = std::env::current_exe()?;
+            synthetic.set_file_name("[eval]");
+            Ok(synthetic.to_string_lossy().into_owned())
+        },
+        result => result,
+    }
 }
 
 fn build_search_paths(ctx: &Ctx<'_>, options: Opt<Object<'_>>) -> Result<Option<Vec<String>>> {
@@ -101,12 +148,15 @@ fn build_search_paths(ctx: &Ctx<'_>, options: Opt<Object<'_>>) -> Result<Option<
     }
 
     let paths_value: Value = options.get("paths")?;
-    if paths_value.is_null() || paths_value.is_undefined() {
+    if paths_value.is_undefined() {
         return Ok(None);
     }
-
     let paths_array = paths_value.as_array().ok_or_else(|| {
-        Exception::throw_type(ctx, "The \"paths\" argument must be of type string[]")
+        lexe_utils::error::with_code(
+            ctx,
+            Exception::throw_type(ctx, "The argument 'options.paths' must be an array"),
+            "ERR_INVALID_ARG_VALUE",
+        )
     })?;
     let length = paths_array.len();
     let mut paths = Vec::with_capacity(length);
@@ -114,10 +164,7 @@ fn build_search_paths(ctx: &Ctx<'_>, options: Opt<Object<'_>>) -> Result<Option<
     for index in 0..length {
         let value: Value = paths_array.get(index)?;
         let path = value.as_string().ok_or_else(|| {
-            Exception::throw_type(
-                ctx,
-                &format!("The \"paths[{index}]\" argument must be of type string"),
-            )
+            lexe_utils::error::invalid_arg(ctx, &format!("paths[{index}]"), "string", Some(&value))
         })?;
         paths.push(path.to_string()?);
     }
@@ -209,11 +256,21 @@ fn populate_module_instance<'js>(
     let exports = Object::new(ctx.clone())?;
     let children = Array::new(ctx.clone())?;
 
+    module.prop(
+        "isPreloading",
+        rquickjs::object::Accessor::from(is_preloading).configurable(),
+    )?;
     module.set("id", id)?;
     module.set("filename", filename)?;
     module.set("path", dir)?;
     module.set("paths", paths)?;
-    module.set("exports", exports)?;
+    module.prop(
+        "exports",
+        rquickjs::object::Property::from(exports)
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
     module.set("loaded", false)?;
     module.set("children", children)?;
     match parent {
@@ -229,9 +286,9 @@ fn link_child_to_parent<'js>(parent: &Object<'js>, child: &Object<'js>) -> Resul
     Ok(())
 }
 
-fn module_constructor<'js>(
+pub(super) fn module_constructor<'js>(
     ctx: Ctx<'js>,
-    id: String,
+    id: Opt<String>,
     parent: Opt<Value<'js>>,
 ) -> Result<Object<'js>> {
     let parent_object = match parent.0 {
@@ -244,6 +301,7 @@ fn module_constructor<'js>(
         })?),
         None => None,
     };
+    let id = id.0.unwrap_or_default();
     let filename = if path::is_absolute(&id) {
         path::replace_backslash(id)
     } else {
@@ -274,11 +332,35 @@ fn clear_spurious_resolving_exception(ctx: &Ctx<'_>) {
     let _ = pending;
 }
 
+fn string_request(ctx: &Ctx<'_>, name: &str, value: Opt<Value<'_>>) -> Result<String> {
+    let Some(text) = value.0.as_ref().and_then(Value::as_string) else {
+        return Err(lexe_utils::error::invalid_arg(
+            ctx,
+            name,
+            "string",
+            value.0.as_ref(),
+        ));
+    };
+    let request = text.to_string()?;
+    if name == "id" && request.is_empty() {
+        return Err(lexe_utils::error::with_code(
+            ctx,
+            Exception::throw_type(
+                ctx,
+                "The argument 'id' must be a non-empty string. Received ''",
+            ),
+            "ERR_INVALID_ARG_VALUE",
+        ));
+    }
+    Ok(request)
+}
+
 fn module_prototype_require<'js>(
     ctx: Ctx<'js>,
     this: This<Object<'js>>,
-    request: String,
+    request: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let request = string_request(&ctx, "id", request)?;
     let result = super::require::require_from_module(ctx.clone(), this.0.clone(), request, true);
     if result.is_ok() {
         clear_spurious_resolving_exception(&ctx);
@@ -340,75 +422,62 @@ fn global_require_impl<'js>(ctx: Ctx<'js>, request: String) -> Result<Value<'js>
 
 fn global_require_resolve_impl<'js>(
     ctx: Ctx<'js>,
-    request: String,
+    request: Opt<Value<'js>>,
     options: Opt<Object<'js>>,
 ) -> Result<String> {
+    let request = string_request(&ctx, "request", request)?;
     if let Some(resolved) = resolve_require_builtin_request(&ctx, &request) {
         return Ok(resolved);
     }
     require_resolve_fn(ctx, request, options, Opt(None))
 }
 
-fn require_from_filename<'js>(
+fn resolve_from_module<'js>(
     ctx: Ctx<'js>,
-    parent_filename: String,
-    request: String,
-) -> Result<Value<'js>> {
-    let parent = get_or_create_module_record(&ctx, &parent_filename, None)?;
-    let result = super::require::require_from_module(ctx.clone(), parent, request, true);
-    if result.is_ok() {
-        clear_spurious_resolving_exception(&ctx);
-    }
-    result
-}
-
-fn resolve_from_filename<'js>(
-    ctx: Ctx<'js>,
-    parent_filename: String,
-    request: String,
+    parent: Object<'js>,
+    request: Opt<Value<'js>>,
     options: Opt<Object<'js>>,
 ) -> Result<String> {
+    let request = string_request(&ctx, "request", request)?;
+    if super::hooks::from_esm(&parent) {
+        let parent_file = canonical_parent_filename(&ctx, Some(parent.clone()))?;
+        let specifier = super::require::imported_specifier(&ctx, &parent, &request)?;
+        let (_, _, url) = super::resolver::module_hook_resolve(
+            &ctx,
+            &specifier,
+            &super::resolver::path_or_url_to_file_url(&parent_file),
+        )?;
+        return Ok(super::resolver::file_url_to_path_and_query(&url)
+            .map(|(p, _)| p)
+            .unwrap_or_else(|| url.trim_start_matches("node:").to_owned()));
+    }
     if let Some(resolved) = resolve_require_builtin_request(&ctx, &request) {
         return Ok(resolved);
     }
-    let parent = get_or_create_module_record(&ctx, &parent_filename, None)?;
     call_resolve_filename(&ctx, &request, Some(parent), options.0)
 }
 
-fn install_create_require_factory(ctx: &Ctx<'_>) -> Result<()> {
-    ctx.globals()
-        .set("__lexeRequireFrom", Func::from(require_from_filename))?;
-    ctx.globals()
-        .set("__lexeResolveFrom", Func::from(resolve_from_filename))?;
-    ctx.eval::<(), _>(
-        r#"
-        globalThis.__lexeCreateRequire = function(filename) {
-            function req(request) {
-                const trace = globalThis.__diagnosticsChannelState?.requireTrace;
-                if (!trace) return __lexeRequireFrom(filename, request);
-                return trace.traceSync(__lexeRequireFrom, { parentFilename: filename, id: request }, undefined, filename, request);
-            }
-            req.resolve = function(request, options) {
-                return __lexeResolveFrom(filename, request, options || {});
-            };
-            Object.defineProperty(req, "cache", {
-                get() { return require.cache; },
-                configurable: true,
-                enumerable: true,
-            });
-            Object.defineProperty(req, "extensions", {
-                get() { return require.extensions; },
-                configurable: true,
-                enumerable: true,
-            });
-            return req;
-        };
-        "#,
-    )?;
-    Ok(())
+fn require_lookup_paths<'js>(
+    ctx: Ctx<'js>,
+    parent: Object<'js>,
+    request: Opt<Value<'js>>,
+) -> Result<Value<'js>> {
+    let request = string_request(&ctx, "request", request)?;
+    module_resolve_lookup_paths(ctx, request, Opt(Some(parent.into_value())))
 }
 
-fn create_require_filename_from_value(ctx: &Ctx<'_>, filename: Value<'_>) -> Result<String> {
+fn global_lookup_paths<'js>(ctx: Ctx<'js>, request: Opt<Value<'js>>) -> Result<Value<'js>> {
+    let parent = ctx
+        .userdata::<RefCell<RequireState>>()
+        .and_then(|state| state.borrow().current_module.clone());
+    let parent = match parent {
+        Some(parent) => parent,
+        None => global_require_parent(&ctx, "")?,
+    };
+    require_lookup_paths(ctx, parent, request)
+}
+
+fn create_require_filename_from_value<'js>(ctx: &Ctx<'js>, filename: Value<'js>) -> Result<String> {
     let raw = if let Some(s) = filename.as_string() {
         Some(s.to_string()?)
     } else if let Some(obj) = filename.as_object() {
@@ -425,8 +494,10 @@ fn create_require_filename_from_value(ctx: &Ctx<'_>, filename: Value<'_>) -> Res
         }
     }
     let ctor: Constructor = ctx.globals().get("TypeError")?;
-    let err: Object = ctor.construct((
-        "The argument 'filename' must be a file URL object, file URL string, or absolute path string",
+    let describe: Function = ctx.eval(r#"(x => require("node:util").inspect(x))"#)?;
+    let received: String = describe.call((filename,))?;
+    let err: Object = ctor.construct((format!(
+        "The argument 'filename' must be a file URL object, file URL string, or absolute path string. Received {received}"),
     ))?;
     err.set("code", "ERR_INVALID_ARG_VALUE")?;
     Err(ctx.throw(err.into_value()))
@@ -435,8 +506,20 @@ fn create_require_filename_from_value(ctx: &Ctx<'_>, filename: Value<'_>) -> Res
 fn create_require_impl<'js>(ctx: Ctx<'js>, filename: Value<'js>) -> Result<Value<'js>> {
     let filename = create_require_filename_from_value(&ctx, filename)?;
 
-    let factory: Function = ctx.globals().get("__lexeCreateRequire")?;
-    factory.call((filename,))
+    let filename = if filename.ends_with('/') {
+        format!("{filename}noop.js")
+    } else {
+        filename
+    };
+    let module = module_constructor(ctx.clone(), Opt(Some(filename.clone())), Opt(None))?;
+    let ctor = ctx
+        .userdata::<RefCell<ModuleFacadeState>>()
+        .or_throw(&ctx)?
+        .borrow()
+        .constructor
+        .clone();
+    module.set_prototype(Some(&ctor.get("prototype")?))?;
+    Ok(super::extensions::make_module_require(&ctx, &module, &filename)?.into_value())
 }
 
 pub fn get_or_create_module_record<'js>(
@@ -454,7 +537,7 @@ pub fn get_or_create_module_record<'js>(
 
     let record = module_constructor(
         ctx.clone(),
-        filename.to_string(),
+        Opt(Some(filename.to_string())),
         Opt(parent.clone().map(|p| p.into_value())),
     )?;
     let prototype: Object = constructor.get("prototype")?;
@@ -484,9 +567,16 @@ pub(super) const MODULE_EXTRA_EXPORTS: [&str; 10] = [
 
 const MODULE_EXTRAS_JS: &str = include_str!("module_extras.js");
 
-fn install_module_extras<'js>(ctx: &Ctx<'js>, module_ctor: &Constructor<'js>) -> Result<()> {
+fn install_module_extras<'js>(
+    ctx: &Ctx<'js>,
+    module_ctor: &Constructor<'js>,
+) -> Result<Function<'js>> {
     super::compile_cache::init_from_env();
-    let extras: Object = ctx.eval(MODULE_EXTRAS_JS)?;
+    let install: Function = ctx.eval(MODULE_EXTRAS_JS)?;
+    let extras: Object = install.call((Func::from(|source: String| {
+        let (_, url) = lexe_utils::js_lexer::parse_source_directives(&source);
+        (!url.is_empty()).then_some(url)
+    }),))?;
     for name in MODULE_EXTRA_EXPORTS {
         if matches!(
             name,
@@ -527,7 +617,7 @@ fn install_module_extras<'js>(ctx: &Ctx<'js>, module_ctor: &Constructor<'js>) ->
         })"#,
     )?;
     define_prop.call::<_, ()>((module_ctor.clone(),))?;
-    Ok(())
+    extras.get("cacheSourceMap")
 }
 
 fn module_static_load<'js>(
@@ -571,29 +661,29 @@ fn module_resolve_lookup_paths<'js>(
     ctx: Ctx<'js>,
     request: String,
     parent: Opt<Value<'js>>,
-) -> Result<Array<'js>> {
+) -> Result<Value<'js>> {
+    if is_builtin_request(&ctx, &request) {
+        return Ok(Value::new_null(ctx));
+    }
+    let parent = parent.0.and_then(Value::into_object);
     let paths = Array::new(ctx.clone())?;
-    let parent_obj = match parent.0 {
-        Some(v) if !v.is_null() && !v.is_undefined() => v.as_object().cloned(),
-        _ => None,
-    };
-    if let Some(ref obj) = parent_obj {
-        if let Ok(p) = obj.get::<_, Array>("paths") {
-            for (i, entry) in p.iter::<Value>().enumerate() {
-                if let Ok(val) = entry {
-                    paths.set(i, val)?;
-                }
+    if crate::package::resolver::is_relative(&request) {
+        let dir = parent
+            .and_then(|obj| obj.get::<_, String>("filename").ok())
+            .map(|s| path::dirname(&s))
+            .unwrap_or_else(|| ".".to_string());
+        paths.set(0, dir)?;
+    } else {
+        if let Some(search) = parent.and_then(|obj| obj.get::<_, Array>("paths").ok()) {
+            for entry in search.iter::<Value>() {
+                paths.set(paths.len(), entry?)?;
             }
-            return Ok(paths);
+        }
+        for dir in crate::package::resolver::global_paths(&ctx).iter() {
+            paths.set(paths.len(), dir.as_str())?;
         }
     }
-    let parent_filename = canonical_parent_filename(&ctx, parent_obj)?;
-    let dir = path::dirname(&parent_filename);
-    for (i, p) in node_module_paths(&dir)?.into_iter().enumerate() {
-        paths.set(i, p)?;
-    }
-    let _ = request;
-    Ok(paths)
+    Ok(paths.into_value())
 }
 
 fn module_find_path<'js>(
@@ -619,30 +709,153 @@ fn module_find_path<'js>(
     }
 }
 
-fn module_wrap(script: String) -> String {
-    format!("(function (exports, require, module, __filename, __dirname) {{ {script}\n}});")
+pub(crate) fn virtual_file(ctx: &Ctx<'_>, name: &str) -> Result<bool> {
+    let Some(state) = ctx.userdata::<RefCell<ModuleFacadeState>>() else {
+        return Ok(false);
+    };
+    let (ctor, native) = {
+        let state = state.borrow();
+        (state.constructor.clone(), state.native_stat.clone())
+    };
+    drop(state);
+    let stat: Function = ctor.get("_stat")?;
+    if stat == native {
+        return Ok(false);
+    }
+    Ok(stat.call::<_, Option<i32>>((name,))? == Some(0))
 }
 
-fn init_global_paths_array<'js>(ctx: &Ctx<'js>) -> Result<Array<'js>> {
-    let arr = Array::new(ctx.clone())?;
-    if let Ok(home) = std::env::var("HOME") {
-        let home_path = std::path::PathBuf::from(home);
-        let candidates = [
-            home_path.join(".node_modules"),
-            home_path.join(".node_libraries"),
-        ];
-        for (i, p) in candidates.iter().enumerate() {
-            arr.set(i, p.to_string_lossy().as_ref())?;
+fn init_global_paths(ctx: &Ctx<'_>) -> Result<std::rc::Rc<Vec<String>>> {
+    let env = ctx
+        .globals()
+        .get::<_, Object>("process")
+        .ok()
+        .and_then(|p| p.get::<_, Object>("env").ok());
+    let get = |name: &str| {
+        if let Some(env) = &env {
+            env.get::<_, String>(name).ok()
+        } else {
+            std::env::var(name).ok()
+        }
+    };
+    let mut paths = Vec::new();
+    if let Some(node_path) = get("NODE_PATH") {
+        let separator = if cfg!(windows) { ';' } else { ':' };
+        paths.extend(
+            node_path
+                .split(separator)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    if let Some(home) =
+        get(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).filter(|home| !home.is_empty())
+    {
+        for subdir in [".node_modules", ".node_libraries"] {
+            paths.push(
+                std::path::Path::new(&home)
+                    .join(subdir)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
     }
-    Ok(arr)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(prefix) = exe.parent().and_then(|bin| {
+            if cfg!(windows) {
+                Some(bin)
+            } else {
+                bin.parent()
+            }
+        }) {
+            paths.push(
+                prefix
+                    .join("lib")
+                    .join("node")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    Ok(std::rc::Rc::new(paths))
 }
 
-fn module_run_main<'js>(ctx: Ctx<'js>, main: Opt<String>) -> Result<()> {
-    if let Some(entry) = main.0 {
-        let _ = module_static_load(ctx, entry, Opt(None), Opt(Some(true)))?;
+/// Use the same entry mechanism for ordinary files, preloaded launchers
+/// overriding Module.runMain and programmatic entry points.
+fn module_run_main<'js>(ctx: Ctx<'js>, main: Opt<String>) -> Result<Value<'js>> {
+    let main = match main.0 {
+        Some(main) => main,
+        None => ctx
+            .globals()
+            .get::<_, Object>("process")?
+            .get::<_, Array>("argv")?
+            .get(1)?,
+    };
+    let path = if path::is_absolute(&main) || main.contains(':') {
+        main
+    } else {
+        resolve_path([main].iter())?
+    };
+    let path = if std::path::Path::new(&path).is_dir() {
+        let require: Function = ctx.globals().get("require")?;
+        let resolve: Function = require.get("resolve")?;
+        resolve.call((path,))?
+    } else {
+        path
+    };
+    ctx.store_userdata(super::extensions::EntryPath(path.clone()))?;
+    // Normal CommonJS entries finish in the current host turn. Going
+    // through import() for these files materializes a second, synthetic
+    // module namespace after user code, leaking loader jobs to async_hooks.
+    let hooks = ctx
+        .userdata::<RefCell<super::ModuleHookState>>()
+        .is_some_and(|h| !h.borrow().hooks.is_empty());
+    if !hooks
+        && path::is_absolute(&path)
+        && matches!(
+            crate::package::resolver::file_extname(&path),
+            ".js" | ".cjs" | ".cts" | ".ts" | ""
+        )
+        && crate::package::resolver::detect_file_format(&path)
+            .map_err(|e| e.throw(&ctx))?
+            .is_cjs()
+    {
+        let parent = global_require_parent(&ctx, &path)?;
+        match super::require::require_from_module(ctx.clone(), parent, path.clone(), false) {
+            Ok(_) => return Ok(Value::new_undefined(ctx)),
+            Err(err) if err.is_exception() => {
+                // A typeless .js can turn out to be an async ES module.
+                // Continue evaluation of its existing declaration exactly once.
+                let cause = ctx.catch();
+                let code = cause
+                    .as_object()
+                    .and_then(|e| e.get::<_, String>("code").ok());
+                if !matches!(
+                    code.as_deref(),
+                    Some("ERR_REQUIRE_ASYNC_MODULE" | "ERR_REQUIRE_CYCLE_MODULE")
+                ) || crate::package::loader::get_live_cached_module(&ctx, &path, &path).is_none()
+                {
+                    return Err(ctx.throw(cause));
+                }
+            },
+            Err(err) => return Err(err),
+        }
     }
-    Ok(())
+    // Enter ESM through a dynamic import job. Module evaluation and
+    // subsequent dynamic imports run inside the same microtask checkpoint.
+    let load: Function = ctx.eval("(path => import(path))")?;
+    load.call((path,))
+}
+
+pub fn run_entry<'js>(ctx: &Ctx<'js>, entry: &str) -> Result<Value<'js>> {
+    let ctor = ctx
+        .userdata::<RefCell<ModuleFacadeState>>()
+        .or_throw(ctx)?
+        .borrow()
+        .constructor
+        .clone();
+    let run: Function = ctor.get("runMain")?;
+    run.call((This(ctor), entry))
 }
 
 /// Copy the live properties of each loaded builtin's `module.exports` back into
@@ -687,7 +900,16 @@ pub fn init_module_facade<'js>(
 ) -> Result<Constructor<'js>> {
     let prototype = Object::new(ctx.clone())?;
     prototype.set("require", Func::from(module_prototype_require))?;
-    prototype.set("_compile", Func::from(module_compile))?;
+    let mut options = rquickjs::context::EvalOptions::default();
+    options.filename = Some("lexe:module".to_string());
+    let make_compile:Function=ctx.eval_with_options(
+        "(compile => function _compile(source, filename, format = undefined) { Reflect.apply(compile, this, [source, filename, format]) })",
+        options,
+    )?;
+    prototype.set(
+        "_compile",
+        make_compile.call::<_, Function>((Func::from(module_compile),))?,
+    )?;
 
     let module_ctor = Constructor::new_prototype(ctx, prototype, module_constructor)?;
 
@@ -711,24 +933,28 @@ pub fn init_module_facade<'js>(
     )?;
     module_ctor.set("_load", Func::from(module_static_load))?;
     module_ctor.set("_findPath", Func::from(module_find_path))?;
-    module_ctor.set("_stat", Func::from(module_static_stat))?;
+    let native_stat = Function::new(ctx.clone(), module_static_stat)?;
+    let setup: Function = ctx.eval(include_str!("loader_state.js"))?;
+    let cycle: Function = setup.call((module_ctor.clone(), native_stat.clone()))?;
     module_ctor.set("_pathCache", ctx.eval::<Value, _>("Object.create(null)")?)?;
     module_ctor.set("_debug", Func::from(|| ()))?;
     module_ctor.set("_preloadModules", Func::from(|| ()))?;
     module_ctor.set("_readPackage", Func::from(|| ()))?;
-    module_ctor.set("globalPaths", init_global_paths_array(ctx)?)?;
+    let global_paths = init_global_paths(ctx)?;
+    module_ctor.set("globalPaths", global_paths.as_ref().clone())?;
     module_ctor.set(
         "_initPaths",
         Func::from(|ctx: Ctx<'_>| -> Result<()> {
             if let Some(facade) = ctx.userdata::<RefCell<ModuleFacadeState>>() {
                 let ctor = facade.borrow().constructor.clone();
-                ctor.set("globalPaths", init_global_paths_array(&ctx)?)?;
+                let paths = init_global_paths(&ctx)?;
+                facade.borrow_mut().global_paths = paths.clone();
+                ctor.set("globalPaths", paths.as_ref().clone())?;
             }
             Ok(())
         }),
     )?;
     module_ctor.set("runMain", Func::from(module_run_main))?;
-    module_ctor.set("wrap", Func::from(module_wrap))?;
     let wrapper = Array::new(ctx.clone())?;
     wrapper.set(
         0,
@@ -738,20 +964,26 @@ pub fn init_module_facade<'js>(
     module_ctor.set("wrapper", wrapper)?;
     module_ctor.set("builtinModules", builtin_modules.clone())?;
     module_ctor.set("createRequire", Func::from(create_require_impl))?;
-    module_ctor.set(
-        "isBuiltin",
-        Func::from(|ctx: Ctx<'_>, name: String| -> Result<bool> {
-            Ok(is_builtin_request(&ctx, &name))
-        }),
-    )?;
+    module_ctor.set("isBuiltin", Func::from(super::is_builtin))?;
     module_ctor.set("registerHooks", Func::from(register_hooks))?;
     module_ctor.set("Module", module_ctor.clone())?;
-    install_module_extras(ctx, &module_ctor)?;
+    let cache_source_map = install_module_extras(ctx, &module_ctor)?;
 
-    install_create_require_factory(ctx)?;
+    let maker: Function = ctx.eval(include_str!("require.js"))?;
+    let make_require: Function = maker.call((
+        Func::from(resolve_from_module),
+        Func::from(require_lookup_paths),
+        cache.clone(),
+        extensions.clone(),
+    ))?;
 
     ctx.store_userdata(RefCell::new(ModuleFacadeState {
         constructor: module_ctor.clone(),
+        cache_source_map,
+        native_stat,
+        cycle,
+        global_paths,
+        make_require,
         cache,
         extensions,
         native_js_handler,
@@ -769,15 +1001,23 @@ pub fn attach_process_get_builtin_module(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
-fn get_builtin_module_impl<'js>(ctx: Ctx<'js>, id: Value<'js>) -> Result<Value<'js>> {
-    let Some(name_str) = id.as_string() else {
-        return Ok(Value::new_undefined(ctx));
+fn get_builtin_module_impl<'js>(
+    ctx: Ctx<'js>,
+    id: rquickjs::prelude::Opt<Value<'js>>,
+) -> Result<Value<'js>> {
+    let Some(name_str) = id.0.as_ref().and_then(Value::as_string) else {
+        return Err(lexe_utils::error::invalid_arg(
+            &ctx,
+            "id",
+            "string",
+            id.0.as_ref(),
+        ));
     };
     let name = name_str.to_string()?;
     if !is_builtin_request(&ctx, &name) {
         return Ok(Value::new_undefined(ctx));
     }
-    global_require_impl(ctx, name)
+    super::require::require_builtin(ctx, name)
 }
 
 pub fn init_global_require(ctx: &Ctx<'_>) -> Result<()> {
@@ -787,6 +1027,7 @@ pub fn init_global_require(ctx: &Ctx<'_>) -> Result<()> {
 
     let require_fn = Function::new(ctx.clone(), global_require_impl)?;
     let resolve_fn = Function::new(ctx.clone(), global_require_resolve_impl)?;
+    resolve_fn.set("paths", Func::from(global_lookup_paths))?;
     require_fn.set("resolve", resolve_fn)?;
     require_fn.set("cache", cache.clone())?;
     require_fn.prop("extensions", extensions.clone())?;

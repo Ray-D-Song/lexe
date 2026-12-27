@@ -167,6 +167,7 @@ rquickjs = { version = "=0.12.1", features = ["loader", "std"], default-features
 simd-json = { version = "0.17", default-features = false }
 tokio = { version = "1", default-features = false }
 tracing = { version = "0.1", default-features = false }
+percent-encoding = "2"
 url = { version = "2", features = ["std"], default-features = false }
 # Optional
 lexe_abort = { version = "0.1.19", path = "../modules/lexe_abort", optional = true }

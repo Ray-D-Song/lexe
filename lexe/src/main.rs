@@ -18,11 +18,23 @@ mod diagnostics_cli;
 mod drain;
 #[cfg(unix)]
 mod fork_child;
+#[cfg(all(feature = "base", not(target_family = "wasm")))]
+mod inspector;
+mod internals;
 mod minimal_tracer;
+mod node_cli;
+#[cfg(not(target_family = "wasm"))]
+mod profiler;
 #[cfg(not(target_family = "wasm"))]
 mod repl;
 #[cfg(not(target_family = "wasm"))]
 mod signal_bridge;
+#[cfg(not(target_family = "wasm"))]
+mod snapshot;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod title;
+#[cfg(not(target_family = "wasm"))]
+mod watch;
 mod worker_isolate;
 
 #[cfg(not(target_family = "wasm"))]
@@ -133,25 +145,27 @@ fn cli_stack_limit() -> usize {
     2 * 1024 * 1024
 }
 
-#[cfg_attr(not(target_family = "wasm"), tokio::main)]
-#[cfg_attr(target_family = "wasm", tokio::main(flavor = "current_thread"))]
-async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
+fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     #[cfg(feature = "v8-compat")]
     v8_compat::ensure_shim_linked();
     let now = Instant::now();
+
+    #[cfg(all(feature = "base", not(target_family = "wasm")))]
+    {
+        // This only affects atom table bucket selection. Never reuse the
+        // diagnostic seed for random numbers or cryptographic operations.
+        let seed = getrandom::u32().map_err(|e| e.to_string())?;
+        unsafe {
+            rquickjs::qjs::JS_SetDefaultAtomHashSeed(seed);
+        }
+    }
 
     MinimalTracer::register().map_err(|err| err.to_string())?;
     trace!("Started runtime");
 
     worker_isolate::register();
-
-    #[cfg(unix)]
-    if env::var("LEXE_FORK_CHILD").ok().as_deref() == Some("1") {
-        return fork_child::run()
-            .await
-            .map(|_| ExitCode::from(EXIT_CODE.load(Ordering::Relaxed)))
-            .map_err(|e| e.to_string().into());
-    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    lexe_process::set_title_writer(title::set);
 
     #[cfg(not(target_family = "wasm"))]
     let embedded_bytecode = if let Some(raw_payload) = executable::extract_embedded_bytecode() {
@@ -185,16 +199,63 @@ async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     #[cfg(target_family = "wasm")]
     let embedded_bytecode: Option<&[u8]> = None;
 
-    let mut imports = Vec::new();
+    let mut options = node_cli::Options::default();
     let sqlite_enabled = if embedded_bytecode.is_none() {
         #[cfg(feature = "base")]
         let raw_args = diagnostics_cli::arguments(env::args().collect(), false)?;
         #[cfg(not(feature = "base"))]
         let raw_args = env::args().collect();
-        let cli = parse_node_cli_flags(raw_args);
-        imports = cli.imports;
+        let cli = node_cli::parse(raw_args);
+        #[cfg(not(target_family = "wasm"))]
+        if cli.watch.enabled {
+            return watch::supervise(cli);
+        }
+        #[cfg(unix)]
+        watch::observe_dependencies();
+        options = cli.options;
+        lexe_process::set_env_flags(cli.env_flags);
         set_argv(cli.argv);
         set_exec_argv(cli.exec_argv);
+        #[cfg(any(
+            feature = "tls-ring",
+            feature = "tls-aws-lc",
+            feature = "tls-graviola",
+            feature = "tls-openssl"
+        ))]
+        {
+            use lexe_core::modules::tls::{self, TlsVersion};
+            if options.tls_min_13 {
+                tls::version::restrict_default_version(TlsVersion::V1_3);
+            } else if options.tls_max_12 {
+                tls::version::restrict_default_version(TlsVersion::V1_2);
+            }
+            lexe_utils::crypto_constants::configure_ciphers(
+                tls::backend::supported_ciphers().join(":"),
+                lexe_process::exec_option("--tls-cipher-list"),
+            );
+        }
+        #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
+        {
+            let bundled = if lexe_process::has_exec_flag("--use-bundled-ca")
+                || lexe_process::has_exec_flag("--no-use-openssl-ca")
+            {
+                Some(true)
+            } else if lexe_process::has_exec_flag("--use-openssl-ca")
+                || lexe_process::has_exec_flag("--no-use-bundled-ca")
+            {
+                Some(false)
+            } else {
+                None
+            };
+            let system = if lexe_process::has_exec_flag("--use-system-ca") {
+                Some(true)
+            } else if lexe_process::has_exec_flag("--no-use-system-ca") {
+                Some(false)
+            } else {
+                None
+            };
+            lexe_core::modules::tls::root_ca::configure_root_sources(bundled, system);
+        }
         NO_WARNINGS.store(cli.no_warnings, Ordering::Relaxed);
         TRACE_WARNINGS.store(cli.trace_warnings, Ordering::Relaxed);
         set_source_maps_default(cli.source_maps_enabled);
@@ -206,21 +267,66 @@ async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
         true
     };
 
+    #[cfg(not(target_family = "wasm"))]
+    if embedded_bytecode.is_none() && snapshot::prepare(&argv()[1..])? {
+        return Ok(ExitCode::SUCCESS);
+    }
+    run(now, embedded_bytecode, options, sqlite_enabled)
+}
+
+#[cfg_attr(not(target_family = "wasm"), tokio::main)]
+#[cfg_attr(target_family = "wasm", tokio::main(flavor = "current_thread"))]
+async fn run(
+    now: Instant,
+    embedded_bytecode: Option<&[u8]>,
+    options: node_cli::Options,
+    sqlite_enabled: bool,
+) -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(path) = &options.sea_config {
+        executable::emit_sea_blob(std::path::Path::new(path)).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut module_builder = ModuleBuilder::with_config(ModuleBuilderConfig { sqlite_enabled })
+        .with_global(lexe_core::modules::embedded::init)
+        .with_global(lexe_core::builtins_inspect::init)
+        .with_global(lexe_worker_threads::init)
+        .with_module(lexe_core::modules::lexe::hex::LexeHexModule)
+        .with_module(lexe_core::modules::lexe::qjs::LexeQjsModule)
+        .with_module(lexe_core::modules::lexe::util::LexeUtilModule)
+        .with_module(lexe_core::modules::lexe::xml::LexeXmlModule);
+    if options.expose_internals {
+        module_builder = internals::expose(module_builder);
+    }
+    if options.expose_gc {
+        module_builder = module_builder.with_global(internals::expose_gc);
+    }
     let vm = Vm::from_options(VmOptions {
         #[cfg(unix)]
-        max_stack_size: cli_stack_limit(),
+        max_stack_size: options.stack.unwrap_or(usize::MAX).min(cli_stack_limit()),
         sqlite_enabled,
-        module_builder: ModuleBuilder::with_config(ModuleBuilderConfig { sqlite_enabled })
-            .with_global(lexe_core::modules::embedded::init)
-            .with_global(lexe_core::builtins_inspect::init)
-            .with_global(lexe_worker_threads::init)
-            .with_module(lexe_core::modules::lexe::hex::LexeHexModule)
-            .with_module(lexe_core::modules::lexe::qjs::LexeQjsModule)
-            .with_module(lexe_core::modules::lexe::util::LexeUtilModule)
-            .with_module(lexe_core::modules::lexe::xml::LexeXmlModule),
+        module_builder,
         ..VmOptions::default()
     })
     .await?;
+    #[cfg(all(feature = "base", not(target_family = "wasm")))]
+    if let Some(port) = options.inspect {
+        if let Err(err) = inspector::start(&vm, port).await {
+            eprintln!("Starting inspector on 127.0.0.1:{port} failed: {err}");
+        }
+    }
+    #[cfg(not(target_family = "wasm"))]
+    vm.ctx
+        .with(|ctx| node_cli::initialize_isolate(&ctx, 0))
+        .await?;
+    if let Some(bytes) = options.heap_limit {
+        vm.runtime.set_memory_limit(bytes).await;
+    }
+    if lexe_process::has_exec_flag("--trace-sync-io") {
+        vm.ctx
+            .with(|ctx| ctx.eval::<(), _>(include_str!("trace_sync_io.js")))
+            .await?;
+    }
     trace!("Initialized VM in {}ms", now.elapsed().as_millis());
 
     #[cfg(feature = "napi")]
@@ -244,12 +350,64 @@ async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
         signal_bridge::install(&vm, interactive).await?;
     }
 
-    for file in imports {
-        vm.run_file(&file, true, true).await;
+    #[cfg(unix)]
+    let ipc = if env::var("LEXE_FORK_CHILD").ok().as_deref() == Some("1") {
+        Some(fork_child::install(&vm).await?)
+    } else {
+        None
+    };
+
+    if let Some(title) = &options.title {
+        vm.run_with(|ctx| {
+            ctx.globals()
+                .get::<_, rquickjs::Object>("process")?
+                .set("title", title.as_str())
+        })
+        .await;
     }
-    start_cli(&vm, embedded_bytecode).await;
+    if !options.requires.is_empty() {
+        vm.run_with(|ctx| lexe_core::modules::module::facade::preload(ctx, &options.requires))
+            .await;
+    }
+    if !options.loaders.is_empty() {
+        vm.run_with(|ctx|{
+            let process:rquickjs::Object=ctx.globals().get("process")?;
+            let warn:rquickjs::Function=process.get("emitWarning")?;
+            warn.call((rquickjs::function::This(process),"`--experimental-loader` may be removed in the future; instead use `register()` from node:module.","ExperimentalWarning"))
+        }).await;
+        vm.run_with(|ctx| {
+            lexe_core::modules::module::register_worker::register_cli(ctx, &options.loaders)
+        })
+        .await;
+    }
+    let mut ready = true;
+    for file in &options.imports {
+        vm.preload(file).await;
+        if !drain::finish_preload(&vm).await? {
+            ready = false;
+            break;
+        }
+    }
+    if ready && lexe_process::has_exec_flag("--frozen-intrinsics") {
+        vm.run_with(|ctx| ctx.eval::<(), _>(include_str!("freeze_intrinsics.js")))
+            .await;
+    }
+    if ready && options.test {
+        vm.run_with(|ctx| {
+            ctx.eval::<(), _>(r#"require('node:test').test[Symbol.for('lexe.test.cli')]()"#)
+        })
+        .await;
+    } else if ready && options.check {
+        node_cli::check_syntax(&vm, &options).await;
+    } else if ready {
+        start_cli(&vm, embedded_bytecode, &options).await;
+    }
 
     drain::run_until_process_exit(&vm).await?;
+    #[cfg(unix)]
+    if let Some(ipc) = ipc {
+        ipc.finish().await?;
+    }
 
     // Stop direct children and let this isolate's event pumps drop their JS
     // callbacks before QuickJS checks the heap during teardown.
@@ -342,153 +500,6 @@ async fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
 
 pub const VERSION_STRING: &str = concat!("lexe v", VERSION, " (", PLATFORM, ", ", ARCH, ")");
 
-struct NodeCliFlags {
-    argv: Vec<String>,
-    imports: Vec<String>,
-    exec_argv: Vec<String>,
-    sqlite_enabled: bool,
-    no_warnings: bool,
-    trace_warnings: bool,
-    source_maps_enabled: bool,
-    permission_enabled: bool,
-    permission_config: lexe_utils::permissions::PermissionConfig,
-}
-
-fn push_comma_paths(out: &mut Vec<String>, raw: &str) {
-    for part in raw.split(',') {
-        let p = part.trim();
-        if !p.is_empty() {
-            out.push(p.to_string());
-        }
-    }
-}
-
-fn parse_node_cli_flags(raw_argv: Vec<String>) -> NodeCliFlags {
-    let mut sqlite_enabled = true;
-    let mut no_warnings = false;
-    let mut trace_warnings = false;
-    let mut source_maps_enabled = false;
-    let mut permission_enabled = false;
-    let mut permission_config = lexe_utils::permissions::PermissionConfig::default();
-    let mut argv = Vec::with_capacity(raw_argv.len());
-    let mut exec_argv = Vec::new();
-
-    if let Some(first) = raw_argv.first() {
-        argv.push(first.clone());
-    }
-
-    let mut i = 1usize;
-    let mut imports = Vec::new();
-    while i < raw_argv.len() {
-        let arg = &raw_argv[i];
-        match arg.as_str() {
-            "--import" => {
-                let Some(file) = raw_argv.get(i + 1) else {
-                    eprintln!("--import requires a filename");
-                    exit(1);
-                };
-                imports.push(file.clone());
-                exec_argv.push(arg.clone());
-                exec_argv.push(file.clone());
-                i += 1;
-            },
-            _ if arg.starts_with("--import=") => {
-                imports.push(arg["--import=".len()..].to_string());
-                exec_argv.push(arg.clone());
-            },
-            "--no-addons" => exec_argv.push(arg.clone()),
-            "--no-experimental-sqlite" => {
-                sqlite_enabled = false;
-                exec_argv.push(arg.clone());
-            },
-            "--no-warnings" => {
-                no_warnings = true;
-                exec_argv.push(arg.clone());
-            },
-            "--experimental-vm-modules" => {
-                exec_argv.push(arg.clone());
-            },
-            "--trace-warnings" => {
-                trace_warnings = true;
-                exec_argv.push(arg.clone());
-            },
-            "--enable-source-maps" => {
-                source_maps_enabled = true;
-                exec_argv.push(arg.clone());
-            },
-            "--permission" => {
-                permission_enabled = true;
-                exec_argv.push(arg.clone());
-            },
-            "--allow-child-process" => {
-                permission_config.allow_child = true;
-                exec_argv.push(arg.clone());
-            },
-            "--allow-worker" => {
-                permission_config.allow_worker = true;
-                exec_argv.push(arg.clone());
-            },
-            "--allow-addons" => {
-                permission_config.allow_addon = true;
-                exec_argv.push(arg.clone());
-            },
-            "--allow-wasi" => {
-                permission_config.allow_wasi = true;
-                exec_argv.push(arg.clone());
-            },
-            "--allow-fs-read" => {
-                exec_argv.push(arg.clone());
-                if let Some(next) = raw_argv.get(i + 1) {
-                    push_comma_paths(&mut permission_config.fs_read, next);
-                    exec_argv.push(next.clone());
-                    i += 1;
-                } else {
-                    permission_config.fs_read.push("*".to_string());
-                }
-            },
-            "--allow-fs-write" => {
-                exec_argv.push(arg.clone());
-                if let Some(next) = raw_argv.get(i + 1) {
-                    push_comma_paths(&mut permission_config.fs_write, next);
-                    exec_argv.push(next.clone());
-                    i += 1;
-                } else {
-                    permission_config.fs_write.push("*".to_string());
-                }
-            },
-            _ if arg.starts_with("--allow-fs-read=") => {
-                let rest = &arg["--allow-fs-read=".len()..];
-                push_comma_paths(&mut permission_config.fs_read, rest);
-                exec_argv.push(arg.clone());
-            },
-            _ if arg.starts_with("--allow-fs-write=") => {
-                let rest = &arg["--allow-fs-write=".len()..];
-                push_comma_paths(&mut permission_config.fs_write, rest);
-                exec_argv.push(arg.clone());
-            },
-            _ => {
-                // The entry point (including -e) ends option parsing. Leave
-                // application arguments that look like runtime flags intact.
-                argv.extend_from_slice(&raw_argv[i..]);
-                break;
-            },
-        }
-        i += 1;
-    }
-
-    NodeCliFlags {
-        argv,
-        imports,
-        exec_argv,
-        sqlite_enabled,
-        no_warnings,
-        trace_warnings,
-        source_maps_enabled,
-        permission_enabled,
-        permission_config,
-    }
-}
-
 fn print_version() {
     println!("{VERSION_STRING}");
 }
@@ -513,6 +524,15 @@ Options:
   -v, --version     Print version information
   -h, --help        Print this help message
   -e, --eval        Evaluate the provided source code
+  -p, --print       Print the result of an expression or stdin
+
+  --prof            Sample QuickJS functions in a log per isolate
+  --prof-process [--preprocess] <log>
+                    Print sample counts, or JSON with --preprocess
+  --build-snapshot node:generate_default_snapshot
+                    Write Lexe startup bytecode to snapshot.blob
+  --snapshot-blob <path>
+                    Select a startup snapshot matching this build
 
   --import <file>   Load and execute the module before running the main script.
                     This can be used to register module hooks or modify global
@@ -551,14 +571,14 @@ Options:
 }
 
 #[cfg(not(target_family = "wasm"))]
-async fn run_stdin(vm: &Vm) {
+async fn run_stdin(vm: &Vm, options: &node_cli::Options) {
     let mut source = Vec::new();
     if let Err(err) = std::io::stdin().read_to_end(&mut source) {
         eprintln!("Failed to read stdin: {err}");
         EXIT_CODE.store(1, Ordering::Relaxed);
         return;
     }
-    if source.is_empty() {
+    if source.is_empty() && !options.print {
         return;
     }
     vm.run_with(|ctx| {
@@ -575,22 +595,37 @@ async fn run_stdin(vm: &Vm) {
         Ok(())
     })
     .await;
-    vm.run(source, false, false).await;
+    vm.eval_input(
+        &String::from_utf8_lossy(&source),
+        options.input_mode(),
+        options.print,
+        true,
+    )
+    .await;
 }
 
-async fn start_cli(vm: &Vm, embedded_bytecode: Option<&[u8]>) {
+async fn start_cli(vm: &Vm, embedded_bytecode: Option<&[u8]>, options: &node_cli::Options) {
     if let Some(module) = embedded_bytecode {
         let exe = std::env::current_exe().ok();
         return vm.run_bytecode(module, exe.as_deref()).await;
     }
 
     let args: Vec<String> = argv();
+    #[cfg(not(target_family = "wasm"))]
+    if lexe_process::has_exec_flag("--prof-process") {
+        return vm.run_with(|ctx| profiler::print(ctx, &args[1..])).await;
+    }
 
     if args.len() <= 1 {
         #[cfg(not(target_family = "wasm"))]
         {
-            if !std::io::stdin().is_terminal() {
-                run_stdin(vm).await;
+            if options.interactive && !std::io::stdin().is_terminal() {
+                if let Err(err) = repl::run_piped(&vm.ctx).await {
+                    eprintln!("{err}");
+                    EXIT_CODE.store(1, Ordering::Relaxed);
+                }
+            } else if !std::io::stdin().is_terminal() {
+                run_stdin(vm, options).await;
             } else if let Err(err) = repl::run_repl(&vm.ctx).await {
                 eprintln!("REPL: {err}");
                 EXIT_CODE.store(1, Ordering::Relaxed);
@@ -614,18 +649,23 @@ async fn start_cli(vm: &Vm, embedded_bytecode: Option<&[u8]>) {
             return;
         },
         #[cfg(not(target_family = "wasm"))]
-        "-" => return run_stdin(vm).await,
-        "-e" | "--eval" => {
+        "-" | "" => return run_stdin(vm, options).await,
+        "-e" | "--eval" | "-p" | "--print" | "-pe" | "-ep" => {
             if i + 1 >= args.len() {
                 eprintln!("-e requires an argument");
                 exit(1);
             }
             let source = &args[i + 1];
-            // Node exposes built-ins as lazy globals for -e. Keep these
-            // bindings out of ordinary files and avoid eager module loads.
-            vm.run_with(|ctx| ctx.eval::<(), _>(include_str!("eval_globals.js")))
+            #[cfg(not(target_family = "wasm"))]
+            if options.interactive && !std::io::stdin().is_terminal() {
+                if let Err(err) = repl::run_piped(&vm.ctx).await {
+                    eprintln!("{err}");
+                    EXIT_CODE.store(1, Ordering::Relaxed);
+                    return;
+                }
+            }
+            vm.eval_input(source, options.input_mode(), options.print, false)
                 .await;
-            vm.run(source.as_bytes(), false, false).await;
             return;
         },
         "test" => {
@@ -730,10 +770,58 @@ async fn start_cli(vm: &Vm, embedded_bytecode: Option<&[u8]>) {
     }
 
     let arg = &args[i];
+    if options.input_type.is_some() {
+        eprintln!("Error [ERR_INPUT_TYPE_NOT_ALLOWED]: --input-type can only be used with string input via --eval, --print, or STDIN");
+        exit(1);
+    }
+    if options.entry_url {
+        if !lexe_process::no_warnings() {
+            eprintln!("ExperimentalWarning: --entry-url is an experimental feature and might change at any time");
+        }
+        let url = url::Url::parse(arg)
+            .ok()
+            .or_else(|| {
+                let cwd = std::env::current_dir().ok()?;
+                url::Url::from_directory_path(cwd).ok()?.join(arg).ok()
+            })
+            .unwrap_or_else(|| {
+                eprintln!("TypeError [ERR_INVALID_URL]: Invalid URL");
+                exit(1)
+            });
+        if url.scheme() == "file" {
+            let path = url.to_file_path().unwrap_or_else(|_| {
+                eprintln!("TypeError [ERR_INVALID_FILE_URL_PATH]: Invalid file URL");
+                exit(1)
+            });
+            if !path.is_file() {
+                eprintln!(
+                    "Error [ERR_MODULE_NOT_FOUND]: Cannot find module '{}'",
+                    path.display()
+                );
+                exit(1);
+            }
+        } else if url.scheme() != "data" {
+            eprintln!(
+                "Error [ERR_UNSUPPORTED_ESM_URL_SCHEME]: Unsupported scheme '{}:'",
+                url.scheme()
+            );
+            exit(1)
+        }
+        return vm.run_file(url.as_str(), true, false).await;
+    }
     let (_, ext) = name_extname(arg);
 
     let filename = Path::new(arg);
     let file_exists = filename.exists();
+    if !file_exists && (!options.loaders.is_empty() || !options.imports.is_empty()) {
+        return vm.run_file(arg, true, false).await;
+    }
+    if !file_exists {
+        let js = format!("{arg}.js");
+        if Path::new(&js).is_file() {
+            return vm.run_file(&js, true, false).await;
+        }
+    }
 
     let global = ext == ".cjs";
 
@@ -741,15 +829,17 @@ async fn start_cli(vm: &Vm, embedded_bytecode: Option<&[u8]>) {
         if file_exists {
             return vm.run_file(arg, true, global).await;
         } else {
-            eprintln!("No such file: {}", arg);
+            eprintln!(
+                "Error: Cannot find module '{}'\n  code: 'MODULE_NOT_FOUND'",
+                arg
+            );
             exit(1);
         }
     } else {
         if file_exists {
             return vm.run_file(arg, true, false).await;
         }
-        eprintln!("Unknown command: {}", arg);
-        usage();
+        eprintln!("Error: Cannot find module '{arg}'\n  code: 'MODULE_NOT_FOUND'");
         exit(1);
     }
 }

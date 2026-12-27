@@ -43,6 +43,28 @@ use rquickjs::{Class, Ctx, Object, Result, Value};
 /// Keep native helpers private to this realm's Intl implementation.
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     let native = Object::new(ctx.clone())?;
+    if ctx
+        .userdata::<lexe_utils::env_store::TimeZoneChange>()
+        .is_none()
+    {
+        let _ = ctx.store_userdata(lexe_utils::env_store::TimeZoneChange(
+            calendar::change_time_zone,
+        ));
+    }
+    // The default locale is fixed at launch. POSIX locale names can also
+    // carry an encoding or modifier that is not part of the language tag.
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok().filter(|value| !value.is_empty()))
+        .unwrap_or_default();
+    native.set(
+        "defaultLocale",
+        locale
+            .split(['.', '@'])
+            .next()
+            .unwrap_or("")
+            .replace('_', "-"),
+    )?;
     Class::<calendar::DateZone>::define(&native)?;
     Class::<Segmenter>::define(&native)?;
     Class::<Collator>::define(&native)?;

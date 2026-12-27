@@ -318,12 +318,36 @@ fn define_import_on_linker<'js>(
             Ok(None)
         },
         ExternKind::Global => {
-            let class = Class::<crate::global::WasmGlobal>::from_value(value).map_err(|_| {
-                host.throw_link_error(
-                    ctx,
-                    format!("import '{module_name}.{field_name}' expected a WebAssembly.Global"),
-                )
-            })?;
+            let class = if let Ok(global) = Class::<crate::global::WasmGlobal>::from_value(value) {
+                global
+            } else {
+                // Only immutable global imports can be supplied as values.
+                let kind = match import.global_type {
+                    Some((ModuleValType::I32, false)) if value.is_number() => "i32",
+                    Some((ModuleValType::I64, false)) if value.is_big_int() => "i64",
+                    Some((ModuleValType::F32, false)) if value.is_number() => "f32",
+                    Some((ModuleValType::F64, false)) if value.is_number() => "f64",
+                    Some((ModuleValType::ExternRef, false)) => "externref",
+                    Some((ModuleValType::FuncRef, false)) => "funcref",
+                    _ => {
+                        return Err(host.throw_link_error(
+                            ctx,
+                            format!(
+                                "import '{module_name}.{field_name}' expected a WebAssembly.Global"
+                            ),
+                        ))
+                    },
+                };
+                let desc = Object::new(ctx.clone())?;
+                desc.set_prototype(None)?;
+                desc.set("value", kind)?;
+                let global = crate::global::WasmGlobal::new(
+                    ctx.clone(),
+                    desc,
+                    rquickjs::prelude::Opt(Some(value.clone())),
+                )?;
+                Class::instance(ctx.clone(), global)?
+            };
             let borrow = class.borrow();
             if borrow.realm_id != host.realm_id {
                 return Err(host.throw_link_error(ctx, "cross-realm Global import is not allowed"));
@@ -331,7 +355,7 @@ fn define_import_on_linker<'js>(
             let glob = borrow.handle.clone();
             let bits = glob.identity();
             drop(borrow);
-            host.cache_wrapper(WrapKind::Global, bits, value.clone());
+            host.cache_wrapper(WrapKind::Global, bits, class.clone().into_value());
             linker
                 .define_global(module_name, field_name, &glob)
                 .map_err(|err| host.throw_link_error(ctx, err.to_string()))?;

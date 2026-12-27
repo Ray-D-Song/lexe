@@ -59,6 +59,7 @@ pub struct BasePrimordials<'js> {
     pub typed_array_get_byte_offset: Function<'js>,
     pub typed_array_get_byte_length: Function<'js>,
     pub typed_array_get_tag: Function<'js>,
+    pub typed_array_get_length: Function<'js>,
 }
 
 pub trait Primordial<'js>
@@ -178,6 +179,11 @@ impl<'js> Primordial<'js> for BasePrimordials<'js> {
             desc.get("get")?
         };
 
+        let typed_array_get_length: Function = {
+            let desc: Object = function_get_own_property_descriptor
+                .call((prototype_typed_array.clone(), "length"))?;
+            desc.get("get")?
+        };
         let typed_array_get_tag: Function = {
             let desc: Object = function_get_own_property_descriptor.call((
                 prototype_typed_array,
@@ -238,6 +244,7 @@ impl<'js> Primordial<'js> for BasePrimordials<'js> {
             typed_array_get_byte_offset,
             typed_array_get_byte_length,
             typed_array_get_tag,
+            typed_array_get_length,
         })
     }
 }

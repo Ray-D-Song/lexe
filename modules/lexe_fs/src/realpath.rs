@@ -14,7 +14,7 @@ use rquickjs::{
 };
 use tokio::fs as tokio_fs;
 
-use crate::errors::{create_fs_error, defer_fs_callback, throw_fs_error};
+use crate::errors::{create_fs_error, throw_fs_error, FsCallback};
 
 const SYSCALL: &str = "realpath";
 
@@ -345,15 +345,16 @@ pub fn realpath<'js, const NATIVE: bool>(
     let options = parse_options(&ctx, options_value)?;
     let path = path_from_value(&ctx, path)?;
 
+    let callback = FsCallback::new(&ctx, callback)?;
     ctx.clone().spawn_exit_simple(async move {
         match do_canonicalize_async::<NATIVE>(&path).await {
             Ok(resolved) => {
                 let result = encode_realpath_result(&ctx, resolved, &options)?;
-                defer_fs_callback(&ctx, callback, None, Some(result))?;
+                callback.finish(&ctx, Ok(result))?;
             },
             Err(err) => {
                 let exception = create_fs_error(&ctx, err, SYSCALL, &path)?;
-                defer_fs_callback(&ctx, callback, Some(exception), None)?;
+                callback.finish(&ctx, Err(exception))?;
             },
         }
         Ok(())

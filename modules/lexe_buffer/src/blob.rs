@@ -11,40 +11,36 @@ use rquickjs::{
     Exception, Function, Result, Symbol, TypedArray, Value,
 };
 
-use super::file::File;
+use super::{blob_data::BlobData, file::File};
 pub(crate) use lexe_utils::string::usv_string as usv_string_from_js;
+use rquickjs::prelude::Async;
 
 static CONSTRUCT_ERROR: &str =
     "Failed to construct 'Blob': The provided value cannot be converted to a sequence.";
 
-static BLOB_STREAM_FACTORY_JS: &str = r#"(function (bytes) {
+static BLOB_STREAM_FACTORY_JS: &str = r#"(function (size, read, limit) {
   let offset = 0;
   return new ReadableStream({
     type: "bytes",
-    pull(controller) {
-      if (offset >= bytes.byteLength) {
-        const req = controller.byobRequest;
+    async pull(controller) {
+      const req = controller.byobRequest;
+      const view = req?.view;
+      const count = Math.min(limit, view ? view.byteLength : size, size - offset);
+      // Even an empty file must be checked for modification on first pull.
+      const bytes = await read(offset, count);
+      if (!bytes.length) {
         controller.close();
         if (req) req.respond(0);
         return;
       }
-      const req = controller.byobRequest;
-      if (req && req.view) {
-        const view = req.view;
-        const n = Math.min(view.byteLength, bytes.byteLength - offset);
-        const dest = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
-        dest.set(bytes.subarray(offset, offset + n));
-        offset += n;
-        // Deliver the final bytes before transitioning to closed. A closed
-        // byte stream may only answer a pending BYOB request with zero.
-        req.respond(n);
-        if (offset >= bytes.byteLength) controller.close();
-        return;
+      offset += bytes.length;
+      if (view) {
+        new Uint8Array(view.buffer, view.byteOffset, view.byteLength).set(bytes);
+        req.respond(bytes.length);
+      } else {
+        controller.enqueue(bytes);
       }
-      const chunk = bytes.slice(offset);
-      offset = bytes.byteLength;
-      controller.enqueue(chunk);
-      controller.close();
+      if (offset >= size) controller.close();
     }
   });
 })"#;
@@ -64,7 +60,7 @@ const LINE_ENDING: &[u8] = b"\n";
 #[derive(Trace, Clone, rquickjs::JsLifetime)]
 pub struct Blob {
     #[qjs(skip_trace)]
-    data: Vec<u8>,
+    data: BlobData,
     mime_type: String,
 }
 
@@ -152,7 +148,7 @@ impl Blob {
 
         let data = match parts.0 {
             Some(parts) if !parts.is_undefined() => bytes_from_parts(&ctx, parts, endings)?,
-            _ => Vec::new(),
+            _ => BlobData::default(),
         };
 
         Ok(Self { data, mime_type })
@@ -160,7 +156,7 @@ impl Blob {
 
     #[qjs(get)]
     pub fn size(&self) -> usize {
-        self.data.len()
+        self.data.len
     }
 
     #[qjs(get, rename = "type")]
@@ -168,27 +164,46 @@ impl Blob {
         self.mime_type.clone()
     }
 
-    pub async fn text(&self) -> String {
-        let bytes = self
-            .data
-            .strip_prefix(b"\xEF\xBB\xBF")
-            .unwrap_or(&self.data);
-        String::from_utf8_lossy(bytes).into_owned()
+    pub async fn text<'js>(&self, ctx: Ctx<'js>) -> Result<String> {
+        let bytes = self.data.read_async(&ctx).await?;
+        let content = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        Ok(String::from_utf8_lossy(content).into_owned())
     }
 
     #[qjs(rename = "arrayBuffer")]
     pub async fn array_buffer<'js>(&self, ctx: Ctx<'js>) -> Result<ArrayBuffer<'js>> {
-        ArrayBuffer::new(ctx, self.data.to_vec())
+        let bytes = self.data.read_async(&ctx).await?;
+        ArrayBuffer::new(ctx, bytes)
     }
 
     pub async fn bytes<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        TypedArray::new(ctx, self.data.to_vec()).map(|m| m.into_value())
+        let bytes = self.data.read_async(&ctx).await?;
+        TypedArray::new(ctx, bytes).map(|m| m.into_value())
     }
 
     pub fn stream<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        let bytes = TypedArray::new(ctx.clone(), self.data.clone())?.into_value();
+        let data = self.data.clone();
+        let limit = if data.file_backed {
+            64 * 1024
+        } else {
+            data.len
+        };
+        let read = Function::new(
+            ctx.clone(),
+            Async(move |ctx: Ctx<'js>, start: usize, len: usize| {
+                let range = if start == 0 && len == data.len {
+                    data.clone()
+                } else {
+                    data.slice(start, len)
+                };
+                async move {
+                    let bytes = range.read_async(&ctx).await?;
+                    TypedArray::new(ctx, bytes)
+                }
+            }),
+        )?;
         let factory: Function<'js> = ctx.eval(BLOB_STREAM_FACTORY_JS)?;
-        factory.call((bytes,))
+        factory.call((self.size(), read, limit))
     }
 
     pub fn slice<'js>(
@@ -198,7 +213,7 @@ impl Blob {
         end: Opt<Value<'js>>,
         content_type: Opt<Value<'js>>,
     ) -> Result<Blob> {
-        let len = self.data.len() as i64;
+        let len = self.data.len as i64;
         let start = match start.0 {
             Some(v) if !v.is_undefined() => js_to_clamped_i64(&ctx, &v)?,
             _ => 0,
@@ -220,7 +235,7 @@ impl Blob {
         };
 
         let span = relative_end.saturating_sub(relative_start);
-        let data = self.data[relative_start..relative_start + span].to_vec();
+        let data = self.data.slice(relative_start, span);
 
         let mime_type = match content_type.0 {
             Some(v) if !v.is_undefined() => normalize_type(usv_string_from_js(&ctx, &v)?),
@@ -239,15 +254,32 @@ impl Blob {
 impl Blob {
     pub fn from_bytes(data: Vec<u8>, content_type: Option<String>) -> Self {
         let mime_type = content_type.map(normalize_type).unwrap_or_default();
-        Self { mime_type, data }
+        Self {
+            mime_type,
+            data: BlobData::memory(data),
+        }
     }
 
-    pub fn get_bytes(&self) -> Vec<u8> {
-        self.data.clone()
+    pub fn from_file(file: std::fs::File, mime_type: String) -> std::io::Result<Self> {
+        Ok(Self {
+            data: BlobData::file(file)?,
+            mime_type: normalize_type(mime_type),
+        })
     }
 
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.data
+    pub fn get_bytes(&self, ctx: &Ctx<'_>) -> Result<Vec<u8>> {
+        self.data.read_sync(ctx)
+    }
+
+    pub(crate) fn ensure_cloneable(&self, ctx: &Ctx<'_>) -> Result<()> {
+        if self.data.file_backed {
+            return Err(lexe_utils::error::with_code(
+                ctx,
+                Exception::throw_message(ctx, "Invalid state: File-backed Blobs are not cloneable"),
+                "ERR_INVALID_STATE",
+            ));
+        }
+        Ok(())
     }
 
     //FIXME: cant use procedural macro for Symbol rename + static, see https://github.com/DelSkayn/rquickjs/issues/315
@@ -294,7 +326,7 @@ fn bytes_from_parts<'js>(
     ctx: &Ctx<'js>,
     parts: Value<'js>,
     endings: EndingType,
-) -> Result<Vec<u8>> {
+) -> Result<BlobData> {
     let array: Array<'js> = if let Some(obj) = parts.as_object() {
         let iter_val: Value<'js> = obj.get(Symbol::iterator(ctx.clone()))?;
         if iter_val.is_undefined() || iter_val.is_null() || !iter_val.is_function() {
@@ -307,15 +339,18 @@ fn bytes_from_parts<'js>(
         return Err(Exception::throw_type(ctx, CONSTRUCT_ERROR));
     };
 
+    let mut storage = BlobData::default();
     let mut data = Vec::new();
     for elem in array.iter::<Value>() {
         let elem = elem?;
         if let Ok(blob) = Class::<Blob>::from_value(&elem) {
-            data.extend_from_slice(&blob.borrow().data);
+            storage.push_memory(std::mem::take(&mut data));
+            storage.append(ctx, &blob.borrow().data)?;
             continue;
         }
         if let Ok(file) = Class::<File>::from_value(&elem) {
-            data.extend_from_slice(&file.borrow().get_blob().data);
+            storage.push_memory(std::mem::take(&mut data));
+            storage.append(ctx, &file.borrow().get_blob().data)?;
             continue;
         }
         if let Some(object) = elem.as_object() {
@@ -340,5 +375,6 @@ fn bytes_from_parts<'js>(
             EndingType::Native => convert_line_endings_native(&string, &mut data),
         }
     }
-    Ok(data)
+    storage.push_memory(data);
+    Ok(storage)
 }

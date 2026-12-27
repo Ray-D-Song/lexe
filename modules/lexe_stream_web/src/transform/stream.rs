@@ -186,6 +186,35 @@ impl<'js> TransformStream<'js> {
     }
 }
 
+impl<'js> TransformStream<'js> {
+    /// Transferred streams relay the endpoints. The transformer and its
+    /// controller stay in the originating realm.
+    pub(crate) fn from_endpoints(
+        ctx: Ctx<'js>,
+        readable: Class<'js, ReadableStream<'js>>,
+        writable: Class<'js, WritableStream<'js>>,
+    ) -> Result<Class<'js, Self>> {
+        Class::instance(
+            ctx,
+            Self {
+                readable: Some(readable),
+                writable: Some(writable),
+                controller: None,
+                backpressure: false,
+                backpressure_change_promise: None,
+            },
+        )
+    }
+
+    pub(crate) fn endpoints_locked(&self) -> Result<bool> {
+        let (Some(input), Some(output)) = (&self.readable, &self.writable) else {
+            return Ok(true);
+        };
+        Ok(input.try_borrow()?.is_readable_stream_locked()
+            || output.try_borrow()?.is_writable_stream_locked())
+    }
+}
+
 // --- Sink algorithms ---
 
 fn clear_backpressure_promise<'js>(stream_class: &TransformStreamClass<'js>) -> Result<()> {

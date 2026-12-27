@@ -12,7 +12,6 @@ mod value;
 
 use lexe_utils::module::ModuleInfo;
 use rquickjs::{
-    function::Func,
     module::{Declarations, Exports, ModuleDef},
     object::Property,
     Class, Ctx, Function, Object, Result,
@@ -43,6 +42,31 @@ pub const SQLITE_VERSION: &str = "3.50.1";
 
 pub fn sqlite_version() -> &'static str {
     SQLITE_VERSION
+}
+
+pub fn init_webstorage(ctx: &Ctx<'_>) -> Result<()> {
+    if !lexe_process::has_exec_flag("--experimental-webstorage") {
+        return Ok(());
+    }
+    let file = lexe_process::exec_option("--localstorage-file")
+        .filter(|value| !value.is_empty())
+        .map(|file| std::path::absolute(file).map(|path| path.to_string_lossy().into_owned()))
+        .transpose()?;
+    // Capture the resolved path at launch. Opening the database is delayed
+    // until an operation actually needs it, including for a session store.
+    let open = Function::new(ctx.clone(), open_storage)?;
+    let install: Function = ctx.eval(include_str!("webstorage.js"))?;
+    install.call((open, file))
+}
+
+fn open_storage<'js>(ctx: Ctx<'js>, path: String) -> Result<Class<'js, DatabaseSync<'js>>> {
+    use rquickjs::{function::Opt, IntoJs};
+    if path != ":memory:" {
+        lexe_utils::permissions::ensure_fs_read(&ctx, &path)?;
+        lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
+    }
+    let db = DatabaseSync::new(ctx.clone(), Opt(Some(path.into_js(&ctx)?)), Opt(None))?;
+    Class::instance(ctx, db)
 }
 
 fn emit_experimental_warning(ctx: &Ctx<'_>) -> Result<()> {
@@ -136,13 +160,33 @@ impl ModuleDef for SqliteModule {
 
         let default = Object::new(ctx.clone())?;
         Class::<DatabaseSync>::define(&default)?;
+        // Native rquickjs constructors are also callable as functions.
+        // Keep the native construction path, including subclass new.target.
+        let wrap: Function = ctx.eval(
+            r#"(ctor => {
+          const strict = new Proxy(ctor, {
+            apply() {
+              const err = new TypeError("Cannot call constructor without `new`");
+              err.code = "ERR_CONSTRUCT_CALL_REQUIRED";
+              throw err;
+            }
+          });
+          ctor.prototype.constructor = strict;
+          return strict;
+        })"#,
+        )?;
+        let ctor: Function = default.get("DatabaseSync")?;
+        default.set("DatabaseSync", wrap.call::<_, Function>((ctor,))?)?;
         install_database_sync_extras(ctx)?;
         Class::<StatementSync>::define(&default)?;
 
         let constants = Object::new(ctx.clone())?;
         define_constants(&constants)?;
         default.set("constants", constants.clone())?;
-        default.set("backup", Func::from(backup))?;
+        let backup = Function::new(ctx.clone(), backup)?;
+        backup.set_name("backup")?;
+        backup.set_length(2)?;
+        default.set("backup", backup)?;
 
         exports.export(
             "DatabaseSync",

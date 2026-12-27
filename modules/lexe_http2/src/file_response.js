@@ -1,5 +1,6 @@
-(function installFileResponses(proto, retain) {
+(function installFileResponses(proto, retain, validators) {
   "use strict";
+  const { invalidType } = validators;
 
   function error(code, message, Type = Error) {
     return Object.assign(new Type(message), { code });
@@ -35,9 +36,22 @@
     return { ...headers, ":status": status };
   }
 
+  // The file reader owns END_STREAM while it is piping. Calling end()
+  // immediately after respondWithFD must not truncate the transfer.
+  const transferring = new WeakSet();
+  const end = proto.end;
+  proto.end = function (...args) {
+    if (!transferring.has(this)) return end.apply(this, args);
+    const callback = args.at(-1);
+    if (typeof callback === "function") this.once("finish", callback);
+    return this;
+  };
+
   function keepAlive(stream) {
     const release = retain();
+    transferring.add(stream);
     function done() {
+      transferring.delete(stream);
       stream.off("finish", done);
       stream.off("close", done);
       release();
@@ -107,7 +121,10 @@
         owned = false;
         const cancel = () => input.destroy();
         stream.once("close", cancel);
-        input.once("end", () => stream.off("close", cancel));
+        input.once("end", () => {
+          transferring.delete(stream);
+          stream.off("close", cancel);
+        });
         input.once("error", fail);
         input.pipe(stream);
       } catch (error) {
@@ -140,11 +157,7 @@
   proto.respondWithFD = function respondWithFD(fd, headers, options = {}) {
     const fields = prepare(this, headers, options);
     if (typeof fd !== "number" && !(typeof fd?.fd === "number" && typeof fd.read === "function")) {
-      throw error(
-        "ERR_INVALID_ARG_TYPE",
-        'The "fd" argument must be of type number or an instance of FileHandle.',
-        TypeError
-      );
+      throw invalidType("fd", "of type number or an instance of FileHandle", fd);
     }
     transfer(this, fd, false, fields, { ...options }, keepAlive(this));
   };

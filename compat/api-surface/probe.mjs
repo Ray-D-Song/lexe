@@ -259,7 +259,9 @@ async function probeModule(name) {
     if (entry.cjsLoaded && entry.cjs && typeof cjsMod === "object" && cjsMod !== null) {
       const cjsSet = new Set(Object.keys(entry.cjs.keys));
       const esmSet = new Set(esmNames);
-      for (const k of cjsSet) {
+      // Node builds a builtin namespace from enumerable properties.
+      // Keep all own names above for the separate CJS surface comparison.
+      for (const k of Object.keys(cjsMod)) {
         if (!esmSet.has(k)) entry.esmCjsMissingInEsm.push(k);
       }
       for (const k of esmSet) {

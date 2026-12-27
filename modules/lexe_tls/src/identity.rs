@@ -23,7 +23,7 @@ pub fn check_peer_identity<'js>(
         ));
     };
     if let Some(cb) = callback {
-        let result = cb.call::<_, Value>((hostname, leaf.to_js_object(ctx)?))?;
+        let result = cb.call::<_, Value>((hostname, leaf.to_js_object_detailed(ctx)?))?;
         return Ok(Coerced::<bool>::from_js(ctx, result.clone())?
             .0
             .then_some(result));
@@ -37,18 +37,34 @@ pub fn check_server_identity<'js>(
     hostname: &str,
     cert: &CertObject,
 ) -> Result<Option<Value<'js>>> {
-    let hostname = hostname.trim();
-    if hostname.is_empty() {
+    let Some(reason) = identity_error(hostname, cert).map_err(|_| {
+        crate::error::throw_tls_error(
+            ctx,
+            ERR_TLS_CERT_ALTNAME_FORMAT,
+            "Invalid subject alternative name string",
+            &[],
+        )
+    })?
+    else {
         return Ok(None);
-    }
+    };
+    let cert_obj = cert.to_js_object(ctx)?;
+    let err = cert_altname_invalid(ctx, &reason, unfqdn(hostname), cert_obj)?;
+    Ok(Some(err.into_value()))
+}
 
+/// Shared with the handshake verifier. The server should not see a
+/// successful handshake if the default identity check already failed.
+pub(crate) fn identity_error(
+    hostname: &str,
+    cert: &CertObject,
+) -> std::result::Result<Option<String>, &'static str> {
     let mut dns_names = Vec::new();
     let mut ips = Vec::new();
 
     if let Some(alt_names) = &cert.subjectaltname {
         let split = if alt_names.contains('"') {
-            split_escaped_alt_names(alt_names)
-                .map_err(|_| rquickjs::Exception::throw_message(ctx, ERR_TLS_CERT_ALTNAME_FORMAT))?
+            split_escaped_alt_names(alt_names)?
         } else {
             alt_names.split(", ").map(str::to_string).collect()
         };
@@ -56,7 +72,9 @@ pub fn check_server_identity<'js>(
             if let Some(dns) = name.strip_prefix("DNS:") {
                 dns_names.push(dns.to_string());
             } else if let Some(ip) = name.strip_prefix("IP Address:") {
-                ips.push(canonicalize_ip(ip));
+                if let Some(addr) = parse_ip(ip) {
+                    ips.push(addr.to_string());
+                }
             }
         }
     }
@@ -104,25 +122,10 @@ pub fn check_server_identity<'js>(
         "Cert does not contain a DNS name".to_string()
     };
 
-    let cert_obj = cert.to_js_object(ctx)?;
-    let err = cert_altname_invalid(ctx, &reason, hostname_no_dot, cert_obj)?;
-    Ok(Some(err.into_value()))
+    Ok(Some(reason))
 }
 
-#[derive(Debug, Clone)]
-pub enum CnValue {
-    Single(String),
-    Multiple(Vec<String>),
-}
-
-impl std::fmt::Display for CnValue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Single(s) => write!(f, "{s}"),
-            Self::Multiple(list) => write!(f, "{list:?}"),
-        }
-    }
-}
+pub use lexe_x509::CnValue;
 
 fn unfqdn(host: &str) -> &str {
     host.strip_suffix('.').unwrap_or(host)
@@ -233,52 +236,12 @@ fn split_escaped_alt_names(alt_names: &str) -> std::result::Result<Vec<String>, 
 }
 
 fn parse_json_string_literal(input: &str) -> std::result::Result<(String, usize), &'static str> {
-    if !input.starts_with('"') {
-        return Err(crate::error::ERR_TLS_CERT_ALTNAME_FORMAT);
-    }
-    let mut out = String::new();
-    let mut chars = input[1..].char_indices();
-    loop {
-        let (i, c) = match chars.next() {
-            Some(v) => v,
-            None => return Err(crate::error::ERR_TLS_CERT_ALTNAME_FORMAT),
-        };
-        if c == '"' {
-            return Ok((out, i + 2));
-        }
-        if c == '\\' {
-            let (_, esc) = chars
-                .next()
-                .ok_or(crate::error::ERR_TLS_CERT_ALTNAME_FORMAT)?;
-            match esc {
-                '"' | '\\' | '/' => out.push(esc),
-                'b' => out.push('\x08'),
-                'f' => out.push('\x0c'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'u' => {
-                    let hex: String = input[i + 2..].chars().take(4).collect();
-                    if hex.len() != 4 {
-                        return Err(crate::error::ERR_TLS_CERT_ALTNAME_FORMAT);
-                    }
-                    let code = u32::from_str_radix(&hex, 16)
-                        .map_err(|_| crate::error::ERR_TLS_CERT_ALTNAME_FORMAT)?;
-                    out.push(
-                        char::from_u32(code).ok_or(crate::error::ERR_TLS_CERT_ALTNAME_FORMAT)?,
-                    );
-                    for _ in 0..3 {
-                        chars.next();
-                    }
-                },
-                _ => return Err(crate::error::ERR_TLS_CERT_ALTNAME_FORMAT),
-            }
-        } else if c.is_control() {
-            return Err(crate::error::ERR_TLS_CERT_ALTNAME_FORMAT);
-        } else {
-            out.push(c);
-        }
-    }
+    let mut values = serde_json::Deserializer::from_str(input).into_iter::<String>();
+    let value = values
+        .next()
+        .and_then(|v| v.ok())
+        .ok_or(ERR_TLS_CERT_ALTNAME_FORMAT)?;
+    Ok((value, values.byte_offset()))
 }
 
 #[cfg(test)]

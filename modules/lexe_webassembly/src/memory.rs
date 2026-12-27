@@ -28,6 +28,53 @@ struct SharedMemoryOwner {
 }
 unsafe impl Send for SharedMemoryOwner {}
 
+type SharedHandle = std::sync::Mutex<SharedMemoryOwner>;
+
+pub(super) fn extract_shared_memory<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    _: bool,
+) -> Result<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>> {
+    let Ok(memory) = Class::<WasmMemory>::from_value(value) else {
+        return Ok(None);
+    };
+    let memory = memory.try_borrow()?;
+    let handle = memory.handle.borrow();
+    if !handle.is_shared() {
+        return Err(lexe_utils::clone_wire::throw_data_clone_error(
+            ctx,
+            "WebAssembly.Memory could not be cloned.",
+        ));
+    }
+    // Only shared wasmz allocations have an atomic lifetime independent of
+    // their source instance. Never move a JS wrapper or its store across VMs.
+    Ok(Some(std::sync::Arc::new(SharedHandle::new(
+        SharedMemoryOwner {
+            _handle: handle.clone(),
+        },
+    ))))
+}
+
+pub(super) fn rebuild_shared_memory<'js>(
+    ctx: &Ctx<'js>,
+    handle: &std::sync::Arc<dyn std::any::Any + Send + Sync>,
+) -> Result<Option<Value<'js>>> {
+    let Some(shared) = handle.downcast_ref::<SharedHandle>() else {
+        return Ok(None);
+    };
+    let memory = shared
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        ._handle
+        .clone();
+    let realm = crate::realm::realm(ctx)?;
+    let wrapper = WasmMemory {
+        realm_id: realm.state.realm_id,
+        handle: RefCell::new(memory),
+    };
+    Ok(Some(Class::instance(ctx.clone(), wrapper)?.into_js(ctx)?))
+}
+
 pub struct MemoryMirrorEntry {
     buffer: Persistent<Value<'static>>,
     byte_len: usize,

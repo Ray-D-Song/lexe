@@ -1,18 +1,17 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::HashSet,
     path::{Path, PathBuf},
-    rc::Rc,
 };
 
-use lexe_utils::{object::ObjectExt, result::ResultExt};
+use lexe_utils::result::ResultExt;
 use rquickjs::{
     function::Constructor,
     loader::{ImportAttributes, Resolver},
-    prelude::{Func, Opt},
-    Array, Ctx, Error, Function, Object, Result, Value,
+    prelude::Func,
+    Ctx, Error, Function, Object, Result,
 };
 use tracing::trace;
 use url::Url;
@@ -45,6 +44,10 @@ impl Resolver for ModuleResolver {
         name: &str,
         attr: Option<ImportAttributes<'_>>,
     ) -> Result<String> {
+        #[cfg(feature = "vm")]
+        if crate::vm::shadow::is_shadow(ctx) {
+            return super::shadow::resolve(ctx, base, name, attr.as_ref());
+        }
         let name = name.trim_start_matches(CJS_IMPORT_PREFIX);
         let name = if name
             .get(..5)
@@ -63,7 +66,31 @@ impl Resolver for ModuleResolver {
             .userdata::<RefCell<ModuleHookState>>()
             .is_some_and(|b| !b.borrow().hooks.is_empty());
 
-        if !has_hooks {
+        if ctx
+            .userdata::<super::register_worker::InternalLoader>()
+            .is_some()
+        {
+            if let Some(resolved) = super::register_worker::resolve_nested(ctx, base, name)? {
+                if let Some(builtin) = ctx
+                    .userdata::<ModuleNames>()
+                    .and_then(|names| names.resolve_builtin(&resolved))
+                {
+                    return Ok(builtin);
+                }
+                if let Some((file, None)) = file_url_to_path_and_query(&resolved) {
+                    validate_import_attributes(ctx, &file, attr.as_ref())?;
+                    return Ok(file);
+                }
+                return Ok(resolved);
+            }
+        }
+        if !has_hooks
+            || super::hooks::loading_builtin(ctx, name)
+            || self.modules.contains(base)
+            || ctx.userdata::<ModuleNames>().is_some_and(|names| {
+                names.is_builtin(base) || names.enabled_node_only().contains(base)
+            })
+        {
             if let Some(resolved) = resolve_native_module_name(name, &self.modules) {
                 validate_import_attributes(ctx, &resolved, attr.as_ref())?;
                 trace!("+- Resolved by `NativeModule`: {}", resolved);
@@ -73,7 +100,52 @@ impl Resolver for ModuleResolver {
         }
 
         let parent_url = path_or_url_to_file_url(base);
-        let (short_circuit, next_resolve, x) = module_hook_resolve(ctx, name, &parent_url)?;
+        let hooks = ctx
+            .userdata::<RefCell<ModuleHookState>>()
+            .or_throw(ctx)?
+            .borrow()
+            .hooks
+            .clone();
+        let entry = ctx
+            .userdata::<super::extensions::EntryPath>()
+            .is_some_and(|e| e.0 == name);
+        let request = if entry && path::is_absolute(name) {
+            path_or_url_to_file_url(name)
+        } else {
+            name.to_string()
+        };
+        let result = resolve_hooks_with_attrs(
+            ctx,
+            &hooks,
+            &request,
+            if entry { "" } else { &parent_url },
+            false,
+            attr.as_ref(),
+        )?;
+        let short_circuit = result
+            .get::<_, Option<bool>>("shortCircuit")?
+            .unwrap_or(false);
+        let next_resolve = !short_circuit;
+        let x: String = result.get("url")?;
+        let builtin = resolve_native_module_name(&x, &self.modules).or_else(|| {
+            // An embedded JS module must have the same QuickJS cache key
+            // as EmbeddedResolver gives it before the first hook is installed.
+            ctx.userdata::<ModuleNames>()
+                .and_then(|names| names.resolve_builtin(&x))
+                .map(|id| id.trim_start_matches("node:").to_owned())
+        });
+        // QuickJS calls the loader with the normalized name (e.g. "zlib"
+        // for "node:zlib"). Remember user resolutions even without a hint.
+        let format = result
+            .get::<_, Option<String>>("format")?
+            .or_else(|| builtin.as_ref().map(|_| "builtin".to_owned()));
+        if let (Some(format), Some(cache)) = (format, ctx.userdata::<RefCell<super::ModuleCache>>())
+        {
+            cache
+                .borrow_mut()
+                .hook_formats
+                .insert(builtin.as_ref().unwrap_or(&x).clone(), format);
+        }
 
         if next_resolve {
             trace!("|  Determined as `nextResolve`: {}", x);
@@ -81,11 +153,19 @@ impl Resolver for ModuleResolver {
             trace!("|  Determined as `NormalCircuit`: {}", x);
         }
 
-        if let Some(resolved) = resolve_native_module_name(&x, &self.modules) {
+        if let Some(resolved) = builtin {
             trace!("+- Resolved by `NativeModule`: {}", resolved);
             return Ok(resolved);
         }
 
+        if let Some((path, None)) = file_url_to_path_and_query(&x) {
+            // Hooks can be installed after the entry graph was linked. The
+            // file URL and the existing normalized filename share one module.
+            if crate::package::loader::get_live_cached_module(ctx, &path, &path).is_some() {
+                validate_import_attributes(ctx, &path, attr.as_ref())?;
+                return Ok(path);
+            }
+        }
         if short_circuit || x.starts_with("file://") || x.starts_with("node:") || x.contains(':') {
             trace!("+- Resolved by hook/URL: {}", x);
             return Ok(x);
@@ -160,7 +240,7 @@ pub(crate) fn file_specifier_url(spec: &str, parent: &str) -> Option<Url> {
 }
 
 /// Check at resolution time, before QuickJS can reuse an already loaded module.
-pub(crate) fn validate_import_attributes(
+pub fn validate_import_attributes(
     ctx: &Ctx<'_>,
     path: &str,
     attributes: Option<&ImportAttributes<'_>>,
@@ -171,7 +251,56 @@ pub(crate) fn validate_import_attributes(
         err.set("code", code)?;
         Err(ctx.throw(err.into_value()))
     };
-    let mut ty = None;
+    let ty = attributes
+        .map(|attrs| attrs.get_type())
+        .transpose()?
+        .flatten();
+    let json = if lexe_utils::string::is_data_url(path) {
+        let mime = path[5..].split([';', ',']).next().unwrap_or("").trim();
+        match mime.to_ascii_lowercase().as_str() {
+            "application/json" => true,
+            "text/javascript"
+            | "application/javascript"
+            | "text/ecmascript"
+            | "application/ecmascript"
+            | "text/jscript" => false,
+            _ if ty.is_none() && attributes.is_some_and(|attrs| attrs.keys().next().is_some()) => {
+                return reject(
+                    "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED",
+                    "Unsupported import attribute".to_string(),
+                )
+            },
+            _ => {
+                return reject(
+                    "ERR_UNKNOWN_MODULE_FORMAT",
+                    format!("Unknown module format: {mime} for URL {path}"),
+                )
+            },
+        }
+    } else {
+        path.ends_with(".json")
+    };
+    match (json, ty.as_deref()) {
+        (true, None) => {
+            return reject(
+                "ERR_IMPORT_ATTRIBUTE_MISSING",
+                format!("Module \"{path}\" needs an import attribute of \"type: json\""),
+            )
+        },
+        (false, Some("json")) => {
+            return reject(
+                "ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE",
+                format!("Module \"{path}\" is not of type \"json\""),
+            )
+        },
+        (_, Some(value)) if value != "json" => {
+            return reject(
+                "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED",
+                format!("Import attribute \"type\" of value \"{value}\" is not supported"),
+            )
+        },
+        _ => {},
+    }
     if let Some(attrs) = attributes {
         for key in attrs.keys() {
             let key = key?;
@@ -182,23 +311,8 @@ pub(crate) fn validate_import_attributes(
                 );
             }
         }
-        ty = attrs.get_type()?;
     }
-    match (path.ends_with(".json"), ty.as_deref()) {
-        (true, None) => reject(
-            "ERR_IMPORT_ATTRIBUTE_MISSING",
-            format!("Module \"{path}\" needs an import attribute of \"type: json\""),
-        ),
-        (false, Some("json")) => reject(
-            "ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE",
-            format!("Module \"{path}\" is not of type \"json\""),
-        ),
-        (_, Some(value)) if value != "json" => reject(
-            "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED",
-            format!("Import attribute \"type\" of value \"{value}\" is not supported"),
-        ),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 fn url_or_path_to_fs_path(input: &str) -> String {
@@ -251,8 +365,17 @@ pub fn default_esm_resolve(ctx: &Ctx<'_>, spec: &str, parent_url_or_path: &str) 
         }
     }
 
-    if spec.contains("://") && !spec.starts_with("file://") {
+    if !spec.starts_with("file:") && Url::parse(spec).is_ok() && !path::is_absolute(spec) {
         return Ok(spec.to_string());
+    }
+    if spec.starts_with('/') || crate::package::resolver::is_relative(spec) {
+        if let Ok(parent) = Url::parse(parent_url_or_path) {
+            if !parent.cannot_be_a_base() && parent.scheme() != "file" {
+                if let Ok(url) = parent.join(spec) {
+                    return Ok(url.into());
+                }
+            }
+        }
     }
 
     let parent_fs = url_or_path_to_fs_path(parent_url_or_path);
@@ -295,19 +418,29 @@ pub fn resolve_import_meta(ctx: &Ctx<'_>, parent_url: &str, spec: &str) -> Resul
     }
 }
 
-pub fn populate_import_meta<'js>(_ctx: &Ctx<'js>, meta: &Object<'js>, url: &str) -> Result<()> {
-    meta.set("url", url)?;
+pub fn populate_import_meta<'js>(ctx: &Ctx<'js>, meta: &Object<'js>, url: &str) -> Result<()> {
+    let main = ctx
+        .userdata::<super::extensions::EntryPath>()
+        .is_some_and(|entry| entry.0 == url || path_or_url_to_file_url(&entry.0) == url);
     if let Some((fs_path, _)) = file_url_to_path_and_query(url) {
         let dirname = path::dirname(&fs_path);
         meta.set("dirname", dirname)?;
         meta.set("filename", fs_path)?;
-    } else if !url.contains("://") && !url.starts_with("node:") {
+    } else if std::path::Path::new(url).is_absolute() {
         if let Some(parent) = Path::new(url).parent() {
             meta.set("dirname", parent.to_string_lossy().as_ref())?;
         }
         meta.set("filename", url)?;
     }
 
+    meta.set("main", main)?;
+    if ctx
+        .userdata::<super::register_worker::InternalLoader>()
+        .is_some()
+    {
+        meta.set("url", url)?;
+        return Ok(());
+    }
     let parent_url = path_or_url_to_file_url(url);
     meta.set(
         "resolve",
@@ -315,10 +448,14 @@ pub fn populate_import_meta<'js>(_ctx: &Ctx<'js>, meta: &Object<'js>, url: &str)
             resolve_import_meta(&ctx, &parent_url, &spec)
         }),
     )?;
+    meta.set("url", url)?;
     Ok(())
 }
 
 fn resolve_native_module_name(name: &str, modules: &HashSet<String>) -> Option<String> {
+    if matches!(name, "sys" | "node:sys") && modules.contains("util") {
+        return Some("util".into());
+    }
     if modules.contains(name) {
         return Some(name.to_string());
     }
@@ -335,94 +472,75 @@ fn resolve_native_module_name(name: &str, modules: &HashSet<String>) -> Option<S
 pub fn module_hook_resolve<'js>(ctx: &Ctx<'js>, x: &str, y: &str) -> Result<(bool, bool, String)> {
     trace!("|  module_hook_resolve(x, y):({}, {})", x, y);
 
-    let bind_state = ctx.userdata::<RefCell<ModuleHookState>>().or_throw(ctx)?;
-    let hooks = Rc::new(bind_state.borrow().hooks.clone());
-
+    let hooks = ctx
+        .userdata::<RefCell<ModuleHookState>>()
+        .or_throw(ctx)?
+        .borrow()
+        .hooks
+        .clone();
     if hooks.is_empty() {
         return Ok((false, false, x.into()));
     }
-
-    let parent_url = path_or_url_to_file_url(y);
-    let result = call_resolve_hooks(ctx, &hooks, x, &parent_url)?;
-
-    let short_circuit = result
-        .get_optional::<_, bool>("shortCircuit")?
+    let result = resolve_hooks(ctx, &hooks, x, y, false)?;
+    let short = result
+        .get::<_, Option<bool>>("shortCircuit")?
         .unwrap_or(false);
-
-    let next_resolve = result
-        .get_optional::<_, bool>("__nextResolve")?
-        .unwrap_or(false);
-
-    let url = result.get::<_, String>("url")?;
-
-    Ok((short_circuit, next_resolve, url))
+    Ok((short, !short, result.get("url")?))
 }
 
-fn call_resolve_hooks<'js>(
+pub(super) fn resolve_hooks<'js>(
     ctx: &Ctx<'js>,
-    hooks: &Rc<Vec<Hook<'js>>>,
+    hooks: &[Hook<'js>],
     spec: &str,
-    parent_url: &str,
+    parent: &str,
+    require: bool,
 ) -> Result<Object<'js>> {
-    call_resolve_hooks_from(ctx, hooks, 0, spec, parent_url)
+    resolve_hooks_with_attrs(ctx, hooks, spec, parent, require, None)
 }
 
-fn call_resolve_hooks_from<'js>(
+fn resolve_hooks_with_attrs<'js>(
     ctx: &Ctx<'js>,
-    hooks: &Rc<Vec<Hook<'js>>>,
-    start_index: usize,
+    hooks: &[Hook<'js>],
     spec: &str,
-    parent_url: &str,
+    parent: &str,
+    require: bool,
+    attrs: Option<&ImportAttributes<'_>>,
 ) -> Result<Object<'js>> {
-    for index in start_index..hooks.len() {
-        let Some(resolve_fn) = &hooks[index].resolve else {
-            continue;
-        };
-
-        let context = Object::new(ctx.clone())?;
-        context.set("parentURL", parent_url)?;
-        let conditions = Array::new(ctx.clone())?;
-        conditions.set(0, "node")?;
-        conditions.set(1, "import")?;
-        context.set("conditions", conditions)?;
-
-        let called_next = Rc::new(Cell::new(false));
-        let called_next_ref = Rc::clone(&called_next);
-
-        let parent_clone = parent_url.to_string();
-        let hooks_clone = Rc::clone(hooks);
-
-        let next_func = Func::new(
-            move |ctx: Ctx<'js>,
-                  new_spec: String,
-                  opt_ctx: Opt<Value<'js>>|
-                  -> Result<Object<'js>> {
-                let new_parent = if let Some(val) = opt_ctx.0 {
-                    if let Some(ctx_obj) = val.as_object() {
-                        ctx_obj
-                            .get::<_, String>("parentURL")
-                            .unwrap_or_else(|_| parent_clone.clone())
-                    } else {
-                        parent_clone.clone()
-                    }
-                } else {
-                    parent_clone.clone()
-                };
-                called_next_ref.set(true);
-                call_resolve_hooks_from(&ctx, &hooks_clone, index + 1, &new_spec, &new_parent)
-            },
-        );
-
-        let result = resolve_fn.call::<_, Object>((spec, context, next_func))?;
-        result.set("__nextResolve", called_next.get())?;
-
-        return Ok(result);
+    let context = super::hooks::context(ctx, require)?;
+    if let Some(ty) = attrs.map(|a| a.get_type()).transpose()?.flatten() {
+        context
+            .get::<_, Object>("importAttributes")?
+            .set("type", ty)?;
     }
-
-    let resolved = default_esm_resolve(ctx, spec, parent_url)?;
-    let obj = Object::new(ctx.clone())?;
-    obj.set("url", resolved)?;
-    obj.set("shortCircuit", true)?;
-    obj.set("__nextResolve", false)?;
-    Ok(obj)
+    if !parent.is_empty() {
+        context.set("parentURL", path_or_url_to_file_url(parent))?;
+    }
+    let fallback = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, spec: String, context: Object<'js>| -> Result<Object<'js>> {
+            let parent = context
+                .get::<_, Option<String>>("parentURL")?
+                .unwrap_or_else(|| path_or_url_to_file_url(""));
+            let url = if require {
+                let obj = Object::new(ctx.clone())?;
+                obj.set("filename", url_or_path_to_fs_path(&parent))?;
+                let resolved = super::facade::call_resolve_filename(&ctx, &spec, Some(obj), None)?;
+                if ctx
+                    .userdata::<ModuleNames>()
+                    .is_some_and(|names| names.resolve_builtin(&resolved).is_some())
+                {
+                    format!("node:{}", resolved.trim_start_matches("node:"))
+                } else {
+                    path_or_url_to_file_url(&resolved)
+                }
+            } else {
+                default_esm_resolve(&ctx, &spec, &parent)?
+            };
+            let obj = Object::new(ctx)?;
+            super::loader::set_resolve_format(&obj, &url, require)?;
+            obj.set("url", url)?;
+            Ok(obj)
+        },
+    )?;
+    super::hooks::run(ctx, hooks, "resolve", spec, context, fallback)
 }

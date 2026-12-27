@@ -21,6 +21,18 @@ impl IdleTimeout {
     }
 
     pub fn arm<'js>(&self, ctx: &Ctx<'js>, ms: u64, fire: impl FnOnce() -> Result<()> + 'js) {
+        self.arm_with_progress(ctx, ms, || false, fire);
+    }
+
+    // For transports that queue a large write, a busy socket may make
+    // progress for many intervals without another JS write or read.
+    pub fn arm_with_progress<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        ms: u64,
+        mut progressed: impl FnMut() -> bool + 'js,
+        fire: impl FnOnce() -> Result<()> + 'js,
+    ) {
         self.cancel();
         if ms == 0 {
             return;
@@ -29,12 +41,18 @@ impl IdleTimeout {
         let (tx, mut activity) = watch::channel(Instant::now());
         *self.0.borrow_mut() = Some(tx);
         ctx.spawn_exit_simple(async move {
+            let mut deadline = *activity.borrow_and_update() + duration;
             loop {
-                let deadline = *activity.borrow_and_update() + duration;
                 tokio::select! {
                     biased;
-                    changed = activity.changed() => if changed.is_err() { return Ok(()); },
-                    _ = tokio::time::sleep_until(deadline) => return fire(),
+                    changed = activity.changed() => {
+                        if changed.is_err() { return Ok(()); }
+                        deadline = *activity.borrow_and_update() + duration;
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        if !progressed() { return fire(); }
+                        deadline = Instant::now() + duration;
+                    },
                 }
             }
         });

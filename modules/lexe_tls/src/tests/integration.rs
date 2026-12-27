@@ -286,7 +286,7 @@ async fn double_listen_is_rejected() {
                             server.listen(0, '127.0.0.1');
                             return false;
                         } catch (err) {
-                            return String(err.message).includes('ERR_SERVER_ALREADY_LISTEN');
+                            return err.code === 'ERR_SERVER_ALREADY_LISTEN';
                         }
                     }
                 "#,
@@ -316,8 +316,11 @@ async fn invalid_listen_then_valid_listen_succeeds() {
                     export async function test(cert, key) {
                         const server = tls.createServer({ cert, key });
                         try {
-                            server.listen(0, {});
-                        } catch (_) {}
+                            server.listen(-1);
+                            return false;
+                        } catch (error) {
+                            if (error.code !== 'ERR_SOCKET_BAD_PORT') throw error;
+                        }
 
                         return new Promise((resolve, reject) => {
                             server.listen(0, '127.0.0.1', () => {

@@ -22,6 +22,12 @@ pub fn build_client_config(
     _reject_unauthorized: bool,
 ) -> Result<SslConnector, Box<dyn std::error::Error + Send + Sync>> {
     let mut builder = SslConnector::builder(SslMethod::tls_client())?;
+    if let Some(sigalgs) = &context.sigalgs {
+        builder.set_sigalgs_list(sigalgs)?;
+    }
+    if context.no_ticket {
+        builder.set_options(openssl::ssl::SslOptions::NO_TICKET);
+    }
     apply_version(&mut builder, context.min_version, context.max_version)?;
 
     builder.set_verify(SslVerifyMode::PEER);
@@ -66,6 +72,12 @@ pub fn build_server_config(
 ) -> Result<SslAcceptor, Box<dyn std::error::Error + Send + Sync>> {
     let default_context = Arc::new(context.clone());
     let mut builder = SslAcceptor::mozilla_intermediate(SslMethod::tls())?;
+    if let Some(sigalgs) = &context.sigalgs {
+        builder.set_sigalgs_list(sigalgs)?;
+    }
+    if context.no_ticket {
+        builder.set_options(openssl::ssl::SslOptions::NO_TICKET);
+    }
     apply_server_version(&mut builder, context.min_version, context.max_version)?;
     apply_server_identity(&mut builder, context)?;
 
@@ -441,11 +453,20 @@ mod tests {
     #[test]
     fn build_client_config_default() {
         let ctx = SecureContext {
+            crls: Vec::new(),
+            additional_ca: Vec::new(),
             ca: None,
             allow_partial_trust_chain: false,
             cert_chain: Vec::new(),
             key: None,
             passphrase: None,
+            additional_identities: Vec::new(),
+            ciphers: None,
+            honor_cipher_order: true,
+            no_ticket: false,
+            request_ocsp: false,
+            stapled_ocsp: None,
+            sigalgs: None,
             min_version: TlsVersion::V1_2,
             max_version: TlsVersion::V1_3,
             alpn_protocols: None,

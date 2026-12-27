@@ -3,6 +3,10 @@
 
 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
 mod rustls;
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
+mod signatures;
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
+pub(crate) use signatures::{signature_names, signature_schemes};
 
 #[cfg(feature = "tls-openssl")]
 mod openssl;
@@ -49,6 +53,7 @@ pub struct TlsConnectionInfo {
 pub struct ConnectOptions {
     pub context: SecureContext,
     pub identity_name: String,
+    pub use_default_identity: bool,
     pub sni_name: Option<String>,
     pub reject_unauthorized: bool,
     pub timeout: Option<Duration>,

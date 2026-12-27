@@ -271,7 +271,7 @@ describe("fork (unix IPC)", () => {
       return;
     }
     const childPath = join(process.cwd(), "tests/unit/child_process_fork.fixture.mjs");
-    const child = fork(childPath);
+    const child = fork(childPath, [], { serialization: "advanced" });
     expect(child instanceof ChildProcess).toBe(true);
     expect(child.connected).toBe(true);
     const reply = new Promise<unknown>((resolve) => {
@@ -446,6 +446,42 @@ describe("spawn options, properties, stdio, and unref", () => {
     }
   });
 
+  it("keeps shared stdout and stderr open after a child pipe reaches EOF", () => {
+    const parent = spawnSync(process.execPath, ["-e", `
+      const { spawn } = require("node:child_process");
+      const first = spawn(process.execPath, ["-e", "process.stdout.write('one')"]);
+      const second = spawn(process.execPath, ["-e",
+        "process.stdin.once('data', c => process.stderr.write(c))"]);
+      for (const dest of [process.stdout, process.stderr]) {
+        dest.once("finish", () => { process.exitCode = 2; });
+        first.stdout.pipe(dest);
+        second.stderr.pipe(dest);
+      }
+      first.once("close", () => second.stdin.end("two"));
+      second.once("close", () => process.stdout.write("!"));
+    `], { timeout: 5000, encoding: "utf8" });
+    expect(parent.status).toBe(0);
+    expect(parent.stdout).toBe("onetwo!");
+    expect(parent.stderr).toBe("onetwo");
+  });
+
+  it("resumes a signal timeout created between two referenced children", () => {
+    // Isolate the parent from the test runner's referenced timers.
+    const parent = spawnSync(process.execPath, ["-e", `
+      const { spawn } = require("node:child_process");
+      const run = (...args) => spawn(process.execPath, ...args);
+      run(["-e", "0"]).once("close", () => {
+        const signal = AbortSignal.timeout(50);
+        const child = run(["-e", "setTimeout(()=>{}, 1000)"], { signal });
+        let issue;
+        child.once("error", error => { issue = error.code; });
+        child.once("close", () => console.log(issue, signal.aborted));
+      });
+    `], { timeout: 5000, encoding: "utf8" });
+    expect(parent.status).toBe(0);
+    expect(parent.stdout.trim()).toBe("ABORT_ERR true");
+  });
+
   it("supports timeout + killSignal, argv0, and overlapped stdio", async () => {
     if (!IS_WINDOWS) {
       const argv0Child = spawn("sh", ["-c", "echo $0"], { argv0: "custom-lexe-argv0" });
@@ -614,3 +650,65 @@ describe("spawn options, properties, stdio, and unref", () => {
     expect(collected.trim()).toBe("iter-line");
   });
 });
+
+it("rejects invalid commands, env keys and abort signals before spawn", () => {
+  for (const call of [
+    () => spawn(""),
+    () => spawnSync(process.execPath, ["ignored\0suffix"]),
+    () => execFile(process.execPath, { env: { ["bad\0key"]: "1" } }),
+  ]) {
+    require("node:assert").throws(call, { code: "ERR_INVALID_ARG_VALUE", name: "TypeError" });
+  }
+  require("node:assert").throws(() => spawn(process.execPath, { timeout: -1 }), { code: "ERR_OUT_OF_RANGE" });
+  expect(() => promisify(execFile)(process.execPath, { signal: {} as AbortSignal })).toThrow();
+});
+
+if (!IS_WINDOWS) {
+  it("hands a child pipe to a second process and resumes JS reads after exit", async () => {
+    const producer = spawn("cat");
+    const consumer = spawn("head", ["-n", "1"], { stdio: [producer.stdout, "pipe", "inherit"] });
+    const line = (stream: any) => new Promise<string>((resolve, reject) => {
+      stream.once("error", reject);
+      stream.once("data", (data: Buffer) => resolve(data.toString()));
+    });
+    try {
+      const first = line(consumer.stdout);
+      const exited = new Promise(resolve => consumer.once("exit", resolve));
+      producer.stdin.write("first\n");
+      expect(await first).toBe("first\n");
+      expect(await exited).toBe(0);
+      const second = line(producer.stdout);
+      producer.stdin.end("second\n");
+      expect(await second).toBe("second\n");
+    } finally {
+      if (producer.exitCode == null) producer.kill();
+      if (consumer.exitCode == null) consumer.kill();
+    }
+  });
+
+  it("delivers IPC messages over an inherited channel with an extra duplex pipe", async () => {
+    const source = `
+      const pipe = new (require("node:net").Socket)({ fd: 4 });
+      pipe.unref();
+      pipe.on("data", chunk => pipe.write(chunk));
+      process.on("message", msg => process.send({ ...msg, missing: undefined }));
+    `;
+    const child = spawn(process.execPath, ["-e", source], {
+      stdio: ["ignore", "ignore", "inherit", "ipc", "pipe"],
+    });
+    const pipe: any = child.stdio[4];
+    const reply = new Promise(resolve => child.once("message", resolve));
+    const echo = new Promise<string>(resolve => pipe.on("data", (data: Buffer) => resolve(data.toString())));
+    const exit = new Promise(resolve => child.once("exit", resolve));
+    try {
+      pipe.write("pipe");
+      child.send({ name: "ipc" });
+      expect(await reply).toEqual({ name: "ipc" });
+      expect(await echo).toBe("pipe");
+      child.disconnect();
+      expect(await exit).toBe(0);
+    } finally {
+      if (child.exitCode == null) child.kill();
+    }
+  });
+}

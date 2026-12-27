@@ -1,8 +1,28 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 use rquickjs::{
-    object::Property, CatchResultExt, CaughtError, Ctx, Error, Exception, IntoJs, Result, Value,
+    object::Property, qjs, CatchResultExt, CaughtError, Ctx, Error, Exception, IntoJs, Result,
+    Value,
 };
+
+/// Create the intrinsic exception in the provided realm, even when its
+/// global constructor is hidden or has been replaced.
+pub fn new_dom_exception<'js>(ctx: &Ctx<'js>, message: &str, name: &str) -> Result<Value<'js>> {
+    let message = message.into_js(ctx)?;
+    let name = name.into_js(ctx)?;
+    let raw =
+        unsafe { qjs::JS_NewDOMException(ctx.as_raw().as_ptr(), message.as_raw(), name.as_raw()) };
+    let value = unsafe { Value::from_raw(ctx.clone(), raw) };
+    if value.is_exception() {
+        return Err(Error::Exception);
+    }
+    Ok(value)
+}
+
+/// Internal JS validators, evaluated in the calling realm.
+pub fn validators<'js>(ctx: &Ctx<'js>) -> Result<rquickjs::Object<'js>> {
+    ctx.eval(include_str!("validators.js"))
+}
 
 pub trait ErrorExtensions<'js> {
     fn into_value(self, ctx: &Ctx<'js>) -> Result<Value<'js>>;
@@ -53,6 +73,15 @@ impl From<CaughtError<'_>> for WorkerError {
 }
 
 impl WorkerError {
+    pub fn out_of_memory() -> Self {
+        Self {
+            name: "Error".into(),
+            message: "Worker terminated due to reaching memory limit: JS heap out of memory".into(),
+            code: Some("ERR_WORKER_OUT_OF_MEMORY".into()),
+            ..Self::default()
+        }
+    }
+
     pub fn init_failed(message: String) -> Self {
         Self {
             name: "Error".into(),
@@ -98,12 +127,81 @@ impl WorkerError {
 
 /// Return a native error with the same message descriptor as new Error().
 pub fn system_error<'js>(ctx: &Ctx<'js>, message: &str) -> Result<Exception<'js>> {
-    let error = Exception::from_message(ctx.clone(), message)?;
-    // rquickjs sets "message" by assignment, making it enumerable.
-    error.as_object().remove("message")?;
-    error
-        .as_object()
-        .prop("message", Property::from(message).writable().configurable())?;
+    Exception::from_message(ctx.clone(), message)
+}
+
+/// Carry endpoint information through asynchronous connect/listen failures.
+/// Node uses libuv's symbolic code, a negative errno and the original address.
+pub fn socket_error<'js>(
+    ctx: &Ctx<'js>,
+    syscall: &str,
+    err: &std::io::Error,
+    address: &str,
+    port: Option<u16>,
+    local: Option<std::net::SocketAddr>,
+) -> Result<Exception<'js>> {
+    use std::io::ErrorKind;
+    let (code, description) = match err.kind() {
+        ErrorKind::AddrInUse => ("EADDRINUSE", "address already in use"),
+        ErrorKind::AddrNotAvailable => ("EADDRNOTAVAIL", "address not available"),
+        ErrorKind::PermissionDenied => ("EACCES", "permission denied"),
+        ErrorKind::NotFound => ("ENOENT", "no such file or directory"),
+        ErrorKind::ConnectionRefused => ("ECONNREFUSED", "connection refused"),
+        ErrorKind::ConnectionReset => ("ECONNRESET", "connection reset by peer"),
+        ErrorKind::ConnectionAborted => ("ECONNABORTED", "software caused connection abort"),
+        ErrorKind::NetworkUnreachable => ("ENETUNREACH", "network is unreachable"),
+        ErrorKind::HostUnreachable => ("EHOSTUNREACH", "host is unreachable"),
+        ErrorKind::TimedOut => ("ETIMEDOUT", "connection timed out"),
+        ErrorKind::BrokenPipe => ("EPIPE", "broken pipe"),
+        ErrorKind::Unsupported => ("ENOTSUP", "operation not supported on socket"),
+        #[cfg(unix)]
+        _ if err.raw_os_error() == Some(libc::ENOTSOCK) => {
+            ("ENOTSOCK", "socket operation on non-socket")
+        },
+        #[cfg(unix)]
+        _ if err.raw_os_error() == Some(libc::EBADF) => ("EBADF", "bad file descriptor"),
+        #[cfg(unix)]
+        _ if err.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
+            ("EAFNOSUPPORT", "address family not supported")
+        },
+        #[cfg(unix)]
+        _ if err.raw_os_error() == Some(libc::EMSGSIZE) => ("EMSGSIZE", "message too long"),
+        #[cfg(unix)]
+        _ if err.raw_os_error() == Some(libc::EMFILE) => ("EMFILE", "too many open files"),
+        #[cfg(unix)]
+        _ if err.raw_os_error() == Some(libc::EPERM) => ("EPERM", "operation not permitted"),
+        _ => ("EINVAL", "invalid argument"),
+    };
+    let mut message = format!("{syscall} {code}");
+    if syscall == "listen" {
+        message.push_str(&format!(": {description}"));
+    }
+    if !address.is_empty() {
+        message.push_str(&format!(" {address}"));
+    }
+    if let Some(port) = port {
+        message.push_str(&format!(":{port}"));
+    }
+    if let Some(addr) = local {
+        message.push_str(&format!(" - Local ({}:{})", addr.ip(), addr.port()));
+    }
+    let error = system_error(ctx, &message)?;
+    let obj = error.as_object();
+    obj.set("syscall", syscall)?;
+    obj.set("code", code)?;
+    if let Some(errno) = err.raw_os_error() {
+        obj.set("errno", -errno)?;
+    }
+    if !address.is_empty() {
+        obj.set("address", address)?;
+    }
+    if let Some(port) = port {
+        obj.set("port", port)?;
+    }
+    if let Some(addr) = local {
+        obj.set("localAddress", addr.ip().to_string())?;
+        obj.set("localPort", addr.port())?;
+    }
     Ok(error)
 }
 
@@ -120,13 +218,27 @@ pub fn read_connection_reset<'js>(ctx: &Ctx<'js>, errno: Option<i32>) -> Result<
 
 // Use the intrinsic error classes even if the application has replaced the
 // global constructors. Preserve any exception raised while adding the code.
+/// Node keeps the original error name and renders its code only in toString.
+pub fn set_code<'js>(error: &rquickjs::Object<'js>, code: &str) -> Result<()> {
+    error.set("code", code)?;
+    let format: rquickjs::Function = error.ctx().eval(
+        "(function toString(){return this.name + ' [' + this.code + ']: ' + this.message;})",
+    )?;
+    error.prop(
+        "toString",
+        rquickjs::object::Property::from(format)
+            .configurable()
+            .writable(),
+    )
+}
+
 pub fn with_code(ctx: &Ctx<'_>, thrown: Error, code: &str) -> Error {
     if !thrown.is_exception() {
         return thrown;
     }
     let value = ctx.catch();
     if let Some(error) = value.as_object() {
-        if let Err(err) = error.set("code", code) {
+        if let Err(err) = set_code(error, code) {
             return err;
         }
     }
@@ -152,7 +264,17 @@ pub fn describe_argument(value: Option<&Value<'_>>) -> String {
             v.as_string().unwrap().to_string().unwrap_or_default()
         ),
         Some(v) if v.is_object() => "an instance of Object".into(),
-        Some(v) if v.is_number() => format!("type number ({})", v.as_number().unwrap()),
+        Some(v) if v.is_number() || v.is_big_int() => {
+            let text = v
+                .get::<rquickjs::convert::Coerced<String>>()
+                .map(|s| s.0)
+                .unwrap_or_default();
+            if v.is_big_int() {
+                format!("type bigint ({text}n)")
+            } else {
+                format!("type number ({text})")
+            }
+        },
         Some(v) if v.is_bool() => format!("type boolean ({})", v.as_bool().unwrap()),
         Some(v) => format!("type {}", v.type_of().as_str()),
     }

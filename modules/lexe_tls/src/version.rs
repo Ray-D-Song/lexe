@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use rquickjs::{Ctx, Exception, Result};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TlsVersion {
     V1_2,
     V1_3,
@@ -11,7 +11,28 @@ pub enum TlsVersion {
 pub const DEFAULT_MIN_VERSION: TlsVersion = TlsVersion::V1_2;
 pub const DEFAULT_MAX_VERSION: TlsVersion = TlsVersion::V1_3;
 
+// Set by the CLI before constructing clients or worker runtimes.
+static DEFAULT_ONLY: std::sync::OnceLock<TlsVersion> = std::sync::OnceLock::new();
+
+pub fn restrict_default_version(version: TlsVersion) {
+    let _ = DEFAULT_ONLY.set(version);
+}
+
+pub fn default_versions() -> (TlsVersion, TlsVersion) {
+    match DEFAULT_ONLY.get() {
+        Some(&v) => (v, v),
+        None => (DEFAULT_MIN_VERSION, DEFAULT_MAX_VERSION),
+    }
+}
+
 impl TlsVersion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::V1_2 => "TLSv1.2",
+            Self::V1_3 => "TLSv1.3",
+        }
+    }
+
     pub fn from_str(ctx: &Ctx<'_>, value: &str, which: &str) -> Result<Self> {
         match value {
             "TLSv1.2" => Ok(Self::V1_2),
