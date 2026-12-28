@@ -36,6 +36,7 @@ const ASSERT_EXPORTS: &[&str] = &[
 fn build_assert<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let mut options = rquickjs::context::EvalOptions::default();
     options.filename = Some("node:assert".into());
+    lexe_utils::ctx::register_builtin_source(ctx, "node:assert", ASSERT_JS)?;
     let factory: rquickjs::Function = ctx.eval_with_options(ASSERT_JS, options)?;
     let plain = rquickjs::Function::new(ctx.clone(), |value: Value| {
         unsafe extern "C" {

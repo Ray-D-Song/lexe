@@ -287,6 +287,7 @@ mod client_hello {
                 for (i, psk_id) in psk_offer.identities.iter().enumerate() {
                     let maybe_resume_data = self
                         .attempt_tls13_ticket_decryption(&psk_id.identity.0)
+                        .filter(|data| self.config.session_valid_at(data.creation_time_sec, now))
                         .map(|resumedata| {
                             resumedata.set_freshness(psk_id.obfuscated_ticket_age, now)
                         })
@@ -1292,6 +1293,7 @@ impl ExpectFinished {
             (id, stateful_lifetime)
         };
 
+        let lifetime = config.ticket_lifetime(lifetime);
         let mut payload = NewSessionTicketPayloadTls13::new(lifetime, age_add, nonce, ticket);
 
         if config.max_early_data_size > 0 {

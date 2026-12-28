@@ -514,6 +514,8 @@ JS_EXTERN void JS_UpdateStackTop(JSRuntime *rt);
 JS_EXTERN JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque);
 JS_EXTERN void JS_FreeRuntime(JSRuntime *rt);
 typedef int JSTimeZoneOffset(JSContext *ctx, int64_t millis, bool local);
+JS_EXTERN void JS_MarkIntrinsic(JSContext *ctx, JSValueConst fn);
+JS_EXTERN void JS_SetIntrinsicConstructors(JSContext *ctx, JSValueConst ctors);
 JS_EXTERN void JS_SetLocalDateFormatter(JSContext *ctx, JSValueConst fn);
 JS_EXTERN void JS_SetTimeZoneOffsetHandler(JSRuntime *rt, JSTimeZoneOffset *fn);
 JS_EXTERN void JS_SetDefaultAtomHashSeed(uint32_t seed);
@@ -867,8 +869,22 @@ JS_EXTERN JSValue JS_SharedArrayOwner(JSContext *ctx, JSValueConst obj);
 JS_EXTERN void JS_SetAsmWarningHandler(JSContext *ctx, JSValueConst handler);
 JS_EXTERN int JS_MarkHostDataProperty(JSContext *ctx, JSValueConst obj, const char *name);
 JS_EXTERN void JS_SetDefaultPrepareStackTrace(JSContext *ctx, JSValueConst fn);
+/* A native loader can enter JS without creating a JS function. Link its
+   stack-local diagnostic frame for the duration of that host call. */
+typedef struct JSHostFrame {
+    struct JSHostFrame *prev;
+    const void *boundary;
+    const char *file, *name;
+    int line, column;
+} JSHostFrame;
+
+JS_EXTERN void JS_EnterHostFrame(JSContext *ctx, JSHostFrame *frame,
+                                const char *file, const char *name, int line, int column);
+JS_EXTERN void JS_LeaveHostFrame(JSContext *ctx, JSHostFrame *frame);
 JS_EXTERN void JS_SetTraceUncaught(JSContext *ctx, bool trace);
 JS_EXTERN JSValue JS_TakeThrowTrace(JSContext *ctx);
+JS_EXTERN JSValue JS_GetThrowSite(JSContext *ctx, JSValueConst error);
+JS_EXTERN JSValue JS_GetCallSites(JSContext *ctx, JSValueConst skip, uint32_t limit);
 JS_EXTERN JSValue JS_GetDetachedConstructorName(JSValueConst obj);
 JS_EXTERN JSValue JS_GetTypedArrayExtraKeys(JSContext *ctx, JSValueConst obj, bool hidden);
 JS_EXTERN bool JS_IsUncatchableError(JSValueConst val);
@@ -1119,6 +1135,7 @@ JS_EXTERN int JS_SetImmutableArrayBuffer(JSValueConst obj, bool immutable);
 JS_EXTERN int JS_IsNonDetachableArrayBuffer(JSValueConst obj);
 // returns 0 if obj is an ArrayBuffer, -1 otherwise
 JS_EXTERN int JS_SetNonDetachableArrayBuffer(JSValueConst obj, bool non_detachable);
+JS_EXTERN bool JS_IsDetachedBufferSource(JSValueConst obj);
 JS_EXTERN bool JS_IsSharedArrayBuffer(JSValueConst obj);
 JS_EXTERN uint8_t *JS_GetUint8Array(JSContext *ctx, size_t *psize, JSValueConst obj);
 
@@ -1338,6 +1355,7 @@ JS_EXTERN void JS_EndHostCallback(JSContext *ctx);
 JS_EXTERN bool JS_IsUnsettledImport(JSContext *ctx, JSValueConst value);
 JS_EXTERN void JS_ThrowUnsettledImport(JSContext *ctx);
 JS_EXTERN void JS_SetNextModuleScope(JSContext *ctx, int scope);
+JS_EXTERN int JS_SetNextModuleURL(JSContext *ctx, const char *url, size_t len);
 JS_EXTERN bool JS_IsJobPending(JSRuntime *rt);
 JS_EXTERN JSContext *JS_GetPendingJobContext(JSRuntime *rt);
 JS_EXTERN int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx);

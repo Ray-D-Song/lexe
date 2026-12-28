@@ -517,8 +517,9 @@ function formatDateTokens(data, info, pattern) {
       case "b": {
         const period = info.hour < 12 ? "am" : "pm",
           names = cldr.periods;
+        const english = data.base === "en" || data.base.startsWith("en-");
         const flexible =
-          info.hour < 6
+          info.hour < 6 || (english && info.hour >= 21)
             ? "night1"
             : info.hour < 12
               ? "morning1"
@@ -527,9 +528,13 @@ function formatDateTokens(data, info, pattern) {
                 : info.hour < 18
                   ? "afternoon1"
                   : "evening1";
+        const label =
+          english && flexible === "noon" && o.dayPeriod === "narrow"
+            ? "n"
+            : names[flexible];
         addPart(
           "dayPeriod",
-          (c === "B" && names[flexible]) ||
+          (c === "B" && label) ||
             names[period] ||
             period.toUpperCase()
         );

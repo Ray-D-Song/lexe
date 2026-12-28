@@ -1,3 +1,41 @@
+import { runInNewContext } from "node:vm";
+
+describe("Intl realm and locale data", () => {
+  it("uses the new target's intrinsic prototype without repeating the lookup", () => {
+    const realm = runInNewContext("globalThis");
+    const target = realm.Function();
+    const proto = realm.Intl.Collator.prototype;
+    realm.Intl.Collator = undefined;
+    let calls = 0;
+    const proxy = new Proxy(target, {
+      get() { ++calls; return null; },
+    });
+    expect(Object.getPrototypeOf(Reflect.construct(Intl.Collator, [], proxy))).toBe(proto);
+    expect(calls).toBe(1);
+    target.prototype = Object.prototype;
+    expect(Object.getPrototypeOf(Reflect.construct(Intl.Locale, ["en"], target))).toBe(Object.prototype);
+    target.prototype = 1;
+    expect(Object.getPrototypeOf(Reflect.construct(Intl.Locale, ["en"], target))).toBe(realm.Intl.Locale.prototype);
+  });
+
+  it("formats English day period boundaries consistently in strings and parts", () => {
+    const fmt = new Intl.DateTimeFormat("en", { timeZone: "UTC", dayPeriod: "narrow" });
+    for (const [hour, value] of [[5, "at night"], [12, "n"], [20, "in the evening"], [21, "at night"]] as const) {
+      const date = Date.UTC(2025, 0, 1, hour);
+      expect(fmt.format(date)).toBe(value);
+      expect(fmt.formatToParts(date)).toEqual([{ type: "dayPeriod", value }]);
+    }
+  });
+
+  it("has localized names for every supported currency, with explicit fallback", () => {
+    const names = new Intl.DisplayNames("en", { type: "currency", fallback: "none" });
+    expect(names.of("afn")).toBe("Afghan Afghani");
+    expect(names.of("ZZZ")).toBeUndefined();
+    expect(Intl.supportedValuesOf("currency").every((c) => typeof names.of(c) === "string")).toBe(true);
+    expect(new Intl.DisplayNames("de", { type: "currency" }).of("USD")).toBe("US-Dollar");
+  });
+});
+
 describe("Intl.supportedValuesOf", () => {
   it("should return an array", () => {
     const zones = Intl.supportedValuesOf("timeZone");

@@ -10,7 +10,6 @@ use lexe_encoding::bytes_from_b64;
 use lexe_http::{fetch_request, Agent, HyperBodyError, HyperClient, FETCH_HTTP_CLIENT};
 use lexe_stream_web::ReadableStream;
 use lexe_utils::{
-    bytes::{bytes_to_typed_array, ObjectBytes},
     mc_oneshot,
     perf::{self, ResourceTimingRecord},
     result::ResultExt,
@@ -22,7 +21,7 @@ use rquickjs::{
     function::{Opt, This},
     prelude::{Async, Func},
     CatchResultExt, Class, Coerced, Ctx, Exception, FromJs, Function, IntoJs, Object, Result,
-    Symbol, Value,
+    Symbol, ThrowResultExt, Value,
 };
 use std::{
     collections::HashSet,
@@ -40,13 +39,13 @@ use std::{
 use tokio::{select, sync::Semaphore};
 
 use super::{
-    form_data::FormData,
+    body_helpers::{self, BodyInit, BodyRead},
     headers::{Headers, HeadersGuard},
     integrity::verify_integrity,
     request::Request as FetchRequest,
     response::{FetchTiming, Response},
     security::ensure_url_access,
-    MIME_TYPE_FORM_DATA,
+    MIME_TYPE_TEXT,
 };
 
 // https://fetch.spec.whatwg.org/#port-blocking
@@ -111,10 +110,12 @@ pub fn init(global_client: impl Into<Option<HyperClient>>, globals: &Object) -> 
             let connections = connections.clone();
             let start = Instant::now();
             let fetch_start_ms = time::monotonic_elapsed_ms();
-            let options = get_fetch_options(&ctx, resource, args);
+            // A JS getter may throw. Own its exception now, before another
+            // synchronous call can replace the runtime's pending exception.
+            let options = get_fetch_options(&ctx, resource, args).catch(&ctx);
 
             async move {
-                let options = options?;
+                let options = options.throw(&ctx)?;
                 let _lock = connections.acquire().await;
 
                 // Resolve the pool only for network requests. Registering fetch
@@ -128,15 +129,23 @@ pub fn init(global_client: impl Into<Option<HyperClient>>, globals: &Object) -> 
                             (None, Some(client)) => client,
                             (None, None) => FETCH_HTTP_CLIENT.as_ref().or_throw(&ctx)?.clone(),
                         };
+                        let body = match options.body {
+                            Some(RequestBody::Static(read)) => read
+                                .await?
+                                .map(|bytes| RequestBody::Static(Full::new(Bytes::from(bytes)))),
+                            Some(RequestBody::Stream(stream)) => Some(RequestBody::Stream(stream)),
+                            None => None,
+                        };
                         fetch_http(
                             &ctx,
                             &client,
                             options.url,
                             options.method,
                             options.headers,
-                            options.body,
+                            body,
                             options.abort_receiver,
                             options.redirect,
+                            options.referrer,
                             start,
                             fetch_start_ms,
                         )
@@ -186,12 +195,16 @@ async fn fetch_http<'js>(
     body: Option<RequestBody<'js>>,
     abort_receiver: Option<mc_oneshot::Receiver<Value<'js>>>,
     redirect: String,
+    referrer: Referrer,
     start: Instant,
     fetch_start_ms: f64,
 ) -> Result<Response<'js>> {
+    let mut url = super::request::parse_url(ctx, &url)?;
+    url.set_fragment(None);
     let mut uri = url
+        .as_str()
         .parse::<Uri>()
-        .map_err(|_| Exception::throw_type(ctx, &["Invalid URL :", &url].concat()))?;
+        .map_err(|_| Exception::throw_type(ctx, "Invalid request URL"))?;
     if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.authority().is_none() {
         return Err(Exception::throw_type(ctx, "Invalid URL"));
     }
@@ -199,7 +212,7 @@ async fn fetch_http<'js>(
 
     ensure_url_access(ctx, &uri)?;
 
-    let (res, redirected, guard, timing) = send(
+    let (res, redirected, timing) = send(
         ctx,
         client,
         method,
@@ -208,6 +221,7 @@ async fn fetch_http<'js>(
         body.as_ref(),
         abort_receiver.as_ref(),
         &redirect,
+        referrer,
     )
     .await?;
 
@@ -230,7 +244,7 @@ async fn fetch_http<'js>(
         start,
         redirected,
         abort_receiver,
-        guard,
+        HeadersGuard::Immutable,
         Some(fetch_timing),
     )
 }
@@ -391,7 +405,10 @@ async fn send_stream<'js>(
     apply_default_headers(&mut req, &detected_headers);
 
     let box_body: BoxBody<Bytes, HyperBodyError> = BoxBody::new(stream_body);
-    let request = req.body(box_body).or_throw(ctx)?;
+    let mut request = req.body(box_body).or_throw(ctx)?;
+    if let Some(headers) = headers {
+        headers.apply_spelling(ctx, &mut request)?;
+    }
 
     // Race request against stream error and abort signal
     let request_fut = fetch_request(client, request);
@@ -446,34 +463,39 @@ async fn send<'js>(
     mut body: Option<&RequestBody<'js>>,
     abort_receiver: Option<&mc_oneshot::Receiver<Value<'js>>>,
     redirect: &str,
-) -> Result<(
-    hyper::Response<hyper::body::Incoming>,
-    bool,
-    HeadersGuard,
-    SendTiming,
-)> {
+    mut referrer: Referrer,
+) -> Result<(hyper::Response<hyper::body::Incoming>, bool, SendTiming)> {
     let mut redirect_count = 0;
+    let mut retry_client = None;
     let mut same_origin = true;
     let mut drop_body_headers = false;
     let mut redirect_start_ms = 0.0;
     let mut redirect_end_ms = 0.0;
 
-    let (res, guard, request_start_ms, response_start_ms) = loop {
+    let (res, request_start_ms, response_start_ms) = loop {
         let req_start = time::monotonic_elapsed_ms();
-        let (res, guard) = if let Some(RequestBody::Stream(stream)) = body {
-            let result = send_stream(
+        let active = retry_client.as_ref().unwrap_or(client);
+        let mut with_referrer;
+        let headers = if let Some(value) = referrer.for_target(uri) {
+            with_referrer = headers.cloned().unwrap_or_default();
+            with_referrer.set(ctx.clone(), "referer".into(), value.into_js(ctx)?)?;
+            Some(&with_referrer)
+        } else {
+            headers
+        };
+        let res = if let Some(RequestBody::Stream(stream)) = body {
+            send_stream(
                 ctx,
-                client,
+                active,
                 stream.clone(),
                 method.clone(),
                 uri.clone(),
                 headers,
                 abort_receiver,
             )
-            .await?;
-            (result, HeadersGuard::Response)
+            .await?
         } else {
-            let (req, guard) = build_request(
+            let req = build_request(
                 ctx,
                 &method,
                 uri,
@@ -482,31 +504,37 @@ async fn send<'js>(
                 drop_body_headers,
                 same_origin,
             )?;
-            let res = if let Some(abort_receiver) = abort_receiver {
+            if let Some(abort_receiver) = abort_receiver {
                 select! {
                     biased;
                     reason = abort_receiver.recv() => return Err(ctx.throw(reason)),
-                    res = fetch_request(client, req) => res.map_err(|e| Exception::throw_type(ctx, &format!("fetch failed: {e}")))?,
+                    res = fetch_request(active, req) => res.map_err(|e| Exception::throw_type(ctx, &format!("fetch failed: {e}")))?,
                 }
             } else {
-                fetch_request(client, req)
+                fetch_request(active, req)
                     .await
                     .map_err(|e| Exception::throw_type(ctx, &format!("fetch failed: {e}")))?
-            };
-            (res, guard)
+            }
         };
         let resp_start = time::monotonic_elapsed_ms();
 
         let status = res.status().as_u16();
+        // Only a 421 explicitly permits resending this request. Never
+        // replay a consumed stream or retry arbitrary transport failures.
+        if status == 421 && retry_client.is_none() && !matches!(body, Some(RequestBody::Stream(_)))
+        {
+            retry_client = Some(client.fresh());
+            continue;
+        }
         if !matches!(status, 301 | 302 | 303 | 307 | 308) || redirect == "manual" {
-            break (res, guard, req_start, resp_start);
+            break (res, req_start, resp_start);
         }
         let failure = || Exception::throw_type(ctx, "fetch failed");
         if redirect == "error" {
             return Err(failure());
         }
         let Some(location) = res.headers().get(hyper::header::LOCATION) else {
-            break (res, guard, req_start, resp_start);
+            break (res, req_start, resp_start);
         };
         if redirect_count >= MAX_REDIRECT_COUNT
             || (status != 303 && matches!(body, Some(RequestBody::Stream(_))))
@@ -529,6 +557,8 @@ async fn send<'js>(
         target.set_fragment(None);
         let next: Uri = target.as_str().parse().map_err(|_| failure())?;
         ensure_url_access(ctx, &next)?;
+        referrer.redirect(res.headers());
+        retry_client = None;
         same_origin &= is_same_origin(uri, &next);
         *uri = next;
         if should_change_method(status, &method) {
@@ -547,7 +577,6 @@ async fn send<'js>(
     Ok((
         res,
         redirect_count > 0,
-        guard,
         SendTiming {
             redirect_start_ms,
             redirect_end_ms,
@@ -1064,7 +1093,7 @@ fn build_request<'js>(
     body: Option<&RequestBody<'js>>,
     drop_body_headers: bool,
     same_origin: bool,
-) -> Result<(Request<BoxBody<Bytes, HyperBodyError>>, HeadersGuard)> {
+) -> Result<Request<BoxBody<Bytes, HyperBodyError>>> {
     if let Some(scheme) = uri.scheme_str() {
         if !matches!(scheme, "http" | "https") {
             return Err(Exception::throw_type(ctx, "Invalid scheme in URL"));
@@ -1076,12 +1105,6 @@ fn build_request<'js>(
             }
         }
     }
-
-    let guard = if same_origin {
-        HeadersGuard::Response
-    } else {
-        HeadersGuard::Immutable
-    };
 
     let mut req = Request::builder().method(method).uri(uri.clone());
 
@@ -1108,7 +1131,7 @@ fn build_request<'js>(
 
     // Build the body
     let box_body: BoxBody<Bytes, HyperBodyError> = match body {
-        Some(RequestBody::Static { body, .. }) => {
+        Some(RequestBody::Static(body)) => {
             BoxBody::new(body.clone().map_err(|never: Infallible| match never {}))
         },
         Some(RequestBody::Stream(_)) => {
@@ -1117,9 +1140,11 @@ fn build_request<'js>(
         None => BoxBody::new(Full::default().map_err(|never: Infallible| match never {})),
     };
 
-    let request = req.body(box_body).or_throw(ctx)?;
-
-    Ok((request, guard))
+    let mut request = req.body(box_body).or_throw(ctx)?;
+    if let Some(headers) = headers {
+        headers.apply_spelling(ctx, &mut request)?;
+    }
+    Ok(request)
 }
 
 struct StreamingBody {
@@ -1191,21 +1216,84 @@ fn is_cors_non_wildcard_request_header_name(key: &str) -> bool {
     )
 }
 
-enum RequestBody<'js> {
-    Static {
-        #[allow(dead_code)]
-        object_bytes: ObjectBytes<'js>,
-        body: Full<Bytes>,
-    },
+// Static uploads are acquired synchronously, then resolved once before
+// sending. Redirects and 421 retries only retain owned, immutable bytes.
+pub(crate) enum RequestBody<'js, B = Full<Bytes>> {
+    Static(B),
     Stream(Class<'js, ReadableStream<'js>>),
 }
 
-impl<'js> RequestBody<'js> {
-    fn from_bytes(ctx: Ctx<'js>, object_bytes: ObjectBytes<'js>) -> Result<Self> {
-        //this is safe since we hold on to ObjectBytes
-        let raw_bytes: &'static [u8] = unsafe { std::mem::transmute(object_bytes.as_bytes(&ctx)?) };
-        let body = Full::from(Bytes::from_static(raw_bytes));
-        Ok(Self::Static { object_bytes, body })
+#[derive(Default)]
+struct Referrer {
+    source: Option<url::Url>,
+    policy: String,
+}
+
+impl Referrer {
+    fn new(ctx: &Ctx<'_>, value: Option<String>, policy: String) -> Result<Self> {
+        if !super::request::valid_referrer_policy(&policy) {
+            return Err(Exception::throw_type(ctx, "Invalid referrerPolicy option"));
+        }
+        let Some(value) = value.filter(|v| !v.is_empty() && v != "about:client") else {
+            return Ok(Self::default());
+        };
+        let mut url = url::Url::parse(&value)
+            .map_err(|_| Exception::throw_type(ctx, "Invalid referrer URL"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Ok(Self::default());
+        }
+        let _ = url.set_password(None);
+        let _ = url.set_username("");
+        url.set_fragment(None);
+        Ok(Self {
+            source: Some(url),
+            policy,
+        })
+    }
+
+    fn for_target(&mut self, uri: &Uri) -> Option<&str> {
+        let source = self.source.as_ref()?;
+        let target = url::Url::parse(&uri.to_string()).ok()?;
+        let cross = source.origin() != target.origin();
+        let downgrade = source.scheme() == "https" && target.scheme() == "http";
+        let origin_only = match self.policy.as_str() {
+            "no-referrer" => return self.clear(),
+            "same-origin" if cross => return self.clear(),
+            "no-referrer-when-downgrade" if downgrade => return self.clear(),
+            "origin" => true,
+            "origin-when-cross-origin" => cross,
+            "strict-origin" | "strict-origin-when-cross-origin" | "" => {
+                if downgrade {
+                    return self.clear();
+                }
+                cross || self.policy == "strict-origin"
+            },
+            _ => false,
+        };
+        let source = self.source.as_mut()?;
+        if origin_only || source.as_str().len() > 4096 {
+            source.set_path("/");
+            source.set_query(None);
+        }
+        Some(source.as_str())
+    }
+
+    fn clear(&mut self) -> Option<&str> {
+        self.source = None;
+        None
+    }
+
+    fn redirect(&mut self, headers: &hyper::HeaderMap) {
+        for value in headers.get_all("referrer-policy") {
+            if let Ok(value) = value.to_str() {
+                for token in value.split(',') {
+                    let policy = token.trim().to_ascii_lowercase();
+                    if !policy.is_empty() && super::request::valid_referrer_policy(&policy) {
+                        self.policy = policy;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1213,9 +1301,10 @@ struct FetchOptions<'js> {
     method: hyper::Method,
     url: String,
     headers: Option<Headers>,
-    body: Option<RequestBody<'js>>,
+    body: Option<RequestBody<'js, BodyRead<'js>>>,
     abort_receiver: Option<mc_oneshot::Receiver<Value<'js>>>,
     redirect: String,
+    referrer: Referrer,
     integrity: String,
     agent: Option<Class<'js, Agent>>,
 }
@@ -1240,12 +1329,6 @@ fn get_fetch_options<'js>(
     if let Some(obj) = resource.as_object() {
         let obj = obj.clone();
         if let Some(req_cls) = Class::<FetchRequest>::from_object(&obj) {
-            if req_cls.borrow().has_unusable_body() {
-                return Err(Exception::throw_type(
-                    ctx,
-                    "Cannot execute 'fetch' on a Request with an already used or locked body",
-                ));
-            }
             resource_request = Some(req_cls);
             resource_opts = Some(obj);
         } else if let Some(to_string) = obj.get::<_, Option<Function>>(PredefinedAtom::ToString)? {
@@ -1261,97 +1344,18 @@ fn get_fetch_options<'js>(
         arg_opts = options.into_object();
     }
 
+    let referrer = Referrer::new(
+        ctx,
+        get_option::<String>("referrer", arg_opts.as_ref(), resource_opts.as_ref())?,
+        get_option::<String>("referrerPolicy", arg_opts.as_ref(), resource_opts.as_ref())?
+            .unwrap_or_default(),
+    )?;
+
     if resource_opts.is_some() || arg_opts.is_some() {
         if let Some(method_opt) =
             get_option::<String>("method", arg_opts.as_ref(), resource_opts.as_ref())?
         {
-            method = Some(match method_opt.as_str() {
-                "GET" => Ok(hyper::Method::GET),
-                "POST" => Ok(hyper::Method::POST),
-                "PUT" => Ok(hyper::Method::PUT),
-                "CONNECT" => Ok(hyper::Method::CONNECT),
-                "HEAD" => Ok(hyper::Method::HEAD),
-                "PATCH" => Ok(hyper::Method::PATCH),
-                "DELETE" => Ok(hyper::Method::DELETE),
-                _ => Err(Exception::throw_type(
-                    ctx,
-                    &["Invalid HTTP method: ", &method_opt].concat(),
-                )),
-            }?);
-        }
-
-        let arg_duplex_half = match arg_opts
-            .as_ref()
-            .and_then(|o| o.get::<_, Option<Value>>("duplex").ok().flatten())
-        {
-            Some(v) if !v.is_undefined() => {
-                let d = v.get::<Coerced<String>>()?.0;
-                if d != "half" {
-                    return Err(Exception::throw_type(
-                        ctx,
-                        &format!("Invalid duplex option: {d}"),
-                    ));
-                }
-                true
-            },
-            _ => false,
-        };
-
-        let mut inferred_content_type: Option<String> = None;
-        let arg_body_opt = if let Some(arg_obj) = arg_opts.as_ref() {
-            arg_obj.get::<_, Option<Value>>("body")?
-        } else {
-            None
-        };
-        let (body_opt, from_request_instance) = if let Some(v) = arg_body_opt {
-            (Some(v), false)
-        } else if let Some(req_cls) = resource_request.as_ref() {
-            (req_cls.borrow().take_body_for_fetch(), true)
-        } else {
-            (
-                get_option::<Value>("body", None, resource_opts.as_ref())?,
-                false,
-            )
-        };
-
-        if let Some(body_opt) = body_opt {
-            if !body_opt.is_undefined() && !body_opt.is_null() {
-                // Check if body is a ReadableStream
-                if let Ok(stream) = Class::<ReadableStream>::from_value(&body_opt) {
-                    if !from_request_instance && !arg_duplex_half {
-                        return Err(Exception::throw_type(
-                            ctx,
-                            "Failed to execute 'fetch': The duplex option must be specified as 'half' when sending a ReadableStream body.",
-                        ));
-                    }
-                    body = Some(RequestBody::Stream(stream));
-                } else {
-                    let bytes = if let Ok(blob) = Class::<Blob>::from_value(&body_opt) {
-                        let blob = blob.borrow();
-                        if !blob.mime_type().is_empty() {
-                            inferred_content_type = Some(blob.mime_type());
-                        }
-                        let typed_array = bytes_to_typed_array(ctx.clone(), &blob.get_bytes(ctx)?)?;
-                        ObjectBytes::from(ctx, &typed_array)?
-                    } else if let Ok(file) = Class::<File>::from_value(&body_opt) {
-                        let file = file.borrow();
-                        if !file.mime_type().is_empty() {
-                            inferred_content_type = Some(file.mime_type());
-                        }
-                        let typed_array =
-                            bytes_to_typed_array(ctx.clone(), &file.get_blob().get_bytes(ctx)?)?;
-                        ObjectBytes::from(ctx, &typed_array)?
-                    } else if let Ok(fd) = Class::<FormData>::from_value(&body_opt) {
-                        let fd = fd.borrow();
-                        let (multipart_body, boundary) = fd.to_multipart_bytes(ctx)?;
-                        inferred_content_type = Some([MIME_TYPE_FORM_DATA, &boundary].concat());
-                        ObjectBytes::Vec(multipart_body)
-                    } else {
-                        ObjectBytes::from(ctx, &body_opt)?
-                    };
-                    body = Some(RequestBody::from_bytes(ctx.clone(), bytes)?);
-                }
-            }
+            method = Some(super::request::parse_method(ctx, &method_opt)?);
         }
 
         if let Some(url_opt) =
@@ -1364,13 +1368,6 @@ fn get_fetch_options<'js>(
             get_option::<Value>("headers", arg_opts.as_ref(), resource_opts.as_ref())?
         {
             headers = Some(Headers::from_value(ctx, headers_op, HeadersGuard::None)?);
-        }
-
-        if let Some(ct) = inferred_content_type {
-            let h = headers.get_or_insert_with(Headers::default);
-            if !h.has(ctx.clone(), "content-type".into())? {
-                h.set(ctx.clone(), "content-type".into(), ct.into_js(ctx)?)?;
-            }
         }
 
         if let Some(signal) =
@@ -1417,11 +1414,62 @@ fn get_fetch_options<'js>(
     };
 
     let method = method.unwrap_or_default();
-    if body.is_some() && matches!(method, Method::GET | Method::HEAD) {
-        return Err(Exception::throw_type(
-            ctx,
-            "Request with GET/HEAD method cannot have body",
-        ));
+    let duplex = get_option::<Coerced<String>>("duplex", arg_opts.as_ref(), None)?;
+    if let Some(Coerced(value)) = &duplex {
+        if value != "half" {
+            return Err(Exception::throw_type(
+                ctx,
+                &format!("Invalid duplex option: {value}"),
+            ));
+        }
+    }
+
+    // Validate overrides before consuming a Request. Avoid invoking the
+    // Request.body getter when a body override is supplied.
+    let init_body = get_option::<Value>(
+        "body",
+        arg_opts.as_ref(),
+        resource_opts
+            .as_ref()
+            .filter(|_| resource_request.is_none()),
+    )?;
+    if let Some(value) = init_body {
+        if matches!(method, Method::GET | Method::HEAD) {
+            return Err(Exception::throw_type(
+                ctx,
+                "Request with GET/HEAD method cannot have body",
+            ));
+        }
+        let (source, mime) = body_helpers::extract_body(ctx, value, MIME_TYPE_TEXT)?;
+        if let Some(ct) = mime {
+            let h = headers.get_or_insert_with(Headers::default);
+            if !h.has(ctx.clone(), "content-type".into())? {
+                h.set(ctx.clone(), "content-type".into(), ct.into_js(ctx)?)?;
+            }
+        }
+        body = Some(match source {
+            BodyInit::Stream(stream) => {
+                if duplex.is_none() {
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "Failed to execute 'fetch': The duplex option must be specified as 'half' when sending a ReadableStream body.",
+                    ));
+                }
+                RequestBody::Stream(stream)
+            },
+            BodyInit::Blob(value) => {
+                let ctx = ctx.clone();
+                let read: BodyRead =
+                    Box::pin(async move { body_helpers::body_bytes(&ctx, &value).map(Some) });
+                RequestBody::Static(read)
+            },
+            BodyInit::Bytes(bytes) => {
+                let read: BodyRead = Box::pin(std::future::ready(Ok(Some(bytes))));
+                RequestBody::Static(read)
+            },
+        });
+    } else if let Some(req) = resource_request {
+        body = req.borrow().take_body_for_fetch(ctx, &method)?;
     }
     Ok(FetchOptions {
         method,
@@ -1430,6 +1478,7 @@ fn get_fetch_options<'js>(
         body,
         abort_receiver,
         redirect,
+        referrer,
         integrity,
         agent,
     })

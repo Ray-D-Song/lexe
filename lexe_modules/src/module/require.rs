@@ -91,7 +91,12 @@ pub fn require_from_module<'js>(
         None
     };
     let debug = debug_module_timer().then(|| (std::time::Instant::now(), specifier.clone()));
-    let result = require_impl(ctx, parent, specifier, link_parent, false);
+    let result = lexe_utils::ctx::with_host_frame(
+        &ctx,
+        c"node:internal/modules/cjs/loader",
+        c"wrapModuleLoad",
+        || require_impl(ctx.clone(), parent, specifier, link_parent, false),
+    );
     if let Some((start, name)) = debug {
         eprintln!(
             "MODULE_TIMER {}: [{name}]: {:.3}ms",
@@ -365,5 +370,10 @@ fn require_impl<'js>(
     if imported && matches!(&replacement,Some((Some(format),_)) if format=="commonjs") {
         super::hooks::mark_imported(&record)?;
     }
-    load_via_extensions(ctx, import_name, record, replacement)
+    lexe_utils::ctx::with_host_frame(
+        &ctx,
+        c"node:internal/modules/cjs/loader",
+        c"Function._load",
+        || load_via_extensions(ctx.clone(), import_name, record, replacement),
+    )
 }

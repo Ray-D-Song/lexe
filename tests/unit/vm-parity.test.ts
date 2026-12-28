@@ -70,6 +70,20 @@ it("exports the complete node:vm API surface on both ESM and CJS", () => {
   expect(typeof constants.USE_MAIN_CONTEXT_DEFAULT_LOADER).toBe("symbol");
 });
 
+it("keeps one native stack budget across repeated VM entries near the recursion limit", () => {
+  const child = spawnSync(process.execPath, ["-e", `
+    const vm = require("node:vm");
+    function recurse(run) {
+      try { return recurse(run); }
+      catch { return run("() => 42")(); }
+    }
+    for (const run of [vm.runInThisContext, vm.runInNewContext]) {
+      if (recurse(run) !== 42) process.exitCode = 1;
+    }
+  `], { encoding: "utf8", timeout: 10000 });
+  assert.equal(child.status, 0, child.error?.message || child.stderr || child.signal || "");
+});
+
 it("validates isContext arguments and tracks contextification", () => {
   for (const bad of [null, undefined, 1, "str", true, Symbol("s"), () => {}]) {
     expect(() => isContext(bad as unknown as object)).toThrow(TypeError);
@@ -794,6 +808,8 @@ it("checks wrapper boundaries, integer offsets and displayed script locations", 
   }
   assert.throws(() => compileFunction("}); (function () {"), SyntaxError);
   assert.throws(() => compileFunction("", ["a) { return 1; }); (function (b"]), SyntaxError);
+  assert.throws(() => new Script("const bad = ;", { filename: "input.js", displayErrors: false }),
+    (e: Error) => /^input\.js:1\nconst bad = ;\n +\^/.test(e.stack!));
   const source = "  throw new Error('bad')";
   const script = new Script(source, { filename: "source.js", lineOffset: 4, columnOffset: 7 });
   expect(script.sourceMapURL).toBeUndefined();

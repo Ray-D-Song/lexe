@@ -10,6 +10,11 @@ it("node:assert should be the same as assert", () => {
 it("matches error properties against regular expressions without ignoring other keys", async () => {
   const error = Object.assign(new Error("bad mode"), { code: "ERR_INVALID_ARG_TYPE" });
   await assert.rejects(Promise.reject(error), { code: "ERR_INVALID_ARG_TYPE", message: /mode/ });
+  await assert.rejects(assert.rejects(Promise.reject(null), { code: "FOO" }), (caught: Error) => {
+    assert.match(caught.stack!, /at async .*rejects/);
+    assert.doesNotMatch(caught.stack!, /at expectError /);
+    return true;
+  });
   assert.throws(() => { throw error; }, /^Error: bad mode$/);
   assert.throws(() => { throw error; }, (caught) => caught === error);
   expect(() => assert.throws(() => { throw error; }, () => false)).toThrow();

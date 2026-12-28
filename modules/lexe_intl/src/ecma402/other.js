@@ -142,6 +142,7 @@ service(
   }
 );
 
+const uppercase = uncurry(String.prototype.toUpperCase);
 service(
   "DisplayNames",
   (locale, opts) => {
@@ -175,6 +176,14 @@ service(
     of(data, value) {
       let code = string(value);
       const opts = data.resolved;
+      if (opts.type === "currency") {
+        if (!/^[a-zA-Z]{3}$/.test(code))
+          throw new RangeError("Invalid currency code: " + code);
+        code = uppercase(code);
+        const names = localized("currencyNames", opts.locale);
+        if (hasOwn(names, code)) return names[code];
+        return opts.fallback === "code" ? code : undefined;
+      }
       if (opts.type === "language") {
         const tag = parseTag(code);
         if (tag.tag !== tag.baseName) invalidLocale();

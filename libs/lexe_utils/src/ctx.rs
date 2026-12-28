@@ -5,6 +5,69 @@ use rquickjs::{
     Ctx, Function, Object, Result, Value,
 };
 
+/// Per-realm host slots, never exposed through the global object.
+pub fn host_data<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    let raw = unsafe { rquickjs::qjs::JS_GetContextHostData(ctx.as_raw().as_ptr()) };
+    if unsafe { rquickjs::qjs::JS_IsException(raw) } {
+        return Err(rquickjs::Error::Exception);
+    }
+    unsafe { Value::from_raw(ctx.clone(), raw) }
+        .into_object()
+        .ok_or(rquickjs::Error::Unknown)
+}
+
+/// Resolve snippets only for explicitly registered, embedded sources.
+/// Keeping the original static slice avoids copying the whole file into JS.
+pub fn register_builtin_source(
+    ctx: &Ctx<'_>,
+    name: &'static str,
+    source: &'static str,
+) -> Result<()> {
+    let host = host_data(ctx)?;
+    let lookup = Function::new(ctx.clone(), move |line: u32| {
+        source
+            .lines()
+            .nth(line.saturating_sub(1) as usize)
+            .map(str::to_owned)
+    })?;
+    host.set(name, lookup)
+}
+
+/// Expose a real native loader boundary in Error stacks. The guard is
+/// private so the stack storage and both static strings outlive registration.
+#[track_caller]
+pub fn with_host_frame<T>(
+    ctx: &Ctx<'_>,
+    file: &'static std::ffi::CStr,
+    name: &'static std::ffi::CStr,
+    call: impl FnOnce() -> T,
+) -> T {
+    use rquickjs::qjs;
+    struct Guard(*mut qjs::JSContext, *mut qjs::JSHostFrame);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe { qjs::JS_LeaveHostFrame(self.0, self.1) }
+        }
+    }
+    let site = std::panic::Location::caller();
+    let mut storage = std::mem::MaybeUninit::<qjs::JSHostFrame>::uninit();
+    let frame = storage.as_mut_ptr();
+    let raw = ctx.as_raw().as_ptr();
+    // SAFETY: The frame is never moved, and Guard unlinks it on unwind.
+    unsafe {
+        qjs::JS_EnterHostFrame(
+            raw,
+            frame,
+            file.as_ptr(),
+            name.as_ptr(),
+            site.line() as i32,
+            site.column() as i32,
+        );
+    }
+    let _guard = Guard(raw, frame);
+    call()
+}
+
 pub trait CtxExt {
     fn get_script_or_module_name(&self) -> Result<String>;
 }

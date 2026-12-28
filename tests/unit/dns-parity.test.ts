@@ -1,4 +1,5 @@
 import dns from "node:dns";
+import assert from "node:assert/strict";
 import dnsp from "node:dns/promises";
 import dgram from "node:dgram";
 import net from "node:net";
@@ -67,6 +68,18 @@ const cbCall = <T = any>(fn: (cb: (err: any, ...rest: any[]) => void) => void): 
   });
 
 describe("dns and dns/promises Node.js parity", () => {
+  it("validates resolver channel options before converting them to native integers", () => {
+    for (const Resolver of [D.Resolver, DP.Resolver]) {
+      for (const timeout of [null, false, "2"]) {
+        assert.throws(() => new Resolver({ timeout }), { name: "TypeError", code: "ERR_INVALID_ARG_TYPE" });
+      }
+      for (const options of [{ timeout: -2 }, { timeout: 2 ** 31 }, { timeout: 1.5 }, { tries: 0 }]) {
+        assert.throws(() => new Resolver(options), { name: "RangeError", code: "ERR_OUT_OF_RANGE" });
+      }
+      for (const timeout of [-1, 0, 1]) new Resolver({ timeout, tries: 1 });
+    }
+  });
+
   it("exports full Node.js v24 constants, methods, and Resolver classes without globalThis leaks", () => {
     const expectedDnsKeys = [
       "ADDRCONFIG",

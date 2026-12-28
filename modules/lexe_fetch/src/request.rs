@@ -1,26 +1,23 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 use super::{
+    fetch::RequestBody,
     headers::{Headers, HeadersGuard, HEADERS_KEY_CONTENT_TYPE},
-    Blob, FormData, MIME_TYPE_FORM_DATA, MIME_TYPE_FORM_URLENCODED, MIME_TYPE_OCTET_STREAM,
     MIME_TYPE_TEXT,
 };
-use crate::body_helpers::strip_bom;
+use crate::body_helpers::{self, consume, BodyFormat, BodyRead};
 use lexe_abort::AbortSignal;
-use lexe_buffer::File;
 use lexe_http::Agent;
 use lexe_json::parse::json_parse;
 use lexe_stream_web::ReadableStream;
-use lexe_url::{url_class::URL, url_search_params::URLSearchParams};
 use lexe_utils::{
-    bytes::ObjectBytes,
     object::ObjectExt,
     result::ResultExt,
     string::{usv_string, UsvString},
 };
 use rquickjs::{
-    atom::PredefinedAtom, class::Trace, function::Opt, ArrayBuffer, Class, Coerced, Ctx, Exception,
-    FromJs, IntoJs, Null, Object, Result, TypedArray, Value,
+    atom::PredefinedAtom, class::Trace, function::Opt, Class, Coerced, Ctx, Exception, FromJs,
+    IntoJs, Null, Object, Promise, Result, Value,
 };
 use std::sync::RwLock;
 
@@ -37,12 +34,11 @@ impl TryFrom<String> for RequestMode {
     type Error = String;
 
     fn try_from(s: String) -> std::result::Result<Self, Self::Error> {
-        Ok(match s.to_ascii_lowercase().as_str() {
+        Ok(match s.as_str() {
             "cors" => RequestMode::Cors,
             "no-cors" => RequestMode::NoCors,
             "same-origin" => RequestMode::SameOrigin,
-            "navigate" => RequestMode::Navigate,
-            _ => return Err(["Invalid requrest mode: ", s.as_str()].concat()),
+            _ => return Err(["Invalid request mode: ", s.as_str()].concat()),
         })
     }
 }
@@ -58,6 +54,45 @@ impl RequestMode {
     }
 }
 
+pub(crate) fn parse_method(ctx: &Ctx<'_>, method: &str) -> Result<hyper::Method> {
+    let normalized = method.to_ascii_uppercase();
+    let token = match normalized.as_str() {
+        "CONNECT" | "TRACE" | "TRACK" => {
+            return Err(Exception::throw_type(ctx, "This method is not allowed."))
+        },
+        "DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" => &normalized,
+        _ => method,
+    };
+    hyper::Method::from_bytes(token.as_bytes())
+        .map_err(|_| Exception::throw_type(ctx, "Invalid HTTP method"))
+}
+
+pub(crate) fn valid_referrer_policy(policy: &str) -> bool {
+    matches!(
+        policy,
+        "" | "no-referrer"
+            | "no-referrer-when-downgrade"
+            | "same-origin"
+            | "origin"
+            | "strict-origin"
+            | "origin-when-cross-origin"
+            | "strict-origin-when-cross-origin"
+            | "unsafe-url"
+    )
+}
+
+pub(crate) fn parse_url(ctx: &Ctx<'_>, input: &str) -> Result<url::Url> {
+    let url =
+        url::Url::parse(input).map_err(|_| Exception::throw_type(ctx, "Invalid request URL"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Exception::throw_type(
+            ctx,
+            "Request URL must not include credentials",
+        ));
+    }
+    Ok(url)
+}
+
 #[allow(dead_code)]
 #[derive(rquickjs::JsLifetime)]
 enum BodyVariant<'js> {
@@ -67,6 +102,7 @@ enum BodyVariant<'js> {
 
 #[derive(Clone, rquickjs::JsLifetime)]
 struct RequestPolicy {
+    cache: String,
     credentials: String,
     referrer: String,
     referrer_policy: String,
@@ -120,6 +156,7 @@ impl<'js> Request<'js> {
             mode: RequestMode::Cors,
             redirect: "follow".into(),
             policy: RequestPolicy {
+                cache: "default".into(),
                 credentials: "same-origin".into(),
                 referrer: "about:client".into(),
                 referrer_policy: String::new(),
@@ -130,40 +167,43 @@ impl<'js> Request<'js> {
         };
 
         let mut source = None;
-        if input.is_string() {
-            request.url = usv_string(&ctx, &input)?;
-        } else if let Ok(url) = URL::from_js(&ctx, input.clone()) {
-            request.url = url.to_string();
-        } else if input.is_object() {
-            let obj = input.as_object().expect("input is an object");
-            // Check if input is a Request - if so, transfer body (mark original as used)
-            if let Some(input_request) = Class::<Request>::from_object(obj) {
-                let input_req = input_request.borrow();
-                request.url = input_req.url.clone();
-                request.method = input_req.method.clone();
-                request.mode = input_req.mode.clone();
-                request.redirect = input_req.redirect.clone();
-                request.policy = input_req.policy.clone();
-                request.integrity = input_req.integrity.clone();
-                request.keepalive = input_req.keepalive;
-                request.signal = input_req.signal.clone();
-                request.agent = input_req.agent.clone();
-                if let Some(headers) = &input_req.headers {
-                    request.headers = Some(Class::<Headers>::instance(
-                        ctx.clone(),
-                        headers.borrow().clone(),
-                    )?);
-                }
-                drop(input_req);
-                source = Some(input_request);
-            } else {
-                assign_request(&mut request, ctx.clone(), obj)?;
+        if let Some(input_request) = input.as_object().and_then(Class::<Request>::from_object) {
+            let input_req = input_request.borrow();
+            request.url = input_req.url.clone();
+            request.method = input_req.method.clone();
+            request.mode = input_req.mode.clone();
+            request.redirect = input_req.redirect.clone();
+            request.policy = input_req.policy.clone();
+            request.integrity = input_req.integrity.clone();
+            request.keepalive = input_req.keepalive;
+            request.signal = input_req.signal.clone();
+            request.agent = input_req.agent.clone();
+            if let Some(headers) = &input_req.headers {
+                request.headers = Some(Class::<Headers>::instance(
+                    ctx.clone(),
+                    headers.borrow().clone(),
+                )?);
             }
+            drop(input_req);
+            source = Some(input_request);
+        } else {
+            request.url = parse_url(&ctx, &usv_string(&ctx, &input)?)?.into();
         }
         if let Some(options) = options.0 {
             if let Some(obj) = options.as_object() {
                 assign_request(&mut request, ctx.clone(), obj)?;
             }
+        }
+        if request.mode == RequestMode::NoCors
+            && !matches!(request.method.as_str(), "GET" | "HEAD" | "POST")
+        {
+            return Err(Exception::throw_type(&ctx, "Invalid no-cors method"));
+        }
+        if request.policy.cache == "only-if-cached" && request.mode != RequestMode::SameOrigin {
+            return Err(Exception::throw_type(
+                &ctx,
+                "only-if-cached requires same-origin mode",
+            ));
         }
         // Resolve overrides once before disturbing the input. A used source
         // is still a valid template if the caller supplies a new body.
@@ -176,16 +216,20 @@ impl<'js> Request<'js> {
                         "Cannot construct Request from a Request with an already used or locked body",
                     ));
                 }
-                let mut body_guard = input_req.body.write().unwrap();
-                if let BodyVariant::Provided(ref mut provided) = &mut *body_guard {
-                    if let Some(body_value) = provided.take() {
-                        request.body = RwLock::new(BodyVariant::Provided(Some(body_value)));
+                if !matches!(*input_req.body.read().unwrap(), BodyVariant::Empty) {
+                    if matches!(request.method.as_str(), "GET" | "HEAD") {
+                        return Err(Exception::throw_type(
+                            &ctx,
+                            "Request with GET/HEAD method cannot have body",
+                        ));
                     }
-                }
-                drop(body_guard);
-                let stream = input_req.body_stream.write().unwrap().take();
-                if stream.is_some() {
-                    *request.body_stream.write().unwrap() = stream;
+                    // Proxy the source's stream. Moving the cached object would
+                    // expose an unlocked alias and change the old body getter.
+                    let stream =
+                        Class::<ReadableStream>::from_value(&input_req.body(ctx.clone())?)?;
+                    let proxy = ReadableStream::proxy(ctx.clone(), stream)?;
+                    *request.body.write().unwrap() =
+                        BodyVariant::Provided(Some(proxy.into_value()));
                 }
             }
         }
@@ -227,7 +271,12 @@ impl<'js> Request<'js> {
         let body_guard = self.body.read().unwrap();
         match &*body_guard {
             BodyVariant::Empty => Ok(Value::new_null(ctx)),
-            BodyVariant::Provided(None) => Ok(Value::new_null(ctx)),
+            BodyVariant::Provided(None) => {
+                drop(body_guard);
+                let stream = body_helpers::consumed_stream(&ctx)?;
+                *self.body_stream.write().unwrap() = Some(stream.clone());
+                Ok(stream)
+            },
             BodyVariant::Provided(Some(value)) => {
                 // If already a ReadableStream, return it directly
                 if let Some(stream) = value
@@ -277,8 +326,8 @@ impl<'js> Request<'js> {
     }
 
     #[qjs(get, enumerable, configurable)]
-    fn cache(&self) -> &'static str {
-        "no-store"
+    fn cache(&self) -> &str {
+        &self.policy.cache
     }
 
     #[qjs(get, enumerable, configurable)]
@@ -332,60 +381,41 @@ impl<'js> Request<'js> {
         self.agent.clone()
     }
 
-    pub async fn text(&mut self, ctx: Ctx<'js>) -> Result<String> {
-        if let Some(bytes) = self.take_bytes(&ctx).await? {
-            let bytes = strip_bom(bytes);
-            return match String::from_utf8(bytes.into()) {
-                Ok(s) => Ok(s),
-                Err(e) => Ok(String::from_utf8_lossy(e.as_bytes()).into_owned()),
-            };
-        }
-        Ok("".into())
+    #[qjs(rename = "text")]
+    fn text_js(&self, ctx: Ctx<'js>) -> Result<Promise<'js>> {
+        consume(&ctx, self.begin_read(&ctx), BodyFormat::Text)
     }
 
-    pub async fn json(&mut self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        if let Some(bytes) = self.take_bytes(&ctx).await? {
-            return json_parse(&ctx, strip_bom(bytes));
-        }
-        Err(Exception::throw_syntax(&ctx, "JSON input is empty"))
+    #[qjs(rename = "json")]
+    fn json_js(&self, ctx: Ctx<'js>) -> Result<Promise<'js>> {
+        consume(&ctx, self.begin_read(&ctx), BodyFormat::Json)
     }
 
-    async fn array_buffer(&mut self, ctx: Ctx<'js>) -> Result<ArrayBuffer<'js>> {
-        if let Some(bytes) = self.take_bytes(&ctx).await? {
-            return ArrayBuffer::new(ctx, bytes);
-        }
-        ArrayBuffer::new(ctx, Vec::<u8>::new())
+    fn array_buffer(&self, ctx: Ctx<'js>) -> Result<Promise<'js>> {
+        consume(&ctx, self.begin_read(&ctx), BodyFormat::ArrayBuffer)
     }
 
-    async fn bytes(&mut self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        if let Some(bytes) = self.take_bytes(&ctx).await? {
-            return TypedArray::new(ctx, bytes).map(|m| m.into_value());
-        }
-        TypedArray::new(ctx, Vec::<u8>::new()).map(|m| m.into_value())
+    fn bytes(&self, ctx: Ctx<'js>) -> Result<Promise<'js>> {
+        consume(&ctx, self.begin_read(&ctx), BodyFormat::Bytes)
     }
 
-    async fn blob(&mut self, ctx: Ctx<'js>) -> Result<Blob> {
-        let mime_type = self.get_header_value(&ctx, HEADERS_KEY_CONTENT_TYPE)?;
-
-        if let Some(bytes) = self.take_bytes(&ctx).await? {
-            return Ok(Blob::from_bytes(bytes, mime_type));
-        }
-        Ok(Blob::from_bytes(Vec::<u8>::new(), mime_type))
+    fn blob(&self, ctx: Ctx<'js>) -> Result<Promise<'js>> {
+        let mime = self.get_header_value(&ctx, HEADERS_KEY_CONTENT_TYPE)?;
+        consume(&ctx, self.begin_read(&ctx), BodyFormat::Blob(mime))
     }
 
-    async fn form_data(&self, ctx: Ctx<'js>) -> Result<FormData> {
-        let mime_type = self
-            .get_header_value(&ctx, HEADERS_KEY_CONTENT_TYPE)?
-            .unwrap_or(MIME_TYPE_OCTET_STREAM.into());
-
-        if let Some(bytes) = self.take_bytes(&ctx).await? {
-            let form_data = FormData::from_multipart_bytes(&ctx, &mime_type, bytes)?;
-            return Ok(form_data);
-        }
-        Ok(FormData::default())
+    fn form_data(&self, ctx: Ctx<'js>) -> Result<Promise<'js>> {
+        let mime = self.get_header_value(&ctx, HEADERS_KEY_CONTENT_TYPE)?;
+        consume(&ctx, self.begin_read(&ctx), BodyFormat::FormData(mime))
     }
 
-    fn clone(&mut self, ctx: Ctx<'js>) -> Result<Self> {
+    fn clone(&self, ctx: Ctx<'js>) -> Result<Self> {
+        if self.has_unusable_body() {
+            return Err(Exception::throw_type(
+                &ctx,
+                "Cannot clone request with a used or locked body",
+            ));
+        }
         let headers = if let Some(headers) = &self.headers {
             Some(Class::<Headers>::instance(
                 ctx.clone(),
@@ -533,61 +563,61 @@ impl<'js> Request<'js> {
         }
     }
 
-    pub(crate) fn take_body_for_fetch(&self) -> Option<Value<'js>> {
-        if let Some(stream) = self.body_stream.write().unwrap().take() {
-            *self.body.write().unwrap() = BodyVariant::Provided(None);
-            return Some(stream);
+    pub(crate) fn take_body_for_fetch(
+        &self,
+        ctx: &Ctx<'js>,
+        method: &hyper::Method,
+    ) -> Result<Option<RequestBody<'js, BodyRead<'js>>>> {
+        let source = {
+            let body = self.body.read().unwrap();
+            match &*body {
+                BodyVariant::Empty => return Ok(None),
+                BodyVariant::Provided(value) => value
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .and_then(Class::<ReadableStream>::from_object),
+            }
+        };
+        if matches!(*method, hyper::Method::GET | hyper::Method::HEAD) {
+            return Err(Exception::throw_type(
+                ctx,
+                "Request with GET/HEAD method cannot have body",
+            ));
         }
-        let mut body_guard = self.body.write().unwrap();
-        if let BodyVariant::Provided(ref mut provided) = &mut *body_guard {
-            provided.take()
-        } else {
-            None
+        if self.has_unusable_body() {
+            return Err(Exception::throw_type(
+                ctx,
+                "Cannot execute 'fetch' on a Request with an already used or locked body",
+            ));
+        }
+        // Keep the exposed stream on the original Request. Reading .body
+        // before fetch must not turn a replayable body into a one-shot upload.
+        Ok(Some(match source {
+            Some(stream) => RequestBody::Stream(ReadableStream::proxy(ctx.clone(), stream)?),
+            None => RequestBody::Static(self.begin_read(ctx)?),
+        }))
+    }
+
+    fn begin_read(&self, ctx: &Ctx<'js>) -> Result<BodyRead<'js>> {
+        if let Some(stream) = self.body_stream.read().unwrap().clone() {
+            return body_helpers::read_stream(ctx, &stream);
+        }
+        let mut body = self.body.write().unwrap();
+        match &mut *body {
+            BodyVariant::Empty => Ok(Box::pin(std::future::ready(Ok(None)))),
+            BodyVariant::Provided(value) => body_helpers::read_provided(ctx, value),
         }
     }
 
-    #[allow(clippy::await_holding_lock)]
-    #[allow(clippy::readonly_write_lock)]
-    async fn take_bytes(&self, ctx: &Ctx<'js>) -> Result<Option<Vec<u8>>> {
-        if let Some(stream_val) = self.body_stream.read().unwrap().as_ref() {
-            if let Some(stream) = stream_val
-                .as_object()
-                .and_then(Class::<ReadableStream>::from_object)
-            {
-                crate::body_helpers::validate_stream_usable(ctx, &stream, "read body")?;
-            }
-        }
+    pub async fn text(&self, ctx: Ctx<'js>) -> Result<String> {
+        Ok(body_helpers::decode_text(
+            self.begin_read(&ctx)?.await?.unwrap_or_default(),
+        ))
+    }
 
-        let mut body_guard = self.body.write().unwrap();
-        let body = &mut *body_guard;
-        let bytes = match body {
-            BodyVariant::Provided(provided) => {
-                let provided = provided
-                    .take()
-                    .ok_or_else(|| Exception::throw_type(ctx, "Already read"))?;
-                drop(body_guard);
-
-                // Check if it's a ReadableStream
-                if let Some(stream) = provided
-                    .as_object()
-                    .and_then(Class::<ReadableStream>::from_object)
-                {
-                    return collect_readable_stream(ctx, &stream).await.map(Some);
-                }
-
-                if let Ok(blob) = Class::<Blob>::from_value(&provided) {
-                    blob.borrow().get_bytes(ctx)?
-                } else if let Ok(file) = Class::<File>::from_value(&provided) {
-                    file.borrow().get_blob().get_bytes(ctx)?
-                } else {
-                    let bytes = ObjectBytes::from(ctx, &provided)?;
-                    bytes.as_bytes(ctx)?.to_vec()
-                }
-            },
-            BodyVariant::Empty => return Ok(None),
-        };
-
-        Ok(Some(bytes))
+    pub async fn json(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
+        let bytes = self.begin_read(&ctx)?.await?.unwrap_or_default();
+        json_parse(&ctx, body_helpers::strip_bom(bytes))
     }
 
     fn get_headers(&self, ctx: &Ctx<'js>) -> Result<Option<Headers>> {
@@ -606,27 +636,25 @@ impl<'js> Request<'js> {
     }
 }
 
-/// Collects all data from a ReadableStream into a Vec<u8>
-async fn collect_readable_stream<'js>(
-    _ctx: &Ctx<'js>,
-    stream: &Class<'js, ReadableStream<'js>>,
-) -> Result<Vec<u8>> {
-    crate::body_helpers::collect_readable_stream(stream).await
-}
-
 fn assign_request<'js>(request: &mut Request<'js>, ctx: Ctx<'js>, obj: &Object<'js>) -> Result<()> {
-    if let Some(url) = obj.get_optional("url")? {
-        request.url = url;
+    if obj.get_optional::<_, Value>("window")?.is_some() {
+        return Err(Exception::throw_type(&ctx, "Request window must be null"));
     }
-    if let Some(method) = obj.get_optional::<_, String>("method")? {
-        let method = method.to_ascii_uppercase();
-        if let "CONNECT" | "TRACE" | "TRACK" = method.as_str() {
-            return Err(Exception::throw_type(&ctx, "This method is not allowed."));
+    if let Some(UsvString(method)) = obj.get_optional("method")? {
+        request.method = parse_method(&ctx, &method)?.to_string();
+    }
+    if let Some(UsvString(mode)) = obj.get_optional("mode")? {
+        request.mode =
+            RequestMode::try_from(mode).map_err(|msg| Exception::throw_type(&ctx, &msg))?;
+    }
+    if let Some(UsvString(cache)) = obj.get_optional("cache")? {
+        if !matches!(
+            cache.as_str(),
+            "default" | "no-store" | "reload" | "no-cache" | "force-cache" | "only-if-cached"
+        ) {
+            return Err(Exception::throw_type(&ctx, "Invalid cache option"));
         }
-        request.method = method;
-    }
-    if let Some(mode) = obj.get_optional::<_, String>("mode")? {
-        request.mode = mode.try_into().or_throw(&ctx)?;
+        request.policy.cache = cache;
     }
     if let Some(redirect) = obj.get_optional::<_, String>("redirect")? {
         if !matches!(redirect.as_str(), "follow" | "manual" | "error") {
@@ -650,17 +678,7 @@ fn assign_request<'js>(request: &mut Request<'js>, ctx: Ctx<'js>, obj: &Object<'
         };
     }
     if let Some(UsvString(policy)) = obj.get_optional("referrerPolicy")? {
-        if !matches!(
-            policy.as_str(),
-            "" | "no-referrer"
-                | "no-referrer-when-downgrade"
-                | "same-origin"
-                | "origin"
-                | "strict-origin"
-                | "origin-when-cross-origin"
-                | "strict-origin-when-cross-origin"
-                | "unsafe-url"
-        ) {
+        if !valid_referrer_policy(&policy) {
             return Err(Exception::throw_type(&ctx, "Invalid referrerPolicy option"));
         }
         request.policy.referrer_policy = policy;
@@ -716,51 +734,24 @@ fn assign_request<'js>(request: &mut Request<'js>, ctx: Ctx<'js>, obj: &Object<'
                 ));
             }
 
-            let body = if body.is_string() {
-                content_type = Some(MIME_TYPE_TEXT.into());
-                BodyVariant::Provided(Some(usv_string(&ctx, &body)?.into_js(&ctx)?))
-            } else if let Some(body_obj) = body.as_object() {
-                // Check if it's a ReadableStream
-                if let Some(stream) = Class::<ReadableStream>::from_object(body_obj) {
-                    if !has_duplex_half {
-                        return Err(Exception::throw_type(
-                            &ctx,
-                            "Failed to construct 'Request': The duplex option must be specified as 'half' when sending a ReadableStream body.",
-                        ));
-                    }
-                    crate::body_helpers::validate_stream_usable(
-                        &ctx,
-                        &stream,
-                        "construct Request",
-                    )?;
-                    BodyVariant::Provided(Some(body))
-                } else if let Ok(blob) = Class::<Blob>::from_value(&body) {
-                    let blob = blob.borrow();
-                    if !blob.mime_type().is_empty() {
-                        content_type = Some(blob.mime_type());
-                    }
-                    BodyVariant::Provided(Some(body))
-                } else if let Ok(file) = Class::<File>::from_value(&body) {
-                    let file = file.borrow();
-                    if !file.mime_type().is_empty() {
-                        content_type = Some(file.mime_type());
-                    }
-                    BodyVariant::Provided(Some(body))
-                } else if let Ok(fd) = Class::<FormData>::from_value(&body) {
-                    let fd = fd.borrow();
-                    let (multipart_body, boundary) = fd.to_multipart_bytes(&ctx)?;
-                    content_type = Some([MIME_TYPE_FORM_DATA, &boundary].concat());
-                    BodyVariant::Provided(Some(multipart_body.into_js(&ctx)?))
-                } else if body_obj.instance_of::<URLSearchParams>() {
-                    content_type = Some(MIME_TYPE_FORM_URLENCODED.into());
-                    BodyVariant::Provided(Some(body))
-                } else {
-                    BodyVariant::Provided(Some(body))
+            if body
+                .as_object()
+                .is_some_and(|obj| obj.instance_of::<ReadableStream>())
+            {
+                if !has_duplex_half {
+                    return Err(Exception::throw_type(&ctx,
+                        "Failed to construct 'Request': The duplex option must be specified as 'half' when sending a ReadableStream body."));
                 }
-            } else {
-                BodyVariant::Provided(Some(body))
-            };
-            request.body = RwLock::new(body);
+                if request.keepalive || request.mode == RequestMode::NoCors {
+                    return Err(Exception::throw_type(
+                        &ctx,
+                        "Invalid streaming request mode",
+                    ));
+                }
+            }
+            let (value, mime) = body_helpers::extract_body(&ctx, body, MIME_TYPE_TEXT)?;
+            content_type = mime;
+            request.body = RwLock::new(BodyVariant::Provided(Some(value.into_js(&ctx)?)));
         }
     }
 

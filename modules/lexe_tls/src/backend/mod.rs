@@ -63,7 +63,10 @@ pub struct ConnectOptions {
     pub session_notify: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
 }
 
+pub const DEFAULT_SESSION_TIMEOUT: u32 = 300;
+
 pub struct AcceptOptions {
+    pub session_timeout: u32,
     pub context: SecureContext,
     pub request_cert: bool,
     pub reject_unauthorized: bool,

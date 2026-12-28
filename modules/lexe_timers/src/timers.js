@@ -31,13 +31,16 @@
     enqueue(callback);
   }
 
+  function listOnTimeout(handle, args) {
+    if (handle._onTimeout) apply(handle._onTimeout, handle, args);
+  }
   function start(callback, delay, args, repeat) {
     validateFunction(callback);
     const ms = duration(delay);
     const schedule = repeat ? nativeInterval : nativeTimeout;
-    const handle = schedule(function onTimeout() {
+    const handle = schedule(function processTimers() {
       try {
-        if (handle._onTimeout) apply(handle._onTimeout, handle, args);
+        listOnTimeout(handle, args);
       } finally {
         if (!handle._onTimeout || handle._idleTimeout < 0 || (repeat && !handle._repeat)) {
           clearTimeout(handle);
@@ -45,7 +48,7 @@
           handle.refresh();
         }
       }
-    }, ms);
+    }.bind(process), ms);
     handle._idleTimeout = ms;
     handle._repeat = repeat ? ms : null;
     handle._onTimeout = callback;
@@ -62,7 +65,7 @@
 
   function setImmediate(callback, ...args) {
     validateFunction(callback);
-    const handle = nativeImmediate(function onImmediate() {
+    const handle = nativeImmediate(function processImmediate() {
       const fn = handle._onImmediate;
       handle._onImmediate = null;
       if (fn) apply(fn, handle, args);

@@ -1,4 +1,5 @@
 import { constants } from "node:crypto";
+import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import defaultImport from "node:tls";
 import legacyImport from "tls";
@@ -682,9 +683,33 @@ it("exposes matching TLS exporter output and the peer chain for the negotiated c
   }
 });
 
-it("gates TLS 1.2 session ID resumption on the async server callback", async () => {
+it("rejects a pre-TLS 1.2 ClientHello with a protocol version alert", async () => {
+  const { connect } = await import("node:net");
+  const server = legacyImport.createServer({ key: SERVER_KEY, cert: SERVER_CERT, minVersion: "TLSv1.2" });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  try {
+    const alert = await new Promise<Buffer>((resolve, reject) => {
+      const client = connect(port, "127.0.0.1");
+      const parts: Buffer[] = [];
+      client.on("error", reject);
+      client.on("data", bytes => parts.push(bytes));
+      client.on("end", () => resolve(Buffer.concat(parts)));
+      // TLS 1.1 version, random, empty session id, one cipher suite and null compression.
+      client.end(Buffer.from("160301002d010000290302" + "00".repeat(32) + "000002002f0100", "hex"));
+    });
+    expect(alert[0]).toBe(21);
+    expect([...alert.subarray(3)]).toEqual([0, 2, 2, 70]);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it("gates TLS 1.2 session ID resumption on both the async callback and session age", async () => {
+  assert.throws(() => legacyImport.createServer({ sessionTimeout: -1 }), { code: "ERR_OUT_OF_RANGE" });
+  assert.throws(() => legacyImport.createServer({ sessionTimeout: "1" as any }), { code: "ERR_INVALID_ARG_TYPE" });
   const secureOptions = constants.SSL_OP_NO_TICKET;
-  const server = legacyImport.createServer({ key: SERVER_KEY, cert: SERVER_CERT, secureOptions },
+  const server = legacyImport.createServer({ key: SERVER_KEY, cert: SERVER_CERT, secureOptions, sessionTimeout: 1 },
     peer => peer.end("ok"));
   const sessions = new Map<string, Buffer>();
   let invalid = false;
@@ -717,6 +742,10 @@ it("gates TLS 1.2 session ID resumption on the async server callback", async () 
     invalid = true;
     expect((await dial(first.session)).reused).toBe(false);
     expect(resumes).toBe(2);
+    invalid = false;
+    // Creation times on the wire have second precision. Cross two boundaries.
+    await new Promise(resolve => setTimeout(resolve, 2050));
+    expect((await dial(first.session)).reused).toBe(false);
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
   }

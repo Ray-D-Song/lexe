@@ -1,6 +1,7 @@
-(function (plainTypedArray, equalBytes) {
-  "use strict";
-
+"use strict";
+(function (plainTypedArray, equalBytes, failAssertion = function (AssertionError, obj) {
+  throw new AssertionError(obj);
+}) {
   const SINGLETON_KEY = Symbol.for("lexe.assert.singleton");
   if (Object.prototype.hasOwnProperty.call(globalThis, SINGLETON_KEY) && globalThis[SINGLETON_KEY]) {
     return globalThis[SINGLETON_KEY];
@@ -463,22 +464,28 @@
         stackStartFn = options.stackStartFunction} = options;
       super(comparisonMessage(actual, expected, operator, message));
       this.name = "AssertionError";
+      this.generatedMessage = generatedMessage;
       this.code = "ERR_ASSERTION";
       this.actual = actual;
       this.expected = expected;
       this.operator = operator;
-      this.generatedMessage = generatedMessage;
       // QuickJS records the Error heading during super(), before the
       // subclass has its name and code. The message can span many lines.
+      // Apply the limit after omitting the assertion implementation.
+      const filtered = typeof stackStartFn === "function" && typeof Error.captureStackTrace === "function";
+      if (filtered) Error.captureStackTrace(this, stackStartFn);
       const stack = String(this.stack);
-      const heading = this.message ? "Error: " + this.message : "Error";
+      const title = filtered ? this.name : "Error";
+      const heading = this.message ? title + ": " + this.message : title;
       const frames = (stack === heading ? "" : stack.startsWith(heading + "\n")
         ? stack.slice(heading.length + 1) : stack).split("\n");
-      while (frames.length && (frames[0].includes("(node:assert:") || /^\s*at (?:call|apply) \(native\)/.test(frames[0]))) {
-        if (operator === "rejects" && frames[0].includes("at rejects ")) break;
+      // Strip our synchronous helper calls. An awaiting outer assertion
+      // belongs to the caller and is part of the asynchronous stack.
+      while (frames.length && !/^\s*at async /.test(frames[0]) &&
+             (frames[0].includes("(node:assert:") || /^\s*at (?:call|apply) \(native\)/.test(frames[0]))) {
         frames.shift();
       }
-      if (stackStartFn?.name) {
+      if (!filtered && stackStartFn?.name) {
         const start = frames.findIndex(frame => frame.includes("at " + stackStartFn.name + " ("));
         if (start >= 0) frames.splice(0, start + 1);
       }
@@ -577,10 +584,11 @@
       // name) don't have a file to read. Ignore transparent test wrappers.
       const caller = String(stack).split("\n").find(line =>
         /^\s+at /.test(line) && !/\((?:node:assert|test):\d+:\d+\)$/.test(line));
-      const frame = caller && !/^\s+at <eval> /.test(caller) &&
-        /^\s+at (?:.*? \()?((?:\/|[A-Za-z]:[\\/]).+):(\d+):(\d+)\)?$/.exec(caller);
+      const frame = caller && !/^\s+at (?:<eval>|eval) /.test(caller) &&
+        /^\s+at (?:.*? \()?((?:file:\/\/|\/|[A-Za-z]:[\\/]).+):(\d+):(\d+)\)?$/.exec(caller);
       if (frame) {
-        const call = extractCall(frame[1], Number(frame[2]), Number(frame[3]));
+        const file = frame[1].startsWith("file:") ? require("node:url").fileURLToPath(frame[1]) : frame[1];
+        const call = extractCall(file, Number(frame[2]), Number(frame[3]));
         if (call) return "The expression evaluated to a falsy value:\n\n" + call + "\n";
       }
     } catch {}
@@ -597,7 +605,7 @@
   }
 
   function check(operator, matches) {
-    return function(actual, expected, message) {
+    return function compare(actual, expected, message) {
       if (arguments.length < 2) {
         const err = new TypeError('The "actual" and "expected" arguments must be specified');
         err.code = "ERR_MISSING_ARGS";
@@ -605,7 +613,7 @@
       }
       if (matches(actual, expected)) return;
       if (Error.isError(message)) throw message;
-      throw new AssertionError({ actual, expected, operator, message });
+      failAssertion(AssertionError, { actual, expected, operator, message, stackStartFn: compare });
     };
   }
 
@@ -779,15 +787,24 @@
   function doesNotMatch(value, regexp, message) { checkMatch(value, regexp, message, true); }
 
   function ifError(value) {
-    if (value !== null && value !== undefined) {
-      throw new AssertionError({
-        message: "ifError got unwanted exception: " + (typeof value?.message === "string"
-          ? value.message || value.constructor?.name || "" : inspect(value, {})),
-        actual: value,
-        expected: null,
-        operator: "ifError",
-      });
+    if (value === null || value === undefined) return;
+    const newErr = new AssertionError({
+      message: "ifError got unwanted exception: " + (typeof value?.message === "string"
+        ? value.message || value.constructor?.name || "" : inspect(value, {})),
+      actual: value,
+      expected: null,
+      operator: "ifError",
+      stackStartFn: ifError,
+    });
+    const stack = Object.getOwnPropertyDescriptor(Object(value), "stack")?.value;
+    if (typeof stack === "string" && typeof newErr.stack === "string") {
+      const original = stack.split("\n").filter(line => /^    at /.test(line));
+      const frames = newErr.stack.split("\n");
+      const common = frames.findIndex(line => original.includes(line));
+      if (common >= 0) frames.length = common;
+      newErr.stack = [...frames, ...original].join("\n");
     }
+    throw newErr;
   }
 
   class CallTracker {

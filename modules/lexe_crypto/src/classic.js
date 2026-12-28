@@ -489,6 +489,55 @@
   crypto.createDiffieHellman = function createDiffieHellman(...args) { return dh(...args); };
   crypto.createDiffieHellmanGroup = crypto.getDiffieHellman = function getDiffieHellman(name) { return group(name); };
   crypto.createECDH = function createECDH(curve) { return ecdh(curve); };
+  // Keep the native incremental digest on the Writable itself. In
+  // particular, end(chunk) has to update it before sign/verify returns.
+  const { sign, verify } = crypto;
+  for (const name of ["Sign", "Verify"]) {
+    const create = crypto["create" + name];
+    const Ctor = callable(name, (algorithm, options) => {
+      const instance = create(string("algorithm", algorithm));
+      const { Writable } = require("node:stream");
+      if (Object.getPrototypeOf(Ctor.prototype) !== Writable.prototype)
+        Object.setPrototypeOf(Ctor.prototype, Writable.prototype);
+      Writable.call(instance, options);
+      return instance;
+    });
+    crypto["create" + name] = function (algorithm, options) {
+      return new Ctor(algorithm, options);
+    };
+    const proto = Ctor.prototype;
+    const update = proto.update;
+    proto.update = function updateData(data, encoding) {
+      input("data", data);
+      return update.call(this, data, encoding);
+    };
+    proto._write = function _write(data, encoding, callback) {
+      this.update(data, encoding);
+      callback();
+    };
+  }
+  const streamVerify = crypto.Verify.prototype.verify;
+  crypto.Verify.prototype.verify = function verify(key, signature, encoding) {
+    if (typeof signature !== "string" && !ArrayBuffer.isView(signature) && !(signature instanceof ArrayBuffer))
+      throw invalidType("signature", "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView", signature);
+    return streamVerify.call(this, key, signature, encoding);
+  };
+  function checkSignInput(algorithm, data, callback) {
+    if (algorithm != null) string("algorithm", algorithm);
+    if (callback !== undefined) validateFunction(callback);
+    if (typeof data !== "string" && !ArrayBuffer.isView(data) && !(data instanceof ArrayBuffer))
+      throw invalidType("data", "an instance of Buffer, TypedArray, or DataView", data);
+  }
+  crypto.sign = function (algorithm, data, key, callback) {
+    checkSignInput(algorithm, data, callback);
+    return callback === undefined ? sign(algorithm, data, key) : sign(algorithm, data, key, callback);
+  };
+  crypto.verify = function (algorithm, data, key, signature, callback) {
+    checkSignInput(algorithm, data, callback);
+    if (!ArrayBuffer.isView(signature))
+      throw invalidType("signature", "an instance of Buffer, TypedArray, or DataView", signature);
+    return callback === undefined ? verify(algorithm, data, key, signature) : verify(algorithm, data, key, signature, callback);
+  };
   for (const ctor of [crypto.DiffieHellman, crypto.DiffieHellmanGroup, crypto.ECDH, crypto.Sign, crypto.Verify]) {
     const proto = ctor.prototype;
     for (const key of Object.getOwnPropertyNames(proto)) {

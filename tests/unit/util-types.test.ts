@@ -200,6 +200,20 @@ it("getCallSites returns call-site records", () => {
   for (const key of ["functionName", "scriptName", "lineNumber", "column"]) {
     expect(site).toHaveProperty(key);
   }
+  const format = Error.prepareStackTrace;
+  const limit = Error.stackTraceLimit;
+  try {
+    Error.stackTraceLimit = 0;
+    Error.prepareStackTrace = () => { throw new Error("unexpected formatter call"); };
+    const [raw] = util.getCallSites(1, { sourceMap: false });
+    expect(Object.getPrototypeOf(raw)).toBeNull();
+    expect(raw.scriptName).toContain("util-types.test.");
+    expect(raw.columnNumber).toBe(raw.column);
+    expect(raw.lineNumber).toBeGreaterThan(0);
+  } finally {
+    Error.prepareStackTrace = format;
+    Error.stackTraceLimit = limit;
+  }
 });
 
 it("aborted waits for abort, resists stopImmediatePropagation and never destroys the resource", async () => {

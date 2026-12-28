@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-const serviceConstructors = create(null);
+const serviceConstructors = { __proto__: null, Locale };
 const matchers = ["lookup", "best fit"];
 const widthStyles = ["long", "short", "narrow"];
 let available;

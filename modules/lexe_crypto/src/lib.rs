@@ -618,7 +618,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     subtle.set("decrypt", Func::from(Async(subtle_decrypt)))?;
     subtle.set("deriveKey", Func::from(Async(subtle_derive_key)))?;
     subtle.set("deriveBits", Func::from(Async(subtle_derive_bits)))?;
-    subtle.set("digest", Func::from(Async(subtle_digest)))?;
+    subtle.set("digest", Func::from(subtle_digest))?;
     subtle.set("encrypt", Func::from(Async(subtle_encrypt)))?;
     subtle.set("exportKey", Func::from(Async(subtle_export_key)))?;
     subtle.set("generateKey", Func::from(Async(subtle_generate_key)))?;

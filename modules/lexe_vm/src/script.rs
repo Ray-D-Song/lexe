@@ -479,7 +479,29 @@ fn compile_script_native<'js>(
     } else {
         let (ptr, _) = code_cstr.as_ptr_len();
         let compiled =
-            compile_global_bytecode(ctx, code_cstr.as_bytes(), ptr, &opts.filename, line_num)?;
+            match compile_global_bytecode(ctx, code_cstr.as_bytes(), ptr, &opts.filename, line_num)
+            {
+                Err(err) if err.is_exception() => {
+                    let thrown = ctx.catch();
+                    // displayErrors is a run option. Syntax errors always include the source.
+                    let format = ctx
+                        .userdata::<crate::errors::VmPrimordials>()
+                        .map(|primordials| primordials.format_script_error.clone());
+                    if let Some(format) = format {
+                        let _ = format.call::<_, ()>((
+                            &thrown,
+                            &code,
+                            &opts.filename,
+                            line_num,
+                            opts.column_offset,
+                            true,
+                            true,
+                        ));
+                    }
+                    return Err(ctx.throw(thrown));
+                },
+                result => result?,
+            };
         let rejected =
             cached.map(|data| !crate::cache::verify_portable_script(&meta_key, data, &compiled));
         (compiled, rejected)
@@ -584,33 +606,14 @@ pub fn install_script_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         ),
     )?;
     natives.set(
-        "runInNewContextNative",
-        rquickjs::prelude::Func::from(
-            |ctx: Ctx<'js>,
-             native: rquickjs::Class<'js, VmScriptNative<'js>>,
-             referencing: Value<'js>,
-             context_obj: Value<'js>,
-             options: Value<'js>|
-             -> Result<Value<'js>> {
-                let sb = create_context_with_prefix(
-                    &ctx,
-                    Some(context_obj),
-                    Some(options.clone()),
-                    "context",
-                )?;
-                let meta = lookup_context_meta(&ctx, &sb)?.ok_or(Error::Unknown)?;
-                native.borrow().eval_in_target(
-                    &ctx,
-                    meta.raw_ctx,
-                    meta.microtask_mode_after_eval,
-                    &referencing,
-                    Some(options),
-                )
-            },
-        ),
+        "newContext",
+        rquickjs::prelude::Func::from(|ctx: Ctx<'js>, context: Value<'js>, options: Value<'js>| {
+            create_context_with_prefix(&ctx, Some(context), Some(options), "context")
+        }),
     )?;
-
-    let install: Function<'js> = ctx.eval(
+    let mut eval = rquickjs::context::EvalOptions::default();
+    eval.filename = Some("node:vm".into());
+    let install: Function<'js> = ctx.eval_with_options(
         r#"((natives) => {
             const kNative = Symbol("vm_script_native");
             function Script(code, options) {
@@ -641,7 +644,7 @@ pub fn install_script_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 if (!this || !this[kNative]) {
                     throw new TypeError("this.runInContext is not a function");
                 }
-                return natives.runInNewContextNative(this[kNative], this, contextObject, options);
+                return this.runInContext(natives.newContext(contextObject, options), options);
             };
             Script.prototype.createCachedData = function createCachedData() {
                 if (!this || !this[kNative]) {
@@ -655,124 +658,45 @@ pub fn install_script_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             function createScript(code, options) {
                 return new Script(code, options);
             }
-            return { Script, createScript };
+            // A filename shorthand belongs to the module functions only.
+            function normalize(options) {
+                return typeof options === "string" ? { filename: options } : options;
+            }
+            function runInThisContext(code, options) {
+                options = normalize(options);
+                return createScript(code, options).runInThisContext(options);
+            }
+            function runInContext(code, context, options) {
+                options = normalize(options);
+                return createScript(code, options).runInContext(context, options);
+            }
+            function runInNewContext(code, context, options) {
+                options = normalize(options);
+                return createScript(code, options).runInNewContext(context, options);
+            }
+            return { Script, createScript, runInThisContext, runInContext, runInNewContext };
         })"#,
+        eval,
     )?;
 
     install.call((natives,))
 }
 
-pub fn run_in_this_context_js<'js>(
-    ctx: Ctx<'js>,
-    code: Opt<Value<'js>>,
-    options: Opt<Value<'js>>,
-) -> Result<Value<'js>> {
-    let code_val = code.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-    run_in_this_context_impl(ctx, code_val, options.0)
-}
-
-// A filename shorthand belongs to the three module functions. Script's
-// instance methods still require an options object when one is supplied.
-fn run_options<'js>(ctx: &Ctx<'js>, options: Option<Value<'js>>) -> Result<Option<Value<'js>>> {
-    if let Some(value) = options.as_ref().filter(|value| value.is_string()) {
-        let opts = Object::new(ctx.clone())?;
-        opts.set("filename", value.clone())?;
-        return Ok(Some(opts.into_value()));
-    }
-    Ok(options)
-}
-
-pub fn run_in_this_context_impl<'js>(
-    ctx: Ctx<'js>,
-    code: Value<'js>,
-    options: Option<Value<'js>>,
-) -> Result<Value<'js>> {
-    let options = run_options(&ctx, options)?;
-    let (native, _) = compile_script_native(&ctx, code, options.clone())?;
-    let ref_obj = Object::new(ctx.clone())?.into_value();
-    native.eval_in_target(&ctx, ctx.as_raw().as_ptr(), false, &ref_obj, options)
-}
-
-pub fn run_in_context_js<'js>(
-    ctx: Ctx<'js>,
-    code: Opt<Value<'js>>,
-    contextified_object: Opt<Value<'js>>,
-    options: Opt<Value<'js>>,
-) -> Result<Value<'js>> {
-    let code_val = code.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-    let ctx_val = contextified_object
-        .0
-        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-    run_in_context_impl(ctx, code_val, ctx_val, options.0)
-}
-
-pub fn run_in_context_impl<'js>(
-    ctx: Ctx<'js>,
-    code: Value<'js>,
-    contextified_object: Value<'js>,
-    options: Option<Value<'js>>,
-) -> Result<Value<'js>> {
-    let options = run_options(&ctx, options)?;
-    if !code.is_string() {
-        return Err(throw_invalid_arg_type(
-            &ctx,
-            "code",
-            "of type string",
-            &code,
-        ));
-    }
-    let meta = lookup_context_meta(&ctx, &contextified_object)?
-        .ok_or_else(|| invalid_context(&ctx, &contextified_object))?;
-    let (native, _) = compile_script_native(&ctx, code, options.clone())?;
-    let ref_obj = Object::new(ctx.clone())?.into_value();
-    native.eval_in_target(
-        &ctx,
-        meta.raw_ctx,
-        meta.microtask_mode_after_eval,
-        &ref_obj,
-        options,
-    )
-}
-
-pub fn run_in_new_context_js<'js>(
-    ctx: Ctx<'js>,
-    code: Opt<Value<'js>>,
-    context_object: Opt<Value<'js>>,
-    options: Opt<Value<'js>>,
-) -> Result<Value<'js>> {
-    let code_val = code.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-    run_in_new_context_impl(ctx, code_val, context_object.0, options.0)
-}
-
+#[cfg(test)]
 pub fn run_in_new_context_impl<'js>(
     ctx: Ctx<'js>,
     code: Value<'js>,
-    context_object: Option<Value<'js>>,
+    context: Option<Value<'js>>,
     options: Option<Value<'js>>,
 ) -> Result<Value<'js>> {
-    let options = run_options(&ctx, options)?;
-    let script_opts = parse_script_options(&ctx, options.clone())?;
-    let _ = validated_cstring(&ctx, "options.filename", &script_opts.filename)?;
-    // Validate `code` and `filename` cleanly before creating context?
-    if !code.is_string() {
-        return Err(throw_invalid_arg_type(
-            &ctx,
-            "code",
-            "of type string",
-            &code,
-        ));
-    }
-    let sb = create_context_with_prefix(&ctx, context_object, options.clone(), "context")?;
-    let meta = lookup_context_meta(&ctx, &sb)?.ok_or(Error::Unknown)?;
-    let (native, _) = compile_script_native(&ctx, code, options.clone())?;
-    let ref_obj = Object::new(ctx.clone())?.into_value();
-    native.eval_in_target(
-        &ctx,
-        meta.raw_ctx,
-        meta.microtask_mode_after_eval,
-        &ref_obj,
-        options,
-    )
+    let api = install_script_api(&ctx)?;
+    let run: Function = api.get("runInNewContext")?;
+    // Opt(None) omits an argument and shifts options into the sandbox slot.
+    run.call((
+        code,
+        context.unwrap_or_else(|| Value::new_undefined(ctx)),
+        Opt(options),
+    ))
 }
 
 pub fn compile_function_js<'js>(

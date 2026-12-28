@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 use lexe_utils::{object::ObjectExt, result::ResultExt};
-use rquickjs::{ArrayBuffer, Ctx, Result, Value};
+use rquickjs::{ArrayBuffer, Ctx, FromJs, Promise, Result, Value};
 
 use crate::{
     hash::HashAlgorithm,
@@ -9,11 +9,11 @@ use crate::{
     CRYPTO_PROVIDER,
 };
 
-pub async fn subtle_digest<'js>(
+pub fn subtle_digest<'js>(
     ctx: Ctx<'js>,
     algorithm: Value<'js>,
-    data: super::InputBytes,
-) -> Result<ArrayBuffer<'js>> {
+    data: Value<'js>,
+) -> Result<Promise<'js>> {
     let algorithm = if let Some(algorithm) = algorithm.as_string() {
         algorithm.to_string().or_throw(&ctx)?
     } else if algorithm.is_object() {
@@ -23,8 +23,17 @@ pub async fn subtle_digest<'js>(
     };
 
     let hash_algorithm = parse_hash(&ctx, &algorithm)?;
-    let bytes = digest(&hash_algorithm, &data.0);
-    ArrayBuffer::new(ctx, bytes)
+    // Algorithm conversion can run getters that modify or transfer data.
+    // Snapshot afterwards, still before returning control to the caller.
+    let bytes = if unsafe { rquickjs::qjs::JS_IsDetachedBufferSource(data.as_raw()) } {
+        Vec::new()
+    } else {
+        super::InputBytes::from_js(&ctx, data)?.0
+    };
+    let realm = ctx.clone();
+    Promise::wrap_future(&ctx, async move {
+        ArrayBuffer::new(realm, digest(&hash_algorithm, &bytes))
+    })
 }
 
 pub(super) fn parse_hash(ctx: &Ctx<'_>, algorithm: &str) -> Result<HashAlgorithm> {

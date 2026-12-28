@@ -1450,44 +1450,59 @@ fn throw_unhandled_error<'js>(
     args: &[Value<'js>],
 ) -> rquickjs::Error {
     let make_err: Result<Value<'js>> = (|| {
-        let helper: Function<'js> = ctx.eval(
-            r#"(function (hasArg, er) {
-  if (er instanceof Error) {
-    // Preserve error identity and leave caught stacks alone. The fatal
-    // diagnostic also needs the emission site, which may be in a later tick.
-    try {
-      const ctor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this), "constructor")?.value;
-      const name = typeof ctor === "function" && ctor.name;
-      const where = name ? " on " + name + " instance" : "";
-      const stack = new Error().stack;
-      Object.defineProperty(er, Symbol.for("lexe.unhandledErrorEvent"), {
-        configurable: true,
-        value: "\nEmitted 'error' event" + where + " at:\n" + (typeof stack === "string" ? stack.split("\n").slice(2).join("\n") : "")
-      });
-    } catch {}
-    return er;
-  }
-  let err;
-  if (hasArg) {
-    let stringified;
-    try {
-      stringified = require("node:util").inspect(er);
-    } catch (_) {
+        // Compile once per realm. A private WeakMap keeps the emission
+        // stack off the user's error object, including frozen errors.
+        const THROW_UNHANDLED: &str = r#"(function (host) {
+  const emitted = new WeakMap();
+  host.errorEmission = emitted.get.bind(emitted);
+  return function unhandled(hasArg, er) {
+    if (Error.isError(er)) {
       try {
-        stringified = String(er);
-      } catch {
-        stringified = typeof er;
-      }
+        const ctor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this), "constructor")?.value;
+        const name = typeof ctor === "function" && ctor.name;
+        const where = name && name !== "EventEmitter" ? " on " + name + " instance" : "";
+        const site = {};
+        Error.captureStackTrace(site, this.emit);
+        const stack = typeof site.stack === "string" ? site.stack.split("\n")
+          .filter(line => line.startsWith("    at ")).join("\n")
+          .replace(/^    at <anonymous> \((.*)\)$/gm, "    at $1") : "";
+        emitted.set(er, "\nEmitted 'error' event" + where + " at:\n" + stack);
+      } catch {}
+      throw er; // Unhandled 'error' event
     }
-    err = new Error("Unhandled error. (" + stringified + ")");
-    err.context = er;
-  } else {
-    err = new Error("Unhandled error. (undefined)");
-  }
-  err.code = "ERR_UNHANDLED_ERROR";
-  return err;
-})"#,
-        )?;
+    let err;
+    if (hasArg) {
+      let stringified;
+      try {
+        stringified = require("node:util").inspect(er);
+      } catch (_) {
+        try {
+          stringified = String(er);
+        } catch {
+          stringified = typeof er;
+        }
+      }
+      err = new Error("Unhandled error. (" + stringified + ")");
+      err.context = er;
+    } else {
+      err = new Error("Unhandled error. (undefined)");
+    }
+    err.code = "ERR_UNHANDLED_ERROR";
+    return err;
+  };
+})"#;
+        let host = lexe_utils::ctx::host_data(ctx)?;
+        let helper: Function<'js> = if let Some(f) = host.get("throwUnhandled")? {
+            f
+        } else {
+            let mut options = rquickjs::context::EvalOptions::default();
+            options.filename = Some("node:events".into());
+            lexe_utils::ctx::register_builtin_source(ctx, "node:events", THROW_UNHANDLED)?;
+            let install: Function = ctx.eval_with_options(THROW_UNHANDLED, options)?;
+            let helper: Function = install.call((host.clone(),))?;
+            host.set("throwUnhandled", helper.clone())?;
+            helper
+        };
         match args.first() {
             Some(arg) => helper.call((This(emitter.clone()), true, arg.clone())),
             None => helper.call((false, rquickjs::Undefined)),

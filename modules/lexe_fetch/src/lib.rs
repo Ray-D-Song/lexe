@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 pub use self::security::{get_allow_list, get_deny_list, set_allow_list, set_deny_list};
 use self::{form_data::FormData, headers::Headers, request::Request, response::Response};
-use lexe_buffer::Blob;
 use lexe_utils::{
     class::{enumerable_members, enumerable_members_except, CustomInspectExtension, Enumerable},
     primordials::{BasePrimordials, Primordial},
@@ -24,7 +23,6 @@ const MIME_TYPE_FORM_URLENCODED: &str = "application/x-www-form-urlencoded;chars
 const MIME_TYPE_TEXT: &str = "text/plain;charset=UTF-8";
 const MIME_TYPE_JSON: &str = "application/json";
 const MIME_TYPE_FORM_DATA: &str = "multipart/form-data; boundary=";
-const MIME_TYPE_OCTET_STREAM: &str = "application/octet-stream";
 
 /// An internal, immutable capability used by consumers that need to verify a
 /// native `Response` brand without trusting the mutable JS `Response`
@@ -73,6 +71,20 @@ pub fn init(ctx: &Ctx) -> Result<()> {
             }
         }
     }
+    // rquickjs constructors also accept ordinary calls. Preserve the
+    // construction path and new.target, but enforce the Web IDL call rule.
+    ctx.eval::<(), _>(
+        r#"(() => {
+        for (const name of ["Request", "Response"]) {
+            const ctor = globalThis[name];
+            const strict = new Proxy(ctor, {
+                apply() { throw new TypeError(name + " constructor requires new"); }
+            });
+            ctor.prototype.constructor = strict;
+            globalThis[name] = strict;
+        }
+    })()"#,
+    )?;
     globals.prop(
         RESPONSE_BRAND_CHECK_KEY,
         Func::from(has_native_response_brand),

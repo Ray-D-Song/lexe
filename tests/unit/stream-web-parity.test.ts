@@ -213,6 +213,16 @@ describe("TransformStream spec compliance", () => {
 });
 
 describe("pipeTo, pipeThrough, and ReadableStream.from parity", () => {
+  it("rejects cancel asynchronously for a non-callable iterator return", async () => {
+    const stream = ReadableStream.from({
+      [Symbol.asyncIterator]() {
+        return { next() { return Promise.resolve({ done: true }); }, return: 42 };
+      },
+    } as any);
+    const result = stream.cancel();
+    await assert.rejects(result, TypeError);
+  });
+
   it("validates pipeTo arguments before locks and supports null/undefined options", async () => {
     const log: string[] = [];
     const rs = new ReadableStream();

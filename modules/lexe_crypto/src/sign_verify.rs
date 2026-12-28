@@ -3,19 +3,37 @@
 
 //! Node-compatible `Sign`, `Verify`, `createSign`, and `createVerify`.
 
-use lexe_utils::result::ResultExt;
 use rquickjs::{
     class::Trace, function::Opt, prelude::This, Class, Ctx, Exception, JsLifetime, Result, Value,
 };
 
 use crate::{
     classic::{
-        parse_sign_digest_algorithm, parse_sign_verify_key, sign_material_bytes,
+        parse_sign_digest_algorithm, parse_sign_verify_key, sign_error, sign_material_bytes,
         verify_material_bytes,
     },
     hash::HashAlgorithm,
-    key_object::{encode_bytes_to_output, optional_encoding, value_to_bytes_with_encoding},
+    key_object::{
+        encode_bytes_to_output, optional_encoding, throw_code_error, value_to_bytes_with_encoding,
+        KeyMaterial,
+    },
 };
+
+// EdDSA takes the complete message and has no streaming digest mode.
+fn check_stream_key(ctx: &Ctx<'_>, material: &KeyMaterial) -> Result<()> {
+    match material {
+        KeyMaterial::Ed25519Private(_)
+        | KeyMaterial::Ed25519Public(_)
+        | KeyMaterial::Ed448Private(_)
+        | KeyMaterial::Ed448Public(_) => throw_code_error(
+            ctx,
+            "Error",
+            "ERR_CRYPTO_UNSUPPORTED_OPERATION",
+            "Unsupported crypto operation",
+        ),
+        _ => Ok(()),
+    }
+}
 
 #[derive(Trace, JsLifetime)]
 #[rquickjs::class]
@@ -73,6 +91,7 @@ impl Sign {
             return Err(Exception::throw_message(&ctx, "Sign already finalized"));
         }
         let parsed = parse_sign_verify_key(&ctx, private_key, true)?;
+        check_stream_key(&ctx, &parsed.key.material)?;
         let out_enc = optional_encoding(&ctx, output_format.0)?;
         let sig = sign_material_bytes(
             &parsed.key.material,
@@ -82,7 +101,7 @@ impl Sign {
             parsed.salt_length,
             parsed.dsa_encoding,
         )
-        .or_throw(&ctx)?;
+        .map_err(|e| sign_error(&ctx, e))?;
         self.finalized = true;
         self.data.clear();
         encode_bytes_to_output(&ctx, sig, out_enc.as_deref())
@@ -147,6 +166,7 @@ impl Verify {
             return Err(Exception::throw_message(&ctx, "Verify already finalized"));
         }
         let parsed = parse_sign_verify_key(&ctx, object, false)?;
+        check_stream_key(&ctx, &parsed.key.material)?;
         let sig_enc = optional_encoding(&ctx, signature_format.0)?;
         let sig_bytes =
             value_to_bytes_with_encoding(&ctx, &signature, sig_enc.as_deref(), "signature")?;
@@ -159,7 +179,7 @@ impl Verify {
             parsed.salt_length,
             parsed.dsa_encoding,
         )
-        .or_throw(&ctx)?;
+        .map_err(|e| sign_error(&ctx, e))?;
         self.finalized = true;
         self.data.clear();
         Ok(valid)

@@ -837,7 +837,9 @@ pub fn init<'js>(ctx: &Ctx<'js>) -> Result<()> {
     let native_clear = Function::new(ctx.clone(), clear_timeout_interval)?;
     let native_queue_microtask = Function::new(ctx.clone(), queue_microtask)?;
 
-    let install: Function = ctx.eval(INSTALL_TIMER_WRAPPERS_JS)?;
+    let mut timer_options = rquickjs::context::EvalOptions::default();
+    timer_options.filename = Some("node:internal/timers".into());
+    let install: Function = ctx.eval_with_options(INSTALL_TIMER_WRAPPERS_JS, timer_options)?;
     let options = Object::new(ctx.clone())?;
     options.set("validators", lexe_utils::error::validators(ctx)?)?;
     options.set("timeoutProto", Class::<TimerHandle>::prototype(ctx)?)?;

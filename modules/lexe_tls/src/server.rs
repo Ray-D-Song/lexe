@@ -25,6 +25,7 @@ mod callbacks;
 #[rquickjs::class]
 pub struct Server<'js> {
     handshake_timeout: Option<Duration>,
+    session_timeout: u32,
     context: Arc<SecureContext>,
     sni_registry: Arc<RwLock<SniRegistry>>,
     sni_callback: Option<Function<'js>>,
@@ -61,6 +62,10 @@ impl<'js> Server<'js> {
             .unwrap_or(120000);
         Ok(Self {
             handshake_timeout: (ms != 0).then(|| Duration::from_millis(ms)),
+            session_timeout: options
+                .get::<_, Option<u32>>("sessionTimeout")?
+                .filter(|&seconds| seconds != 0)
+                .unwrap_or(crate::backend::DEFAULT_SESSION_TIMEOUT),
             context: Arc::new(context),
             sni_registry: Default::default(),
             sni_callback: options.get("SNICallback")?,
@@ -212,6 +217,7 @@ impl<'js> Server<'js> {
             sni_callback,
             alpn_callback,
             shared_state,
+            session_timeout,
             request_cert,
             reject_unauthorized,
             context,
@@ -393,6 +399,7 @@ impl<'js> Server<'js> {
                             request_cert,
                             reject_unauthorized,
                             timeout: handshake_timeout,
+                            session_timeout,
                             sni_registry,
                             selected_local_cert: selected_local_cert.clone(),
                             server_state: Some(shared_state),
@@ -409,6 +416,7 @@ impl<'js> Server<'js> {
                 request_cert,
                 reject_unauthorized,
                 timeout: handshake_timeout,
+                session_timeout,
                 sni_registry,
                 selected_local_cert: selected_local_cert.clone(),
                 server_state: Some(shared_state),
@@ -428,6 +436,7 @@ impl<'js> Server<'js> {
                 request_cert,
                 reject_unauthorized,
                 timeout: handshake_timeout,
+                session_timeout,
                 sni_registry,
                 selected_local_cert: selected_local_cert.clone(),
                 server_state: Some(shared_state),

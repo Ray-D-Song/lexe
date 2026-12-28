@@ -23,6 +23,10 @@ pub fn expose(builder: ModuleBuilder) -> ModuleBuilder {
         });
     builder
         .with_module(ModuleInfo {
+            name: "internal/errors",
+            module: InternalErrors,
+        })
+        .with_module(ModuleInfo {
             name: "internal/options",
             module: InternalOptions,
         })
@@ -38,6 +42,35 @@ pub fn expose(builder: ModuleBuilder) -> ModuleBuilder {
             name: "internal/test/binding",
             module: TestBinding,
         })
+}
+
+struct InternalErrors;
+
+impl ModuleDef for InternalErrors {
+    fn declare(declare: &Declarations) -> Result<()> {
+        declare.declare("aggregateTwoErrors")?;
+        declare.declare("default")?;
+        Ok(())
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+        let combine: Function = ctx.eval(
+            r#"(function aggregateTwoErrors(inner, outer) {
+            if (!inner || !outer || inner === outer) return outer || inner;
+            if (Array.isArray(outer.errors)) {
+                outer.errors.push(inner);
+                return outer;
+            }
+            const combined = new AggregateError([outer, inner], outer.message);
+            combined.code = outer.code;
+            Error.captureStackTrace(combined, aggregateTwoErrors);
+            return combined;
+        })"#,
+        )?;
+        export_default(ctx, exports, |object| {
+            object.set("aggregateTwoErrors", combine)
+        })
+    }
 }
 
 #[cfg(feature = "base")]

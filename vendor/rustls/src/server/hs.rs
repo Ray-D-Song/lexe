@@ -373,11 +373,6 @@ impl ExpectClientHello {
             } else {
                 ProtocolVersion::TLSv1_2
             }
-        } else if u16::from(client_hello.client_version) < u16::from(ProtocolVersion::TLSv1_2) {
-            return Err(cx.common.send_fatal_alert(
-                AlertDescription::ProtocolVersion,
-                PeerIncompatible::Tls12NotOffered,
-            ));
         } else if !tls12_enabled && tls13_enabled {
             return Err(cx.common.send_fatal_alert(
                 AlertDescription::ProtocolVersion,
@@ -754,6 +749,17 @@ pub(super) fn process_client_hello<'m>(
         cx.data.sni = Some(sni.clone());
     } else if cx.data.sni != sni {
         return Err(PeerMisbehaved::ServerNameDifferedOnRetry.into());
+    }
+
+    // Version negotiation precedes the TLS 1.2 signature extension check.
+    // Even a lazy acceptor knows it cannot accept a pre-TLS 1.2 ClientHello.
+    if client_hello.supported_versions.is_none()
+        && u16::from(client_hello.client_version) < u16::from(ProtocolVersion::TLSv1_2)
+    {
+        return Err(cx.common.send_fatal_alert(
+            AlertDescription::ProtocolVersion,
+            PeerIncompatible::Tls12NotOffered,
+        ));
     }
 
     let sig_schemes = client_hello

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
-import { Transform } from "node:stream";
+import { Transform, Writable } from "node:stream";
 import defaultCrypto, {
   DiffieHellman,
   DiffieHellmanGroup,
@@ -556,6 +556,45 @@ describe("crypto classic & KeyObject & X509", () => {
     expect(v.update("hello world").verify(RSA_PUB_PEM, sig, "base64")).toBe(true);
   });
 
+  it("streams signing input and reports the original key and option errors", async () => {
+    const signer = createSign("sha256");
+    const verifier = createVerify("sha256");
+    for (const stream of [signer, verifier]) {
+      assert(stream instanceof Writable);
+      stream.write("one");
+      await new Promise<void>(resolve => stream.end("two", resolve));
+    }
+    assert(verifier.verify(RSA_PUB_PEM, signer.sign(RSA_PRIV_PEM)));
+    const invalid = { code: "ERR_INVALID_ARG_VALUE", name: "TypeError" };
+    for (const options of [{ padding: null }, { saltLength: 2 ** 31 }, { dsaEncoding: "bad" }]) {
+      assert.throws(() => createSign("sha256").sign({ key: RSA_PRIV_PEM, ...options } as any), invalid);
+      assert.throws(() => createVerify("sha256").verify({ key: RSA_PUB_PEM, ...options } as any, Buffer.alloc(0)), invalid);
+    }
+    assert.throws(() => sign("sha256", Buffer.alloc(0), { key: "", format: "jwk" } as any),
+      { code: "ERR_INVALID_ARG_TYPE", message: /key\.key/ });
+    const malformed = "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----";
+    assert.throws(() => createSign("sha256").sign(malformed),
+      { library: "DECODER routines", code: "ERR_OSSL_UNSUPPORTED", reason: "unsupported" });
+    const marker = new Error("library setter");
+    const previous = Object.getOwnPropertyDescriptor(Object.prototype, "library");
+    let thrown;
+    try {
+      Object.defineProperty(Object.prototype, "library", { configurable: true, set() { throw marker; } });
+      createSign("sha256").sign(malformed);
+    } catch (err) {
+      thrown = err;
+    } finally {
+      if (previous) Object.defineProperty(Object.prototype, "library", previous);
+      else Reflect.deleteProperty(Object.prototype, "library");
+    }
+    assert.strictEqual(thrown, marker);
+    assert.throws(() => createSign("sha256").sign({ key: RSA_PRIV_PEM, padding: constants.RSA_PKCS1_OAEP_PADDING }),
+      { code: "ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE" });
+    const ed = generateKeyPairSync("ed25519");
+    assert.throws(() => createSign("sha256").update("one").sign(ed.privateKey),
+      { code: "ERR_CRYPTO_UNSUPPORTED_OPERATION" });
+  });
+
   it("supports pbkdf2/pbkdf2Sync and scrypt/scryptSync", async () => {
     // RFC 6070 vector 1
     const derived = pbkdf2Sync("password", "salt", 1, 20, "sha1");
@@ -592,9 +631,31 @@ describe("crypto classic & KeyObject & X509", () => {
     }));
   });
 
+  it("verifies an OpenSSL signature with different message and MGF1 digests", () => {
+    // Node v24.3.0's rsa_pss_{public,private}_2048_sha512_sha256_20 fixture, salt length 32.
+    const key = createPublicKey(`-----BEGIN PUBLIC KEY-----
+MIIBTTA4BgkqhkiG9w0BAQowK6ANMAsGCWCGSAFlAwQCA6EaMBgGCSqGSIb3DQEB
+CDALBglghkgBZQMEAgEDggEPADCCAQoCggEBALzPTYDAg6suXao+VGtnGXHOM1a/
+nwhd+G2Z+tzgXmBvEUySjN49+pTv8mprXw3LQ4W/O2+OQkuoqRK/CeeyPVheeUzZ
+4LJ+hjaV4MAHtHhV1JyqJ7qpxhAu8fK975AIPfTwSoQLRXOaE2mmQwBSjM3OXSAv
+ydGPpMYaowjzSNMnUIGZiga5mIzPXL2zmIEUC9dBq1niflx5NhN93p3WhfuHcI4M
+q8yJ7f5ejk5Igi/BefSf4bZNRj67vQU+sOcjkv7x+quhQ+ros1C1c58rXZR44J61
+WhyZrKlY62EGvTgGY/Rga03pQVr0PW+vhQR1BRwafB0qfNpVgmU4T63Gf0MCAwEA
+AQ==
+-----END PUBLIC KEY-----`);
+    const signature = Buffer.from(
+      "saxccLP4aSZNpHRKhHxvKREiD3yB8XXxI6T55lIBA0/2ynKiCvO2a9ImUj7B9NrpSh2YNMkE34Yl8IYgoP/48kq3" +
+      "wNgpvZ4gO8pB08UKXro8koKDgUCvYyrtkttKtSRNNmNzvmRwpleotiImTaobnxnLjtlikKG/m/J2x3VjGe0KU9QE" +
+      "VfCvSRQheECT0MjlLNOp9SoNyaU0V1z78QMHlMszPTlM5cEzE+7DRTxr6vJmS3/kBR11NIYsmvovueXPhPUPq43q" +
+      "TOy6X0ZvUNFybSQYn4+drB8DQLOIxymwqWmbdNlJQEaQY7WObhcoKcazmYmN6BpKgNLNWSFvOGIyhQ==", "base64");
+    const options = { key, saltLength: 32 };
+    assert(verify("sha512", Buffer.from("sign / verify"), options, signature));
+    assert(!verify("sha512", Buffer.from("different"), options, signature));
+  });
+
   it("preserves RSA-PSS restrictions across DER, public derivation and worker cloning", async () => {
     const options = {
-      modulusLength: 2048, hashAlgorithm: "sha256", mgf1HashAlgorithm: "sha256", saltLength: 24,
+      modulusLength: 2048, hashAlgorithm: "sha256", mgf1HashAlgorithm: "sha384", saltLength: 24,
     };
     // Node validates saltLength as an integer. Some declarations use string.
     const generate = generateKeyPairSync as (type: "rsa-pss", opts: typeof options) => {
@@ -604,6 +665,7 @@ describe("crypto classic & KeyObject & X509", () => {
     const imported = createPrivateKey({ key: privateKey.export({ type: "pkcs8", format: "der" }), type: "pkcs8", format: "der" });
     const pub = createPublicKey(imported);
     assert.equal(pub.asymmetricKeyDetails?.saltLength, 24);
+    assert.equal(pub.asymmetricKeyDetails?.mgf1HashAlgorithm, "sha384");
     assert.equal(pub.asymmetricKeyType, "rsa-pss");
     const data = Buffer.from("pss");
     const signature = sign("sha256", data, { key: imported, saltLength: 32 });

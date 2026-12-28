@@ -21,7 +21,7 @@ use rquickjs::{
 
 const MAGIC: &[u8; 4] = b"LXCC";
 // Bytecode opcodes and first-line CJS location metadata changed together.
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 pub(super) const CJS_PREFIX: &str =
     "(function (exports, require, module, __filename, __dirname) { ";
 const KIND_CJS: u8 = 1;
@@ -679,6 +679,14 @@ pub fn declare_user_esm<'js>(ctx: &Ctx<'js>, name: &str, source: &[u8]) -> Resul
     let raw = ctx.as_raw().as_ptr();
     unsafe {
         qjs::JS_SetNextModuleScope(raw, if hint { 2 } else { 1 });
+        // The display URL must not change resolution or the module cache key.
+        if std::path::Path::new(name).is_absolute() {
+            let url = super::resolver::path_or_url_to_file_url(name);
+            if qjs::JS_SetNextModuleURL(raw, url.as_ptr().cast(), url.len() as qjs::size_t) < 0 {
+                qjs::JS_SetNextModuleScope(raw, 0);
+                return Err(rquickjs::Error::Exception);
+            }
+        }
     }
     let _event = lexe_utils::trace_events::script("V8.ScriptCompiler", name, source.len());
     let module = Module::declare(ctx.clone(), name, source);

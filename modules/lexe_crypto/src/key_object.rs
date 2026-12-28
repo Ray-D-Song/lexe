@@ -897,31 +897,26 @@ fn parse_key_input_spec<'js>(
         } else {
             None
         };
-        let inner: Value = obj.get("key").map_err(|_| {
-            Exception::throw_type(
-                ctx,
-                "The \"key\" property is required on key options object",
-            )
-        })?;
+        let inner: Value = obj.get("key")?;
         if let Ok(ko) = Class::<KeyObject>::from_js(ctx, inner.clone()) {
             return Ok(KeyInputSpec::Handle(ko));
         }
-        if inner.is_undefined() || inner.is_null() {
-            return Err(Exception::throw_type(
-                ctx,
-                "The \"key\" property is required on key options object",
-            ));
-        }
         if format.as_deref() == Some("jwk") {
-            let Some(jwk_obj) = inner.into_object() else {
+            if inner.is_function() || inner.is_array() || !inner.is_object() {
                 return throw_code_error(
                     ctx,
                     "TypeError",
                     "ERR_INVALID_ARG_TYPE",
                     "The \"key.key\" property must be of type object",
                 );
-            };
-            return Ok(KeyInputSpec::Jwk(jwk_obj));
+            }
+            return Ok(KeyInputSpec::Jwk(inner.into_object().unwrap()));
+        }
+        if inner.is_undefined() || inner.is_null() {
+            return throw_code_error(
+                ctx, "TypeError", "ERR_INVALID_ARG_TYPE",
+                "The \"key.key\" property must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, or CryptoKey",
+            );
         }
         let bytes = value_to_bytes_with_encoding(ctx, &inner, enc.as_deref(), "options.key")?;
         return Ok(KeyInputSpec::Bytes {
@@ -951,11 +946,29 @@ fn decrypt_pkcs8_der(
     parse_pkcs8_private_der(doc.as_bytes())
 }
 
+// OpenSSL can export an EC PARAMETERS block before a SEC1 key. Select
+// the key block for both imports. The key must still identify its curve.
+fn skip_ec_parameters(bytes: &[u8]) -> &[u8] {
+    const END: &str = "-----END EC PARAMETERS-----";
+    if bytes.starts_with(b"-----BEGIN EC PARAMETERS-----") {
+        if let Ok(pem) = std::str::from_utf8(bytes) {
+            if let Some((_, key)) = pem.split_once(END) {
+                let key = key.trim_start();
+                if key.starts_with("-----BEGIN EC PRIVATE KEY-----") {
+                    return key.as_bytes();
+                }
+            }
+        }
+    }
+    bytes
+}
+
 fn parse_private_pem_or_der(
     bytes: &[u8],
     ty: Option<&str>,
     passphrase: Option<&[u8]>,
 ) -> std::result::Result<KeyMaterial, String> {
+    let bytes = skip_ec_parameters(bytes);
     if looks_like_pem(bytes) {
         if passphrase.is_some_and(|p| p.len() > 1024) {
             return Err("bad password read".into());
@@ -1010,19 +1023,42 @@ fn dsa_details(obj: &Object<'_>, key: &dsa::VerifyingKey) -> Result<()> {
     obj.set("divisorLength", key.components().q().bit_width())
 }
 
+// These public error fields use ordinary property assignment in Node.
+pub(crate) fn openssl_error(
+    ctx: &Ctx<'_>,
+    number: &str,
+    library: &str,
+    reason: &str,
+    code: &str,
+) -> rquickjs::Error {
+    let error =
+        Exception::from_message(ctx.clone(), &format!("error:{number}:{library}::{reason}"))
+            .and_then(|error| {
+                let obj = error.as_object();
+                obj.set("library", library)?;
+                obj.set("reason", reason)?;
+                obj.set("code", code)?;
+                Ok(error)
+            });
+    match error {
+        Ok(error) => error.throw(),
+        Err(thrown) => thrown,
+    }
+}
+
 fn key_import_error(ctx: &Ctx<'_>, message: String) -> rquickjs::Error {
-    if message.starts_with("Invalid PKCS#1 RSA private key:")
+    if message.starts_with("Invalid PEM private key:")
+        || message.starts_with("Invalid PKCS#1 RSA private key:")
         || message.starts_with("Invalid RSA private key:")
         || message.starts_with("Invalid SEC1 EC private key:")
     {
-        let err = Exception::throw_message(ctx, "error:1E08010C:DECODER routines::unsupported");
-        let _ = lexe_utils::error::with_code(ctx, err, "ERR_OSSL_UNSUPPORTED");
-        let val = ctx.catch();
-        if let Some(obj) = val.as_object() {
-            let _ = obj.set("library", "DECODER routines");
-            let _ = obj.set("reason", "unsupported");
-        }
-        return ctx.throw(val);
+        return openssl_error(
+            ctx,
+            "1E08010C",
+            "DECODER routines",
+            "unsupported",
+            "ERR_OSSL_UNSUPPORTED",
+        );
     }
     if message == "Missing passphrase for encrypted private key" {
         let err = Exception::throw_message(
@@ -1047,6 +1083,7 @@ fn parse_public_pem_or_der(
     ty: Option<&str>,
     passphrase: Option<&[u8]>,
 ) -> std::result::Result<KeyMaterial, String> {
+    let bytes = skip_ec_parameters(bytes);
     if looks_like_pem(bytes) {
         if der::pem::decode_label(bytes).is_ok_and(|label| label.ends_with("PRIVATE KEY")) {
             let private = parse_private_pem_or_der(bytes, ty, passphrase)?;

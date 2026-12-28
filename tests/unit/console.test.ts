@@ -14,12 +14,12 @@ it("keeps CI pipes plain and honors FORCE_COLOR even for redirected output", asy
     delete process.env.FORCE_COLOR;
     console.log(0, false, styleText("red", "ok"));
     process.env.FORCE_COLOR = "1";
-    console.log(1);
+    console.log(123, "foo", { bar: "baz" });
     process.env.FORCE_COLOR = "0";
     console.log(null);
   `]);
   expect(result.code).toBe(0);
-  expect(result.stdout).toBe("0 false ok\n\u001b[33m1\u001b[39m\nnull\n");
+  expect(result.stdout).toBe("0 false ok\n\u001b[33m123\u001b[39m foo { bar: \u001b[32m'baz'\u001b[39m }\nnull\n");
 });
 
 it("node:console should be the same as console", () => {

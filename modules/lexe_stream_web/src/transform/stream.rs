@@ -38,6 +38,25 @@ pub(crate) struct TransformStream<'js> {
 
 pub(crate) type TransformStreamClass<'js> = Class<'js, TransformStream<'js>>;
 
+impl<'js> TransformStream<'js> {
+    pub(crate) fn identity(
+        ctx: Ctx<'js>,
+    ) -> Result<crate::readable_writable_pair::ReadableWritablePair<'js>> {
+        let transform = Self::new(ctx, Opt(None), Opt(None), Opt(None))?;
+        let transform = transform.borrow();
+        Ok(crate::readable_writable_pair::ReadableWritablePair {
+            readable: transform
+                .readable
+                .clone()
+                .expect("transform is initialized"),
+            writable: transform
+                .writable
+                .clone()
+                .expect("transform is initialized"),
+        })
+    }
+}
+
 #[rquickjs::methods(rename_all = "camelCase")]
 impl<'js> TransformStream<'js> {
     #[qjs(constructor)]

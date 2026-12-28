@@ -1,6 +1,21 @@
 import { getEventListeners } from "node:events";
 
 describe("DOM Events", () => {
+  it("reads passive on add even for a null listener and skips options on its removal", () => {
+    const target = new EventTarget();
+    const accessed: string[] = [];
+    const options = {
+      get capture() { accessed.push("capture"); return false; },
+      get passive() { accessed.push("passive"); return false; },
+      get unknown() { throw new Error("unrelated option"); },
+    };
+    target.addEventListener("event", null, options);
+    expect(accessed).toEqual(["capture", "passive"]);
+    accessed.length = 0;
+    target.removeEventListener("event", null, options);
+    expect(accessed).toEqual([]);
+  });
+
   it("trusts only the abort event dispatched by the runtime", () => {
     const controller = new AbortController();
     const trust: boolean[] = [];

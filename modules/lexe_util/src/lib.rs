@@ -397,7 +397,7 @@ fn get_or_create_types_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 /// `getSystemErrorName`/`getSystemErrorMessage` reject non-negative codes with
 /// `ERR_OUT_OF_RANGE`; `MIMEType` lowercases type/subtype but keeps parameter
 /// case, and `toString()` drops the space after `;`.
-const UTIL_EXTRAS_JS: &str = r#"(function (validators) {
+const UTIL_EXTRAS_JS: &str = r#"(function (validators, captureSites) {
   "use strict";
   const {invalidType,outOfRange}=validators;
 
@@ -692,42 +692,23 @@ const UTIL_EXTRAS_JS: &str = r#"(function (validators) {
       throw invalidType("options","of type object",options);
     if(options?.sourceMap !== undefined && typeof options.sourceMap !== "boolean")
       throw invalidType("options.sourceMap","of type boolean",options.sourceMap);
-    const limit=Math.trunc(frames);
-    const previousLimit = Error.stackTraceLimit;
-    Error.stackTraceLimit = limit + 2;
-    // Capture a plain stack rather than using `captureStackTrace(holder, fn)`:
-    // the filtered form trims everything up to `fn`, and since this helper is
-    // the innermost frame it would leave nothing at all.
-    let stack;
-    try { stack = new Error().stack || ""; } finally { Error.stackTraceLimit = previousLimit; }
-    const sites = [];
-    const lines = stack.split("\n");
-    for (let i = 1; i < lines.length; i++) {
-      const line = lines[i];
-      const match = /^\s*at\s+(?:(.*?)\s+\()?(.*?):(\d+):(\d+)\)?$/.exec(line);
-      if (!match) continue;
-      // Skip this helper's own frame.
-      if (match[1] === "getCallSites" || match[1] === "getCallSite") continue;
-      let scriptName = match[2];
-      let lineNumber = Number(match[3]);
-      let column = Number(match[4]);
-      if ((options?.sourceMap ?? process.sourceMapsEnabled) && !/^(?:lexe:|node:|\[eval\])/.test(scriptName)) {
-        const origin = process.getBuiltinModule("module")?.findSourceMap(scriptName)?.findOrigin(lineNumber, column);
-        if (origin?.fileName) {
-          scriptName = origin.fileName.startsWith("file:") ? process.getBuiltinModule("url").fileURLToPath(origin.fileName) : origin.fileName;
-          lineNumber = origin.lineNumber;
-          column = origin.columnNumber;
+    const sites = captureSites(getCallSites, Math.trunc(frames));
+    if (options?.sourceMap ?? process.sourceMapsEnabled) {
+      const { findSourceMap } = process.getBuiltinModule("module");
+      for (let i = 0; i < sites.length; i++) {
+        const { scriptName, lineNumber, columnNumber } = sites[i];
+        const entry = findSourceMap(scriptName)?.findEntry(lineNumber - 1, columnNumber - 1);
+        if (entry?.originalSource) {
+          sites[i] = {
+            __proto__: null,
+            functionName: entry.name ?? "",
+            scriptName: entry.originalSource,
+            lineNumber: entry.originalLine + 1,
+            column: entry.originalColumn + 1,
+            columnNumber: entry.originalColumn + 1,
+          };
         }
       }
-      sites.push({
-        functionName: match[1] || "<anonymous>",
-        scriptName,
-        scriptId: "0",
-        lineNumber,
-        column,
-        columnNumber: column,
-      });
-      if (sites.length >= limit) break;
     }
     return sites;
   }
@@ -929,16 +910,10 @@ const UTIL_EXTRAS_JS: &str = r#"(function (validators) {
 /// Node hangs these off the `inspect` function object, and code reads them
 /// directly (`util.inspect.colors.green[0]`, `defaultOptions.depth`).
 fn attach_inspect_metadata<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result<()> {
-    let inspect: Function = default.get("inspect")?;
+    let inspect: Object = default.get("inspect")?;
+    default.set("styleText", create_style_text(ctx, inspect.clone())?)?;
     let install: Function = ctx.eval(
         r#"(function (inspect, validators) {
-  // ANSI open/close pairs, matching Node's names and codes.
-  const colors = {
-    bold: [1, 22], italic: [3, 23], underline: [4, 24], inverse: [7, 27],
-    white: [37, 39], grey: [90, 39], black: [30, 39], blue: [34, 39],
-    cyan: [36, 39], green: [32, 39], magenta: [35, 39], red: [31, 39],
-    yellow: [33, 39],
-  };
   // Node's default type-to-colour mapping.
   const styles = {
     special: "cyan", number: "yellow", bigint: "yellow", boolean: "yellow",
@@ -963,7 +938,7 @@ fn attach_inspect_metadata<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result
     numericSeparator: false,
   };
   Object.seal(defaultOptions);
-  Object.assign(inspect, { colors, styles });
+  inspect.styles = styles;
   Object.defineProperty(inspect, "defaultOptions", {
     get() { return defaultOptions; },
     set(options) {
@@ -979,10 +954,19 @@ fn attach_inspect_metadata<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result
 
 /// `MIMEType` / `MIMEParams`, plus the `util` entries that were missing.
 fn install_util_extras<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result<()> {
+    fn capture_sites(skip: Function<'_>, limit: u32) -> Result<Value<'_>> {
+        let ctx = skip.ctx();
+        let sites =
+            unsafe { rquickjs::qjs::JS_GetCallSites(ctx.as_raw().as_ptr(), skip.as_raw(), limit) };
+        if unsafe { rquickjs::qjs::JS_IsException(sites) } {
+            return Err(rquickjs::Error::Exception);
+        }
+        Ok(unsafe { Value::from_raw(ctx.clone(), sites) })
+    }
     let validators = lexe_utils::error::validators(ctx)?;
     let extras: Object = ctx
         .eval::<Function, _>(UTIL_EXTRAS_JS)?
-        .call((validators,))?;
+        .call((validators, Func::from(capture_sites)))?;
     for name in [
         "MIMEType",
         "MIMEParams",
@@ -1260,12 +1244,10 @@ fn create_strip_vt_control_characters<'js>(ctx: &Ctx<'js>) -> Result<Function<'j
     )
 }
 
-fn create_style_text<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
-    // Node 24.3 util.styleText — named styles only, strict text/options/stream checks.
-    // Color enable reuses stream.getColorDepth / hasColors / isTTY (no duplicate env logic).
-    ctx.eval(
-        r##"(function () {
-  const styles = {
+fn create_style_text<'js>(ctx: &Ctx<'js>, inspect: Object<'js>) -> Result<Function<'js>> {
+    ctx.eval::<Function, _>(
+        r#"(function (inspect, { invalidType, coded }) {
+  const colors = Object.assign(Object.create(null), {
     reset: [0, 0],
     bold: [1, 22],
     dim: [2, 22],
@@ -1295,7 +1277,6 @@ fn create_style_text<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
     framed: [51, 54],
     overlined: [53, 55],
     gray: [90, 39],
-    grey: [90, 39],
     redBright: [91, 39],
     greenBright: [92, 39],
     yellowBright: [93, 39],
@@ -1304,7 +1285,6 @@ fn create_style_text<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
     cyanBright: [96, 39],
     whiteBright: [97, 39],
     bgGray: [100, 49],
-    bgGrey: [100, 49],
     bgRedBright: [101, 49],
     bgGreenBright: [102, 49],
     bgYellowBright: [103, 49],
@@ -1312,27 +1292,16 @@ fn create_style_text<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
     bgMagentaBright: [105, 49],
     bgCyanBright: [106, 49],
     bgWhiteBright: [107, 49],
-  };
+  });
 
-  function openClose(codes) {
-    return {
-      open: "\u001b[" + codes[0] + "m",
-      close: "\u001b[" + codes[1] + "m",
-    };
+  for (const [alias, key] of [["grey", "gray"], ["bgGrey", "bgGray"]]) {
+    Object.defineProperty(colors, alias, {
+      configurable: true,
+      get() { return this[key]; },
+      set(value) { this[key] = value; },
+    });
   }
-
-  function replaceClose(str, close, open) {
-    let i = str.indexOf(close);
-    if (i === -1) return str;
-    let result = "";
-    let cursor = 0;
-    while (i !== -1) {
-      result += str.substring(cursor, i) + close + open;
-      cursor = i + close.length;
-      i = str.indexOf(close, cursor);
-    }
-    return result + str.substring(cursor);
-  }
+  inspect.colors = colors;
 
   // Accept real Node/Lexe streams; reject plain {isTTY:true} objects.
   function isStreamLike(obj) {
@@ -1349,99 +1318,39 @@ fn create_style_text<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
   function shouldColorize(stream) {
     const forced = globalThis.process?.env?.FORCE_COLOR;
     if (forced !== undefined) return ["", "1", "2", "3", "true"].includes(forced);
+    if (globalThis.process?.env?.NO_COLOR || globalThis.process?.env?.NODE_DISABLE_COLORS) return false;
     return !!(stream && stream.isTTY && (
       typeof stream.getColorDepth === "function" ? stream.getColorDepth() > 2 : true
     ));
   }
 
-  function styleText(format, text, options) {
-    // text MUST be a string — never coerce with String(text).
-    if (typeof text !== "string") {
-      throw new TypeError(
-        'The "text" argument must be of type string. Received type ' + typeof text
-      );
-    }
+  return function styleText(format, text, { validateStream = true, stream = globalThis.process?.stdout } = {}) {
+    if (typeof text !== "string") throw invalidType("text", "of type string", text);
+    if (typeof validateStream !== "boolean")
+      throw invalidType("options.validateStream", "of type boolean", validateStream);
+    if (validateStream && !isStreamLike(stream))
+      throw invalidType("stream", "an instance of ReadableStream, WritableStream, or Stream", stream);
 
-    // Node 24.3: null options is TypeError (not coerced to {}).
-    if (options === null) {
-      throw new TypeError(
-        'The "options" argument must be of type object. Received null'
-      );
-    }
-    if (options === undefined) {
-      options = {};
-    } else if (typeof options !== "object" || Array.isArray(options)) {
-      throw new TypeError(
-        'The "options" argument must be of type object. Received type ' + typeof options
-      );
-    }
-
-    const validateStream = options.validateStream !== undefined ? options.validateStream : true;
-    if (typeof validateStream !== "boolean") {
-      throw new TypeError(
-        'The "options.validateStream" property must be of type boolean. Received type ' +
-          typeof validateStream
-      );
-    }
-
-    let skipColorize = false;
-    if (validateStream) {
-      const stream =
-        options.stream !== undefined && options.stream !== null
-          ? options.stream
-          : globalThis.process && process.stdout;
-      if (!isStreamLike(stream)) {
-        throw new TypeError(
-          'The "options.stream" property must be an instance of Readable, Writable, or Stream'
-        );
-      }
-      skipColorize = !shouldColorize(stream);
-    }
-
-    const formats = Array.isArray(format) ? format : [format];
-    let openCodes = "";
-    let closeCodes = "";
-    let processed = text;
-
-    // Only named styles from the table (no #hex / "none" extensions).
-    for (let i = 0; i < formats.length; i++) {
-      const key = formats[i];
-      if (typeof key !== "string") {
-        throw new TypeError(
-          'The "format" argument must be of type string or an array of strings'
-        );
-      }
-      if (key.charAt(0) === "#") {
-        throw new TypeError(
-          'The "format" argument must be a valid named style (hex colors are not supported). Received \'' +
-            key +
-            "'"
-        );
-      }
-      const codes = styles[key];
+    const enabled = !validateStream || shouldColorize(stream);
+    let open = "";
+    let close = "";
+    for (const key of Array.isArray(format) ? format : [format]) {
+      if (key === "none") continue;
+      const codes = typeof key === "string" && Object.hasOwn(inspect.colors, key) && inspect.colors[key];
       if (!codes) {
-        throw new TypeError(
-          'The "format" argument must be one of: ' +
-            Object.keys(styles).join(", ") +
-            ". Received '" +
-            key +
-            "'"
-        );
+        const received = typeof inspect === "function" ? inspect(key) : String(key);
+        throw coded(TypeError, "ERR_INVALID_ARG_VALUE",
+          "The argument 'format' must be one of: '" + Object.keys(inspect.colors).join("', '") +
+          "'. Received " + received);
       }
-      if (skipColorize) continue;
-      const sc = openClose(codes);
-      openCodes += sc.open;
-      closeCodes = sc.close + closeCodes;
-      processed = replaceClose(processed, sc.close, sc.open);
+      if (!enabled) continue;
+      open += "\u001b[" + codes[0] + "m";
+      close = "\u001b[" + codes[1] + "m" + close;
     }
-
-    if (skipColorize) return text;
-    return openCodes + processed + closeCodes;
-  }
-
-  return styleText;
-})()"##,
-    )
+    return open + text + close;
+  };
+})"#,
+    )?.call((inspect, lexe_utils::error::validators(ctx)?))
 }
 
 use lexe_utils::class::internal_tag_for_value;
@@ -1675,7 +1584,6 @@ impl ModuleDef for UtilModule {
             let debuglog = create_debuglog(ctx)?;
             let types = get_or_create_types_object(ctx)?;
             let deprecate = create_deprecate(ctx)?;
-            let style_text = create_style_text(ctx)?;
             let strip_vt = create_strip_vt_control_characters(ctx)?;
             let is_deep_strict_equal = create_is_deep_strict_equal(ctx)?;
             let parse_args = create_parse_args(ctx)?;
@@ -1695,7 +1603,6 @@ impl ModuleDef for UtilModule {
             default.set("toUSVString", to_usv_string)?;
             default.set("types", types)?;
             default.set("deprecate", deprecate)?;
-            default.set("styleText", style_text)?;
             default.set("stripVTControlCharacters", strip_vt)?;
             default.set("isDeepStrictEqual", is_deep_strict_equal)?;
             default.set("parseArgs", parse_args)?;
@@ -1939,7 +1846,7 @@ INVALID_LINE
 
         test_async_with(|ctx| {
             Box::pin(async move {
-                let style_text = create_style_text(&ctx).unwrap();
+                let style_text = create_style_text(&ctx, Object::new(ctx.clone()).unwrap()).unwrap();
 
                 // Single style, validateStream=false
                 let styled: String = style_text

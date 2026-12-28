@@ -124,7 +124,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     let namespace = Object::new(ctx.clone())?;
 
     let error_constructors = errors::install(ctx, &namespace)?;
-    let _realm = realm::install(ctx, error_constructors)?;
+    realm::prepare(ctx, error_constructors)?;
 
     install_class::<WasmModule>(ctx, &namespace)?;
     install_class::<WasmInstance<'_>>(ctx, &namespace)?;

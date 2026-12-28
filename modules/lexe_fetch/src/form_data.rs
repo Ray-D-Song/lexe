@@ -254,22 +254,32 @@ impl FormData {
         content_type: &str,
         bytes: Vec<u8>,
     ) -> Result<Self> {
-        if bytes.is_empty() {
-            return Ok(Self::default());
+        let mime = content_type.split(';').next().unwrap_or("").trim();
+        if mime.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+            let entries = url::form_urlencoded::parse(&bytes)
+                .map(|(key, value)| (key.into_owned(), FormValue::Text(value.into_owned())))
+                .collect();
+            return Ok(Self {
+                entries: Arc::new(Mutex::new(entries)),
+            });
         }
-
-        let Some(boundary) = extract_boundary(content_type) else {
-            return Ok(Self::default());
-        };
+        if !mime.eq_ignore_ascii_case("multipart/form-data") {
+            return Err(Exception::throw_type(
+                ctx,
+                "Unsupported form data content type",
+            ));
+        }
+        let invalid = || Exception::throw_type(ctx, "Invalid multipart form data");
+        let boundary = extract_boundary(content_type)
+            .filter(|b| !b.is_empty())
+            .ok_or_else(invalid)?;
         let delim = ["--", &boundary].concat().into_bytes();
 
         let mut entries = Vec::new();
-        let Some(first) = find_subslice(&bytes, &delim) else {
-            return Ok(Self::default());
-        };
+        let first = find_subslice(&bytes, &delim).ok_or_else(invalid)?;
         let mut pos = first + delim.len();
 
-        while pos < bytes.len() {
+        loop {
             // End delimiter `--boundary--`
             if bytes[pos..].starts_with(b"--") {
                 break;
@@ -278,6 +288,8 @@ impl FormData {
                 pos += 2;
             } else if bytes[pos..].starts_with(b"\n") {
                 pos += 1;
+            } else {
+                return Err(invalid());
             }
 
             let (header_end, body_start_offset) =
@@ -286,7 +298,7 @@ impl FormData {
                 } else if let Some(i) = find_subslice(&bytes[pos..], b"\n\n") {
                     (pos + i, 2)
                 } else {
-                    break;
+                    return Err(invalid());
                 };
 
             let header_bytes = &bytes[pos..header_end];
@@ -342,7 +354,7 @@ impl FormData {
 
             match next_delim {
                 Some(rel) => pos = body_start + rel + delim.len(),
-                None => break,
+                None => return Err(invalid()),
             }
         }
 
@@ -391,14 +403,11 @@ impl FormData {
 }
 
 fn extract_boundary(content_type: &str) -> Option<String> {
-    content_type.split(';').find_map(|part| {
-        let part = part.trim();
-        part.find("boundary=").map(|idx| {
-            part[(idx + "boundary=".len())..]
-                .trim()
-                .trim_matches('"')
-                .into()
-        })
+    content_type.split(';').skip(1).find_map(|part| {
+        let (name, value) = part.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("boundary")
+            .then(|| value.trim().trim_matches('"').into())
     })
 }
 

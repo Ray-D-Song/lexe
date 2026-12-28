@@ -56,18 +56,23 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, native: Object<'js>) -> Result<()> {
         include_str!("ecma402/duration.js"),
         include_str!("ecma402/dates.js"),
         "define(globalThis, 'Intl', { value: intl, writable: true, configurable: true });",
-        "\nreturn formatLocalDate;\n})",
+        "\nreturn [formatLocalDate, serviceConstructors];\n})",
     ))?;
-    let formatter: Function = install.call((
+    // The installer and its nested functions implement language intrinsics.
+    unsafe { rquickjs::qjs::JS_MarkIntrinsic(ctx.as_raw().as_ptr(), install.as_raw()) };
+    let result: rquickjs::Array = install.call((
         native,
         Func::from(data),
         Func::from(language_id),
         Func::from(change_case),
         Func::from(super::calendar::convert),
     ))?;
+    let formatter: Function = result.get(0)?;
+    let constructors: Object = result.get(1)?;
     // Retain the private formatter in the owning realm. It is called
     // only for valid dates, after the engine has rendered the GMT offset.
     unsafe {
+        rquickjs::qjs::JS_SetIntrinsicConstructors(ctx.as_raw().as_ptr(), constructors.as_raw());
         rquickjs::qjs::JS_SetLocalDateFormatter(ctx.as_raw().as_ptr(), formatter.as_raw());
     }
     Ok(())

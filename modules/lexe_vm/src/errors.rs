@@ -27,7 +27,8 @@ impl<'js> VmPrimordials<'js> {
             .get::<_, Value>("EvalError")
             .ok()
             .and_then(|v| v.into_function());
-        let format_script_error = ctx.eval(include_str!("script_error.js"))?;
+        let install: Function = ctx.eval(include_str!("script_error.js"))?;
+        let format_script_error = install.call((lexe_utils::ctx::host_data(ctx)?,))?;
         let _ = ctx.store_userdata(Self {
             eval_error_ctor,
             format_script_error,

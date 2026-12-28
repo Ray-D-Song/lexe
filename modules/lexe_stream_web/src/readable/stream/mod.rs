@@ -765,6 +765,72 @@ impl<'js> ReadableStream<'js> {
         })
     }
 
+    /// Fetch uses an identity transform when a new request takes over a
+    /// stream. The old object remains locked and cancellation propagates.
+    pub fn proxy(ctx: Ctx<'js>, source: Class<'js, Self>) -> Result<Class<'js, Self>> {
+        let pair = crate::transform::TransformStream::identity(ctx.clone())?;
+        Self::pipe_through(ctx, This(source), pair, Opt(None))
+    }
+
+    /// Queue an owned byte sequence before exposing the stream. Enqueue
+    /// transfers its buffer, never an application-owned view.
+    pub fn from_bytes(ctx: Ctx<'js>, bytes: Vec<u8>) -> Result<Class<'js, Self>> {
+        let (stream, controller) = Self::create_readable_byte_stream(
+            ctx.clone(),
+            StartAlgorithm::ReturnUndefined,
+            PullAlgorithm::ReturnPromiseUndefined,
+            CancelAlgorithm::ReturnPromiseUndefined,
+        )?;
+        if !bytes.is_empty() {
+            let chunk = rquickjs::TypedArray::<u8>::new(ctx.clone(), bytes)?;
+            ReadableByteStreamController::enqueue(
+                This(OwnedBorrowMut::from_class(controller.clone())),
+                ctx.clone(),
+                chunk.into_value(),
+            )?;
+        }
+        ReadableByteStreamController::close(ctx, This(OwnedBorrowMut::from_class(controller)))?;
+        Ok(stream)
+    }
+
+    /// Reserve a reader synchronously, before returning the asynchronous
+    /// operation. No JS class borrow is held across an await.
+    pub fn read_all_bytes(
+        ctx: Ctx<'js>,
+        stream: Class<'js, Self>,
+    ) -> Result<impl std::future::Future<Output = Result<Vec<u8>>> + 'js> {
+        let (mut source, reader) =
+            ReadableStreamReaderClass::acquire_readable_stream_default_reader(
+                ctx.clone(),
+                OwnedBorrowMut::from_class(stream),
+            )?;
+        source.disturbed = true;
+        drop(source);
+        Ok(async move {
+            let mut bytes = Vec::new();
+            loop {
+                let value = ReadableStreamDefaultReader::read(
+                    ctx.clone(),
+                    This(OwnedBorrowMut::from_class(reader.clone())),
+                )?;
+                let promise = Promise::from_js(&ctx, value)?;
+                crate::utils::promise::mark_handled(&promise);
+                let item: Object = promise.into_future().await?;
+                if item.get::<_, bool>("done")? {
+                    return Ok(bytes);
+                }
+                let chunk: rquickjs::TypedArray<u8> = item.get("value").map_err(|_| {
+                    Exception::throw_type(&ctx, "Body stream must yield Uint8Array chunks")
+                })?;
+                bytes.extend_from_slice(
+                    chunk
+                        .as_bytes()
+                        .ok_or_else(|| Exception::throw_type(&ctx, "Detached body chunk"))?,
+                );
+            }
+        })
+    }
+
     /// Create a ReadableStream from Rust pull/cancel algorithms
     pub fn from_pull_algorithm(
         ctx: Ctx<'js>,
@@ -956,7 +1022,7 @@ impl<'js> TracedCallback<'js> for FromIterableReturnCheck {
         if !iter_result.is_object() {
             return Err(Exception::throw_type(
                 &ctx,
-                "The promise returned by the iterator.next() method must fulfill with an object",
+                "The promise returned by the iterator.return() method must fulfill with an object",
             ));
         }
         Ok(Value::new_undefined(ctx))
@@ -1005,15 +1071,19 @@ pub(super) fn from_iterable_cancel_algorithm<'js>(
     let promise_primordials = state_ref.promise_primordials.clone();
     drop(state_ref);
 
-    let return_method: Function<'js> = match iterator.get(PredefinedAtom::Return) {
+    let method: Value<'js> = match iterator.get(PredefinedAtom::Return) {
         Err(Error::Exception) => {
             return promise_rejected_catch(&ctx, &promise_primordials);
         },
         Err(err) => return Err(err),
-        Ok(None) => {
-            return Ok(promise_primordials.promise_resolved_with_undefined.clone());
-        },
-        Ok(Some(return_method)) => return_method,
+        Ok(method) => method,
+    };
+    if method.is_undefined() || method.is_null() {
+        return Ok(promise_primordials.promise_resolved_with_undefined.clone());
+    }
+    let Some(return_method) = method.as_function() else {
+        Exception::throw_type(&ctx, "Iterator return is not a function");
+        return promise_rejected_catch(&ctx, &promise_primordials);
     };
 
     let return_result: Result<Value<'js>> = return_method.call((This(iterator), reason));

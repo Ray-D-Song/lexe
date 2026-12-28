@@ -2,6 +2,7 @@ import defaultImport from "node:inspector";
 import legacyImport from "inspector";
 import promisesImport, { Session as PromisesSession } from "node:inspector/promises";
 import Module from "node:module";
+import assert from "node:assert/strict";
 import { spawnCapture } from "./test-utils";
 
 it("node:inspector should be the same as inspector", () => {
@@ -87,6 +88,86 @@ it("node:inspector/promises exposes promise-based Session and url()", async () =
   await expect(session.post("HeapProfiler.enable")).rejects.toMatchObject({
     code: "ERR_INSPECTOR_NOT_CONNECTED",
   });
+});
+
+it("rejects invalid inspector ports before narrowing and coerces debugPort like Node", () => {
+  const saved = process.debugPort;
+  try {
+    (process as any).debugPort = "65535";
+    expect(process.debugPort).toBe(65535);
+    process.debugPort = Infinity;
+    expect(process.debugPort).toBe(0);
+    for (const port of [-1, 1023, 65536]) {
+      assert.throws(() => { process.debugPort = port; }, RangeError);
+      expect(process.debugPort).toBe(0);
+    }
+    assert.throws(() => { (process as any).debugPort = Symbol(); }, TypeError);
+    assert.throws(() => defaultImport.open(99999), {
+      name: "RangeError", code: "ERR_OUT_OF_RANGE", message: /65535.*99999/,
+    });
+    expect(defaultImport.url()).toBeUndefined();
+  } finally {
+    process.debugPort = saved;
+  }
+});
+
+it("reports retired debug options, domain use and an occupied port without changing child status", async () => {
+  for (const option of ["--debug", "--debug-brk=5959"]) {
+    const child = await spawnCapture(process.execPath, ["--inspect=0", option, "-e", "process.exit(1)"]);
+    expect(child.code).toBe(9);
+    expect(child.stderr).toMatch(/DEP0062.*--inspect/);
+  }
+  const run = await spawnCapture(process.execPath, ["-e", `
+    const inspector = require("node:inspector");
+    const { spawnSync } = require("node:child_process");
+    const { Worker } = require("node:worker_threads");
+    require("node:domain").create().run(() => inspector.open(0));
+    const execArgv = ["--inspect=" + process.debugPort];
+    const child = spawnSync(process.execPath, [...execArgv, "-e", ""], { encoding: "utf8" });
+    require("node:assert").strictEqual(child.status, 0);
+    process.stdout.write(child.stderr);
+    new Worker("void 0", { execArgv, eval: true }).on("exit", code => {
+      inspector.close();
+      process.exitCode = code;
+    });
+  `]);
+  expect(run.code).toBe(0);
+  expect(run.stderr).toContain("DEP0097");
+  expect(run.stdout).toMatch(/Starting inspector on 127\.0\.0\.1:\d+ failed: address already in use/);
+});
+
+it("reports vm realm creation, debugger execution and collection without retaining the realm", async () => {
+  const run = await spawnCapture(process.execPath, ["--expose-gc", "-e", `
+    const vm = require("node:vm");
+    const session = new (require("node:inspector").Session)();
+    session.connect();
+    session.post("Runtime.enable");
+    session.post("Debugger.enable");
+    const events = [];
+    let id;
+    session.on("Runtime.executionContextCreated", ({ params: { context } }) => {
+      id = context.id;
+      events.push(context.name, context.origin, context.auxData.isDefault);
+    });
+    session.on("Debugger.paused", ({ params }) => events.push(params.callFrames[0].location.lineNumber));
+    session.on("Debugger.resumed", () => events.push("resume"));
+    session.on("Runtime.executionContextDestroyed", ({ params }) => {
+      if (params.executionContextId === id) events.push("gc");
+    });
+    vm.runInNewContext("if (false) debugger;\\ndebugger;", {}, {
+      contextName: "example", contextOrigin: "https://example.org",
+    });
+    (async () => {
+      for (let i = 0; i < 20 && !events.includes("gc"); ++i) {
+        await gc({ execution: "async" });
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      session.disconnect();
+      console.log(JSON.stringify(events));
+    })();
+  `]);
+  expect(run.code).toBe(0);
+  expect(JSON.parse(run.stdout)).toEqual(["example", "https://example.org", false, 1, "resume", "gc"]);
 });
 
 it("sets the inspector port without implicitly opening a listener", async () => {

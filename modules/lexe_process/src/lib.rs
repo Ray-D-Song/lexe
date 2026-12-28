@@ -267,11 +267,19 @@ fn fatal_exit<'js>(ctx: Ctx<'js>, message: String, error: Value<'js>, status: i3
         );
         return worker.terminate(&ctx, 1, false);
     }
-    eprintln!("{message}");
     if matches!(status, 1 | 7) && has_exec_flag("--abort-on-uncaught-exception") {
+        eprintln!("{message}");
         std::process::abort();
     }
-    exit(ctx.clone(), Opt(Some(Value::new_int(ctx, status))))
+    lifecycle::set_exit_code(&ctx, Some(status));
+    let process = process_object(&ctx)?;
+    // An exit listener runs before the uncaught exception is printed.
+    // Its own failure must not hide the original diagnostic.
+    if let Err(Error::Exception) = emit_exit(&ctx, &process, status) {
+        ctx.catch();
+    }
+    eprintln!("{message}");
+    exit(ctx, Opt(None))
 }
 
 // Workers cannot change cwd. A successful chdir on the main thread
@@ -952,7 +960,21 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
             return Err(Error::Exception);
         }
     }
-    process.set("debugPort", 9229i32)?;
+    let debug_port: Function = ctx.eval(r#"(proc => {
+      let port = 9229;
+      Object.defineProperty(proc, "debugPort", {
+        configurable: true, enumerable: true,
+        get() { return port; },
+        set(value) {
+          if (typeof value === "symbol") throw new TypeError("Cannot convert a Symbol value to a number");
+          const n = value | 0;
+          if (n !== 0 && (n < 1024 || n > 65535))
+            throw new RangeError("process.debugPort must be 0 or in range 1024 to 65535");
+          port = n;
+        },
+      });
+    })"#)?;
+    debug_port.call::<_, ()>((process.clone(),))?;
     process.prop(
         "config",
         Property::from(stats::build_config_obj(ctx)?)
@@ -1088,11 +1110,11 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
                     const code = error.code == null ? "" : "[" + error.code + "] ";
                     let text = "(node:" + proc.pid + ") " + code + error.name + ": " + error.message;
                     if ((trace || (deprecated && proc.traceDeprecation)) && typeof error.stack === "string") {
-                        const frames = error.stack.split("\n").filter(line =>
-                            /^\s+at /.test(line) && !/^\s+at emitWarning /.test(line) && !line.includes("(lexe:module:"));
-                        for (const frame of frames) {
-                            text += "\n" + frame.replace(/at <anonymous> \((.+\.c?js:\d+:\d+)\)/, "at Object.<anonymous> ($1)");
-                        }
+                        // A warning can carry the rejection's original stack.
+                        // A multiline message can itself contain call sites.
+                        const stack = error.stack;
+                        text = "(node:" + proc.pid + ") " + code +
+                          (stack.startsWith("    at ") ? error.name + ": " + error.message + "\n" : "") + stack;
                     } else if (!showedHint) {
                         showedHint = true;
                         const option = deprecated ? "--trace-deprecation" : "--trace-warnings";
@@ -1237,6 +1259,15 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     ctx.store_userdata(lexe_utils::event_loop::RegisterHandle(register))
         .map_err(|_| Exception::throw_message(ctx, "Failed to initialize active handles"))?;
 
+    fn throw_site(error: Value<'_>) -> Result<Value<'_>> {
+        let ctx = error.ctx();
+        // The location has no references to user properties or stack hooks.
+        let site = unsafe { rquickjs::qjs::JS_GetThrowSite(ctx.as_raw().as_ptr(), error.as_raw()) };
+        if unsafe { rquickjs::qjs::JS_IsException(site) } {
+            return Err(Error::Exception);
+        }
+        Ok(unsafe { Value::from_raw(ctx.clone(), site) })
+    }
     fn take_throw_trace(ctx: Ctx<'_>) -> Value<'_> {
         // QuickJS transfers a string owned by this context (or undefined).
         unsafe {
@@ -1254,9 +1285,16 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         Func::from(fatal_exit),
         Func::from(saved_error_stack),
         Func::from(take_throw_trace),
-        rquickjs::function::Flat((trace_uncaught, command, Func::from(failed_module))),
+        rquickjs::function::Flat((
+            trace_uncaught,
+            command,
+            Func::from(failed_module),
+            Func::from(throw_site),
+            lexe_utils::ctx::host_data(ctx)?,
+        )),
     ))?;
     unsafe {
+        rquickjs::qjs::JS_MarkIntrinsic(ctx.as_raw().as_ptr(), prepare.as_raw());
         rquickjs::qjs::JS_SetDefaultPrepareStackTrace(ctx.as_raw().as_ptr(), prepare.as_raw())
     };
 
@@ -1345,8 +1383,8 @@ const PROCESS_EXTRAS_JS: &str = r#"(function () {
       value: Object.freeze({
         __proto__: null,
         enabled: Boolean(initialSourceMapsEnabled),
-        nodeModules: false,
-        generatedCode: false,
+        nodeModules: Boolean(initialSourceMapsEnabled),
+        generatedCode: Boolean(initialSourceMapsEnabled),
       }),
     });
     proc.setSourceMapsEnabled = function setSourceMapsEnabled(val) {
@@ -1358,12 +1396,11 @@ const PROCESS_EXTRAS_JS: &str = r#"(function () {
         });
         throw err;
       }
-      const prev = proc[symSourceMaps] || { nodeModules: false, generatedCode: false };
       proc[symSourceMaps] = Object.freeze({
         __proto__: null,
         enabled: val,
-        nodeModules: Boolean(prev.nodeModules),
-        generatedCode: Boolean(prev.generatedCode),
+        nodeModules: val,
+        generatedCode: val,
       });
     };
     Object.defineProperty(proc, "sourceMapsEnabled", {

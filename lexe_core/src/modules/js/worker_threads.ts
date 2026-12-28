@@ -258,6 +258,15 @@ function validateExecArgv(flags: string[], fromEnv = false): string[] {
     if (workerFlags.has(flag)) continue;
     if (!fromEnv && (flag === "--expose-internals" || flag === "--no-expose-internals")) continue;
     const name = flag.split("=", 1)[0];
+    // A worker shares the process inspector. Do not bind the parent's
+    // port again, or allow non-loopback endpoints through execArgv.
+    if (!fromEnv && name === "--inspect") {
+      if (flag === name) continue;
+      const match = /^--inspect=(?:(?:localhost|127\.0\.0\.1):)?(\d+)$/.exec(flag);
+      const port = match ? Number(match[1]) : -1;
+      if (port === 0 || (port >= 1024 && port <= 65535)) continue;
+      throw invalidExecArgv(flag);
+    }
     if (name === "--disable-proto" || name === "--dns-result-order" ||
         name === "--network-family-autoselection-attempt-timeout") {
       const mode = flag.includes("=") ? flag.slice(flag.indexOf("=") + 1) : result[++i];

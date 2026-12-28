@@ -1,4 +1,4 @@
-(function install(proc, enqueue, init, fatalExit, savedErrorStack, takeThrowTrace, traceUncaught, bin, failedModule) {
+(function install(proc, enqueue, init, fatalExit, savedErrorStack, takeThrowTrace, traceUncaught, bin, failedModule, throwSite, host) {
   const apply = Reflect.apply;
   const globals = globalThis;
   const capture = Symbol.for("lexe.invokeUncaughtCapture");
@@ -19,12 +19,24 @@
   // A saved default can also be called directly with an array of CallSites.
   function prepareStackTrace(error, frames) {
     let text = String(error);
+    if (host.mapStack) return host.mapStack(text, frames);
     for (const frame of frames) text += "\n    at " + frame;
     return text;
   }
   Object.defineProperty(Error, "prepareStackTrace", {
     configurable: true, enumerable: false, writable: true, value: prepareStackTrace,
   });
+  // Keep just the failing line. A generated script can be much larger
+  // than the exception, and an eval may rethrow another module's error.
+  const evalLines = new WeakMap();
+  host.evalFailure = function evalFailure(error, source) {
+    if (evalLines.has(error)) return;
+    const site = throwSite(error);
+    const match = site && /:(\d+):\d+$/.exec(site);
+    if (!match) return;
+    const line = source.split(/\r\n?|\n|\u2028|\u2029/, +match[1])[+match[1] - 1];
+    if (line && line.length <= 1024) evalLines.set(error, { site, line });
+  };
   function stackString(error) {
     if (!Error.isError(error)) return;
     const d = descriptor(error, "stack");
@@ -104,59 +116,73 @@
     let message;
     try {
       const structured = error != null && (typeof error === "object" || typeof error === "function");
-      message = structured && !Error.isError(error) ? require("node:util").inspect(error)
+      const unsafeStack = structured && !Error.isError(error) && descriptor(error, "stack")?.get;
+      message = unsafeStack ? Object.prototype.toString.call(error)
+        : structured && !Error.isError(error) ? require("node:util").inspect(error)
         : typeof error === "symbol" ? "" : String(error);
       if (Error.isError(error) && error.constructor === Error && error.name !== "Error" && !error.code) {
         message = error.name + " [Error]: " + error.message;
       }
       const stack = stackString(error);
+      const vm = host.vmDiagnostic?.(error);
+      const scriptDiagnostic = vm && stack === vm.stack;
       const typedDiagnostic = Error.isError(error) && error.name === "SyntaxError" && error?.code &&
         stack?.includes("\n\nSyntaxError [" + error.code + "]:");
-      if (stack && !typedDiagnostic && !stack.startsWith(message)) message += "\n" + stack;
+      if (scriptDiagnostic) message = vm.annotation + stack;
+      else if (stack && !typedDiagnostic && !stack.startsWith(message)) message += "\n" + stack;
       else if (stack) message = stack;
-      if (proc.sourceMapsEnabled && stack) {
-        const { findSourceMap } = require("node:module");
-        const { fileURLToPath } = require("node:url");
-        message = message.replace(/((?:file:\/\/|\/|[A-Za-z]:[\\/])[^()\n]+?):(\d+):(\d+)\)?$/gm,
-          (match, file, line, col) => {
-            try {
-              const origin = findSourceMap(file)?.findOrigin(+line, +col);
-              if (origin?.fileName && origin.lineNumber != null) {
-                const src = origin.fileName.startsWith("file:") ? fileURLToPath(origin.fileName) : origin.fileName;
-                return src + ":" + origin.lineNumber + ":" + origin.columnNumber + (match.endsWith(")") ? ")" : "");
-              }
-            } catch {}
-            return match;
-          });
-      }
       let trace = typeof thrown === "string" && thrown.trim()
         ? thrown.replace(/^( +at )<eval> \((\[(?:eval|stdin)\]:\d+:\d+)\)$/gm, "$1$2").trimEnd()
         : "";
-      const location = (Error.isError(error) ? message : trace).match(/^\s*at (?:.*?\()?(.+:(\d+)):(\d+)\)?$/m);
-      if (location) {
-        let header = location[1] + "\n";
-        let source;
-        if (/^\[(?:eval|stdin)\]:\d+$/.test(location[1])) {
-          source = Object.getOwnPropertyDescriptor(proc, "_eval")?.value;
-          message = message.replace(/^( +at )<eval> \((\[(?:eval|stdin)\]:\d+:\d+)\)$/gm, "$1$2");
-        } else {
-          // A stack may contain arbitrary text. Only show source from the
-          // running entry or a loaded module, respecting fs permissions.
-          const file = location[1].slice(0, -location[2].length - 1);
+      const site = throwSite(error);
+      const position = site ? "    at " + site : Error.isError(error) ? message : trace;
+      let location = position.match(/^\s*at (?:.*?\()?(.+:(\d+)):(\d+)\)?$/m);
+      if (location && !scriptDiagnostic) {
+        let original;
+        if (site && proc.sourceMapsEnabled) {
           try {
-            const entry = proc.argv?.[1];
-            if (file === entry || (typeof entry === "string" && file === require("node:path").resolve(entry)) ||
-                Object.hasOwn(require.cache, file) || failedModule(error) === file) {
-              const fs = require("node:fs");
-              const stat = fs.statSync(file);
-              if (stat.isFile() && stat.size <= 4 * 1024 * 1024)
-                source = fs.readFileSync(file, "utf8");
-            }
+            original = host.originalSource?.(location[1].slice(0, -location[2].length - 1), +location[2], +location[3]);
           } catch {}
         }
-        const line = typeof source === "string" && source.split(/\r\n?|\n/)[Number(location[2]) - 1];
+        if (original)
+          location = [null, original.name + ":" + original.line, String(original.line), String(original.column)];
+        let header = location[1] + "\n";
+        let file = location[1].slice(0, -location[2].length - 1);
+        const number = Number(location[2]);
+        const evaluated = evalLines.get(error);
+        let line;
+        if (original) {
+          line = original.content.split(/\r\n?|\n/, number)[number - 1];
+        } else if (evaluated && evaluated.site === site) {
+          line = evaluated.line;
+        } else if (file.startsWith("node:")) {
+          line = host[file]?.(number);
+        } else {
+          let source;
+          if (file === "[eval]" || file === "[stdin]") {
+            source = descriptor(proc, "_eval")?.value;
+            message = message.replace(/^( +at )<eval> \((\[(?:eval|stdin)\]:\d+:\d+)\)$/gm, "$1$2");
+          } else {
+            // A user can replace the stack. Only read an entry or loaded
+            // module, subject to the normal file access policy.
+            try {
+              const entry = proc.argv?.[1];
+              if (file.startsWith("file:")) file = require("node:url").fileURLToPath(file);
+              if (file === entry || (typeof entry === "string" && file === require("node:path").resolve(entry)) ||
+                  Object.hasOwn(require.cache, file) || failedModule(error) === file) {
+                const fs = require("node:fs");
+                const stat = fs.statSync(file);
+                if (stat.isFile() && stat.size <= 4 * 1024 * 1024)
+                  source = fs.readFileSync(file, "utf8");
+              }
+            } catch {}
+          }
+          if (typeof source === "string") line = source.split(/\r\n?|\n/, number)[number - 1];
+        }
         if (line && line.length <= 1024) {
           const column = Number(location[3]) - 1;
+          if (Error.isError(error) && Error.stackTraceLimit === 0 && !message.includes("\n"))
+            message = "[" + message + "]";
           const input = /^\[(?:eval|stdin)\]:\d+$/.test(location[1]);
           const problem = input && Error.isError(error) ? inputDiagnostic(error, line, column) : null;
           if (problem?.replacement && message.startsWith("SyntaxError: ")) {
@@ -165,17 +191,18 @@
           let before = line.slice(0, problem?.column ?? column);
           // QuickJS associates the bytecode with the end of the throw
           // keyword. Diagnostics point to the start of the statement.
-          if (/\bthrow\s*$/.test(before)) {
+          if (!original && origin !== "unhandledRejection" && /\bthrow\s*$/.test(before)) {
             before = before.replace(/\bthrow\s*$/, "");
             if (trace) trace = trace.replace(location[1] + ":" + location[3],
               location[1] + ":" + (before.length + 1));
           }
           header += line + "\n" + before.replace(/[^\t]/g, " ") + "^".repeat(problem?.width || 1) + "\n";
+          if (original) header += "\n";
           if (problem?.reason) header += problem.reason + "\n";
           if (Error.isError(error) || (input && structured)) header += "\n";
           else header = "\n" + header;
         }
-        if (!structured && !traceUncaught) {
+        if ((!structured || unsafeStack) && !traceUncaught) {
           message += "\n(Use `" + bin + " --trace-uncaught ...` to show where the exception was thrown)";
         }
         message = header + message;
@@ -193,18 +220,38 @@
             const d = Object.getOwnPropertyDescriptor(error,key);
             if (d && "value" in d) props[key] = d.value;
           }
-          message += " " + require("node:util").inspect(props);
+          const inspect = require("node:util").inspect;
+          const indent = (text, n) => text.replace(/\n/g, "\n" + " ".repeat(n));
+          const fields = [];
+          for (const [key, value] of Object.entries(props)) {
+            fields.push("  " + key + ": " + indent(inspect(value), 2));
+          }
+          const errors = descriptor(error, "errors")?.value;
+          if (Array.isArray(errors)) {
+            const items = errors.map(item => "    " + indent(inspect(item, { compact: false }), 4));
+            fields.push("  [errors]: [\n" + items.join(",\n") + "\n  ]");
+          }
+          message += " {\n" + fields.join(",\n") + "\n}";
         }
       }
     } catch {
       message = "Uncaught exception";
     }
     try {
-      const extra = descriptor(error, Symbol.for("lexe.unhandledErrorEvent"))?.value;
+      const extra = host.errorEmission?.(error);
       if (typeof extra === "string") message += extra;
     } catch {}
+    if (proc.env.FORCE_COLOR && proc.env.FORCE_COLOR !== "0" && proc.env.FORCE_COLOR !== "false") {
+      const dim = text => "\x1b[90m" + text + "\x1b[39m";
+      const base = "(" + proc.cwd() + require("node:path").sep;
+      message = message.replace(/^    at .+$/gm, line => {
+        if (line.includes("node:")) return dim(line);
+        return line.replace(base, dim(base)).replace(/\)$/, dim);
+      });
+    }
     // Match the Node diagnostic footer with the advertised API version.
-    fatalExit(message.trimEnd() + "\n\nNode.js " + proc.version, error, status);
+    const footer = proc.execArgv?.includes("--no-extra-info-on-fatal-exception") ? "" : "\n\nNode.js " + proc.version;
+    fatalExit(message.trimEnd() + footer, error, status);
   }
   Object.defineProperty(proc, Symbol.for("lexe.fatalException"), { value: fatal });
   Object.defineProperty(proc, Symbol.for("lexe.fatalAsyncHook"), {

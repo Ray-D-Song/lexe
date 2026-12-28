@@ -10,7 +10,8 @@ import {
   promises as readlinePromises,
 } from "node:readline";
 import { PassThrough } from "node:stream";
-import { styleText, stripVTControlCharacters } from "node:util";
+import assert from "node:assert/strict";
+import { inspect, styleText, stripVTControlCharacters } from "node:util";
 import process, {
   stdin,
   stdout,
@@ -176,6 +177,15 @@ describe("process stdio identity", () => {
 });
 
 describe("util.styleText / stripVTControlCharacters", () => {
+  it("validates style, text and stream even when output has no color", () => {
+    assert.throws(() => styleText(["red", "invalid" as any], "x"), { code: "ERR_INVALID_ARG_VALUE" });
+    assert.throws(() => styleText("red", null as any), { code: "ERR_INVALID_ARG_TYPE" });
+    assert.throws(() => styleText("red", "x", { stream: {} as any }), { code: "ERR_INVALID_ARG_TYPE" });
+    expect(inspect.colors.red).toEqual([31, 39]);
+    expect(styleText(["bold", "red"], "x", { validateStream: false, stream: {} as any }))
+      .toBe("\x1b[1m\x1b[31mx\x1b[39m\x1b[22m");
+  });
+
   it("styles text and strips VT sequences", () => {
     const styled = styleText("red", "hi", { validateStream: false });
     expect(styled).toContain("hi");

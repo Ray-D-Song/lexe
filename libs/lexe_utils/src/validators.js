@@ -19,7 +19,7 @@
       const name = x.constructor?.name;
       return name ? "an instance of " + name : "[Object: null prototype]";
     }
-    let text = require("node:util").inspect(x);
+    let text = typeof require === "function" ? require("node:util").inspect(x) : String(x);
     if (text.length > 28) text = text.slice(0, 25) + "...";
     return `type ${typeof x} (${text})`;
   }
@@ -48,6 +48,12 @@
     }
     return x;
   }
+  function validateInt32(x, name, min = -2147483648, max = 2147483647) {
+    if (typeof x !== "number") throw invalidType(name, "of type number", x);
+    if (!Number.isInteger(x)) throw outOfRange(name, "an integer", x);
+    if (x < min || x > max) throw outOfRange(name, `>= ${min} && <= ${max}`, x);
+    return x;
+  }
   function earlyHints(hints) {
     if (!hints || typeof hints !== "object" || Array.isArray(hints))
       throw invalidType("hints", "of type object", hints);
@@ -64,5 +70,5 @@
     if (!links.length) return;
     return links;
   }
-  return { earlyHints, coded, received, invalidType, outOfRange, validateFunction, validateNumber };
+  return { earlyHints, coded, received, invalidType, outOfRange, validateFunction, validateNumber, validateInt32 };
 })();

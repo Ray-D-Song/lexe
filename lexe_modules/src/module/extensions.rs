@@ -466,7 +466,7 @@ pub fn init_extensions_table<'js>(
 ) -> Result<(Object<'js>, Function<'js>, Function<'js>, Function<'js>)> {
     let extensions: Object = ctx.eval("Object.create(null)")?;
     let mut opts = rquickjs::context::EvalOptions::default();
-    opts.filename = Some("lexe:module".to_string());
+    opts.filename = Some("node:internal/modules/cjs/loader".to_string());
     let factory: Function = ctx.eval_with_options(
         "(read => function loadJS(module, filename) { module._compile(read(filename), filename) })",
         opts,
@@ -591,7 +591,12 @@ pub fn load_via_extensions<'js>(
     let load = || -> Result<()> {
         let Some((format, source)) = replacement else {
             let load: Function = record.get("load")?;
-            return load.call((This(record.clone()), import_name.as_ref()));
+            return lexe_utils::ctx::with_host_frame(
+                &ctx,
+                c"node:internal/modules/cjs/loader",
+                c"loadViaExtensions",
+                || load.call((This(record.clone()), import_name.as_ref())),
+            );
         };
         match format.as_deref() {
             Some("json") => record.set("exports", parse_json_module(&ctx, &import_name, &source)?),

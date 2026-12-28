@@ -286,6 +286,20 @@ write(
     });
   })
 );
+// Use the same ICU release and active ISO codes as supportedValuesOf.
+// A currency display name is distinct from a symbol and from plural forms.
+write(
+  "currencyNames",
+  compact(formatLocales, (locale) => {
+    const names = new Intl.DisplayNames(locale, {
+      type: "currency",
+      fallback: "none",
+    });
+    return Object.fromEntries(
+      supported.currency.map((code) => [code, names.of(code)])
+    );
+  })
+);
 write(
   "currencies",
   compact(formatLocales, (locale) => {

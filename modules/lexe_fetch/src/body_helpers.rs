@@ -1,109 +1,178 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::{borrow::Cow, cell::RefCell, rc::Rc, sync::RwLock};
+use std::{borrow::Cow, future::Future, pin::Pin, sync::RwLock};
 
 use lexe_buffer::{Blob, File};
+use lexe_json::parse::json_parse;
 use lexe_stream_web::{
-    readable_stream_default_controller_close_stream,
-    readable_stream_default_controller_enqueue_value, utils::promise::PromisePrimordials,
-    CancelAlgorithm, PullAlgorithm, ReadableStream, ReadableStreamControllerClass,
-    ReadableStreamDefaultControllerClass,
+    utils::promise::{promise_rejected_catch, PromisePrimordials},
+    ReadableStream,
 };
-use lexe_utils::bytes::ObjectBytes;
-use lexe_utils::primordials::Primordial;
+use lexe_url::url_search_params::URLSearchParams;
+use lexe_utils::{bytes::ObjectBytes, primordials::Primordial, string::usv_string};
 use rquickjs::{
-    prelude::This, Class, Ctx, Exception, Function, Object, Promise, Result, TypedArray, Value,
+    ArrayBuffer, Class, Ctx, Error, Exception, IntoJs, Promise, Result, TypedArray, Value,
 };
 
-/// Creates a ReadableStream from a body value (string, Blob, ArrayBuffer, etc.)
+use super::{FormData, MIME_TYPE_FORM_DATA, MIME_TYPE_FORM_URLENCODED};
+
+/// Keep byte-backed inputs in Rust until they need to be exposed to JS.
+/// A direct fetch can move these bytes into the HTTP body without another copy.
+pub(crate) enum BodyInit<'js> {
+    Bytes(Vec<u8>),
+    Blob(Value<'js>),
+    Stream(Class<'js, ReadableStream<'js>>),
+}
+
+impl<'js> IntoJs<'js> for BodyInit<'js> {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        match self {
+            Self::Bytes(bytes) => Ok(TypedArray::new(ctx.clone(), bytes)?.into_value()),
+            Self::Blob(value) => Ok(value),
+            Self::Stream(stream) => Ok(stream.into_value()),
+        }
+    }
+}
+
+/// Extract a BodyInit once. Keep immutable blobs and streams, copy the
+/// exact view of a BufferSource, and convert other values to USVString.
+pub(crate) fn extract_body<'js>(
+    ctx: &Ctx<'js>,
+    value: Value<'js>,
+    text_type: &str,
+) -> Result<(BodyInit<'js>, Option<String>)> {
+    if let Some(obj) = value.as_object() {
+        if let Some(stream) = Class::<ReadableStream>::from_object(obj) {
+            validate_stream_usable(ctx, &stream, "construct body")?;
+            return Ok((BodyInit::Stream(stream), None));
+        }
+        if let Some(blob) = Class::<Blob>::from_object(obj) {
+            let mime = blob.borrow().mime_type();
+            return Ok((BodyInit::Blob(value), (!mime.is_empty()).then_some(mime)));
+        }
+        if let Some(file) = Class::<File>::from_object(obj) {
+            let mime = file.borrow().mime_type();
+            return Ok((BodyInit::Blob(value), (!mime.is_empty()).then_some(mime)));
+        }
+        if let Some(form) = Class::<FormData>::from_object(obj) {
+            let (bytes, boundary) = form.borrow().to_multipart_bytes(ctx)?;
+            return Ok((
+                BodyInit::Bytes(bytes),
+                Some([MIME_TYPE_FORM_DATA, &boundary].concat()),
+            ));
+        }
+        if let Some(bytes) = ObjectBytes::from_array_buffer(obj)? {
+            return Ok((BodyInit::Bytes(bytes.into_bytes(ctx)?), None));
+        }
+        if obj.instance_of::<URLSearchParams>() {
+            return Ok((
+                BodyInit::Bytes(usv_string(ctx, &value)?.into_bytes()),
+                Some(MIME_TYPE_FORM_URLENCODED.into()),
+            ));
+        }
+    }
+    Ok((
+        BodyInit::Bytes(usv_string(ctx, &value)?.into_bytes()),
+        Some(text_type.into()),
+    ))
+}
+
+pub(crate) fn body_bytes<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Vec<u8>> {
+    if let Ok(blob) = Class::<Blob>::from_value(value) {
+        blob.borrow().get_bytes(ctx)
+    } else if let Ok(file) = Class::<File>::from_value(value) {
+        file.borrow().get_blob().get_bytes(ctx)
+    } else {
+        ObjectBytes::from(ctx, value)?.into_bytes(ctx)
+    }
+}
+
 pub(crate) fn create_body_value_stream<'js>(
     ctx: &Ctx<'js>,
-    body_value: Value<'js>,
+    value: Value<'js>,
 ) -> Result<Value<'js>> {
-    let body_data: Rc<RefCell<Option<Value<'js>>>> = Rc::new(RefCell::new(Some(body_value)));
+    let bytes = body_bytes(ctx, &value)?;
+    Ok(ReadableStream::from_bytes(ctx.clone(), bytes)?.into_value())
+}
 
-    let pull = PullAlgorithm::from_fn(
-        move |ctx: Ctx<'js>, controller: ReadableStreamControllerClass<'js>| {
-            let body_data = body_data.clone();
-
-            let ctrl_class: ReadableStreamDefaultControllerClass = match controller {
-                ReadableStreamControllerClass::ReadableStreamDefaultController(c) => c,
-                _ => return Err(Exception::throw_type(&ctx, "Expected default controller")),
-            };
-
-            let data = body_data.borrow_mut().take();
-
-            if let Some(value) = data {
-                let array = if TypedArray::<u8>::from_value(value.clone()).is_ok() {
-                    value
-                } else {
-                    let bytes = if let Ok(blob) = Class::<Blob>::from_value(&value) {
-                        blob.borrow().get_bytes(&ctx)?
-                    } else if let Ok(file) = Class::<File>::from_value(&value) {
-                        file.borrow().get_blob().get_bytes(&ctx)?
-                    } else {
-                        ObjectBytes::from(&ctx, &value)?.as_bytes(&ctx)?.to_vec()
-                    };
-                    TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value()
-                };
-
-                readable_stream_default_controller_enqueue_value(
-                    ctx.clone(),
-                    ctrl_class.clone(),
-                    array,
-                )?;
-                readable_stream_default_controller_close_stream(ctx.clone(), ctrl_class)?;
-            } else {
-                readable_stream_default_controller_close_stream(ctx.clone(), ctrl_class)?;
-            }
-
-            let primordials = PromisePrimordials::get(&ctx)?;
-            Ok(primordials.promise_resolved_with_undefined.clone())
-        },
-    );
-
-    let stream = ReadableStream::from_pull_algorithm(
-        ctx.clone(),
-        pull,
-        CancelAlgorithm::ReturnPromiseUndefined,
-    )?;
-
+/// The fast byte path need not allocate a JS stream. If the getter is
+/// subsequently used, it must still expose a locked, disturbed stream.
+pub(crate) fn consumed_stream<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
+    let stream = ReadableStream::from_bytes(ctx.clone(), Vec::new())?;
+    drop(ReadableStream::read_all_bytes(ctx.clone(), stream.clone())?);
     Ok(stream.into_value())
 }
 
-/// Collects all data from a ReadableStream into a Vec<u8>
-pub(crate) async fn collect_readable_stream<'js>(
-    stream: &Class<'js, ReadableStream<'js>>,
-) -> Result<Vec<u8>> {
-    let mut result = Vec::new();
+pub(crate) type BodyRead<'js> = Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>>> + 'js>>;
 
-    let get_reader: Function = stream.get("getReader")?;
-    let reader: Object = get_reader.call((This(stream.clone()),))?;
-    let read_fn: Function = reader.get("read")?;
+pub(crate) fn read_stream<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<BodyRead<'js>> {
+    let stream = Class::<ReadableStream>::from_value(value)?;
+    validate_stream_usable(ctx, &stream, "read body")?;
+    let read = ReadableStream::read_all_bytes(ctx.clone(), stream)?;
+    Ok(Box::pin(async move { read.await.map(Some) }))
+}
 
-    loop {
-        let promise: Promise = read_fn.call((This(reader.clone()),))?;
-        // rquickjs can return an already rejected promise's result directly,
-        // without installing the reaction that would mark it handled.
-        lexe_stream_web::utils::promise::mark_handled(&promise);
-        let read_result: Object = promise.into_future().await?;
-
-        let done: bool = read_result.get("done").unwrap_or(true);
-        if done {
-            break;
-        }
-
-        let value: Value = read_result.get("value")?;
-        let chunk = TypedArray::<u8>::from_value(value).map_err(|_| {
-            Exception::throw_type(stream.ctx(), "Body stream must yield Uint8Array chunks")
-        })?;
-        let bytes = chunk
-            .as_bytes()
-            .ok_or_else(|| Exception::throw_type(stream.ctx(), "Detached body chunk"))?;
-        result.extend_from_slice(bytes);
+pub(crate) fn read_provided<'js>(
+    ctx: &Ctx<'js>,
+    value: &mut Option<Value<'js>>,
+) -> Result<BodyRead<'js>> {
+    let source = value
+        .as_ref()
+        .ok_or_else(|| Exception::throw_type(ctx, "Already read"))?;
+    if source
+        .as_object()
+        .is_some_and(|obj| obj.instance_of::<ReadableStream>())
+    {
+        return read_stream(ctx, source);
     }
+    let value = value.take().unwrap();
+    let ctx = ctx.clone();
+    Ok(Box::pin(async move { body_bytes(&ctx, &value).map(Some) }))
+}
 
-    Ok(result)
+pub(crate) fn decode_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(strip_bom(bytes).into_owned())
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+pub(crate) enum BodyFormat {
+    Text,
+    Json,
+    ArrayBuffer,
+    Bytes,
+    Blob(Option<String>),
+    FormData(Option<String>),
+}
+
+/// Acquire the body synchronously. From here on the task owns its reader
+/// or its bytes, so callers can inspect the body while a read is pending.
+pub(crate) fn consume<'js>(
+    ctx: &Ctx<'js>,
+    read: Result<BodyRead<'js>>,
+    format: BodyFormat,
+) -> Result<Promise<'js>> {
+    let read = match read {
+        Ok(read) => read,
+        Err(Error::Exception) => {
+            return promise_rejected_catch(ctx, &*PromisePrimordials::get(ctx)?)
+        },
+        Err(error) => return Err(error),
+    };
+    let realm = ctx.clone();
+    Promise::wrap_future(ctx, async move {
+        let bytes = read.await?.unwrap_or_default();
+        match format {
+            BodyFormat::Text => decode_text(bytes).into_js(&realm),
+            BodyFormat::Json => json_parse(&realm, strip_bom(bytes)),
+            BodyFormat::ArrayBuffer => ArrayBuffer::new(realm, bytes).map(|b| b.into_value()),
+            BodyFormat::Bytes => TypedArray::new(realm, bytes).map(|b| b.into_value()),
+            BodyFormat::Blob(mime) => Blob::from_bytes(bytes, mime).into_js(&realm),
+            BodyFormat::FormData(mime) => {
+                FormData::from_multipart_bytes(&realm, mime.as_deref().unwrap_or(""), bytes)?
+                    .into_js(&realm)
+            },
+        }
+    })
 }
 
 pub(crate) fn strip_bom<'a>(bytes: impl Into<Cow<'a, [u8]>>) -> Cow<'a, [u8]> {

@@ -67,9 +67,11 @@ const DNS_JS_FACTORY: &str = r#"(function (
   defaultHandle,
   lookups,
   getDefaultResultOrder,
-  setDefaultResultOrder
+  setDefaultResultOrder,
+  validators
 ) {
   "use strict";
+  const { validateInt32 } = validators;
 
   const { lookupPromise, lookupServicePromise, lookupCallback, serviceCallback } = lookups;
   const VALID_RRTYPES = new Set([
@@ -129,8 +131,9 @@ const DNS_JS_FACTORY: &str = r#"(function (
     if (typeof options !== "object") {
       throw makeCodedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "options" argument must be of type object');
     }
-    const timeout = typeof options.timeout === "number" ? Math.trunc(options.timeout) : -1;
-    const tries = typeof options.tries === "number" && options.tries > 0 ? Math.trunc(options.tries) : 4;
+    const { timeout = -1, tries = 4 } = options;
+    validateInt32(timeout, "options.timeout", -1);
+    validateInt32(tries, "options.tries", 1);
     return { timeout, tries };
   }
 
@@ -388,6 +391,7 @@ fn shared_dns_objects<'js>(ctx: &Ctx<'js>) -> Result<(Object<'js>, Object<'js>)>
         lookups,
         get_order_fn,
         set_order_fn,
+        lexe_utils::error::validators(ctx)?,
     ))?;
 
     let promises: Object = bundle.get("promises")?;

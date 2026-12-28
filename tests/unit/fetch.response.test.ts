@@ -1,4 +1,45 @@
 describe("Response class", () => {
+  it("copies the supplied view and supports partial BYOB reads through EOF", async () => {
+    const bytes = Uint8Array.of(0, 1, 2, 3, 4);
+    const response = new Response(bytes.subarray(1, 4));
+    bytes.fill(8);
+    const reader = response.body!.getReader({ mode: "byob" });
+    const first = await reader.read(new Uint8Array(4).subarray(1, 3));
+    expect(Array.from(first.value!)).toEqual([1, 2]);
+    expect(Array.from((await reader.read(new Uint8Array(2))).value!)).toEqual([3]);
+    expect((await reader.read(new Uint8Array(2))).done).toBe(true);
+    expect(bytes.byteLength).toBe(5);
+  });
+
+  it("locks before the first await and rejects reads of cancelled input", async () => {
+    for (const method of ["blob", "text", "json", "arrayBuffer", "bytes"] as const) {
+      const response = new Response("42");
+      const result = response[method]();
+      expect(response.bodyUsed).toBe(true);
+      expect(() => response.body!.getReader()).toThrow(TypeError);
+      await result;
+      const cancelled = new Response(new ReadableStream());
+      await cancelled.body!.cancel();
+      await expect(cancelled[method]()).rejects.toThrow(TypeError);
+    }
+  });
+
+  it("checks the form media type and boundary even for a null body", async () => {
+    for (const type of ["text/plain", "multipart/form-data; boundary=x", "application/x-www-form-urlencoded"]) {
+      const headers = { "Content-Type": type };
+      for (const item of [new Response(null, { headers }), new Request("https://example.test", { headers })]) {
+        if (type.startsWith("application/")) {
+          expect([...(await item.formData())]).toEqual([]);
+        } else {
+          await expect(item.formData()).rejects.toThrow(TypeError);
+        }
+        expect(item.bodyUsed).toBe(false);
+      }
+    }
+    const form = await new Response(new URLSearchParams("k=hello+world&k=%2B")).formData();
+    expect(form.getAll("k")).toEqual(["hello world", "+"]);
+  });
+
   it("should construct a new Response object with default values", () => {
     const response = new Response();
     expect(response.status).toEqual(200);

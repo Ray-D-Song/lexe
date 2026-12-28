@@ -79,13 +79,7 @@ use crate::host_state::{ErrorConstructors, HostState};
 /// Private host data belongs to the JSContext, even when the user
 /// replaces, freezes, or enumerates its global object.
 pub(crate) fn realm_data<'js>(ctx: &Ctx<'js>) -> Result<rquickjs::Object<'js>> {
-    let data = unsafe { rquickjs::qjs::JS_GetContextHostData(ctx.as_raw().as_ptr()) };
-    if unsafe { rquickjs::qjs::JS_IsException(data) } {
-        return Err(rquickjs::Error::Exception);
-    }
-    unsafe { rquickjs::Value::from_raw(ctx.clone(), data) }
-        .into_object()
-        .ok_or(rquickjs::Error::Unknown)
+    lexe_utils::ctx::host_data(ctx)
 }
 
 const HOLDER_KEY: &str = "webAssemblyRealm";
@@ -193,40 +187,41 @@ fn reap_condemned(registry: &RealmRegistry) {
     drop(removed);
 }
 
-/// Runs `f` with access to this `Runtime`'s [`RealmRegistry`], creating an
-/// empty one on first use and reaping any condemned realms first (see
-/// [`reap_condemned`]).
-fn with_registry<R>(ctx: &Ctx<'_>, f: impl FnOnce(&RealmRegistry) -> R) -> R {
+/// The module loader can be holding another userdata guard on first use.
+/// Allocate the empty table during bootstrap and defer the engine and
+/// persistent JS references until the first WebAssembly operation.
+fn ensure_registry(ctx: &Ctx<'_>) -> Result<()> {
     if ctx.userdata::<RealmRegistry>().is_none() {
-        // Best-effort: if another realm on this same `Runtime` raced us to
-        // install the registry first, `store_userdata` returning an error
-        // here is fine -- `ctx.userdata()` below will find theirs.
-        let _ = ctx.store_userdata(RealmRegistry::default());
+        ctx.store_userdata(RealmRegistry::default()).map_err(|_| {
+            rquickjs::Exception::throw_internal(ctx, "WebAssembly registry is unavailable")
+        })?;
     }
-    let registry = ctx
-        .userdata::<RealmRegistry>()
-        .expect("just ensured the registry exists");
-    reap_condemned(&registry);
-    f(&registry)
+    Ok(())
 }
 
-pub(crate) fn insert_into_registry(ctx: &Ctx<'_>, realm: Rc<WasmRealm>) {
+fn with_registry<R>(ctx: &Ctx<'_>, f: impl FnOnce(&RealmRegistry) -> R) -> Result<R> {
+    ensure_registry(ctx)?;
+    let registry = ctx
+        .userdata::<RealmRegistry>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    reap_condemned(&registry);
+    Ok(f(&registry))
+}
+
+fn insert_into_registry(ctx: &Ctx<'_>, realm: Rc<WasmRealm>) -> Result<CondemnedList> {
     with_registry(ctx, |registry| {
         registry
             .realms
             .borrow_mut()
             .insert(realm.state.realm_id, realm);
-    });
-}
-
-fn lookup_in_registry(ctx: &Ctx<'_>, realm_id: u64) -> Option<Rc<WasmRealm>> {
-    with_registry(ctx, |registry| {
-        registry.realms.borrow().get(&realm_id).cloned()
+        registry.condemned.clone()
     })
 }
 
-fn condemned_list(ctx: &Ctx<'_>) -> CondemnedList {
-    with_registry(ctx, |registry| registry.condemned.clone())
+fn lookup_in_registry(ctx: &Ctx<'_>, realm_id: u64) -> Result<Option<Rc<WasmRealm>>> {
+    with_registry(ctx, |registry| {
+        registry.realms.borrow().get(&realm_id).cloned()
+    })
 }
 
 /// The private realm holder. Deliberately holds only a plain `u64`
@@ -275,14 +270,22 @@ impl<'js> Trace<'js> for WasmRealmHolder {
     fn trace<'a>(&self, _tracer: rquickjs::class::Tracer<'a, 'js>) {}
 }
 
-/// Creates the realm for `ctx` and anchors it to the context via private
-/// host data. Must be called exactly once per context, during
-/// `WebAssembly` global installation.
+// Keep constructor references in the traced host slots until the first
+// Wasm operation. Installing a Persistent in runtime userdata at bootstrap
+// would root every vm context, even those that never touch WebAssembly.
+pub fn prepare(ctx: &Ctx<'_>, errors: ErrorConstructors) -> Result<()> {
+    ensure_registry(ctx)?;
+    let data = realm_data(ctx)?;
+    data.set("wasmCompileError", errors.compile_error.restore(ctx)?)?;
+    data.set("wasmLinkError", errors.link_error.restore(ctx)?)?;
+    data.set("wasmRuntimeError", errors.runtime_error.restore(ctx)?)
+}
+
+/// Creates the engine and anchors the realm to private context data.
 pub fn install<'js>(ctx: &Ctx<'js>, errors: ErrorConstructors) -> Result<Rc<WasmRealm>> {
     let realm = Rc::new(WasmRealm::new(ctx, errors));
     let realm_id = realm.state.realm_id;
-    insert_into_registry(ctx, realm.clone());
-    let condemned = condemned_list(ctx);
+    let condemned = insert_into_registry(ctx, realm.clone())?;
     let holder = Class::instance(
         ctx.clone(),
         WasmRealmHolder {
@@ -294,14 +297,30 @@ pub fn install<'js>(ctx: &Ctx<'js>, errors: ErrorConstructors) -> Result<Rc<Wasm
     Ok(realm)
 }
 
-/// Fetches the realm installed for `ctx`.
-///
-/// Returns a `TypeError` if `WebAssembly` was never installed for this
-/// context (should not happen for any context created through
-/// `ModuleBuilder`, but child contexts created via `vm.runInNewContext` do not
-/// currently run global attachment at all -- see API.md).
+/// Lazily create the per-context store from captured intrinsics.
 pub fn realm(ctx: &Ctx<'_>) -> Result<Rc<WasmRealm>> {
-    let holder: Class<WasmRealmHolder> = realm_data(ctx)?.get(HOLDER_KEY).map_err(|_| {
+    let data = realm_data(ctx)?;
+    if !data.contains_key(HOLDER_KEY)? && data.contains_key("wasmCompileError")? {
+        use rquickjs::Persistent;
+        return install(
+            ctx,
+            ErrorConstructors {
+                compile_error: Persistent::save(
+                    ctx,
+                    data.get::<_, rquickjs::function::Constructor>("wasmCompileError")?,
+                ),
+                link_error: Persistent::save(
+                    ctx,
+                    data.get::<_, rquickjs::function::Constructor>("wasmLinkError")?,
+                ),
+                runtime_error: Persistent::save(
+                    ctx,
+                    data.get::<_, rquickjs::function::Constructor>("wasmRuntimeError")?,
+                ),
+            },
+        );
+    }
+    let holder: Class<WasmRealmHolder> = data.get(HOLDER_KEY).map_err(|_| {
         rquickjs::Exception::throw_internal(
             ctx,
             "WebAssembly realm state is not initialized for this context",
@@ -310,7 +329,7 @@ pub fn realm(ctx: &Ctx<'_>) -> Result<Rc<WasmRealm>> {
     let realm_id = holder.try_borrow().map(|b| b.realm_id).map_err(|_| {
         rquickjs::Exception::throw_internal(ctx, "WebAssembly realm is being torn down")
     })?;
-    lookup_in_registry(ctx, realm_id).ok_or_else(|| {
+    lookup_in_registry(ctx, realm_id)?.ok_or_else(|| {
         rquickjs::Exception::throw_internal(
             ctx,
             "WebAssembly realm state is not initialized for this context",
@@ -465,7 +484,7 @@ mod tests {
                 .await
                 .unwrap();
             let present = ctx1
-                .with(|ctx| lookup_in_registry(&ctx, id).is_some())
+                .with(|ctx| lookup_in_registry(&ctx, id).unwrap().is_some())
                 .await;
             assert!(
                 present,
@@ -484,7 +503,7 @@ mod tests {
         let ctx2 = rquickjs::AsyncContext::full(&rt).await.unwrap();
         ctx2.with(|ctx| ctx.run_gc()).await;
         let still_present = ctx2
-            .with(|ctx| lookup_in_registry(&ctx, realm_id).is_some())
+            .with(|ctx| lookup_in_registry(&ctx, realm_id).unwrap().is_some())
             .await;
         assert!(
             still_present,
@@ -515,18 +534,18 @@ mod tests {
                 let errors = crate::errors::install(&ctx, &namespace)?;
                 let realm = WasmRealm::new(&ctx, errors);
                 ids.push(realm.state.realm_id);
-                insert_into_registry(&ctx, Rc::new(realm));
+                insert_into_registry(&ctx, Rc::new(realm)).unwrap();
             }
             for id in &ids {
-                assert!(lookup_in_registry(&ctx, *id).is_some());
+                assert!(lookup_in_registry(&ctx, *id).unwrap().is_some());
             }
             // Simulate all five holders finalizing at once, in a batch,
             // before anything triggers a reap.
-            let condemned = condemned_list(&ctx);
+            let condemned = with_registry(&ctx, |registry| registry.condemned.clone()).unwrap();
             condemned.borrow_mut().extend(ids.iter().copied());
             for id in &ids {
                 assert!(
-                    lookup_in_registry(&ctx, *id).is_none(),
+                    lookup_in_registry(&ctx, *id).unwrap().is_none(),
                     "reap_condemned (triggered by lookup_in_registry's `with_registry` call) \
                      must remove every batched id, not just the first"
                 );
@@ -549,17 +568,17 @@ mod tests {
             let errors1 = crate::errors::install(&ctx, &namespace1)?;
             let realm1 = WasmRealm::new(&ctx, errors1);
             let id1 = realm1.state.realm_id;
-            insert_into_registry(&ctx, Rc::new(realm1));
+            insert_into_registry(&ctx, Rc::new(realm1)).unwrap();
 
             let namespace2 = rquickjs::Object::new(ctx.clone())?;
             let errors2 = crate::errors::install(&ctx, &namespace2)?;
             let realm2 = WasmRealm::new(&ctx, errors2);
             let id2 = realm2.state.realm_id;
-            insert_into_registry(&ctx, Rc::new(realm2));
+            insert_into_registry(&ctx, Rc::new(realm2)).unwrap();
 
             assert_ne!(id1, id2);
-            assert!(lookup_in_registry(&ctx, id1).is_some());
-            assert!(lookup_in_registry(&ctx, id2).is_some());
+            assert!(lookup_in_registry(&ctx, id1).unwrap().is_some());
+            assert!(lookup_in_registry(&ctx, id2).unwrap().is_some());
             Ok(())
         })
         .await;

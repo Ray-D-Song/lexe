@@ -9,7 +9,7 @@ use subtle::ConstantTimeEq;
 
 use super::common::ActiveCertifiedKey;
 use super::hs::{self, ServerContext};
-use super::server_conn::{ProducesTickets, ServerConfig, ServerConnectionData};
+use super::server_conn::{ServerConfig, ServerConnectionData};
 use crate::check::inappropriate_message;
 use crate::common_state::{CommonState, HandshakeFlightTls12, HandshakeKind, Side, State};
 use crate::conn::ConnectionRandoms;
@@ -157,7 +157,11 @@ mod client_hello {
                 });
 
             if let Some(data) = resume_data {
-                return self.start_resumption(cx, client_hello, &client_hello.session_id, data);
+                if self.config.session_timeout.is_none()
+                    || self.config.session_valid_at(data.creation_time_sec, self.config.current_time()?)
+                {
+                    return self.start_resumption(cx, client_hello, &client_hello.session_id, data);
+                }
             }
 
             // Now we have chosen a ciphersuite, we can make kx decisions.
@@ -297,7 +301,7 @@ mod client_hello {
                     &mut self.transcript,
                     self.using_ems,
                     cx,
-                    &*self.config.ticketer,
+                    &self.config,
                     now,
                 )?;
             }
@@ -783,17 +787,17 @@ fn emit_ticket(
     transcript: &mut HandshakeHash,
     using_ems: bool,
     cx: &mut ServerContext<'_>,
-    ticketer: &dyn ProducesTickets,
+    config: &ServerConfig,
     now: UnixTime,
 ) -> Result<(), Error> {
     let plain = get_server_connection_value_tls12(secrets, using_ems, cx, now).get_encoding();
 
     // If we can't produce a ticket for some reason, we can't
     // report an error. Send an empty one.
-    let ticket = ticketer
+    let ticket = config.ticketer
         .encrypt(&plain)
         .unwrap_or_default();
-    let ticket_lifetime = ticketer.lifetime();
+    let ticket_lifetime = config.ticket_lifetime(config.ticketer.lifetime());
 
     let m = Message {
         version: ProtocolVersion::TLSv1_2,
@@ -906,7 +910,7 @@ impl State<ServerConnectionData> for ExpectFinished {
                     &mut self.transcript,
                     self.using_ems,
                     cx,
-                    &*self.config.ticketer,
+                    &self.config,
                     now,
                 )?;
             }

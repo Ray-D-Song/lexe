@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #![allow(clippy::uninlined_format_args)]
 
-use std::rc::Rc;
+use std::{collections::BTreeMap, rc::Rc};
 
 use hyper::HeaderMap;
 use lexe_utils::{
@@ -40,6 +40,10 @@ pub enum HeadersGuard {
 pub struct Headers {
     #[qjs(skip_trace)]
     headers: Vec<(ImmutableString, ImmutableString)>,
+    // JS iteration uses normalized names. The HTTP/1 encoder needs the
+    // first spelling, even after values with different casing are merged.
+    #[qjs(skip_trace)]
+    spelling: BTreeMap<ImmutableString, ImmutableString>,
     #[qjs(skip_trace)]
     guard: HeadersGuard,
 }
@@ -60,12 +64,13 @@ impl Headers {
 
         Ok(Self {
             headers: Vec::new(),
+            spelling: BTreeMap::new(),
             guard: HeadersGuard::None,
         })
     }
 
-    pub fn append<'js>(&mut self, ctx: Ctx<'js>, key: String, value: Value<'js>) -> Result<()> {
-        let key: ImmutableString = key.to_ascii_lowercase().into();
+    pub fn append<'js>(&mut self, ctx: Ctx<'js>, name: String, value: Value<'js>) -> Result<()> {
+        let key: ImmutableString = name.to_ascii_lowercase().into();
         if !is_http_header_name(&key) {
             return Err(Exception::throw_type(&ctx, "Invalid key"));
         }
@@ -84,7 +89,7 @@ impl Headers {
             value = val.into();
         };
 
-        self.append_value(key, value.into());
+        self.append_value(key, value.into(), Some(name));
         Ok(())
     }
 
@@ -135,8 +140,8 @@ impl Headers {
         Ok(self.headers.iter().any(|(k, _)| k == &key))
     }
 
-    pub fn set<'js>(&mut self, ctx: Ctx<'js>, key: String, value: Value<'js>) -> Result<()> {
-        let key: ImmutableString = key.to_ascii_lowercase().into();
+    pub fn set<'js>(&mut self, ctx: Ctx<'js>, name: String, value: Value<'js>) -> Result<()> {
+        let key: ImmutableString = name.to_ascii_lowercase().into();
         if !is_http_header_name(&key) {
             return Err(Exception::throw_type(&ctx, "Invalid key"));
         }
@@ -153,7 +158,8 @@ impl Headers {
         }
 
         self.headers.retain(|(k, _)| k != &key);
-        self.append_value(key, value.into());
+        self.spelling.remove(&key);
+        self.append_value(key, value.into(), Some(name));
         Ok(())
     }
 
@@ -165,6 +171,7 @@ impl Headers {
 
         self.ensure_mutable(&ctx)?;
         self.headers.retain(|(k, _)| k != &key);
+        self.spelling.remove(&key);
         Ok(())
     }
 
@@ -206,7 +213,7 @@ impl Headers {
         self.headers.iter().map(|(k, v)| (k.as_ref(), v.as_ref()))
     }
 
-    fn append_value(&mut self, key: ImmutableString, value: ImmutableString) {
+    fn append_value(&mut self, key: ImmutableString, value: ImmutableString, name: Option<String>) {
         // Iteration is live. Keep the list sorted by normalized name, with
         // stable insertion order for the separate Set-Cookie fields.
         let at = self.headers.partition_point(|(k, _)| k <= &key);
@@ -219,6 +226,11 @@ impl Headers {
             };
             *old = [old.as_ref(), sep, value.as_ref()].concat().into();
         } else {
+            if let Some(name) = name.filter(|n| n != key.as_ref()) {
+                self.spelling
+                    .entry(key.clone())
+                    .or_insert_with(|| name.into());
+            }
             self.headers.insert(at, (key, value));
         }
     }
@@ -226,11 +238,12 @@ impl Headers {
     pub fn from_http_headers(header_map: &HeaderMap, guard: HeadersGuard) -> Result<Self> {
         let mut result = Self {
             headers: Vec::with_capacity(header_map.len()),
+            spelling: BTreeMap::new(),
             guard,
         };
         for (name, value) in header_map {
             let value: String = value.as_bytes().iter().copied().map(char::from).collect();
-            result.append_value(name.as_str().into(), value.into());
+            result.append_value(name.as_str().into(), value.into(), None);
         }
         Ok(result)
     }
@@ -238,10 +251,11 @@ impl Headers {
     pub fn from_pairs(pairs: Vec<(String, String)>, guard: HeadersGuard) -> Self {
         let mut result = Self {
             headers: Vec::with_capacity(pairs.len()),
+            spelling: BTreeMap::new(),
             guard,
         };
         for (key, value) in pairs {
-            result.append_value(key.to_ascii_lowercase().into(), value.into());
+            result.append_value(key.to_ascii_lowercase().into(), value.into(), Some(key));
         }
         result
     }
@@ -249,6 +263,7 @@ impl Headers {
     pub fn from_value<'js>(ctx: &Ctx<'js>, value: Value<'js>, guard: HeadersGuard) -> Result<Self> {
         let mut result = Self {
             headers: Vec::new(),
+            spelling: BTreeMap::new(),
             guard,
         };
         if value.is_null() || value.is_undefined() {
@@ -257,6 +272,7 @@ impl Headers {
         let Some(obj) = value.as_object() else {
             return Err(Exception::throw_type(ctx, "Invalid HeadersInit"));
         };
+        let original = Class::<Headers>::from_object(obj);
         let iterator: Value = obj.get(Symbol::iterator(ctx.clone()))?;
         if !iterator.is_null() && !iterator.is_undefined() {
             let entries = sequence(ctx, value, iterator)?;
@@ -279,7 +295,31 @@ impl Headers {
                 result.append(ctx.clone(), name, obj.get(key)?)
             })?;
         }
+        if let Some(original) = original {
+            for (name, case) in &original.borrow().spelling {
+                if result.headers.iter().any(|(key, _)| key == name) {
+                    result
+                        .spelling
+                        .entry(name.clone())
+                        .or_insert_with(|| case.clone());
+                }
+            }
+        }
         Ok(result)
+    }
+
+    pub(crate) fn apply_spelling<B>(
+        &self,
+        ctx: &Ctx<'_>,
+        req: &mut hyper::Request<B>,
+    ) -> Result<()> {
+        for (name, spelling) in &self.spelling {
+            if req.headers().contains_key(name.as_ref()) {
+                hyper::ext::append_header_case(req.extensions_mut(), spelling)
+                    .map_err(|_| Exception::throw_type(ctx, "Invalid header name"))?;
+            }
+        }
+        Ok(())
     }
 }
 

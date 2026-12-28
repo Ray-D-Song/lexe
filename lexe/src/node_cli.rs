@@ -374,6 +374,9 @@ impl NodeCliFlags {
                 self.argv.extend_from_slice(&args[start..]);
                 break;
             }
+            if matches!(flag, "--debug" | "--debug-brk") {
+                usage_error("[DEP0062]: `node --debug` and `node --debug-brk` are invalid. Please use `node --inspect` and `node --inspect-brk` instead.")
+            }
             #[cfg(all(feature = "base", not(target_family = "wasm")))]
             if matches!(
                 flag,

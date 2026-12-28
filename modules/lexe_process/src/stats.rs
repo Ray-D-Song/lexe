@@ -687,7 +687,10 @@ pub fn build_config_obj<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     // Lexe provides both modes in lexe_modules, without bundling Amaro.
     variables.set("node_use_amaro", true)?;
     variables.set("node_use_node_snapshot", cfg!(not(target_family = "wasm")))?;
-    variables.set("node_builtin_shareable_builtins", Array::new(ctx.clone())?)?;
+    let freeze: Function = ctx.eval("Object.freeze")?;
+    let builtins = Array::new(ctx.clone())?;
+    freeze.call::<_, ()>((builtins.clone(),))?;
+    variables.set("node_builtin_shareable_builtins", builtins)?;
     let intl = ctx.globals().contains_key("Intl")?;
     variables.set("v8_enable_i18n_support", u8::from(intl))?;
     if intl {
@@ -697,9 +700,11 @@ pub fn build_config_obj<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     }
     // Node 24 addon ABI implemented by v8_compat::abi.
     variables.set("node_module_version", super::NODE_MODULE_VERSION)?;
+    freeze.call::<_, ()>((target_defaults.clone(),))?;
+    freeze.call::<_, ()>((variables.clone(),))?;
     config.set("target_defaults", target_defaults)?;
     config.set("variables", variables)?;
-    Ok(config)
+    freeze.call((config,))
 }
 
 pub fn build_features_obj<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
@@ -836,7 +841,20 @@ pub fn load_env_file<'js>(ctx: Ctx<'js>, path: Opt<Value<'js>>) -> Result<()> {
         },
     };
 
-    let content = std::fs::read_to_string(&file_path).map_err(|err| {
+    use lexe_utils::permissions;
+    let content = if permissions::is_enabled() {
+        permissions::ensure_fs_read(&ctx, &file_path)?;
+        match std::fs::canonicalize(&file_path) {
+            Ok(target) => {
+                permissions::ensure_read_target(&ctx, &file_path, &target)?;
+                std::fs::read_to_string(&target)
+            },
+            Err(err) => Err(err),
+        }
+    } else {
+        std::fs::read_to_string(&file_path)
+    };
+    let content = content.map_err(|err| {
         let code = match err.kind() {
             std::io::ErrorKind::NotFound => "ENOENT",
             std::io::ErrorKind::PermissionDenied => "EACCES",

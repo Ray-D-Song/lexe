@@ -332,6 +332,10 @@ pub struct ServerConfig {
     /// for a warning related to this field.
     pub ticketer: Arc<dyn ProducesTickets>,
 
+    /// Maximum age in seconds for both tickets and cached sessions.
+    /// None preserves the storage and ticket provider's lifetime policy.
+    pub session_timeout: Option<u32>,
+
     /// How to choose a server cert and key. This is usually set by
     /// [ConfigBuilder::with_single_cert] or [ConfigBuilder::with_cert_resolver].
     /// For async applications, see also [Acceptor].
@@ -577,6 +581,19 @@ impl ServerConfig {
             .cipher_suites
             .iter()
             .any(|cs| cs.usable_for_protocol(proto))
+    }
+
+    pub(super) fn session_valid_at(&self, created: u64, now: UnixTime) -> bool {
+        match self.session_timeout {
+            None => true,
+            Some(limit) => matches!(now.as_secs().checked_sub(created), Some(age) if age <= u64::from(limit)),
+        }
+    }
+
+    pub(super) fn ticket_lifetime(&self, provider_limit: u32) -> u32 {
+        self.session_timeout
+            .unwrap_or(provider_limit)
+            .min(provider_limit)
     }
 
     pub(super) fn current_time(&self) -> Result<UnixTime, Error> {

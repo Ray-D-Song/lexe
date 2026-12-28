@@ -94,7 +94,11 @@ impl ModuleBuilder {
 
         builder = builder
             .with_global(crate::module::init)
-            .with_module(crate::module::ModuleModule);
+            .with_module(crate::module::ModuleModule)
+            .with_module(ModuleInfo {
+                name: "punycode",
+                module: crate::punycode::Punycode,
+            });
 
         #[cfg(feature = "abort")]
         {

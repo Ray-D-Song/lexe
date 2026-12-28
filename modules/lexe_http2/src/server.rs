@@ -761,6 +761,7 @@ async fn serve_connection<'js>(
             sni_registry.unwrap_or_else(|| Arc::new(std::sync::RwLock::new(SniRegistry::new())));
         let selected_local_cert = Arc::new(Mutex::new(None));
         let accept_opts = AcceptOptions {
+            session_timeout: lexe_tls::backend::DEFAULT_SESSION_TIMEOUT,
             context: (*context).clone(),
             request_cert,
             reject_unauthorized,

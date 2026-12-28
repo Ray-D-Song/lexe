@@ -91,11 +91,10 @@
       throw invalidType("options.passphrase", "of type string", opts.passphrase);
     }
     if (ArrayBuffer.isView(opts.passphrase)) opts.passphrase = Buffer.from(opts.passphrase).toString();
-    for (const key of ["handshakeTimeout", "sessionTimeout"]) {
-      if (opts[key] != null && typeof opts[key] !== "number") {
-        throw invalidType("options." + key, "of type number", opts[key]);
-      }
-    }
+    if (opts.handshakeTimeout != null && typeof opts.handshakeTimeout !== "number")
+      throw invalidType("options.handshakeTimeout", "of type number", opts.handshakeTimeout);
+    if (opts.sessionTimeout != null)
+      validators.validateInt32(opts.sessionTimeout, "options.sessionTimeout", 0);
     for (const name of ["SNICallback", "ALPNCallback", "lookup"]) {
       if (opts[name] != null) validateFunction(opts[name], "options." + name);
     }

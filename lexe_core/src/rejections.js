@@ -29,9 +29,41 @@
     error.code = "ERR_UNHANDLED_REJECTION";
     return error;
   }
+  function emitUnhandledRejectionWarning(reason, id) {
+    const warning = new Error("Unhandled promise rejection. This error originated either by throwing " +
+      "inside of an async function without a catch block, or by rejecting a promise which was " +
+      "not handled with .catch(). To terminate the node process on unhandled promise rejection, " +
+      "use the CLI flag `--unhandled-rejections=strict` (see " +
+      "https://nodejs.org/api/cli.html#cli_unhandled_rejections_mode). " +
+      "(rejection id: " + id + ")");
+    warning.name = "UnhandledPromiseRejectionWarning";
+    let text;
+    try {
+      const stack = reason?.stack;
+      if (typeof stack === "string") warning.stack = text = stack;
+      else text = String(reason);
+    } catch { text = "<unprintable>"; }
+    proc?.emitWarning(text, warning.name);
+    proc?.emitWarning(warning);
+  }
+
+  function handledRejection(promise, id) {
+    // Capture while Promise.then/catch and the user's caller are still
+    // present. Deliver asynchronously, after rejectionHandled listeners.
+    const warning = new Error("Promise rejection was handled asynchronously (rejection id: " + id + ")");
+    warning.name = "PromiseRejectionHandledWarning";
+    if (typeof warning.stack === "string" && warning.stack.startsWith("Error: "))
+      warning.stack = warning.name + warning.stack.slice(5);
+    enqueue(() => {
+      if (!proc?.emit("rejectionHandled", promise)) proc?.emitWarning(warning);
+    });
+  }
+
   function flush() {
     scheduled = false;
-    const batch = arrayFrom(pending);
+    processPromiseRejections(arrayFrom(pending));
+  }
+  function processPromiseRejections(batch) {
     for (let i = 0; i < batch.length; i++) {
       const promise = batch[i][0];
       const { reason, domain } = batch[i][1];
@@ -52,15 +84,7 @@
           fail(asError(reason), "unhandledRejection");
         } else if (mode === "warn" || (!handled && (mode === "warn-with-error-code" || mode === "strict"))) {
           if (mode === "warn-with-error-code" && proc) proc.exitCode = 1;
-          let message;
-          try { message = reason?.stack || String(reason); } catch { message = "<unprintable>"; }
-          proc?.emitWarning(message, "UnhandledPromiseRejectionWarning");
-          proc?.emitWarning("Unhandled promise rejection. This error originated either by throwing " +
-            "inside of an async function without a catch block, or by rejecting a promise which was " +
-            "not handled with .catch(). To terminate the node process on unhandled promise rejection, " +
-            "use the CLI flag `--unhandled-rejections=strict` (see " +
-            "https://nodejs.org/api/cli.html#cli_unhandled_rejections_mode). " +
-            "(rejection id: " + id + ")", "UnhandledPromiseRejectionWarning");
+          emitUnhandledRejectionWarning(reason, id);
         }
       });
     }
@@ -81,11 +105,7 @@
         const id = reported.get(promise);
         if (reported.delete(promise)) {
           traceRejections(rejectionId, ++handledAfter);
-          enqueue(() => {
-            if (!proc?.emit("rejectionHandled", promise)) {
-              proc?.emitWarning("Promise rejection was handled asynchronously (rejection id: " + id + ")", "PromiseRejectionHandledWarning");
-            }
-          });
+          handledRejection(promise, id);
         }
         return;
       }

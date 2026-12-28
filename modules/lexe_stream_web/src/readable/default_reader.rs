@@ -151,7 +151,10 @@ impl<'js> ReadableStreamDefaultReader<'js> {
         Ok(reader)
     }
 
-    fn read(ctx: Ctx<'js>, reader: This<OwnedBorrowMut<'js, Self>>) -> Result<Value<'js>> {
+    pub(super) fn read(
+        ctx: Ctx<'js>,
+        reader: This<OwnedBorrowMut<'js, Self>>,
+    ) -> Result<Value<'js>> {
         // If this.[[stream]] is undefined, return a promise rejected with a TypeError exception.
         let Some(stream_class) = &reader.generic.stream else {
             return promise_rejected_with_constructor(

@@ -133,12 +133,7 @@ impl RsaKind {
         if self.is_pss() && padding != RSA_PKCS1_PSS_PADDING {
             return Err("illegal or unsupported padding mode".into());
         }
-        if let Self::Restricted {
-            hash,
-            mgf,
-            min_salt,
-        } = self
-        {
+        if let Self::Restricted { hash, min_salt, .. } = self {
             if salt.is_some_and(|s| {
                 s >= 0 && s < i32::from(min_salt)
                     || s == -1 && digest.digest_len() < min_salt as usize
@@ -148,13 +143,14 @@ impl RsaKind {
             if digest != hash {
                 return Err("digest not allowed".into());
             }
-            // This provider uses one digest for PSS and MGF1. It must not
-            // silently substitute another digest for an encoded constraint.
-            if mgf != hash {
-                return Err("Unsupported PSS mask digest for this provider".into());
-            }
         }
         Ok(())
+    }
+    pub fn mask_digest(self, message_digest: HashAlgorithm) -> HashAlgorithm {
+        match self {
+            Self::Restricted { mgf, .. } => mgf,
+            _ => message_digest,
+        }
     }
     pub fn check_salt(self, len: usize, max: usize) -> Result<(), String> {
         if len > max {

@@ -138,7 +138,12 @@ impl Transport for Controller {
         if slot.is_some() {
             return Err("Inspector is already activated".into());
         }
-        let server = listen(port).map_err(|err| err.to_string())?;
+        let server = listen(port).map_err(|err| {
+            match err.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+                Some(std::io::ErrorKind::AddrInUse) => "address already in use".to_owned(),
+                _ => err.to_string(),
+            }
+        })?;
         server.inbox.attach(ctx, server.target.wake.clone());
         eprintln!("Debugger listening on {}", server.target.url);
         let port = server.port;

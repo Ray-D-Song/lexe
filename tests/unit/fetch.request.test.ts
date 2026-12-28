@@ -1,8 +1,41 @@
 describe("Request class", () => {
+  it("validates URL, method and request policy before taking an input body", () => {
+    const url = "https://example.com/";
+    expect(() => (Request as any)(url)).toThrow(TypeError);
+    for (const input of ["http://[bad", "https://a:b@example.com/", "relative"]) {
+      expect(() => new Request(input)).toThrow(TypeError);
+    }
+    const source = new Request(url, { method: "POST", body: "still available" });
+    for (const options of [
+      { method: "bad method" }, { method: "connect" }, { method: "GET" },
+      { mode: "navigate" }, { mode: "CORS" }, { mode: "no-cors", method: "PUT" },
+      { window: 1 }, { cache: "invalid" }, { cache: "only-if-cached" },
+    ]) {
+      expect(() => new Request(source, options as RequestInit)).toThrow(TypeError);
+      expect(source.bodyUsed).toBe(false);
+    }
+    const valid = new Request(url, { mode: "same-origin", cache: "only-if-cached", window: null });
+    expect(valid.cache).toBe("only-if-cached");
+  });
+
+  it("converts string-like input once and reserves the body before resolving", async () => {
+    let calls = 0;
+    const body = { toString() { calls++; return "coerced"; } } as any;
+    const request = new Request("https://example.test", { method: "POST", body });
+    expect(request.headers.get("content-type")).toBe("text/plain;charset=UTF-8");
+    const result = request.blob();
+    expect(request.bodyUsed).toBe(true);
+    expect(() => request.clone()).toThrow(TypeError);
+    expect(() => new Request(request)).toThrow(TypeError);
+    expect(await new Request(request, { body: "next" }).text()).toBe("next");
+    expect(await (await result).text()).toBe("coerced");
+    expect(calls).toBe(1);
+  });
+
   it("should construct a new Request object with the provided URL", () => {
     const url = "https://example.com";
     const request = new Request(url);
-    expect(request.url).toEqual(url);
+    expect(request.url).toEqual(new URL(url).href);
   });
 
   it("publishes Web IDL methods and never treats a script request as a navigation", () => {
@@ -26,9 +59,10 @@ describe("Request class", () => {
     expect(request.mode).toEqual("cors");
   });
 
-  it("should set the cache to no-store by default", () => {
+  it("uses the default cache mode unless explicitly overridden", () => {
     const request = new Request("https://example.com");
-    expect(request.cache).toEqual("no-store");
+    expect(request.cache).toEqual("default");
+    expect(new Request(request, { cache: "no-store" }).clone().cache).toBe("no-store");
   });
 
   it("should set the bodyUsed to false by default", () => {
@@ -92,7 +126,7 @@ describe("Request class", () => {
     const newRequest = new Request(oldRequest, {
       headers: { From: "developer@example.org" },
     });
-    expect(newRequest.url).toEqual("https://example.com");
+    expect(newRequest.url).toEqual("https://example.com/");
     expect(newRequest.headers.get("From")).toEqual("developer@example.org");
   });
 
@@ -237,7 +271,11 @@ describe("Request class", () => {
       method: "POST",
       body: "transferred",
     });
+    const stream = original.body!;
     const derived = new Request(original);
+    expect(original.body).toBe(stream);
+    expect(stream.locked).toBe(true);
+    expect(derived.body).not.toBe(stream);
     expect(original.bodyUsed).toBeTruthy();
     expect(await derived.text()).toEqual("transferred");
   });

@@ -100,6 +100,7 @@ impl ModuleDef for InspectorModule {
             Func::from(url),
             Func::from(wait_for_debugger),
             Func::from(publish),
+            lexe_utils::ctx::host_data(ctx)?,
         ))?;
         export_object(exports, module)
     }

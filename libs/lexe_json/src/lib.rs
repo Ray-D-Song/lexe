@@ -23,6 +23,8 @@ pub fn redefine_static_methods(ctx: &Ctx<'_>) -> Result<()> {
         } }.parse;
     })"#,
     )?;
+    // The installer and its nested functions implement language intrinsics.
+    unsafe { rquickjs::qjs::JS_MarkIntrinsic(ctx.as_raw().as_ptr(), install.as_raw()) };
     install.call((
         json,
         Func::from(parse::json_parse_string),

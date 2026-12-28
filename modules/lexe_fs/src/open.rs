@@ -194,9 +194,15 @@ pub fn open_callback<'js>(
 ) -> Result<rquickjs::Promise<'js>> {
     let open = prepare_open(&ctx, path, flags, mode)?;
     let js = ctx.clone();
+    let rt = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+    let active = lexe_utils::event_loop::EventLoopRef::new_referenced_named(
+        lexe_utils::event_loop::rt_key_from_ptr(rt.cast()),
+        "FSReqCallback",
+    );
     // Callback open transfers ownership of a raw fd to the caller. A JS
     // FileHandle kept in this isolate would close it on GC even on opt-out.
     rquickjs::Promise::wrap_future(&ctx, async move {
+        let _active = active;
         let _event = crate::trace::request("open");
         let file = open
             .options

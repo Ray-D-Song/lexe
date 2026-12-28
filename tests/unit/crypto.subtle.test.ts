@@ -10,6 +10,22 @@ const LIMITED_CRYPTO = process.env.LEXE_LIMITED_CRYPTO === "1";
 const fullCrypto = LIMITED_CRYPTO ? describe.skip : describe;
 
 describe("SubtleCrypto digest", () => {
+  it("snapshots the view after algorithm conversion and before returning", async () => {
+    const expected = await crypto.subtle.digest("SHA-256", Uint8Array.of(7));
+    const input = Uint8Array.of(1, 2, 3).subarray(1, 2);
+    const promise = crypto.subtle.digest({
+      get name() { input[0] = 7; return "SHA-256"; },
+    }, input);
+    expect(input[0]).toBe(7);
+    input[0] = 9;
+    expect(new Uint8Array(await promise)).toEqual(new Uint8Array(expected));
+    const empty = await crypto.subtle.digest("SHA-256", new Uint8Array(0));
+    const transferred = crypto.subtle.digest({
+      get name() { input.buffer.transfer(); return "SHA-256"; },
+    }, input);
+    expect(new Uint8Array(await transferred)).toEqual(new Uint8Array(empty));
+  });
+
   it("rejects shared input and invalid receivers through promises", async () => {
     const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
     for (const shared of [new SharedArrayBuffer(8), memory.buffer]) {

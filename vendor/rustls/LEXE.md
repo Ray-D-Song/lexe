@@ -29,3 +29,13 @@ ServerConnection exposes the shared list for TLSSocket.getSharedSigalgs().
 
 The ClientHello decoder and stored session decoder use the SNI-specific
 parser in the local pki-types crate for internal service routing names.
+
+The optional `ServerConfig.session_timeout` limits the age of TLS 1.2 and
+TLS 1.3 sessions, including resumption via tickets. The server checks the
+recorded creation time against its clock and caps advertised lifetimes at
+the smaller of the configured and provider limits. The default `None` keeps
+upstream behavior. Lexe supplies its server timeout in seconds.
+
+A ClientHello without `supported_versions` that predates TLS 1.2 fails
+with the protocol-version alert before the signature extension check.
+This also applies to the lazy acceptor. Supported versions are unchanged.

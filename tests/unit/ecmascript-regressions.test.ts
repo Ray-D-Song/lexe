@@ -1,6 +1,74 @@
 import { Script, runInNewContext } from "node:vm";
 
 describe("ECMAScript runtime boundaries", () => {
+  it("keeps the last JSON source for duplicate keys on both record layouts", () => {
+    for (const size of [0, 10]) {
+      const keys = Array.from({ length: size }, (_, i) => '"' + i + '":0,').join("");
+      let source;
+      JSON.parse('{' + keys + '"a":1,"a":2,"a":1.00}', (key, value, context) => {
+        if (key === "a") source = context.source;
+        return value;
+      });
+      expect(source).toBe("1.00");
+    }
+  });
+
+  it("distinguishes a nullish receiver from an invalid Reflect.set target", () => {
+    for (const receiver of [null, undefined]) {
+      let called = false;
+      const target = { set prop(value) { called = this === receiver && value === 42; } };
+      expect(Reflect.set(target, "other", 1, receiver)).toBe(false);
+      expect(Reflect.set(target, "prop", 42, receiver)).toBe(true);
+      expect(called).toBe(true);
+      expect(() => Reflect.set(receiver as any, "prop", 42)).toThrow(TypeError);
+    }
+  });
+
+  it("reads the super base between computed key evaluation and the assignment RHS", () => {
+    const base = { set x(value: number) { written = value; } };
+    let written = 0;
+    const obj = {
+      assign() {
+        super[(Object.setPrototypeOf(obj, base), "x")] = (Object.setPrototypeOf(obj, null), 42);
+      },
+    };
+    obj.assign();
+    expect(written).toBe(42);
+  });
+
+  it("handles index coercion and detachment in typed array constructor order", () => {
+    const buffer = new ArrayBuffer(8);
+    const seen = [];
+    const target = new Proxy(function () {}, {
+      get() { seen.push("prototype"); return null; },
+    });
+    const offset = { valueOf() { seen.push("offset"); return 0; } };
+    const length = { valueOf() { seen.push("length"); buffer.transfer(); return 1; } };
+    const view = new Uint16Array(buffer);
+    expect(() => Reflect.construct(Uint16Array, [buffer, offset, length], target)).toThrow(TypeError);
+    expect(seen).toEqual(["prototype", "offset", "length"]);
+    expect(Object.isFrozen(Object.freeze(view))).toBe(true);
+    expect(() => new Uint16Array(buffer, 1)).toThrow(RangeError);
+  });
+
+  it("copies overlapping slice species forward without canonicalizing NaN bits", () => {
+    const words = new Uint32Array([0x7fc00011, 0x7fc00022, 1, 2]);
+    const floats = new Float32Array(words.buffer, 0, 3);
+    Object.defineProperty(floats, "constructor", {
+      value: { [Symbol.species]: function (n) { return new Float32Array(words.buffer, 4, n); } },
+    });
+    floats.slice();
+    expect([...words]).toEqual(Array(4).fill(0x7fc00011));
+  });
+
+  it("exposes native syntax for language intrinsics and preserves application source", () => {
+    for (const fn of [JSON.parse, String.prototype.localeCompare, Date.prototype.toLocaleString,
+      Object.getOwnPropertyDescriptor(RegExp, "$&")!.get]) {
+      expect(Function.prototype.toString.call(fn)).toMatch(/^function (?:\w+)?\(\)\s*\{\s*\[native code\]\s*\}$/);
+    }
+    expect(Function("return 123").toString()).toContain("return 123");
+  });
+
   it("loads embedded bytecode and creates enumerable array elements", async () => {
     const array = await Array.fromAsync([Promise.resolve(1), 2]);
     expect(Object.keys(array)).toEqual(["0", "1"]);

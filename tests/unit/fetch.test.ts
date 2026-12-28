@@ -6,6 +6,8 @@ let server: net.Server;
 let url: string;
 let streamingUrl: string;
 let echoUrl: string;
+let finishTruncated: () => void;
+const retries: net.Socket[] = [];
 
 const { LEXE_LOG, ...TEST_ENV } = process.env;
 
@@ -33,7 +35,20 @@ beforeAll((done) => {
 
       // A redirect and FIN can arrive together without Connection: close.
       // The next hop must not reuse this socket or replay a failed POST.
-      if (requestData.includes(" /jump/")) {
+      if (requestData.includes(" /inspect ")) {
+        if (!requestData.includes("\r\n\r\n")) return;
+        socket.end("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + requestData);
+      } else if (requestData.includes("OPTIONS /empty ")) {
+        socket.end("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+      } else if (requestData.includes("POST /misdirected ")) {
+        if (!requestData.endsWith("again")) return;
+        retries.push(socket);
+        requestData = "";
+        socket.write("HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\n\r\n");
+      } else if (requestData.includes("GET /truncated ")) {
+        finishTruncated = () => socket.end("garbage\r\n");
+        socket.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n");
+      } else if (requestData.includes(" /jump/")) {
         socket.end("HTTP/1.1 302 Found\r\nLocation: ../next\r\nContent-Length: 0\r\n\r\n");
       } else if (requestData.includes(" /next ")) {
         socket.end("HTTP/1.1 307 Temporary Redirect\r\nLocation: /target\r\nContent-Length: 0\r\n\r\n");
@@ -119,6 +134,51 @@ afterAll(() => {
 });
 
 describe("fetch", () => {
+  it("normalizes the URL and referrer while preserving the first HTTP/1 header spelling", async () => {
+    const headers = new Headers([["X-Aa", "1"], ["X-AA", "2"]]);
+    const res = await fetch(url + "/a/../inspect#discard", {
+      headers,
+      referrer: url.replace("http://", "http://user:pass@") + "/source#private",
+    });
+    expect(() => res.headers.set("x", "y")).toThrow(TypeError);
+    const raw = await res.text();
+    expect(raw).toContain("GET /inspect HTTP/1.1");
+    expect(raw).toContain("\r\nX-Aa: 1, 2\r\n");
+    expect(raw).toContain("referer: " + url + "/source\r\n");
+    expect(raw).not.toContain("private");
+    const noRef = await fetch(url + "/inspect", { referrer: url, referrerPolicy: "no-referrer" });
+    expect((await noRef.text()).toLowerCase()).not.toContain("referer:");
+    const options = await fetch(url + "/empty", { method: "options" });
+    expect(options.status).toBe(204);
+    expect(options.body).toBeNull();
+  });
+
+  it("replays a buffered 421 request exactly once on a new socket", async () => {
+    try {
+      const request = new Request(url + "/misdirected", { method: "POST", body: "again" });
+      const stream = request.body!;
+      const pending = fetch(request);
+      expect(request.body).toBe(stream);
+      expect(request.bodyUsed && stream.locked).toBe(true);
+      const res = await pending;
+      expect(res.status).toBe(421);
+      expect(retries.length).toBe(2);
+      expect(retries[0]).not.toBe(retries[1]);
+    } finally {
+      for (const socket of retries.splice(0)) socket.destroy();
+    }
+  });
+
+  it("rejects reader.closed without requiring a second read after a transport error", async () => {
+    const response = await fetch(url + "/truncated");
+    const reader = response.body!.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("ok");
+    finishTruncated();
+    const reason = await reader.closed.catch((error) => error);
+    expect(reason).toBeInstanceOf(TypeError);
+    await expect(reader.read()).rejects.toBe(reason);
+  });
+
   it("follows relative hops without resurrecting POST and preserves Request policy", async () => {
     const start = `${url}/jump/first`;
     const request = new Request(start, { redirect: "manual" });
@@ -415,16 +475,52 @@ describe("fetch", () => {
     expect(text).toEqual("arraybuffer data");
   });
 
-  it("should send Uint8Array as request body", async () => {
-    const data = new Uint8Array([104, 101, 108, 108, 111]); // "hello"
+  it("snapshots exactly the supplied view before the caller can modify or transfer it", async () => {
+    const data = new TextEncoder().encode("(hello)");
+    const pending = fetch(echoUrl, { method: "POST", body: data.subarray(1, 6) });
+    data.fill(0);
+    data.buffer.transfer();
+    expect(await (await pending).text()).toBe("hello");
+  });
 
-    const res = await fetch(echoUrl, {
-      method: "POST",
-      body: data,
+  it("extracts and labels form bodies the same way as Request", async () => {
+    const body = new URLSearchParams({ key: "a b" });
+    const pending = fetch(echoUrl, { method: "POST", body });
+    body.set("key", "later");
+    expect(await (await pending).text()).toBe("key=a+b");
+    const headers = await (await fetch(url + "/inspect", { method: "POST", body })).text();
+    expect(headers.toLowerCase()).toContain("content-type: application/x-www-form-urlencoded;charset=utf-8");
+  });
+
+  it("validates overrides before disturbing the input and can replace a used body", async () => {
+    const request = new Request(echoUrl, { method: "POST", body: "first" });
+    const rejected = [
+      fetch(request, { method: "GET" }),
+      fetch(request, { redirect: "bad" as RequestRedirect }),
+    ];
+    const reasons = await Promise.all(rejected.map(pending => pending.catch(error => error)));
+    expect(reasons[0]).toBeInstanceOf(TypeError);
+    expect(reasons[1]).toBeInstanceOf(TypeError);
+    expect(reasons[0]).not.toBe(reasons[1]);
+    expect(request.bodyUsed).toBe(false);
+    expect(await (await fetch(request)).text()).toBe("first");
+    expect(request.bodyUsed).toBe(true);
+    await expect(fetch(request)).rejects.toThrow(TypeError);
+    expect(await (await fetch(request, { body: "second" })).text()).toBe("second");
+  });
+
+  it("takes ownership of a streaming request without exchanging its public stream", async () => {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("stream"));
+        controller.close();
+      },
     });
-
-    const text = await res.text();
-    expect(text).toEqual("hello");
+    const request = new Request(echoUrl, { method: "POST", body: stream, duplex: "half" });
+    const pending = fetch(request);
+    expect(request.body).toBe(stream);
+    expect(request.bodyUsed && stream.locked).toBe(true);
+    expect(await (await pending).text()).toBe("stream");
   });
 
   it("should handle empty POST body", async () => {

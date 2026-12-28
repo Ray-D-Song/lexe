@@ -29,7 +29,6 @@ mod rustls_client {
     use crate::HttpVersion;
 
     pub(crate) type RequestConnector = HttpsConnector<proxy::Transport>;
-    pub type HyperClient = Client<RequestConnector, BoxBody<Bytes, HyperBodyError>>;
 
     pub static HTTP_CLIENT: Lazy<Result<HyperClient, Box<dyn std::error::Error + Send + Sync>>> =
         Lazy::new(|| build_client(None));
@@ -109,7 +108,6 @@ mod openssl_client {
     use openssl::ssl::SslConnectorBuilder;
 
     pub(crate) type RequestConnector = HttpsConnector<proxy::Transport>;
-    pub type HyperClient = Client<RequestConnector, BoxBody<Bytes, HyperBodyError>>;
 
     pub static HTTP_CLIENT: Lazy<Result<HyperClient, Box<dyn std::error::Error + Send + Sync>>> =
         Lazy::new(|| build_client(None));
@@ -172,6 +170,27 @@ pub use rustls_client::*;
 #[cfg(feature = "tls-openssl")]
 pub use openssl_client::*;
 
+/// Retain the configured transport so a misdirected request can use an
+/// empty connection pool without losing the caller's proxy or TLS settings.
+#[derive(Clone)]
+pub struct HyperClient {
+    client: Client<RequestConnector, BoxBody<Bytes, HyperBodyError>>,
+    connector: RequestConnector,
+}
+
+impl HyperClient {
+    pub fn fresh(&self) -> Self {
+        client_from_connector(self.connector.clone())
+    }
+
+    pub fn request(
+        &self,
+        request: hyper::Request<BoxBody<Bytes, HyperBodyError>>,
+    ) -> hyper_util::client::legacy::ResponseFuture {
+        self.client.request(request)
+    }
+}
+
 /// An empty redirect can return its HTTP/1.1 connection to the pool before
 /// the transport has observed the peer's FIN. Retire just that connection
 /// when persistence is implicit. A POST may already have reached the peer
@@ -182,10 +201,11 @@ pub async fn fetch_request(
 ) -> Result<hyper::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
     let connection = hyper_util::client::legacy::connect::capture_connection(&mut request);
     let response = client.request(request).await?;
-    if response.version() == hyper::Version::HTTP_11
-        && matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
-        && response.headers().contains_key(hyper::header::LOCATION)
-        && !response.headers().contains_key(hyper::header::CONNECTION)
+    if response.status() == hyper::StatusCode::MISDIRECTED_REQUEST
+        || (response.version() == hyper::Version::HTTP_11
+            && matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
+            && response.headers().contains_key(hyper::header::LOCATION)
+            && !response.headers().contains_key(hyper::header::CONNECTION))
     {
         if let Some(info) = connection.connection_metadata().as_ref() {
             info.poison();
@@ -195,8 +215,9 @@ pub async fn fetch_request(
 }
 
 pub(crate) fn client_from_connector(connector: RequestConnector) -> HyperClient {
-    Client::builder(TokioExecutor::new())
+    let client = Client::builder(TokioExecutor::new())
         .pool_idle_timeout(get_pool_idle_timeout())
         .pool_timer(TokioTimer::new())
-        .build(connector)
+        .build(connector.clone());
+    HyperClient { client, connector }
 }

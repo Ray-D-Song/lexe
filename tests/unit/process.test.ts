@@ -509,6 +509,22 @@ describe("process lifecycle drain", () => {
 });
 
 describe("extended Node process APIs", () => {
+  it("tracks each pending fs.open until its callback", async () => {
+    const fs = require("node:fs");
+    const count = () => process.getActiveResourcesInfo().filter(name => name === "FSReqCallback").length;
+    const before = count();
+    const pending = [1, 2, 3].map(() => new Promise<void>((resolve, reject) => {
+      fs.open(process.execPath, "r", (err: Error | null, fd: number) => {
+        if (err) return reject(err);
+        fs.closeSync(fd);
+        resolve();
+      });
+    }));
+    expect(count()).toBe(before + pending.length);
+    await Promise.all(pending);
+    expect(count()).toBe(before);
+  });
+
   it("exposes execPath, execArgv, ppid, uptime, title, config, features, allowedNodeEnvironmentFlags", async () => {
     expect(typeof process.execPath).toBe("string");
     expect(process.execPath.length).toBeGreaterThan(0);
@@ -548,6 +564,8 @@ describe("extended Node process APIs", () => {
 
     expect(typeof process.config).toBe("object");
     expect(typeof process.config.variables).toBe("object");
+    expect(Object.isFrozen(process.config)).toBe(true);
+    expect(Object.isFrozen(process.config.variables)).toBe(true);
     expect(process.features.tls).toBe(true);
     expect(process.allowedNodeEnvironmentFlags instanceof Set).toBe(true);
     expect(process.allowedNodeEnvironmentFlags.has("--no-warnings")).toBe(true);
@@ -682,7 +700,9 @@ describe("extended Node process APIs", () => {
     try {
       process.setSourceMapsEnabled(true);
       expect(process.sourceMapsEnabled).toBe(true);
-      expect(mod.getSourceMapsSupport().enabled).toBe(true);
+      expect({ ...mod.getSourceMapsSupport() }).toEqual({
+        enabled: true, nodeModules: true, generatedCode: true,
+      });
       mod.setSourceMapsSupport(false);
       expect(process.sourceMapsEnabled).toBe(false);
       expect(() => process.setSourceMapsEnabled("yes" as any)).toThrow();
@@ -869,6 +889,7 @@ describe("extended Node process APIs", () => {
             childDeniedCode: null,
           };
           try { fs.readFileSync(${JSON.stringify(deniedFile)}, "utf8"); } catch (e) { out.readDeniedCode = e.code; }
+          try { process.loadEnvFile(${JSON.stringify(deniedFile)}); } catch (e) { out.envDeniedCode = e.code; }
           try { fs.writeFileSync(${JSON.stringify(allowedFile)}, "nope"); } catch (e) { out.writeDeniedCode = e.code; }
           try { cp.spawn("echo", ["hi"]); } catch (e) { out.childDeniedCode = e.code; }
           const parent = Buffer.from(${JSON.stringify(tmpdir())});
@@ -887,6 +908,7 @@ describe("extended Node process APIs", () => {
         hasChild: false,
         readOk: "allowed-content",
         readDeniedCode: "ERR_ACCESS_DENIED",
+        envDeniedCode: "ERR_ACCESS_DENIED",
         writeDeniedCode: "ERR_ACCESS_DENIED",
         listDeniedCode: "ERR_ACCESS_DENIED",
         listDeniedCallback: "ERR_ACCESS_DENIED",

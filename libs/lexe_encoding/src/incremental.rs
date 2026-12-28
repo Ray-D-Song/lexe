@@ -65,7 +65,8 @@ impl IncrementalDecoder {
             }
         }
 
-        output.push_str(&self.decode_bytes(encoder, &[], lossy, true, ignore_bom, true)?);
+        let utf16 = matches!(encoder, Encoder::Utf16le | Encoder::Utf16be);
+        output.push_str(&self.decode_bytes(encoder, &[], lossy, !utf16, ignore_bom, true)?);
 
         match encoder {
             Encoder::Utf8 | Encoder::Windows1252 => {
@@ -78,41 +79,13 @@ impl IncrementalDecoder {
                     self.pending.clear();
                 }
             },
-            Encoder::Utf16le | Encoder::Utf16be => {
-                if self.utf16_lead_surrogate.is_some() && self.utf16_odd_byte.is_some() {
-                    if lossy {
-                        output.push(REPLACEMENT);
-                    } else {
-                        return Err("Incomplete UTF-16 sequence".to_string());
-                    }
-                    self.utf16_lead_surrogate = None;
-                    self.utf16_odd_byte = None;
-                } else {
-                    if self.utf16_odd_byte.is_some() {
-                        if lossy {
-                            output.push(REPLACEMENT);
-                        } else {
-                            return Err("Incomplete UTF-16 sequence".to_string());
-                        }
-                        self.utf16_odd_byte = None;
-                    }
-                    if self.utf16_lead_surrogate.is_some() {
-                        if lossy {
-                            output.push(REPLACEMENT);
-                        } else {
-                            return Err("Incomplete UTF-16 sequence".to_string());
-                        }
-                        self.utf16_lead_surrogate = None;
-                    }
-                }
-            },
             Encoder::Hex | Encoder::Base64 => {
                 if !self.pending.is_empty() {
                     output.push_str(&encoder.encode_to_string(&self.pending, lossy)?);
                     self.pending.clear();
                 }
             },
-            Encoder::Whatwg(_) => {},
+            Encoder::Utf16le | Encoder::Utf16be | Encoder::Whatwg(_) => {},
         }
 
         self.reset();
@@ -356,28 +329,12 @@ fn decode_utf16_stream(
     }
     input.extend_from_slice(bytes);
 
-    let mut code_units = Vec::new();
-    let mut index = 0usize;
-
-    while index < input.len() {
-        if index + 1 == input.len() {
-            if stream {
-                *odd_byte = Some(input[index]);
-            } else if lossy {
-                code_units.push(REPLACEMENT as u16);
-            } else {
-                return Err("Incomplete UTF-16 sequence".to_string());
-            }
-            break;
-        }
-
-        let mut unit = read_u16(&input, index, endian);
-        index += 2;
-
+    let mut code_units = Vec::with_capacity(input.len() / 2 + 1);
+    for index in (0..input.len().saturating_sub(1)).step_by(2) {
+        let unit = read_u16(&input, index, endian);
         if let Some(lead) = lead_surrogate.take() {
             if (0xDC00..=0xDFFF).contains(&unit) {
-                code_units.push(lead);
-                code_units.push(unit);
+                code_units.extend([lead, unit]);
                 continue;
             }
             if !lossy {
@@ -385,52 +342,24 @@ fn decode_utf16_stream(
             }
             code_units.push(REPLACEMENT as u16);
         }
-
         if (0xD800..=0xDBFF).contains(&unit) {
-            if index + 1 < input.len() {
-                let next = read_u16(&input, index, endian);
-                if (0xDC00..=0xDFFF).contains(&next) {
-                    code_units.push(unit);
-                    code_units.push(next);
-                    index += 2;
-                    continue;
-                }
-                if !lossy {
-                    return Err("Invalid UTF-16 sequence".to_string());
-                }
-                code_units.push(REPLACEMENT as u16);
-                unit = next;
-                index += 2;
-            } else if index < input.len() {
-                if stream {
-                    *lead_surrogate = Some(unit);
-                    *odd_byte = Some(input[index]);
-                    break;
-                }
-                if !lossy {
-                    return Err("Invalid UTF-16 sequence".to_string());
-                }
-                code_units.push(REPLACEMENT as u16);
-            } else if stream {
-                *lead_surrogate = Some(unit);
-                break;
-            } else if !lossy {
-                return Err("Invalid UTF-16 sequence".to_string());
-            } else {
-                code_units.push(REPLACEMENT as u16);
-                continue;
-            }
+            *lead_surrogate = Some(unit);
+        } else {
+            code_units.push(unit);
         }
-
-        if (0xDC00..=0xDFFF).contains(&unit) {
-            if !lossy {
-                return Err("Invalid UTF-16 sequence".to_string());
-            }
-            code_units.push(REPLACEMENT as u16);
-            continue;
+    }
+    if input.len() % 2 != 0 {
+        *odd_byte = input.last().copied();
+    }
+    // A pending high surrogate and an odd byte form one incomplete
+    // sequence at EOF, regardless of where the chunks were split.
+    if !stream && (lead_surrogate.is_some() || odd_byte.is_some()) {
+        *lead_surrogate = None;
+        *odd_byte = None;
+        if !lossy {
+            return Err("Incomplete UTF-16 sequence".to_string());
         }
-
-        code_units.push(unit);
+        code_units.push(REPLACEMENT as u16);
     }
 
     if lossy {
@@ -517,6 +446,34 @@ mod tests {
             .decode_chunk(&encoder, &[0xEF], false, true, false)
             .unwrap();
         assert!(decoder.flush(&encoder, false, false).is_err());
+    }
+
+    #[test]
+    fn utf16_truncated_pair_is_one_error_at_every_split() {
+        for (encoder, data) in [
+            (Encoder::Utf16le, [0x00, 0xd8, 0xff]),
+            (Encoder::Utf16be, [0xd8, 0x00, 0xff]),
+        ] {
+            for split in 0..=data.len() {
+                let mut decoder = IncrementalDecoder::new();
+                let (head, tail) = data.split_at(split);
+                assert_eq!(
+                    decoder
+                        .decode_chunk(&encoder, head, true, true, true)
+                        .unwrap(),
+                    ""
+                );
+                assert_eq!(
+                    decoder
+                        .decode_chunk(&encoder, tail, true, false, true)
+                        .unwrap(),
+                    "\u{fffd}"
+                );
+                assert!(decoder
+                    .decode_chunk(&encoder, &data, false, false, true)
+                    .is_err());
+            }
+        }
     }
 
     #[test]

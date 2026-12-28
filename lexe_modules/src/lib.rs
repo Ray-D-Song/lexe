@@ -7,6 +7,7 @@ use once_cell::sync::Lazy;
 pub mod module;
 pub mod module_builder;
 pub mod package;
+mod punycode;
 
 pub use self::modules::*;
 

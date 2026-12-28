@@ -2,33 +2,24 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::{
     headers::{Headers, HeadersGuard, HEADERS_KEY_CONTENT_TYPE},
-    Blob, FormData, MIME_TYPE_FORM_DATA, MIME_TYPE_FORM_URLENCODED, MIME_TYPE_JSON,
-    MIME_TYPE_OCTET_STREAM, MIME_TYPE_TEXT,
+    MIME_TYPE_JSON, MIME_TYPE_TEXT,
 };
-use crate::body_helpers::strip_bom;
-use crate::{body_helpers::collect_readable_stream, utils::BodyDrain};
+use crate::body_helpers::{self, consume, BodyFormat, BodyRead};
 use either::Either;
 use http_body::Body as _;
 use http_body_util::BodyExt;
 use hyper::{body::Incoming, header::HeaderName};
 use lexe_abort::AbortSignal;
-use lexe_buffer::File;
 use lexe_compression::streaming::StreamingDecoder;
-use lexe_context::CtxExtension;
-use lexe_json::parse::json_parse;
 use lexe_stream_web::{
     readable_stream_default_controller_close_stream,
-    readable_stream_default_controller_enqueue_value,
-    readable_stream_default_controller_error_stream, utils::promise::ResolveablePromise,
-    CancelAlgorithm, NativePullResult, PullAlgorithm, ReadableStream,
-    ReadableStreamControllerClass, ReadableStreamDefaultControllerClass,
+    readable_stream_default_controller_enqueue_value, CancelAlgorithm, PullAlgorithm,
+    ReadableStream, ReadableStreamControllerClass,
 };
-use lexe_url::{url_class::URL, url_search_params::URLSearchParams};
+use lexe_url::url_class::URL;
 use lexe_utils::{
-    bytes::ObjectBytes,
     mc_oneshot,
     perf::{self, ResourceTimingRecord},
-    string::usv_string,
     time,
 };
 use once_cell::sync::Lazy;
@@ -36,7 +27,7 @@ use rquickjs::{
     atom::PredefinedAtom,
     class::{Trace, Tracer},
     function::Opt,
-    ArrayBuffer, Class, Coerced, Ctx, Exception, FromJs, IntoJs, JsLifetime, Object, Result,
+    Class, Coerced, Ctx, Exception, FromJs, IntoJs, JsLifetime, Object, Promise, Result,
     TypedArray, Value,
 };
 use std::{
@@ -315,7 +306,12 @@ impl<'js> Response<'js> {
             },
             // Per WHATWG Fetch spec, body should be null for null body responses
             BodyVariant::Empty => Ok(Value::new_null(ctx)),
-            BodyVariant::Provided(None) => Ok(Value::new_null(ctx)),
+            BodyVariant::Provided(None) => {
+                drop(body_guard);
+                let stream = body_helpers::consumed_stream(&ctx)?;
+                *self.body_stream.write().unwrap() = Some(stream.clone());
+                Ok(stream)
+            },
             BodyVariant::Provided(Some(value)) => {
                 // If already a ReadableStream, return it directly
                 if let Some(stream) = value
@@ -365,8 +361,9 @@ impl<'js> Response<'js> {
 
     #[qjs(get, enumerable, configurable)]
     fn body_used(&self) -> bool {
-        if crate::body_helpers::is_body_stream_disturbed(&self.body_stream) {
-            return true;
+        if self.body_stream.read().unwrap().is_some() {
+            // The network controller can be prefetching without a reader.
+            return body_helpers::is_body_stream_disturbed(&self.body_stream);
         }
 
         if let Ok(body) = self.body.read() {
@@ -379,58 +376,32 @@ impl<'js> Response<'js> {
         false
     }
 
-    pub(crate) async fn text(&self, ctx: Ctx<'js>) -> Result<String> {
-        if let Some(bytes) = self.take_bytes(&ctx).await? {
-            let bytes = strip_bom(bytes);
-            // Fast path: try zero-copy UTF-8 conversion first
-            return match String::from_utf8(bytes.into()) {
-                Ok(s) => Ok(s),
-                Err(e) => Ok(String::from_utf8_lossy(e.as_bytes()).into_owned()),
-            };
-        }
-        Ok("".into())
+    #[qjs(rename = "text")]
+    fn text_js(&self, ctx: Ctx<'js>) -> Result<Promise<'js>> {
+        consume(&ctx, self.begin_read(&ctx), BodyFormat::Text)
     }
 
-    pub(crate) async fn json(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        if let Some(bytes) = self.take_bytes(&ctx).await? {
-            return json_parse(&ctx, strip_bom(bytes));
-        }
-        Err(Exception::throw_syntax(&ctx, "JSON input is empty"))
+    #[qjs(rename = "json")]
+    fn json_js(&self, ctx: Ctx<'js>) -> Result<Promise<'js>> {
+        consume(&ctx, self.begin_read(&ctx), BodyFormat::Json)
     }
 
-    async fn array_buffer(&self, ctx: Ctx<'js>) -> Result<ArrayBuffer<'js>> {
-        if let Some(bytes) = self.take_bytes(&ctx).await? {
-            return ArrayBuffer::new(ctx, bytes);
-        }
-        ArrayBuffer::new(ctx, Vec::<u8>::new())
+    fn array_buffer(&self, ctx: Ctx<'js>) -> Result<Promise<'js>> {
+        consume(&ctx, self.begin_read(&ctx), BodyFormat::ArrayBuffer)
     }
 
-    async fn bytes(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        if let Some(bytes) = self.take_bytes(&ctx).await? {
-            return TypedArray::new(ctx, bytes).map(|m| m.into_value());
-        }
-        TypedArray::new(ctx, Vec::<u8>::new()).map(|m| m.into_value())
+    fn bytes(&self, ctx: Ctx<'js>) -> Result<Promise<'js>> {
+        consume(&ctx, self.begin_read(&ctx), BodyFormat::Bytes)
     }
 
-    async fn blob(&self, ctx: Ctx<'js>) -> Result<Blob> {
-        let mime_type = self.get_header_value(&ctx, HEADERS_KEY_CONTENT_TYPE)?;
-
-        if let Some(bytes) = self.take_bytes(&ctx).await? {
-            return Ok(Blob::from_bytes(bytes, mime_type));
-        }
-        Ok(Blob::from_bytes(Vec::<u8>::new(), mime_type))
+    fn blob(&self, ctx: Ctx<'js>) -> Result<Promise<'js>> {
+        let mime = self.get_header_value(&ctx, HEADERS_KEY_CONTENT_TYPE)?;
+        consume(&ctx, self.begin_read(&ctx), BodyFormat::Blob(mime))
     }
 
-    async fn form_data(&self, ctx: Ctx<'js>) -> Result<FormData> {
-        let mime_type = self
-            .get_header_value(&ctx, HEADERS_KEY_CONTENT_TYPE)?
-            .unwrap_or(MIME_TYPE_OCTET_STREAM.into());
-
-        if let Some(bytes) = self.take_bytes(&ctx).await? {
-            let form_data = FormData::from_multipart_bytes(&ctx, &mime_type, bytes)?;
-            return Ok(form_data);
-        }
-        Ok(FormData::default())
+    fn form_data(&self, ctx: Ctx<'js>) -> Result<Promise<'js>> {
+        let mime = self.get_header_value(&ctx, HEADERS_KEY_CONTENT_TYPE)?;
+        consume(&ctx, self.begin_read(&ctx), BodyFormat::FormData(mime))
     }
 
     pub(crate) fn clone(&self, ctx: Ctx<'js>) -> Result<Self> {
@@ -722,62 +693,13 @@ impl<'js> Response<'js> {
             ));
         }
 
-        let mut content_type: Option<String> = None;
-
-        let body = body
-            .0
-            .and_then(|body| {
-                if body.is_null() || body.is_undefined() {
-                    None
-                } else if body.is_string() {
-                    content_type = Some(text_type.into());
-                    Some(
-                        usv_string(&ctx, &body)
-                            .and_then(|s| s.into_js(&ctx))
-                            .map(|s| BodyVariant::Provided(Some(s))),
-                    )
-                } else if let Some(obj) = body.as_object() {
-                    // Check if it's a ReadableStream
-                    if let Some(stream) = Class::<ReadableStream>::from_object(obj) {
-                        if let Err(e) = crate::body_helpers::validate_stream_usable(
-                            &ctx,
-                            &stream,
-                            "construct Response",
-                        ) {
-                            return Some(Err(e));
-                        }
-                        Some(Ok(BodyVariant::Provided(Some(body))))
-                    } else if let Ok(blob) = Class::<Blob>::from_value(&body) {
-                        let blob = blob.borrow();
-                        if !blob.mime_type().is_empty() {
-                            content_type = Some(blob.mime_type());
-                        }
-                        Some(Ok(BodyVariant::Provided(Some(body))))
-                    } else if let Ok(file) = Class::<File>::from_value(&body) {
-                        let file = file.borrow();
-                        if !file.mime_type().is_empty() {
-                            content_type = Some(file.mime_type());
-                        }
-                        Some(Ok(BodyVariant::Provided(Some(body))))
-                    } else if let Ok(fd) = Class::<FormData>::from_value(&body) {
-                        let fd = fd.borrow();
-                        let (multipart_body, boundary) = fd.to_multipart_bytes(&ctx).ok()?;
-                        content_type = Some([MIME_TYPE_FORM_DATA, &boundary].concat());
-                        Some(Ok(BodyVariant::Provided(Some(
-                            multipart_body.into_js(&ctx).ok()?,
-                        ))))
-                    } else if obj.instance_of::<URLSearchParams>() {
-                        content_type = Some(MIME_TYPE_FORM_URLENCODED.into());
-                        Some(Ok(BodyVariant::Provided(Some(body))))
-                    } else {
-                        Some(Ok(BodyVariant::Provided(Some(body))))
-                    }
-                } else {
-                    Some(Ok(BodyVariant::Provided(Some(body))))
-                }
-            })
-            .transpose()?
-            .unwrap_or_else(|| BodyVariant::Empty);
+        let (body, content_type) = match body.0 {
+            Some(body) if !body.is_null() && !body.is_undefined() => {
+                let (value, mime) = body_helpers::extract_body(&ctx, body, text_type)?;
+                (BodyVariant::Provided(Some(value.into_js(&ctx)?)), mime)
+            },
+            _ => (BodyVariant::Empty, None),
+        };
 
         let mut headers = headers.unwrap_or_default();
         if !headers.has(ctx.clone(), HEADERS_KEY_CONTENT_TYPE.into())? {
@@ -827,11 +749,12 @@ impl<'js> Response<'js> {
         res_cls: &Class<'js, Response<'js>>,
         ctx: &Ctx<'js>,
     ) -> Result<Option<Vec<u8>>> {
-        res_cls.borrow().take_bytes(ctx).await
+        let read = res_cls.borrow().begin_read(ctx)?;
+        read.await
     }
 
     pub(crate) async fn take_bytes_for_verify(&self, ctx: &Ctx<'js>) -> Result<Option<Vec<u8>>> {
-        self.take_bytes(ctx).await
+        self.begin_read(ctx)?.await
     }
 
     pub(crate) fn from_buffered_bytes(
@@ -926,40 +849,44 @@ impl<'js> Response<'js> {
         })
     }
 
-    async fn take_bytes(&self, ctx: &Ctx<'js>) -> Result<Option<Vec<u8>>> {
-        if let Some(stream_value) = self.body_stream.read().unwrap().as_ref() {
-            if let Some(stream) = stream_value
-                .as_object()
-                .and_then(Class::<ReadableStream>::from_object)
-            {
-                crate::body_helpers::validate_stream_usable(ctx, &stream, "read body")?;
-            }
+    fn begin_read(&self, ctx: &Ctx<'js>) -> Result<BodyRead<'js>> {
+        if let Some(stream) = self.body_stream.read().unwrap().clone() {
+            return body_helpers::read_stream(ctx, &stream);
         }
-
-        let incoming_data = {
-            let body_guard = self.body.read().unwrap();
-            match &*body_guard {
-                BodyVariant::Incoming(incoming, enc) => Some((incoming.clone(), enc.clone())),
-                BodyVariant::Provided(None) => {
-                    return Err(Exception::throw_type(ctx, "Already read"))
-                },
-                BodyVariant::Empty => return Ok(None),
-                BodyVariant::Provided(Some(_)) => None,
-            }
-        };
-
-        if let Some((incoming, content_encoding)) = incoming_data {
-            return take_incoming(
-                ctx,
-                &incoming,
-                content_encoding.as_deref(),
-                self.timing.as_deref(),
-                self.abort_receiver.as_ref(),
-            )
-            .await;
+        let mut body = self.body.write().unwrap();
+        match &mut *body {
+            BodyVariant::Empty => Ok(Box::pin(std::future::ready(Ok(None)))),
+            BodyVariant::Provided(value) => body_helpers::read_provided(ctx, value),
+            BodyVariant::Incoming(incoming, encoding) => {
+                let data = incoming
+                    .write()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| Exception::throw_type(ctx, "Already read"))?;
+                let encoding = encoding.take();
+                let timing = self.timing.clone();
+                let abort = self.abort_receiver.clone();
+                let ctx = ctx.clone();
+                *body = BodyVariant::Provided(None);
+                Ok(Box::pin(async move {
+                    take_incoming(
+                        &ctx,
+                        data,
+                        encoding.as_deref(),
+                        timing.as_deref(),
+                        abort.as_ref(),
+                    )
+                    .await
+                }))
+            },
         }
+    }
 
-        take_provided(ctx, &self.body).await
+    #[cfg(test)]
+    pub(crate) async fn text(&self, ctx: Ctx<'js>) -> Result<String> {
+        Ok(body_helpers::decode_text(
+            self.begin_read(&ctx)?.await?.unwrap_or_default(),
+        ))
     }
 
     fn get_headers(&self, ctx: &Ctx<'js>) -> Result<Headers> {
@@ -977,17 +904,11 @@ impl<'js> Response<'js> {
 /// Consume an incoming HTTP body, decompressing if needed.
 async fn take_incoming<'js>(
     ctx: &Ctx<'js>,
-    incoming: &Arc<RwLock<Option<Incoming>>>,
+    body: Incoming,
     content_encoding: Option<&str>,
     timing: Option<&FetchTiming>,
     abort: Option<&mc_oneshot::Receiver<Value<'js>>>,
 ) -> Result<Option<Vec<u8>>> {
-    let body = incoming
-        .write()
-        .unwrap()
-        .take()
-        .ok_or_else(|| Exception::throw_type(ctx, "Already read"))?;
-
     // A signal can fire after headers, before the first read or while a
     // read is pending. Prefer it to an already buffered frame.
     let collected = if let Some(abort) = abort {
@@ -999,7 +920,7 @@ async fn take_incoming<'js>(
     } else {
         body.collect().await
     }
-    .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
+    .map_err(|e| Exception::throw_type(ctx, &e.to_string()))?;
     let raw = collected.to_bytes();
     if let Some(t) = timing {
         t.add_encoded(raw.len() as u64);
@@ -1007,10 +928,10 @@ async fn take_incoming<'js>(
     if let Some(mut dec) = content_encoding.and_then(|enc| StreamingDecoder::new(enc).ok()) {
         let mut decompressed = dec
             .decompress_chunk(&raw)
-            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
+            .map_err(|e| Exception::throw_type(ctx, &e.to_string()))?;
         let remaining = dec
             .finish()
-            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
+            .map_err(|e| Exception::throw_type(ctx, &e.to_string()))?;
         if !remaining.is_empty() {
             decompressed.extend_from_slice(&remaining);
         }
@@ -1029,112 +950,86 @@ async fn take_incoming<'js>(
     Ok(Some(bytes))
 }
 
-/// Consume a user-provided body value.
-#[allow(clippy::readonly_write_lock)]
-async fn take_provided<'js>(
-    ctx: &Ctx<'js>,
-    body: &RwLock<BodyVariant<'js>>,
-) -> Result<Option<Vec<u8>>> {
-    let provided = {
-        let mut body_guard = body.write().unwrap();
-        if let BodyVariant::Provided(provided) = &mut *body_guard {
-            provided.take()
-        } else {
+/// Coalesce immediately available frames without hiding a transport error
+/// behind the last successful data frame. Empty decoder output is not EOF.
+struct BodyDecoder {
+    decoder: Option<StreamingDecoder>,
+    pending_error: Option<String>,
+}
+
+impl BodyDecoder {
+    async fn next(
+        &mut self,
+        body: &mut Incoming,
+        timing: Option<&FetchTiming>,
+    ) -> std::result::Result<Option<Vec<u8>>, String> {
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
+        let mut output = Vec::new();
+        loop {
+            let frame = if output.is_empty() {
+                body.frame().await
+            } else {
+                // Bound work per pull and allow backpressure between batches.
+                if output.len() >= 64 * 1024 {
+                    break;
+                }
+                match Pin::new(&mut *body).poll_frame(&mut Context::from_waker(Waker::noop())) {
+                    Poll::Ready(frame) => frame,
+                    Poll::Pending => break,
+                }
+            };
+            let result = match frame {
+                Some(Ok(frame)) => {
+                    let Ok(data) = frame.into_data() else {
+                        continue;
+                    };
+                    if let Some(t) = timing {
+                        t.add_encoded(data.len() as u64);
+                    }
+                    if let Some(decoder) = &mut self.decoder {
+                        decoder
+                            .decompress_chunk(&data)
+                            .map(|bytes| output.extend_from_slice(&bytes))
+                            .map_err(|e| e.to_string())
+                    } else {
+                        output.extend_from_slice(&data);
+                        Ok(())
+                    }
+                },
+                Some(Err(error)) => Err(error.to_string()),
+                None => {
+                    let Some(decoder) = self.decoder.take() else {
+                        break;
+                    };
+                    match decoder.finish() {
+                        Ok(bytes) => {
+                            output.extend(bytes);
+                            break;
+                        },
+                        Err(error) => Err(error.to_string()),
+                    }
+                },
+            };
+            if let Err(error) = result {
+                if output.is_empty() {
+                    return Err(error);
+                }
+                self.pending_error = Some(error);
+                break;
+            }
+        }
+        if output.is_empty() {
             return Ok(None);
         }
-    };
-
-    let provided = provided.ok_or_else(|| Exception::throw_type(ctx, "Already read"))?;
-
-    if let Some(stream) = provided
-        .as_object()
-        .and_then(Class::<ReadableStream>::from_object)
-    {
-        return collect_readable_stream(&stream).await.map(Some);
-    }
-
-    let bytes = if let Ok(blob) = Class::<Blob>::from_value(&provided) {
-        blob.borrow().get_bytes(ctx)?
-    } else if let Ok(file) = Class::<File>::from_value(&provided) {
-        file.borrow().get_blob().get_bytes(ctx)?
-    } else {
-        let obj_bytes = ObjectBytes::from(ctx, &provided)?;
-        obj_bytes.as_bytes(ctx)?.to_vec()
-    };
-    Ok(Some(bytes))
-}
-
-/// Read one or more frames from the body, coalescing buffered frames into a single Vec.
-/// Returns Ok(Some(bytes)) for data, Ok(None) for EOF.
-async fn read_body_chunk(
-    body: &mut Incoming,
-    decoder: &RwLock<Option<StreamingDecoder>>,
-    has_decoder: bool,
-    timing: Option<&FetchTiming>,
-) -> std::result::Result<Option<Vec<u8>>, String> {
-    // 1. Get the first frame (the only async part)
-    let first_frame = match body.frame().await {
-        Some(Ok(frame)) => frame,
-        Some(Err(e)) => return Err(e.to_string()),
-        None => {
-            let remaining = decoder.write().unwrap().take().and_then(|dec| {
-                let r = dec.finish().unwrap_or_default();
-                (!r.is_empty()).then_some(r)
-            });
-            if let (Some(t), Some(r)) = (timing, &remaining) {
-                t.add_decoded(r.len() as u64);
-            }
-            return Ok(remaining);
-        },
-    };
-
-    // 2. Extract initial data
-    let Ok(first_data) = first_frame.into_data() else {
-        return Ok(None);
-    };
-
-    // 3. Accumulate into buffer, draining all synchronously-ready frames
-    let mut result_buffer = Vec::with_capacity(first_data.len());
-    let mut dec_guard = has_decoder.then(|| decoder.write().unwrap());
-    let mut error: Option<String> = None;
-
-    // Inline helper: decompress or copy data into result_buffer
-    macro_rules! process {
-        ($data:expr) => {
-            if error.is_none() {
-                if let Some(t) = timing {
-                    t.add_encoded($data.len() as u64);
-                }
-                if let Some(Some(dec)) = dec_guard.as_mut().map(|g| g.as_mut()) {
-                    match dec.decompress_chunk(&$data) {
-                        Ok(decompressed) => result_buffer.extend_from_slice(&decompressed),
-                        Err(e) => error = Some(e.to_string()),
-                    }
-                } else {
-                    result_buffer.extend_from_slice(&$data);
-                }
-            }
-        };
-    }
-
-    process!(first_data);
-    body.drain_ready(|data| process!(data));
-
-    drop(dec_guard);
-
-    if let Some(e) = error {
-        return Err(e);
-    }
-
-    Ok(if result_buffer.is_empty() {
-        None
-    } else {
         if let Some(t) = timing {
-            t.add_decoded(result_buffer.len() as u64);
+            t.add_decoded(output.len() as u64);
         }
-        Some(result_buffer)
-    })
+        Ok(Some(output))
+    }
 }
+
 fn create_body_stream<'js>(
     ctx: &Ctx<'js>,
     incoming: Arc<RwLock<Option<Incoming>>>,
@@ -1142,268 +1037,69 @@ fn create_body_stream<'js>(
     timing: Option<Arc<FetchTiming>>,
     abort: Option<mc_oneshot::Receiver<Value<'js>>>,
 ) -> Result<Value<'js>> {
-    let has_decoder = content_encoding
-        .as_ref()
-        .is_some_and(|enc| !matches!(enc.as_str(), "" | "identity"));
-    let decoder = content_encoding
-        .as_ref()
-        .and_then(|enc| StreamingDecoder::new(enc).ok());
-    #[allow(clippy::arc_with_non_send_sync)]
-    let decoder_state: Arc<RwLock<Option<StreamingDecoder>>> = Arc::new(RwLock::new(decoder));
-
-    // Clones for native_pull (pull closure moves the originals)
-    let incoming_for_native = incoming.clone();
-    let decoder_for_native = decoder_state.clone();
-    let timing_for_native = timing.clone();
-    let abortable = abort.is_some();
-
+    let decoder = Rc::new(std::cell::RefCell::new(Some(BodyDecoder {
+        decoder: content_encoding
+            .as_deref()
+            .and_then(|enc| StreamingDecoder::new(enc).ok()),
+        pending_error: None,
+    })));
+    let cancelled = Rc::new(tokio::sync::Notify::new());
+    let notify = cancelled.clone();
+    let cancel = CancelAlgorithm::from_fn(move |reason| {
+        notify.notify_one();
+        Promise::wrap_future(reason.ctx(), async {})
+    });
+    // Each pull goes through the stream controller, including reads that
+    // complete immediately. Its promise drives both read() and reader.closed.
     let pull = PullAlgorithm::from_fn(
         move |ctx: Ctx<'js>, controller: ReadableStreamControllerClass<'js>| {
-            let incoming = incoming.clone();
-            let decoder_state = decoder_state.clone();
-            let abort = abort.clone();
-            let timing = timing.clone();
-
-            let ctrl_class: ReadableStreamDefaultControllerClass = match controller {
-                ReadableStreamControllerClass::ReadableStreamDefaultController(c) => c,
-                _ => {
-                    return Err(rquickjs::Exception::throw_type(
-                        &ctx,
-                        "Expected default controller",
-                    ))
-                },
+            let ReadableStreamControllerClass::ReadableStreamDefaultController(ctrl) = controller
+            else {
+                return Err(Exception::throw_type(&ctx, "Expected default controller"));
             };
-
-            // Create a promise that resolves when the async read completes.
-            // The stream's pull mechanism awaits this promise before pulling again.
-            let resolveable = ResolveablePromise::new(&ctx)?;
-            let promise = resolveable.promise.clone();
-
-            let ctx2 = ctx.clone();
-            ctx.spawn_exit_simple(async move {
-                // Take the body out of the shared state. If already taken
-                // (e.g. by native_pull fast-path), resolve immediately.
-                let mut body = match incoming.write().unwrap().take() {
-                    Some(b) => b,
-                    None => {
-                        if let Some(t) = &timing {
-                            t.emit_once(&ctx2);
-                        }
-                        resolveable.resolve_undefined()?;
-                        return Ok(());
-                    },
+            let (incoming, decoder, cancelled) =
+                (incoming.clone(), decoder.clone(), cancelled.clone());
+            let (abort, timing) = (abort.clone(), timing.clone());
+            let realm = ctx.clone();
+            Promise::wrap_future(&ctx, async move {
+                let Some(mut body) = incoming.write().unwrap().take() else {
+                    return readable_stream_default_controller_close_stream(realm, ctrl);
                 };
-
-                let read =
-                    read_body_chunk(&mut body, &decoder_state, has_decoder, timing.as_deref());
-                let result = if let Some(abort) = abort {
-                    tokio::select! {
-                        biased;
-                        reason = abort.recv() => {
-                            readable_stream_default_controller_error_stream(ctrl_class, reason)?;
-                            resolveable.resolve_undefined()?;
-                            return Ok(());
-                        }
-                        result = read => result,
+                let mut state = decoder
+                    .borrow_mut()
+                    .take()
+                    .expect("only one pull can be pending");
+                let result = tokio::select! {
+                    biased;
+                    _ = cancelled.notified() => return Ok(()),
+                    reason = async { abort.as_ref().unwrap().recv().await }, if abort.is_some() => {
+                        return Err(realm.throw(reason));
                     }
-                } else {
-                    read.await
+                    next = state.next(&mut body, timing.as_deref()) => next,
                 };
                 match result {
                     Ok(Some(bytes)) => {
-                        // Put the body back for the next pull, then enqueue the chunk
                         *incoming.write().unwrap() = Some(body);
-                        let array = TypedArray::<u8>::new(ctx2.clone(), bytes)?;
+                        *decoder.borrow_mut() = Some(state);
+                        let array = TypedArray::<u8>::new(realm.clone(), bytes)?;
                         readable_stream_default_controller_enqueue_value(
-                            ctx2,
-                            ctrl_class,
+                            realm,
+                            ctrl,
                             array.into_value(),
-                        )?;
+                        )
                     },
                     Ok(None) => {
-                        // EOF — close the stream
                         if let Some(t) = &timing {
-                            t.emit_once(&ctx2);
+                            t.emit_once(&realm);
                         }
-                        readable_stream_default_controller_close_stream(ctx2, ctrl_class)?;
+                        readable_stream_default_controller_close_stream(realm, ctrl)
                     },
-                    Err(msg) => {
-                        // Propagate hyper/decompression errors to the JS stream
-                        let v = rquickjs::String::from_str(ctx2.clone(), &msg)?.into_value();
-                        readable_stream_default_controller_error_stream(ctrl_class, v)?;
-                    },
+                    Err(msg) => Err(Exception::throw_type(&realm, &msg)),
                 }
-                resolveable.resolve_undefined()?;
-                Ok(())
-            });
-
-            Ok(promise)
+            })
         },
     );
-
-    let stream = ReadableStream::from_pull_algorithm(
-        ctx.clone(),
-        pull,
-        CancelAlgorithm::ReturnPromiseUndefined,
-    )?;
-
-    // Signal-bearing streams must go through the controller so that abort
-    // rejects outstanding reads and reader.closed with the same reason.
-    if !abortable {
-        let incoming2 = incoming_for_native;
-        let state2 = decoder_for_native;
-        let timing2 = timing_for_native;
-        let np: Rc<lexe_stream_web::NativePullFn> = Rc::new(move |ctx: &rquickjs::Ctx<'js>| {
-            let mut guard = incoming2.write().unwrap();
-            let Some(body) = guard.as_mut() else {
-                if let Some(t) = &timing2 {
-                    t.emit_once(ctx);
-                }
-                return Ok(lexe_stream_web::NativePullResult::Eof);
-            };
-
-            let waker = Waker::noop();
-            let mut poll_cx = Context::from_waker(waker);
-
-            loop {
-                match Pin::new(&mut *body).poll_frame(&mut poll_cx) {
-                    Poll::Ready(Some(Ok(frame))) => {
-                        let Ok(first_data) = frame.into_data() else {
-                            continue;
-                        };
-
-                        // Drain any additional synchronously-ready frames
-                        let mut total_len = first_data.len();
-                        let mut extras = Vec::new();
-                        body.drain_ready(|data| {
-                            total_len += data.len();
-                            extras.push(data);
-                        });
-                        if let Some(t) = &timing2 {
-                            t.add_encoded(total_len as u64);
-                        }
-
-                        drop(guard);
-
-                        let mut chunk = if extras.is_empty() {
-                            None
-                        } else {
-                            let mut buf = Vec::with_capacity(total_len);
-                            buf.extend_from_slice(&first_data);
-                            for e in &extras {
-                                buf.extend_from_slice(e);
-                            }
-                            Some(buf)
-                        };
-
-                        if has_decoder {
-                            if let Some(d) = state2.write().unwrap().as_mut() {
-                                let slice = chunk.as_deref().unwrap_or(&first_data);
-                                match d.decompress_chunk(slice) {
-                                    Ok(decompressed) => chunk = Some(decompressed),
-                                    Err(e) => {
-                                        return Err(Exception::throw_message(ctx, &e.to_string()))
-                                    },
-                                }
-                            }
-                        }
-
-                        let decoded_len =
-                            chunk.as_ref().map(|b| b.len()).unwrap_or(first_data.len());
-                        if let Some(t) = &timing2 {
-                            t.add_decoded(decoded_len as u64);
-                        }
-                        let val = match chunk {
-                            Some(buf) => TypedArray::<u8>::new(ctx.clone(), buf)?.into_value(),
-                            None => {
-                                TypedArray::<u8>::new_copy(ctx.clone(), &first_data)?.into_value()
-                            },
-                        };
-
-                        return Ok(NativePullResult::Ready(val));
-                    },
-                    Poll::Ready(Some(Err(e))) => {
-                        *guard = None;
-                        return Err(Exception::throw_message(ctx, &e.to_string()));
-                    },
-                    Poll::Ready(None) => {
-                        *guard = None; // Release the body to free the HTTP connection
-                        drop(guard);
-                        if has_decoder {
-                            if let Some(dec) = state2.write().unwrap().take() {
-                                match dec.finish() {
-                                    Ok(remaining) if !remaining.is_empty() => {
-                                        if let Some(t) = &timing2 {
-                                            t.add_decoded(remaining.len() as u64);
-                                        }
-                                        let val = TypedArray::<u8>::new(ctx.clone(), remaining)?
-                                            .into_value();
-                                        return Ok(NativePullResult::Ready(val));
-                                    },
-                                    Err(e) => {
-                                        return Err(Exception::throw_message(ctx, &e.to_string()))
-                                    },
-                                    _ => {},
-                                }
-                            }
-                        }
-                        if let Some(t) = &timing2 {
-                            t.emit_once(ctx);
-                        }
-                        return Ok(NativePullResult::Eof);
-                    },
-                    Poll::Pending => {
-                        drop(guard);
-
-                        let incoming = incoming2.clone();
-                        let state = state2.clone();
-                        let timing_pending = timing2.clone();
-                        let ctx = ctx.clone();
-
-                        let fut = async move {
-                            let Some(mut body) = incoming.write().unwrap().take() else {
-                                if let Some(t) = &timing_pending {
-                                    t.emit_once(&ctx);
-                                }
-                                return Ok(None);
-                            };
-
-                            match read_body_chunk(
-                                &mut body,
-                                &state,
-                                has_decoder,
-                                timing_pending.as_deref(),
-                            )
-                            .await
-                            {
-                                Ok(Some(chunk)) => {
-                                    *incoming.write().unwrap() = Some(body);
-                                    Ok(Some(TypedArray::<u8>::new(ctx, chunk)?.into_value()))
-                                },
-                                Ok(None) => {
-                                    if let Some(t) = &timing_pending {
-                                        t.emit_once(&ctx);
-                                    }
-                                    Ok(None)
-                                },
-                                Err(msg) => Err(Exception::throw_message(&ctx, &msg)),
-                            }
-                        };
-
-                        return Ok(NativePullResult::Pending(Box::pin(fut)));
-                    },
-                }
-            }
-        });
-        let s = stream.borrow();
-        if let ReadableStreamControllerClass::ReadableStreamDefaultController(ref ctrl) =
-            s.controller
-        {
-            ctrl.borrow_mut().native_pull = Some(lexe_stream_web::NativePull(np));
-        }
-    }
-
-    Ok(stream.into_value())
+    Ok(ReadableStream::from_pull_algorithm(ctx.clone(), pull, cancel)?.into_value())
 }
 
 #[cfg(test)]

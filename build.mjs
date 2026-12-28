@@ -15,7 +15,6 @@ const ENTRYPOINTS = [
   "cluster",
   "@lexe/cluster-worker",
   "domain",
-  "punycode",
   "stream",
   "stream/consumers",
   "stream/promises",

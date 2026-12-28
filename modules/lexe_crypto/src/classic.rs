@@ -12,9 +12,7 @@ use k256::{
 };
 use lexe_buffer::Buffer;
 use lexe_context::CtxExtension;
-use lexe_utils::{
-    bytes::ObjectBytes, error::ErrorExtensions, object::ObjectExt, result::ResultExt,
-};
+use lexe_utils::{bytes::ObjectBytes, error::ErrorExtensions, result::ResultExt};
 use p256::{
     ecdsa::{Signature as P256Sig, SigningKey as P256SignKey, VerifyingKey as P256VerifyKey},
     SecretKey as P256Secret,
@@ -34,8 +32,8 @@ use rquickjs::{
 };
 use rsa::{
     pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey},
-    pss::Pss,
-    sha2::{Digest as _, Sha256, Sha384, Sha512},
+    pss::{Pss, PssWithMgf},
+    sha2::{Sha256, Sha384, Sha512},
     signature::hazmat::{PrehashSigner, PrehashVerifier},
     traits::PublicKeyParts,
     Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey,
@@ -672,6 +670,58 @@ pub(crate) struct SignVerifyKeyAndOpts {
     pub(crate) dsa_encoding: DsaEncoding,
 }
 
+fn invalid_sign_option<'js, T>(ctx: &Ctx<'js>, key: &str, value: Value<'js>) -> Result<T> {
+    let inspect: Function = ctx.eval("require('node:util').inspect")?;
+    let received: String = inspect.call((value,))?;
+    throw_code_error(
+        ctx,
+        "TypeError",
+        "ERR_INVALID_ARG_VALUE",
+        &format!("The property 'options.{key}' is invalid. Received {received}"),
+    )
+}
+
+fn sign_integer(obj: &Object<'_>, name: &str) -> Result<Option<i32>> {
+    let value: Value = obj.get(name)?;
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    if let Some(n) = value.as_number() {
+        if f64::from(n as i32) == n {
+            return Ok(Some(n as i32));
+        }
+    }
+    invalid_sign_option(obj.ctx(), name, value)
+}
+
+pub(crate) fn sign_error(ctx: &Ctx<'_>, message: String) -> rquickjs::Error {
+    use crate::key_object::openssl_error;
+    match message.as_str() {
+        "illegal or unsupported padding mode" => openssl_error(
+            ctx,
+            "1C8000A5",
+            "Provider routines",
+            &message,
+            "ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE",
+        ),
+        "digest too big for rsa key" => openssl_error(
+            ctx,
+            "02000070",
+            "rsa routines",
+            &message,
+            "ERR_OSSL_RSA_DIGEST_TOO_BIG_FOR_RSA_KEY",
+        ),
+        "operation not supported for this keytype" => openssl_error(
+            ctx,
+            "03000096",
+            "digital envelope routines",
+            &message,
+            "ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE",
+        ),
+        _ => Exception::throw_message(ctx, &message),
+    }
+}
+
 pub(crate) fn parse_sign_verify_key<'js>(
     ctx: &Ctx<'js>,
     val: Value<'js>,
@@ -697,20 +747,31 @@ pub(crate) fn parse_sign_verify_key<'js>(
         });
     }
 
-    let obj = val
-        .as_object()
-        .ok_or_else(|| Exception::throw_type(ctx, "Invalid key argument"))?;
-    let padding = obj.get_optional::<_, i32>("padding")?;
-    let salt_length = obj.get_optional::<_, i32>("saltLength")?;
-    let dsa_encoding = match obj.get_optional::<_, String>("dsaEncoding")?.as_deref() {
-        None | Some("der") => DsaEncoding::Der,
+    if is_private && (val.is_null() || val.is_undefined()) {
+        return throw_code_error(
+            ctx,
+            "Error",
+            "ERR_CRYPTO_SIGN_KEY_REQUIRED",
+            "No key provided to sign",
+        );
+    }
+    let Some(obj) = val.as_object() else {
+        return throw_code_error(ctx, "TypeError", "ERR_INVALID_ARG_TYPE",
+            "The \"key\" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, or CryptoKey");
+    };
+    let padding = sign_integer(obj, "padding")?;
+    let salt_length = sign_integer(obj, "saltLength")?;
+    let encoding: Value = obj.get("dsaEncoding")?;
+    let dsa_encoding = match encoding
+        .as_string()
+        .map(|s| s.to_string())
+        .transpose()?
+        .as_deref()
+    {
+        None if encoding.is_undefined() => DsaEncoding::Der,
+        Some("der") => DsaEncoding::Der,
         Some("ieee-p1363") => DsaEncoding::IeeeP1363,
-        Some(other) => {
-            return Err(Exception::throw_type(
-                ctx,
-                &format!("Invalid dsaEncoding: {other}"),
-            ))
-        },
+        _ => return invalid_sign_option(ctx, "dsaEncoding", encoding),
     };
 
     let target = val;
@@ -752,15 +813,39 @@ pub(crate) fn parse_sign_digest_algorithm(
         "SHA1WITHRSAENCRYPTION" | "DSS1" => "SHA1",
         other => other,
     };
-    let hash = HashAlgorithm::try_from(norm)
-        .map_err(|_| Exception::throw_type(ctx, &format!("Unknown message digest: {raw}")))?;
-    Ok(Some(hash))
+    match HashAlgorithm::try_from(norm) {
+        Ok(hash) => Ok(Some(hash)),
+        Err(_) => throw_code_error(
+            ctx,
+            "TypeError",
+            "ERR_CRYPTO_INVALID_DIGEST",
+            "Invalid digest",
+        ),
+    }
 }
 
 fn digest_bytes(alg: HashAlgorithm, data: &[u8]) -> Vec<u8> {
     let mut h = CRYPTO_PROVIDER.digest(alg);
     h.update(data);
     h.finalize()
+}
+
+fn pss<D: rsa::sha2::Digest>(
+    mask: HashAlgorithm,
+    salt_len: Option<usize>,
+) -> std::result::Result<PssWithMgf<D>, String> {
+    let scheme = Pss {
+        blinded: true,
+        digest: D::new(),
+        salt_len,
+    };
+    Ok(match mask {
+        HashAlgorithm::Sha1 => scheme.with_mgf_digest::<Sha1>(),
+        HashAlgorithm::Sha256 => scheme.with_mgf_digest::<Sha256>(),
+        HashAlgorithm::Sha384 => scheme.with_mgf_digest::<Sha384>(),
+        HashAlgorithm::Sha512 => scheme.with_mgf_digest::<Sha512>(),
+        HashAlgorithm::Md5 => return Err("Invalid PSS mask digest".into()),
+    })
 }
 
 pub(crate) fn sign_material_bytes(
@@ -899,7 +984,10 @@ pub(crate) fn sign_material_bytes(
                     },
                     HashAlgorithm::Md5 => return Err("MD5 RSA signing is not supported".into()),
                 }
-                .map_err(|_| "RSA signing failed".to_string()),
+                .map_err(|err| match err {
+                    rsa::Error::MessageTooLong => "digest too big for rsa key".to_string(),
+                    _ => "RSA signing failed".to_string(),
+                }),
                 RSA_PKCS1_PSS_PADDING => {
                     let hlen = hash.digest_len();
                     let mod_bits = sk.n().bit_width_vartime();
@@ -911,18 +999,19 @@ pub(crate) fn sign_material_bytes(
                         None => em_len.saturating_sub(hlen + 2),
                     };
                     kind.check_salt(slen, em_len.saturating_sub(hlen + 2))?;
+                    let mask = kind.mask_digest(hash);
                     match hash {
                         HashAlgorithm::Sha1 => {
-                            sk.sign_with_rng(&mut rng, Pss::<Sha1>::new_with_salt(slen), &digest)
+                            sk.sign_with_rng(&mut rng, pss::<Sha1>(mask, Some(slen))?, &digest)
                         },
                         HashAlgorithm::Sha256 => {
-                            sk.sign_with_rng(&mut rng, Pss::<Sha256>::new_with_salt(slen), &digest)
+                            sk.sign_with_rng(&mut rng, pss::<Sha256>(mask, Some(slen))?, &digest)
                         },
                         HashAlgorithm::Sha384 => {
-                            sk.sign_with_rng(&mut rng, Pss::<Sha384>::new_with_salt(slen), &digest)
+                            sk.sign_with_rng(&mut rng, pss::<Sha384>(mask, Some(slen))?, &digest)
                         },
                         HashAlgorithm::Sha512 => {
-                            sk.sign_with_rng(&mut rng, Pss::<Sha512>::new_with_salt(slen), &digest)
+                            sk.sign_with_rng(&mut rng, pss::<Sha512>(mask, Some(slen))?, &digest)
                         },
                         HashAlgorithm::Md5 => {
                             return Err("MD5 RSA-PSS signing is not supported".into())
@@ -930,10 +1019,10 @@ pub(crate) fn sign_material_bytes(
                     }
                     .map_err(|_| "RSA-PSS signing failed".to_string())
                 },
-                other => Err(format!("Unsupported RSA padding mode: {other}")),
+                _ => Err("illegal or unsupported padding mode".into()),
             }
         },
-        _ => Err("Invalid key type for signing".into()),
+        _ => Err("operation not supported for this keytype".into()),
     }
 }
 
@@ -1097,59 +1186,31 @@ pub(crate) fn verify_material_bytes(
                         _ => None,
                     };
                     if let Some(len) = explicit_slen {
+                        if len > max_len {
+                            return Ok(false);
+                        }
                         kind.check_salt(len, max_len)?;
                     }
+                    let mask = kind.mask_digest(hash);
                     Ok(match hash {
                         HashAlgorithm::Sha1 => pk
-                            .verify(
-                                Pss {
-                                    blinded: false,
-                                    digest: Sha1::new(),
-                                    salt_len: explicit_slen,
-                                },
-                                &digest,
-                                sig_bytes,
-                            )
+                            .verify(pss::<Sha1>(mask, explicit_slen)?, &digest, sig_bytes)
                             .is_ok(),
                         HashAlgorithm::Sha256 => pk
-                            .verify(
-                                Pss {
-                                    blinded: false,
-                                    digest: Sha256::new(),
-                                    salt_len: explicit_slen,
-                                },
-                                &digest,
-                                sig_bytes,
-                            )
+                            .verify(pss::<Sha256>(mask, explicit_slen)?, &digest, sig_bytes)
                             .is_ok(),
                         HashAlgorithm::Sha384 => pk
-                            .verify(
-                                Pss {
-                                    blinded: false,
-                                    digest: Sha384::new(),
-                                    salt_len: explicit_slen,
-                                },
-                                &digest,
-                                sig_bytes,
-                            )
+                            .verify(pss::<Sha384>(mask, explicit_slen)?, &digest, sig_bytes)
                             .is_ok(),
                         HashAlgorithm::Sha512 => pk
-                            .verify(
-                                Pss {
-                                    blinded: false,
-                                    digest: Sha512::new(),
-                                    salt_len: explicit_slen,
-                                },
-                                &digest,
-                                sig_bytes,
-                            )
+                            .verify(pss::<Sha512>(mask, explicit_slen)?, &digest, sig_bytes)
                             .is_ok(),
                         HashAlgorithm::Md5 => {
                             return Err("MD5 RSA-PSS verification is not supported".into())
                         },
                     })
                 },
-                other => Err(format!("Unsupported RSA padding mode: {other}")),
+                _ => Err("illegal or unsupported padding mode".into()),
             }
         },
         _ => Err("operation not supported for this keytype".into()),
@@ -1185,7 +1246,7 @@ pub fn sign<'js>(
                     let _: () = cb.call((Null.into_js(&cb_ctx), buf))?;
                 },
                 Err(msg) => {
-                    let err = Exception::throw_message(&cb_ctx, &msg).into_value(&cb_ctx)?;
+                    let err = sign_error(&cb_ctx, msg).into_value(&cb_ctx)?;
                     let _: () = cb.call((err,))?;
                 },
             }
@@ -1194,7 +1255,7 @@ pub fn sign<'js>(
         return Ok(Value::new_undefined(ctx));
     }
 
-    let sig = res.or_throw(&ctx)?;
+    let sig = res.map_err(|e| sign_error(&ctx, e))?;
     Buffer(sig).into_js(&ctx)
 }
 
@@ -1229,7 +1290,7 @@ pub fn verify<'js>(
                     let _: () = cb.call((Null.into_js(&cb_ctx), valid))?;
                 },
                 Err(msg) => {
-                    let err = Exception::throw_message(&cb_ctx, &msg).into_value(&cb_ctx)?;
+                    let err = sign_error(&cb_ctx, msg).into_value(&cb_ctx)?;
                     let _: () = cb.call((err,))?;
                 },
             }
@@ -1238,6 +1299,6 @@ pub fn verify<'js>(
         return Ok(Value::new_undefined(ctx));
     }
 
-    let valid = res.or_throw(&ctx)?;
+    let valid = res.map_err(|e| sign_error(&ctx, e))?;
     Ok(Value::new_bool(ctx, valid))
 }

@@ -1648,7 +1648,7 @@ impl<'js> ReadableByteStreamController<'js> {
     }
 
     // undefined close();
-    fn close(ctx: Ctx<'js>, controller: This<OwnedBorrowMut<'js, Self>>) -> Result<()> {
+    pub(super) fn close(ctx: Ctx<'js>, controller: This<OwnedBorrowMut<'js, Self>>) -> Result<()> {
         // If this.[[closeRequested]] is true, throw a TypeError exception.
         if controller.close_requested {
             return Err(Exception::throw_type(&ctx, "close() called more than once"));
@@ -1669,7 +1669,7 @@ impl<'js> ReadableByteStreamController<'js> {
     }
 
     // undefined enqueue(ArrayBufferView chunk);
-    fn enqueue(
+    pub(super) fn enqueue(
         this: This<OwnedBorrowMut<'js, Self>>,
         ctx: Ctx<'js>,
         chunk: Value<'js>,

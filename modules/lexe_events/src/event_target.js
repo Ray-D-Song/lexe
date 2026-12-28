@@ -99,8 +99,11 @@
   proto.addEventListener = function addEventListener(type, listener, options = undefined) {
     check(this);
     checkListener(listener, options, arguments.length);
-    const capture = options === true || !!options?.capture;
     const once = !!options?.once;
+    const capture = options === true || !!options?.capture;
+    // Node converts the full add dictionary, even for null listeners. Code
+    // commonly uses this getter for passive option feature detection.
+    void options?.passive;
     const signal = options?.signal;
     if (signal !== undefined) {
       if (typeof signal?.aborted !== "boolean" ||

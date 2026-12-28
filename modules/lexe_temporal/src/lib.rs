@@ -133,5 +133,7 @@ pub fn install<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     native.set("total", Func::from(operations::total))?;
     native.set("format", Func::from(format::format))?;
     let install: Function = ctx.eval(include_str!("temporal.js"))?;
+    // The installer and its nested functions implement language intrinsics.
+    unsafe { rquickjs::qjs::JS_MarkIntrinsic(ctx.as_raw().as_ptr(), install.as_raw()) };
     install.call((native,))
 }

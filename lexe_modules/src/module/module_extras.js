@@ -7,7 +7,7 @@
 //
 // Evaluated once per context; the returned object's properties are attached to
 // the `Module` constructor and exported from `node:module`.
-(function (extractSourceMapURLMagicComment) {
+(function (sourceDirectives, readSource, host) {
   "use strict";
 
   const load = (name) => globalThis.require(name);
@@ -312,8 +312,6 @@
     return fallbackSourceMapsSupport;
   }
 
-  // Lexe does not rewrite `Error.prepareStackTrace`; this flag only governs
-  // what `findSourceMap` returns. Keeps `process.setSourceMapsEnabled` synced.
   function setSourceMapsSupport(enabled, options = {}) {
     validateBoolean(enabled, "enabled");
     validateObject(options, "options");
@@ -365,7 +363,7 @@
   function sourceMapFromFile(mapURL) {
     try {
       const { fileURLToPath } = load("node:url");
-      const content = load("node:fs").readFileSync(fileURLToPath(mapURL), "utf8");
+      const content = readSource(fileURLToPath(mapURL));
       return sourcesToAbsolute(mapURL, JSON.parse(content));
     } catch {
       return null;
@@ -428,6 +426,7 @@
   // URL must neither read its current contents nor resurrect an unloaded map.
   function cacheSourceMap(url, mappings, content, owner) {
     if (mappings !== undefined) {
+      host.mapStack = mapStack;
       // The TypeScript loader transforms in memory.
       sourceMapCache.set(url, {
         __proto__: null,
@@ -438,23 +437,114 @@
     const support = getSourceMapsSupport();
     if (!support.enabled || (!support.nodeModules && isUnderNodeModules(url))) return;
     try {
-      const mapURL = extractSourceMapURLMagicComment(content);
-      if (typeof mapURL !== "string") return;
+      const [sourceURL, mapURL] = sourceDirectives(content);
+      if (!mapURL) return;
       const data = dataFromUrl(url, mapURL);
       if (data == null) return;
-      const entry = { __proto__: null, lineLengths: lineLengths(content), data };
+      // A sourceURL is the engine's display name. Relative source paths in
+      // the map still resolve against the URL of the loaded file.
+      const alias = sourceURL && normalizeSourceURL(sourceURL);
+      const entry = { __proto__: null, lineLengths: lineLengths(content), data, alias };
       if (owner) {
         sourceMapOwners ??= new FinalizationRegistry(({ url, entry }) => {
           // A newer module may already own the same URL.
           if (sourceMapCache.get(url) === entry) sourceMapCache.delete(url);
+          if (entry.alias && sourceMapCache.get(entry.alias) === entry) sourceMapCache.delete(entry.alias);
         });
         sourceMapOwners.register(owner, { url, entry }, owner);
       }
+      if (alias) sourceMapCache.set(alias, entry);
       sourceMapCache.set(url, entry);
+      host.mapStack = mapStack;
     } catch {
       // Malformed maps do not affect execution of the containing script.
     }
   }
+
+  function normalizeSourceURL(url) {
+    return kLeadingProtocol.test(url) ? url : load("node:url").pathToFileURL(url).href;
+  }
+
+  // Generated code has no Module object to finalize. Bound the number of
+  // distinct eval URLs retained, without evicting live file-backed maps.
+  const generated = new Map();
+  host.cacheEvalMap = function cacheEvalMap(name, content) {
+    const support = getSourceMapsSupport();
+    if (!support.enabled || !support.generatedCode) return;
+    const url = normalizeSourceURL(name);
+    const old = sourceMapCache.get(url);
+    if (old && generated.get(url) !== old) return;
+    cacheSourceMap(url, undefined, content);
+    const entry = sourceMapCache.get(url);
+    if (!entry) return;
+    generated.delete(url);
+    generated.set(url, entry);
+    if (generated.size > 128) {
+      const key = generated.keys().next().value;
+      if (sourceMapCache.get(key) === generated.get(key)) sourceMapCache.delete(key);
+      generated.delete(key);
+    }
+  };
+
+  function sourceFile(url) {
+    return url.startsWith("file:") ? load("node:url").fileURLToPath(url) : url;
+  }
+
+  function originalFrame(frame, caller) {
+    const file = frame.getFileName();
+    const map = findSourceMap(file);
+    if (!map) return;
+    const entry = map.findEntry(frame.getLineNumber() - 1, frame.getColumnNumber() - 1);
+    if (entry.originalSource == null || entry.originalLine == null) return;
+    // Minifiers can record a lost symbol at its declaration or at the
+    // caller's invocation. The current expression may refer to a callee.
+    let name = map.findEntry(frame.getEnclosingLineNumber() - 1, frame.getEnclosingColumnNumber() - 1).name;
+    if (!name && caller && file === caller.getFileName()) {
+      name = map.findEntry(caller.getLineNumber() - 1, caller.getColumnNumber() - 1).name;
+    }
+    if (!name) {
+      const type = frame.getTypeName();
+      const fn = frame.getFunctionName();
+      const evaluated = !fn && generated.get(normalizeSourceURL(file))?.sourceMap === map;
+      name = (type ? type + "." : "") + (fn === "<eval>" || evaluated ? "eval" : fn || "<anonymous>");
+    }
+    const prefix = frame.isAsync() ? "async " : frame.isConstructor() ? "new " : "";
+    return prefix + name + " (" + sourceFile(entry.originalSource) + ":" +
+      (entry.originalLine + 1) + ":" + (entry.originalColumn + 1) + ")";
+  }
+
+  function mapStack(heading, frames) {
+    const enabled = getSourceMapsSupport().enabled;
+    let result = heading ?? "";
+    for (let i = 0; i < frames.length; i++) {
+      const frame = frames[i];
+      let line;
+      try {
+        if (enabled) line = originalFrame(frame, frames[i + 1]);
+      } catch {}
+      if (result) result += "\n";
+      result += "    at " + (line || frame);
+    }
+    return result;
+  }
+
+  // The fatal diagnostic points at the throw, whereas the first stack
+  // frame may be the much earlier construction of the error.
+  host.originalSource = function originalSource(file, line, column) {
+    if (!getSourceMapsSupport().enabled) return;
+    const map = findSourceMap(file);
+    if (!map) return;
+    const entry = map.findEntry(line - 1, column - 1);
+    if (entry.originalSource == null || entry.originalLine == null) return;
+    const name = sourceFile(entry.originalSource);
+    const payload = map.payload;
+    let content = payload.sourcesContent?.[payload.sources.indexOf(entry.originalSource)];
+    if (typeof content !== "string" && entry.originalSource.startsWith("file:"))
+      content = readSource(name);
+    if (typeof content !== "string") return;
+    return { name, content, line: entry.originalLine + 1, column: entry.originalColumn + 1 };
+  };
+
 
   function findSourceMap(sourceURL) {
     if (typeof sourceURL !== "string") return undefined;
@@ -464,9 +554,7 @@
     if (!support.nodeModules && isUnderNodeModules(sourceURL)) return undefined;
 
     try {
-      if (kLeadingProtocol.exec(sourceURL) === null) {
-        sourceURL = load("node:url").pathToFileURL(sourceURL).href;
-      }
+      sourceURL = normalizeSourceURL(sourceURL);
       const entry = sourceMapCache.get(sourceURL);
       if (entry?.data == null) return undefined;
 

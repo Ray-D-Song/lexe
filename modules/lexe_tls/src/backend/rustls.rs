@@ -475,17 +475,21 @@ pub fn build_server_config(
     Ok(config)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn build_server_config_with_options(
-    context: &SecureContext,
-    request_cert: bool,
-    reject_unauthorized: bool,
-    sni_registry: Arc<RwLock<SniRegistry>>,
-    selected_local_cert: Arc<Mutex<Option<Vec<u8>>>>,
-    server_state: Option<Arc<ServerSharedState>>,
-    chosen_alpn: Option<Vec<u8>>,
+fn build_server_config_with_options(
+    options: AcceptOptions,
     use_sni_resolver: bool,
 ) -> Result<ServerConfig, Box<dyn std::error::Error + Send + Sync>> {
+    let AcceptOptions {
+        ref context,
+        request_cert,
+        reject_unauthorized,
+        sni_registry,
+        selected_local_cert,
+        server_state,
+        chosen_alpn,
+        session_timeout,
+        ..
+    } = options;
     let registry = if use_sni_resolver {
         sni_registry
     } else {
@@ -498,6 +502,7 @@ pub fn build_server_config_with_options(
         registry,
         selected_local_cert,
     )?;
+    config.session_timeout = Some(session_timeout);
     if let Some(proto) = chosen_alpn {
         config.alpn_protocols = vec![proto];
     }
@@ -642,19 +647,11 @@ pub async fn accept<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let config = Arc::new(build_server_config_with_options(
-        &options.context,
-        options.request_cert,
-        options.reject_unauthorized,
-        options.sni_registry,
-        options.selected_local_cert,
-        options.server_state,
-        options.chosen_alpn,
-        true,
-    )?);
+    let timeout = options.timeout;
+    let config = Arc::new(build_server_config_with_options(options, true)?);
     let acceptor = TlsAcceptor::from(config);
     let accept = acceptor.accept(stream);
-    if let Some(timeout) = options.timeout {
+    if let Some(timeout) = timeout {
         match tokio::time::timeout(timeout, accept).await {
             Ok(result) => Ok(result?),
             Err(_) => Err("TLS handshake timeout".into()),
@@ -689,18 +686,10 @@ pub async fn finish_lazy_accept<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let config = Arc::new(build_server_config_with_options(
-        &options.context,
-        options.request_cert,
-        options.reject_unauthorized,
-        options.sni_registry,
-        options.selected_local_cert,
-        options.server_state,
-        options.chosen_alpn,
-        false,
-    )?);
+    let timeout = options.timeout;
+    let config = Arc::new(build_server_config_with_options(options, false)?);
     let fut = start.into_stream(config);
-    if let Some(t) = options.timeout {
+    if let Some(t) = timeout {
         match tokio::time::timeout(t, fut).await {
             Ok(res) => Ok(res?),
             Err(_) => Err("TLS handshake timeout".into()),
@@ -1803,6 +1792,7 @@ mod tests {
                 let mut stream = accept(
                     tcp,
                     AcceptOptions {
+                        session_timeout: 300,
                         context: srv_ctx.clone(),
                         request_cert: false,
                         reject_unauthorized: true,

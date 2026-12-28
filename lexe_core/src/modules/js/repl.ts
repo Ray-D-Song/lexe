@@ -212,7 +212,9 @@ function syntaxContext(error: any, source: string) {
 function moduleSyntaxContext(error: Error, stack: string) {
   const file = failedModuleFilename(error);
   if (!file) return "";
-  const frame = stack.trimStart().split("\n", 1)[0];
+  // A formatter can prepend the error heading to the parser frame.
+  const frame = stack.split("\n").find(line => line.startsWith("    at "))?.trimStart();
+  if (!frame) return "";
   if (!frame.startsWith("at " + file + ":")) return "";
   const location = /:(\d+):(\d+)$/.exec(frame);
   if (!location) return "";
@@ -567,8 +569,12 @@ export function REPLServer(
       let message = !source && typeof stack === "string" && stack.startsWith(title) ? stack : title;
       // The context formatter already removed the outer eval frame. An
       // anonymous user function still has a bare REPL location.
-      const boundary = /\n    at (?:<eval> \(REPL\d+:|REPL\d+:\d+:\d+(?=\n    at runIn(?:This)?Context\b))/.exec(message);
+      const boundary = /\n    at (?:<eval> \(REPL\d+:|REPL\d+:\d+:\d+(?=\n    at (?:Script\.)?runIn(?:This)?Context\b))/.exec(message);
       if (boundary) message = message.slice(0, boundary.index);
+      // Parsing inside eval can leave a second, anonymous parser position
+      // in the same input. Keep named user frames and module diagnostics.
+      if (error.name === "SyntaxError" && /^\n    at REPL\d+:\d+:\d+\s*$/.test(message.slice(title.length)))
+        message = title;
       const keys = Object.keys(error).filter((k) => k !== "domainThrown" && k !== "domainEmitter");
       let detail = "";
       if (keys.length) {

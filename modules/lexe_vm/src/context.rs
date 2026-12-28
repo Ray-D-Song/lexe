@@ -18,7 +18,7 @@ use rquickjs::{
     class::Trace,
     function::{Opt, This},
     object::Property,
-    qjs, Class, Ctx, Error, Exception, Function, IntoJs, JsLifetime, Object, Result, Value,
+    qjs, Class, Ctx, Error, Exception, Function, JsLifetime, Object, Result, Value,
 };
 
 use crate::{
@@ -45,9 +45,6 @@ pub struct ContextMeta {
     pub raw_ctx: *mut qjs::JSContext,
     pub alive: Arc<AtomicBool>,
     pub microtask_mode_after_eval: bool,
-    pub _name: String,
-    pub _origin: String,
-    pub _is_dont_contextify: bool,
 }
 
 unsafe impl Send for ContextMeta {}
@@ -69,6 +66,26 @@ pub enum DynamicImportSpec<'js> {
     },
 }
 
+// The sandbox owns its realm through a GC-visible private field. The
+// native lookup table only borrows the pointer. Never call JS or take the
+// runtime registry lock from the QuickJS finalizer.
+#[derive(JsLifetime, Trace)]
+#[rquickjs::class]
+struct RealmLifetime {
+    id: u64,
+    #[qjs(skip_trace)]
+    alive: Arc<AtomicBool>,
+    #[qjs(skip_trace)]
+    retired: Arc<Mutex<Vec<u64>>>,
+}
+
+impl Drop for RealmLifetime {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        self.retired.lock().unwrap().push(self.id);
+    }
+}
+
 pub struct RuntimeVmState {
     main_ctx: SendCtxPtr,
     weak_map: qjs::JSValue,
@@ -80,6 +97,7 @@ pub struct RuntimeVmState {
     promise_unwrap_helper: qjs::JSValue,
     module_unwrap_fn: Option<qjs::JSValue>,
     next_context_id: u64,
+    retired: Arc<Mutex<Vec<u64>>>,
     warned_measure: bool,
     warned_loader: bool,
     next_module_id: u64,
@@ -121,8 +139,6 @@ fn cleanup_runtime_vm_state(rt_ptr: *mut c_void) {
 
         for (_, child) in state.child_contexts.drain() {
             child.alive.store(false, Ordering::SeqCst);
-            qjs::JS_SetGlobalObject(child.raw_ctx, qjs::JS_UNDEFINED);
-            qjs::JS_FreeContext(child.raw_ctx);
         }
     }
 }
@@ -140,13 +156,37 @@ pub fn ensure_runtime_state(ctx: &Ctx<'_>) -> Result<*mut qjs::JSRuntime> {
         }
     }
 
-    let helpers: Object<'_> = ctx.eval(
-        r#"(() => {
+    let helpers: Function = ctx.eval(
+        r#"(host => {
             const wm = new WeakMap();
+            const set = WeakMap.prototype.set;
+            const contexts = host.vmContexts = new Map();
+            let unnamed = 0;
+            const finalized = new FinalizationRegistry(id => {
+                contexts.delete(id);
+                host.vmEvent?.("executionContextDestroyed", { executionContextId: id });
+            });
+            // Private fields work on frozen objects and proxies without
+            // invoking sandbox traps. A WeakMap value pointing back to its
+            // key through the global proxy would retain that key in QuickJS.
+            class Owner extends class { constructor(target) { return target; } } {
+                #realm;
+                constructor(target, realm) { super(target); this.#realm = realm; }
+            }
             return {
                 wm,
                 wmGet: WeakMap.prototype.get,
-                wmSet: WeakMap.prototype.set,
+                wmSet(sandbox, id, realm, name, origin) {
+                    new Owner(sandbox, realm);
+                    set.call(wm, sandbox, id);
+                    const context = { id: id + 1, name: name ?? "VM Context " + (++unnamed),
+                                      origin, auxData: { isDefault: false } };
+                    contexts.set(context.id, context);
+                    finalized.register(realm, context.id);
+                    realm.debuggerStatement = (url, line, column, fn) =>
+                        host.debuggerStatement?.(url, line, column, fn, context.id);
+                    host.vmEvent?.("executionContextCreated", { context });
+                },
                 dontContextify: Symbol("vm_context_no_contextify"),
                 defaultLoader: Symbol("vm_dynamic_import_main_context_default"),
                 objectProto: Object.prototype,
@@ -158,8 +198,9 @@ pub fn ensure_runtime_state(ctx: &Ctx<'_>) -> Result<*mut qjs::JSRuntime> {
                     return unwrapFn ? promise.then(unwrapFn) : promise;
                 },
             };
-        })()"#,
+        })"#,
     )?;
+    let helpers: Object = helpers.call((lexe_utils::ctx::host_data(ctx)?,))?;
 
     let weak_map = into_raw_value(helpers.get::<_, Value>("wm")?);
     let wm_get = into_raw_value(helpers.get::<_, Value>("wmGet")?);
@@ -201,6 +242,7 @@ pub fn ensure_runtime_state(ctx: &Ctx<'_>) -> Result<*mut qjs::JSRuntime> {
             promise_unwrap_helper,
             module_unwrap_fn: None,
             next_context_id: 1,
+            retired: Arc::default(),
             warned_measure: false,
             warned_loader: false,
             next_module_id: 0,
@@ -320,22 +362,23 @@ fn lookup_context_id(ctx: &Ctx<'_>, obj: &Value<'_>) -> Result<Option<u64>> {
     Ok(None)
 }
 
-fn store_context_id(ctx: &Ctx<'_>, obj: &Value<'_>, id: u64) -> Result<()> {
+fn store_context_id<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Value<'js>,
+    id: u64,
+    realm: Object<'js>,
+    opts: CreateContextOptions,
+) -> Result<()> {
     let rt = ensure_runtime_state(ctx)?;
-    let (wm, wm_set) = {
+    let setter = {
         let states = runtime_states().lock().unwrap();
         let state = states.get(&(rt as usize)).ok_or(Error::Unknown)?;
-        (state.weak_map, state.wm_set)
+        unsafe { qjs::JS_DupValue(ctx.as_raw().as_ptr(), state.wm_set) }
     };
-    let id_val = (id as f64).into_js(ctx)?;
-    let mut args = [obj.as_raw(), id_val.as_raw()];
-    let res = unsafe { qjs::JS_Call(ctx.as_raw().as_ptr(), wm_set, wm, 2, args.as_mut_ptr()) };
-    if unsafe { qjs::JS_VALUE_GET_NORM_TAG(res) == qjs::JS_TAG_EXCEPTION } {
-        unsafe { qjs::JS_FreeValue(ctx.as_raw().as_ptr(), res) };
-        return Err(Error::Exception);
-    }
-    unsafe { qjs::JS_FreeValue(ctx.as_raw().as_ptr(), res) };
-    Ok(())
+    let setter = unsafe { Value::from_raw(ctx.clone(), setter) }
+        .into_function()
+        .ok_or(Error::Unknown)?;
+    setter.call((obj.clone(), id, realm, opts.name, opts.origin))
 }
 
 pub fn lookup_context_meta(ctx: &Ctx<'_>, obj: &Value<'_>) -> Result<Option<ContextMeta>> {
@@ -345,7 +388,11 @@ pub fn lookup_context_meta(ctx: &Ctx<'_>, obj: &Value<'_>) -> Result<Option<Cont
     let rt = ensure_runtime_state(ctx)?;
     let states = runtime_states().lock().unwrap();
     let state = states.get(&(rt as usize)).ok_or(Error::Unknown)?;
-    Ok(state.child_contexts.get(&id).cloned())
+    Ok(state
+        .child_contexts
+        .get(&id)
+        .filter(|meta| meta.alive.load(Ordering::Acquire))
+        .cloned())
 }
 
 pub fn is_context_js<'js>(ctx: Ctx<'js>, sandbox: Opt<Value<'js>>) -> Result<bool> {
@@ -414,7 +461,7 @@ pub fn move_port_to_context_js<'js>(
 
 #[derive(Default)]
 pub struct CreateContextOptions {
-    pub name: String,
+    pub name: Option<String>,
     pub origin: String,
     pub codegen_strings: bool,
     pub codegen_wasm: bool,
@@ -558,7 +605,7 @@ pub fn parse_create_context_options(
     }
 
     Ok(CreateContextOptions {
-        name: parsed.name.unwrap_or_default(),
+        name: parsed.name,
         origin: parsed.origin,
         codegen_strings: parsed.codegen_strings,
         codegen_wasm: parsed.codegen_wasm,
@@ -634,6 +681,9 @@ pub fn create_context_with_prefix<'js>(
         return Err(Error::Allocation);
     };
     let child_ctx = unsafe { Ctx::from_raw(child_nonnull) };
+    // from_raw duplicates the reference. Hold the construction root only
+    // through child_ctx, including all early-return paths.
+    unsafe { qjs::JS_FreeContext(child_raw) };
 
     let install = install_child_globals(&child_ctx, opts.codegen_wasm).and_then(|()| {
         if let Some(binding) = import {
@@ -654,10 +704,13 @@ pub fn create_context_with_prefix<'js>(
         } else {
             err
         };
-        unsafe { qjs::JS_FreeContext(child_raw) };
         return Err(transferred);
     }
 
+    let child_host = lexe_utils::ctx::host_data(&child_ctx)?;
+    // Keep an intrinsic function as a traced edge to its creation realm,
+    // independent of user mutations of the global object.
+    child_host.set("realm", child_ctx.eval::<Function, _>("(() => {})")?)?;
     let returned_obj: Value<'js> = if is_dont_contextify {
         let global_raw = unsafe { qjs::JS_GetGlobalObject(child_raw) };
         unsafe { Value::from_raw(ctx.clone(), global_raw) }
@@ -670,7 +723,6 @@ pub fn create_context_with_prefix<'js>(
         let proxy_raw = match proxy_res {
             Ok(raw) => raw,
             Err(err) => {
-                unsafe { qjs::JS_FreeContext(child_raw) };
                 return Err(err);
             },
         };
@@ -687,41 +739,33 @@ pub fn create_context_with_prefix<'js>(
         }
     }
 
-    let id = {
+    let alive = Arc::new(AtomicBool::new(true));
+    let (id, retired) = {
         let mut states = runtime_states().lock().unwrap();
         let state = states.get_mut(&(rt as usize)).ok_or(Error::Unknown)?;
+        for old_id in state.retired.lock().unwrap().drain(..) {
+            if let Some(child) = state.child_contexts.remove(&old_id) {
+                state.child_ctx_ptrs.remove(&(child.raw_ctx as usize));
+            }
+        }
         let id = state.next_context_id;
         state.next_context_id += 1;
-        let name = if opts.name.is_empty() {
-            format!("VM Context {id}")
-        } else {
-            opts.name
-        };
         let meta = ContextMeta {
             raw_ctx: child_raw,
-            alive: Arc::new(AtomicBool::new(true)),
+            alive: alive.clone(),
             microtask_mode_after_eval: opts.microtask_mode_after_eval,
-            _name: name,
-            _origin: opts.origin,
-            _is_dont_contextify: is_dont_contextify,
         };
         state.child_contexts.insert(id, meta);
         state.child_ctx_ptrs.insert(child_raw as usize, 0);
-        id
+        (id, state.retired.clone())
     };
-
-    if let Err(e) = store_context_id(ctx, &returned_obj, id) {
-        let mut states = runtime_states().lock().unwrap();
-        if let Some(state) = states.get_mut(&(rt as usize)) {
-            state.child_contexts.remove(&id);
-            state.child_ctx_ptrs.remove(&(child_raw as usize));
-        }
-        unsafe {
-            qjs::JS_SetGlobalObject(child_raw, qjs::JS_UNDEFINED);
-            qjs::JS_FreeContext(child_raw);
-        }
-        return Err(e);
-    }
+    let guard = RealmLifetime { id, alive, retired };
+    let realm = unsafe { Value::from_raw(ctx.clone(), into_raw_value(child_host.into_value())) };
+    let realm = realm.into_object().ok_or(Error::Unknown)?;
+    // Class prototypes are cached per runtime. Register on the parent so
+    // the first child cannot accidentally become the prototype's owner.
+    realm.set("lifetime", Class::instance(ctx.clone(), guard)?)?;
+    store_context_id(ctx, &returned_obj, id, realm, opts)?;
 
     Ok(returned_obj)
 }
@@ -1208,8 +1252,8 @@ pub fn measure_memory_impl<'js>(ctx: Ctx<'js>, options: Option<Value<'js>>) -> R
             }
         }
         let mut sizes = vec![0_i64; realms.len()];
-        // All contexts remain rooted in RuntimeVmState. The native scan
-        // neither runs user code nor takes the VM registry lock.
+        // Live contexts are pinned by the current JS turn. No GC or JS
+        // runs between collecting the pointers and the native scan.
         if !unsafe {
             qjs::JS_ComputeRealmSizes(
                 rt,

@@ -1,0 +1,81 @@
+runtime.crypto.digest	wpt	wpt/WebCryptoAPI.digest.test.js/should pass digest.https.any.js tests
+runtime.dns.options	upstream	test/parallel/test-dns-channel-timeout.js
+runtime.encoding.utf16	wpt	wpt/encoding.test.js/should pass textdecoder-mistakes.any.js tests
+runtime.events.passive	upstream	test/parallel/test-whatwg-events-add-event-listener-options-passive.js
+runtime.fetch.421	wpt	wpt/fetch.api.basic.test.js/should pass request-upload-421.any.js tests
+runtime.fetch.connection-close	wpt	wpt/fetch.api.basic.test.js/should pass error-after-response.any.js tests
+runtime.fetch.method	wpt	wpt/fetch.api.basic.test.js/should pass response-null-body.any.js tests
+runtime.fetch.referrer	wpt	wpt/fetch.api.basic.test.js/should pass referrer.any.js tests
+runtime.fetch.url	wpt	wpt/fetch.api.basic.test.js/should pass integrity.sub.any.js tests
+runtime.intl.currency	test262	test262/intl402/Intl/supportedValuesOf/currencies-accepted-by-DisplayNames.js#sloppy
+runtime.intl.currency	test262	test262/intl402/Intl/supportedValuesOf/currencies-accepted-by-DisplayNames.js#strict
+runtime.intl.realm	test262	test262/intl402/Collator/proto-from-ctor-realm.js#sloppy
+runtime.intl.realm	test262	test262/intl402/Collator/proto-from-ctor-realm.js#strict
+runtime.intl.realm	test262	test262/intl402/DateTimeFormat/proto-from-ctor-realm.js#sloppy
+runtime.intl.realm	test262	test262/intl402/DateTimeFormat/proto-from-ctor-realm.js#strict
+runtime.intl.realm	test262	test262/intl402/DisplayNames/proto-from-ctor-realm.js#sloppy
+runtime.intl.realm	test262	test262/intl402/DisplayNames/proto-from-ctor-realm.js#strict
+runtime.intl.realm	test262	test262/intl402/ListFormat/constructor/constructor/proto-from-ctor-realm.js#sloppy
+runtime.intl.realm	test262	test262/intl402/ListFormat/constructor/constructor/proto-from-ctor-realm.js#strict
+runtime.intl.realm	test262	test262/intl402/Locale/proto-from-ctor-realm.js#sloppy
+runtime.intl.realm	test262	test262/intl402/Locale/proto-from-ctor-realm.js#strict
+runtime.intl.realm	test262	test262/intl402/NumberFormat/proto-from-ctor-realm.js#sloppy
+runtime.intl.realm	test262	test262/intl402/NumberFormat/proto-from-ctor-realm.js#strict
+runtime.intl.realm	test262	test262/intl402/PluralRules/proto-from-ctor-realm.js#sloppy
+runtime.intl.realm	test262	test262/intl402/PluralRules/proto-from-ctor-realm.js#strict
+runtime.intl.realm	test262	test262/intl402/RelativeTimeFormat/constructor/constructor/proto-from-ctor-realm.js#sloppy
+runtime.intl.realm	test262	test262/intl402/RelativeTimeFormat/constructor/constructor/proto-from-ctor-realm.js#strict
+runtime.intl.realm	test262	test262/intl402/Segmenter/constructor/constructor/proto-from-ctor-realm.js#sloppy
+runtime.intl.realm	test262	test262/intl402/Segmenter/constructor/constructor/proto-from-ctor-realm.js#strict
+runtime.intl.realm	test262	test262/intl402/Segmenter/proto-from-ctor-realm.js#sloppy
+runtime.intl.realm	test262	test262/intl402/Segmenter/proto-from-ctor-realm.js#strict
+runtime.json.source	test262	test262/staging/sm/JSON/parse-with-source.js#sloppy
+runtime.process.config	upstream	test/parallel/test-process-config.js
+runtime.process.env-file	upstream	test/parallel/test-process-load-env-file.js
+runtime.process.resources	upstream	test/parallel/test-process-getactiveresources-track-active-requests.js
+runtime.reflect.set	test262	test262/staging/sm/Reflect/set.js#sloppy
+runtime.request.body-init	wpt	wpt/fetch.api.request.test.js/should pass request-init-002.any.js tests
+runtime.request.cache	wpt	wpt/fetch.api.request.test.js/should pass request-structure.any.js tests
+runtime.request.consume	wpt	wpt/fetch.api.request.test.js/should pass request-disturbed.any.js tests
+runtime.request.form-data	wpt	wpt/fetch.api.request.test.js/should pass request-consume-empty.any.js tests
+runtime.request.validation	wpt	wpt/fetch.api.request.test.js/should pass request-error.any.js tests
+runtime.response.byob	wpt	wpt/fetch.api.response.test.js/should pass response-consume-stream.any.js tests
+runtime.response.cancel	wpt	wpt/fetch.api.response.test.js/should pass response-stream-disturbed-4.any.js tests
+runtime.response.form-data	wpt	wpt/fetch.api.response.test.js/should pass response-consume-empty.any.js tests
+runtime.response.headers	wpt	wpt/fetch.api.response.test.js/should pass response-headers-guard.any.js tests
+runtime.response.lock	wpt	wpt/fetch.api.response.test.js/should pass response-stream-disturbed-5.any.js tests
+runtime.streams.iterator	wpt	wpt/streams.readable-streams.test.js/should pass from.any.js tests
+runtime.super.property	test262	test262/staging/sm/class/superPropOrdering.js#sloppy
+runtime.tls.session	upstream	test/sequential/test-tls-session-timeout.js
+runtime.typedarray.constructor	test262	test262/staging/sm/TypedArray/constructor-buffer-sequence.js#sloppy
+runtime.typedarray.freeze	test262	test262/staging/sm/TypedArray/test-integrity-level-detached.js#sloppy
+runtime.typedarray.slice	test262	test262/staging/sm/TypedArray/slice-memcpy.js#sloppy
+detail.crypto.sign	upstream	test/parallel/test-crypto-sign-verify.js
+detail.fetch.header-case	wpt	wpt/fetch.api.basic.test.js/should pass request-headers-case.any.js tests
+detail.function.source	test262	test262/built-ins/Function/prototype/toString/built-in-function-object.js#sloppy
+detail.function.source	test262	test262/built-ins/Function/prototype/toString/built-in-function-object.js#strict
+detail.inspector.context	upstream	test/parallel/test-inspector-contexts.js
+detail.inspector.dep0062	upstream	test/parallel/test-inspector-invalid-args.js
+detail.inspector.dep0062	upstream	test/sequential/test-debugger-debug-brk.js
+detail.inspector.domain	upstream	test/parallel/test-domain-dep0097.js
+detail.inspector.listen	upstream	test/parallel/test-inspect-address-in-use.js
+detail.inspector.port	upstream	test/parallel/test-inspector-open-port-integer-overflow.js
+detail.intl.day-period	test262	test262/intl402/DateTimeFormat/prototype/format/dayPeriod-long-en.js#sloppy
+detail.intl.day-period	test262	test262/intl402/DateTimeFormat/prototype/format/dayPeriod-long-en.js#strict
+detail.intl.day-period	test262	test262/intl402/DateTimeFormat/prototype/format/dayPeriod-narrow-en.js#sloppy
+detail.intl.day-period	test262	test262/intl402/DateTimeFormat/prototype/format/dayPeriod-narrow-en.js#strict
+detail.intl.day-period	test262	test262/intl402/DateTimeFormat/prototype/format/dayPeriod-short-en.js#sloppy
+detail.intl.day-period	test262	test262/intl402/DateTimeFormat/prototype/format/dayPeriod-short-en.js#strict
+detail.intl.day-period	test262	test262/intl402/DateTimeFormat/prototype/formatToParts/dayPeriod-long-en.js#sloppy
+detail.intl.day-period	test262	test262/intl402/DateTimeFormat/prototype/formatToParts/dayPeriod-long-en.js#strict
+detail.intl.day-period	test262	test262/intl402/DateTimeFormat/prototype/formatToParts/dayPeriod-narrow-en.js#sloppy
+detail.intl.day-period	test262	test262/intl402/DateTimeFormat/prototype/formatToParts/dayPeriod-narrow-en.js#strict
+detail.intl.day-period	test262	test262/intl402/DateTimeFormat/prototype/formatToParts/dayPeriod-short-en.js#sloppy
+detail.intl.day-period	test262	test262/intl402/DateTimeFormat/prototype/formatToParts/dayPeriod-short-en.js#strict
+detail.output	upstream	test/parallel/test-node-output-console.mjs
+detail.output	upstream	test/parallel/test-node-output-errors.mjs
+detail.output	upstream	test/parallel/test-node-output-sourcemaps.mjs
+detail.output	upstream	test/parallel/test-node-output-vm.mjs
+detail.process.debug-port	upstream	test/parallel/test-set-process-debug-port.js
+detail.tls.alert	upstream	test/parallel/test-tls-alert.js
+detail.util.style-text	upstream	test/parallel/test-util-styletext.js

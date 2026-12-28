@@ -1,4 +1,4 @@
-((start, stop, url, wait, publish) => {
+((start, stop, url, wait, publish, host) => {
   function failure(code, message) {
     return Object.assign(new Error(message), { code });
   }
@@ -7,10 +7,11 @@
     if (!wait()) throw failure("ERR_INSPECTOR_NOT_ACTIVE", "Inspector is not active");
   }
 
+  let warnedDomain = false;
   function open(port = process.debugPort, host = "127.0.0.1", shouldWait = false) {
     if (url()) throw failure("ERR_INSPECTOR_ALREADY_ACTIVATED", "Inspector is already activated");
     if (!Number.isInteger(port) || port < 0 || port > 65535) {
-      throw Object.assign(new RangeError("Inspector port must be between 0 and 65535"), {
+      throw Object.assign(new RangeError('The value of "port" is out of range. It must be >= 0 && <= 65535. Received ' + String(port)), {
         code: "ERR_OUT_OF_RANGE",
       });
     }
@@ -20,6 +21,10 @@
       });
     }
     start(port);
+    if (!warnedDomain && process.domain) {
+      warnedDomain = true;
+      process.emitWarning("Using a domain property in MakeCallback is deprecated. Use the async_context variant of MakeCallback or the AsyncResource class instead. (Triggered by calling emit on process.)", "DeprecationWarning", "DEP0097");
+    }
     if (shouldWait) waitForDebugger();
     return { __proto__: null, [Symbol.dispose]: close };
   }
@@ -28,7 +33,12 @@
 
   // An abandoned Session must not keep its listeners alive. Iterate a
   // snapshot so a listener can disconnect or enable another domain.
-  const subscribers = { Runtime: new Set(), Network: new Set() };
+  const subscribers = { Runtime: new Set(), Network: new Set(), Debugger: new Set() };
+  function mainContext() {
+    const worker = require("node:worker_threads");
+    const name = worker.isMainThread ? process.argv0 + "[" + process.pid + "]" : "Worker[" + worker.threadId + "]";
+    return { id: 1, name, origin: "", auxData: { isDefault: true } };
+  }
   function notify(session, method, params) {
     const event = { method, params };
     session.emit(method, event);
@@ -36,7 +46,7 @@
   }
   function broadcast(domain, method, params) {
     const name = domain + "." + method;
-    if (url()) publish(domain === "Runtime", JSON.stringify({ method: name, params }));
+    if (domain !== "Debugger" && url()) publish(domain === "Runtime", JSON.stringify({ method: name, params }));
     const set = subscribers[domain];
     for (const ref of [...set]) {
       const session = ref.deref();
@@ -44,6 +54,26 @@
       else set.delete(ref);
     }
   }
+  // Only in-process subscribers see debugger statements. There is no
+  // remote evaluation or execution control. Resume after synchronous
+  // observers have returned, including on reentrant debugger statements.
+  host.vmEvent = (method, params) => broadcast("Runtime", method, params);
+  let paused = false;
+  host.debuggerStatement = (url, line, column, name, id = 1) => {
+    if (paused || !subscribers.Debugger.size) return;
+    paused = true;
+    const location = { scriptId: String(id), lineNumber: Math.max(line - 1, 0), columnNumber: Math.max(column - 1, 0) };
+    try {
+      broadcast("Debugger", "paused", {
+        reason: "other",
+        callFrames: [{ callFrameId: String(id), functionName: name, url, location,
+          scopeChain: [], this: { type: "undefined" } }],
+      });
+    } finally {
+      paused = false;
+      broadcast("Debugger", "resumed", {});
+    }
+  };
   const Network = {};
   for (const name of [
     "requestWillBeSent", "responseReceived", "loadingFinished",
@@ -156,12 +186,15 @@
             const first = !set.has(this.#ref);
             set.add(this.#ref);
             if (domain === "Runtime" && first) {
-              notify(this, "Runtime.executionContextCreated", { context: { id: 1, name: "Lexe", origin: "" } });
+              notify(this, "Runtime.executionContextCreated", { context: mainContext() });
+              for (const context of host.vmContexts?.values() ?? [])
+                notify(this, "Runtime.executionContextCreated", { context });
             }
             return {};
           }
           if (op === "disable") { set.delete(this.#ref); return {}; }
         }
+        if (method === "Debugger.resume" && paused) return {};
         if (method === "Runtime.getHeapUsage") {
           const stats = require("node:v8").getHeapStatistics();
           return { usedSize: stats.used_heap_size, totalSize: stats.total_heap_size,

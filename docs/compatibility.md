@@ -7,6 +7,8 @@
 >
 > The [Temporal follow-up](#temporal) resolved 9,148 of those review entries, including 61 under Date and Intl. One additional case had passed previously. All 9,149 invocations passed the Test262 assertions on Lexe. This leaves 2,768 entries from that historical review list outside the Temporal check. The full audit totals above remain the original snapshot.
 >
+> A [targeted review](#runtime-and-diagnostic-differences) covered 52 runtime and 29 detail differences from those 2,768 IDs. The table separates individual observations from complete upstream file results.
+>
 > The [updated scanner](../compat/audit/README.md#isolate-or-replay) ran 579 files previously excluded by their startup flags. With the same flags on both builds, passes rose from 136 to 265. The 170 P1 observations include 51 previously known cases and 119 from this group. Of those 119, 115 request `--expose-internals`. A missing private binding prevents the test from checking subsequent public calls.
 >
 > Follow-up checks on later patches are separate from the totals above. Three more P1 files passed in the 135-case UDP and CLI rerun. The HTTP/2 rerun preserved all 300 upstream outcomes (267 passes) and passed all 33 interoperability cases. The file and path rerun preserved all 337 outcomes (306 passes). Separate public API tests cover [directory option changes](../tests/unit/fs.test.ts) even when a Node test requires private filesystem bindings.
@@ -126,12 +128,34 @@ See [`compat/README.md`](../compat/README.md) for exact fixture scope, commands,
 - ⏱ = planned partial support
 - \* = implemented in JavaScript. This marker is independent of partial support.
 
+## Runtime and diagnostic differences
+
+The [selected IDs](../compat/audit/regressions/runtime-details.tsv) come from the 2,768 non-Temporal review entries at `af7c975a`. Each line gives the observation, audit lane and original ID. The scope counts execution modes and WPT registrations separately. Several IDs can share a fix. The rerun checked the original difference in each ID without changing the historical audit counts.
+
+| Pinned source | Runtime | Detail | Linux arm64 release result |
+| --- | ---: | ---: | --- |
+| Test262 `ce7e72d2` | 28 | 14 | All 42 invocations passed their own Test262 assertions, including cross-realm cases. |
+| WPT `078ddfbd` | 18 | 1 | All 19 registrations completed. The number of named assertions passing only on Node fell from 84 to 0. |
+| Node v24.3.0 `74197504` | 6 | 14 | All 20 original observations matched on focused checks. The original file-level outcomes are detailed below. |
+| **Total** | **52** | **29** | **81 distinct IDs** |
+
+The WPT comparison used matched fixtures and a loopback WPT server. Both runtimes reported 445 assertions. Lexe passed 427, including all 387 that passed on Node. Both interrupted-response subtests completed. The 18 shared failures cover decoder cases (8), referrer expectations (4), empty multipart serialization (2), URL construction (2), a string iterable (1) and an opaque response (1). The [Fetch](../tests/unit/fetch.test.ts), [stream](../tests/unit/stream-web-parity.test.ts) and [digest](../tests/unit/crypto.subtle.test.ts) tests cover the public behaviors separately.
+
+Of the 20 Node files, 15 passed end to end, including seven [inspector](../tests/unit/inspector.test.ts) files run with the parent harness's inspector gate enabled. The other five had these outcomes.
+
+- Three files reached the same skip on both runtimes after the relevant assertions. The checkout lacks `config.gypi`, the passive-listener test has an upstream skip, and `util.styleText` needs a terminal. The complete style test passed separately on a pseudo-terminal.
+- The console file ran five snapshots on Lexe and six on Node. Its color case requires a Node-specific ICU build path. Running `force_colors.js` directly with `FORCE_COLOR=1` matched the original snapshot byte for byte. Across console, errors, source maps and VM output, all 58 snapshots matched including this separate run.
+- In `test-crypto-sign-verify.js`, the original PEM error and setter assertions passed. The file later stops at line 751 because the provider rejects 512-bit RSA generation before Node's expected digest-size error. The [signature tests](../tests/unit/crypto-classic.test.ts) and separate checks of the subsequent assertions passed. Node and Lexe also verified each other's 2,048-bit RSA-PSS signatures using different message and MGF1 digests.
+
+An adjacent sample passed 2,301/2,301 Test262 invocations and 188/189 Node files. The remaining `test-vm-global-property-enumerator.js` result also occurs on `af7c975a`. Its Node global list omits `Temporal`, which Lexe exposes in new VM contexts.
+
 ## Partial support details
 
 ### Node.js APIs
 
 #### `node:crypto`
 
+- `Sign` and `Verify` accept writable stream input. The one-shot and streaming APIs validate padding, salt length, signature encoding and key type. Malformed PEM diagnostics expose the decoder error fields and propagate exceptions from inherited setters. RSA-PSS keys can specify a separate MGF1 digest. Signing and verification enforce the key’s digest and minimum salt length.
 - `timingSafeEqual` accepts an `ArrayBuffer` or a view and compares only the supplied byte ranges. It rejects non-buffer arguments and unequal lengths.
 - WebCrypto `deriveKey` uses the hash block size for an HMAC key when no length is given. The derived key reports its actual length. HKDF and PBKDF2 base keys must remain non-extractable. Parameters such as salt and iteration count belong to the derivation operation.
 - `randomFill` and `randomFillSync` interpret offsets relative to the supplied view. Typed arrays use element counts. Buffer, DataView and ArrayBuffer use bytes. An invalid range throws before the callback is scheduled.
@@ -145,7 +169,8 @@ See [`compat/README.md`](../compat/README.md) for exact fixture scope, commands,
 
 #### `node:inspector`
 
-- `Session` supports selected Runtime, Network and HeapProfiler commands, including heap snapshots, collection and allocation sampling. Cross-thread session routing and other domains remain limited.
+- In-process `Session` supports selected Runtime, Network, Debugger and HeapProfiler commands. `Runtime.enable` reports the main or worker context and named VM contexts, including their creation and destruction. When the Debugger domain is enabled, a `debugger` statement reports its location synchronously and execution resumes after notification. Cross-thread routing remains limited. `process.features.inspector` stays false.
+- Invalid ports and legacy `--debug` flags report Node-compatible diagnostics. `--debug-brk` exits with status 9 and `DEP0062`. Opening the inspector inside a domain reports `DEP0097`.
 - `--inspect` and `open()` start a loopback-only endpoint. `url()` returns the active WebSocket URL or `undefined`. `close()` releases the listener. `waitForDebugger()` waits for `Runtime.runIfWaitingForDebugger`.
 - The WebSocket endpoint provides discovery, context metadata, heap statistics, garbage collection and selected notifications. Remote evaluation, object inspection, breakpoints and stepping are unavailable.
 
@@ -186,6 +211,8 @@ See [`compat/README.md`](../compat/README.md) for exact fixture scope, commands,
 #### Text encoding and inspection
 
 - `TextDecoder` and `TextDecoderStream` use web encoding labels. Buffer aliases such as `ucs2` and `utf16le` remain available to `Buffer`. Text encoding methods and getters reject incompatible receivers with `ERR_INVALID_THIS`.
+- A final UTF-16 lead surrogate followed by one byte yields one replacement character in either byte order. The decoder retains the incomplete sequence between chunks.
+- `util.styleText` checks the format, string and stream before applying the shared `util.inspect.colors` palette. `FORCE_COLOR` also applies when output goes to a pipe.
 - `util.inspect` displays decoder flags with `showHidden`. The handle field gives the active native converter's encoding, when available. Lexe uses `encoding_rs` and its own incremental Unicode decoder.
 - `util.format("%s", proxy)` checks the target for custom string conversion without probing the proxy's `get` trap. A custom inspector receives the proxy as its receiver. A revoked proxy displays as `<Revoked Proxy>`.
 
@@ -193,6 +220,7 @@ See [`compat/README.md`](../compat/README.md) for exact fixture scope, commands,
 
 - Implements `Intl.DateTimeFormat`, `Intl.Collator`, `Intl.NumberFormat`, `Intl.ListFormat`, `Intl.Segmenter`, `Intl.Locale`, `Intl.PluralRules`, `Intl.RelativeTimeFormat`, `Intl.DisplayNames`, `Intl.DurationFormat`, and `Intl.supportedValuesOf()` (`timeZone`, `calendar`, `collation`, `currency`, `numberingSystem`, `unit`), plus `Date.prototype.toLocaleString` with `timeZone`.
 - `Intl.getCanonicalLocales` normalizes and deduplicates language tags. The nine formatter constructors expose `supportedLocalesOf` using a compact locale inventory. Coverage is smaller than full ICU. Unsupported labels may fall back to English or to the supplied code.
+- When `newTarget.prototype` is a primitive, Intl constructors use the matching intrinsic in the target realm. Currency names are loaded per locale from [35 generated tables](../modules/lexe_intl/src/ecma402/data/currencyNames.json). English has a name for each of the 162 codes returned by `supportedValuesOf("currency")`. English flexible day periods use “at night” from 21:00 and narrow “n” for noon.
 - Calendar conversion uses ICU4X and time zone rules use Jiff. `toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` apply the selected date or time options. Date range formatting and parts preserve the source of each field.
 - `NumberFormat` accepts 45 sanctioned simple units and their `-per-` combinations. Number, duration, plural and unit patterns use bundled CLDR data. For example, long liter units in `de-DE` produce `7 Liter`. Locale and style coverage still varies by service.
 
@@ -258,6 +286,7 @@ The runtime uses QuickJS, a native SEA container, a restricted inspector and com
 
 ### `node:dns`
 
+- Both Resolver constructors check `timeout` and `tries` as signed 32-bit integers. The minimum timeout is `-1` and the minimum number of tries is `1`.
 - `Resolver.cancel()` includes requests made in the same turn. Outstanding lookups and reverse lookups reject with `ECANCELLED` in submission order. New queries can use the resolver immediately. Normal replies are delivered as they arrive.
 - `Resolver.setLocalAddress` accepts IPv4 and IPv6 in either order and rejects two addresses of the same family.
 
@@ -333,6 +362,7 @@ The runtime uses QuickJS, a native SEA container, a restricted inspector and com
 
 ### `node:vm`
 
+- `Script` reports syntax errors with the filename, source and caret. Runtime diagnostics honor `displayErrors`, `lineOffset` and `columnOffset`. The VM tracks live contexts without retaining otherwise unreachable sandboxes for inspector notifications.
 - `SourceTextModule` checks cached data against the source. Linked dependencies remain reachable through the importing module. Unreachable synthetic modules and their callbacks can be collected together.
 - In an `afterEvaluate` context, a deadline interrupt discards that context's pending jobs before returning to the caller. Subsequent turns and context reuse cannot run the timed-out jobs. The caller's own queue remains intact.
 - This also applies to `SourceTextModule.evaluate()`. In the Node 24.3.0 comparison, explicitly re-entering a context after a module timeout could run an earlier queued job. Lexe keeps only work submitted after the interruption.
@@ -342,10 +372,12 @@ The runtime uses QuickJS, a native SEA container, a restricted inspector and com
 
 ### `ECMASCRIPT`
 
+- `JSON.parse` associates a duplicate key with its last source token. `Reflect.set` handles an explicit nullish receiver and computed `super` keys run before looking up the base. Typed array construction, overlapping `slice` results and freezing detached views have [regression tests](../tests/unit/ecmascript-regressions.test.ts).
 - QuickJS-ng limits `ArrayBuffer` lengths to `2147483647`. The [P1 comparison](../compat/audit/p1/RESULTS.md) includes `Atomics.waitAsync`, binding initialization, number conversion and JSON behavior.
 - Full ES2024 RegExp `/v` (`unicodeSets`) is supported, including `--`/`&&`/nested character classes, `\q{...}`, and Unicode 17.0.0 emoji properties of strings (`Basic_Emoji`, `Emoji_Keycap_Sequence`, `RGI_Emoji_*`, `RGI_Emoji`).
 - `--experimental-shadow-realm` enables `ShadowRealm`. Realms have separate globals, module state and loader hooks. The default build leaves the global undefined until the flag is present.
-- `Error.captureStackTrace` and `Error.prepareStackTrace` use QuickJS stack frames with file names, line and column numbers, functions and native markers. Other V8 `CallSite` fields such as `getThis()`, `getMethodName()` and `isEval()` return placeholders.
+- `Error.captureStackTrace` and `Error.prepareStackTrace` report source coordinates, constructor calls, native and host frames, and unambiguous async parents including `Promise.all` indices. `getThis()`, `getMethodName()` and `isEval()` still return placeholders. The location of an uncaught throw is tracked separately from the creation stack, including when a source map changes the displayed file.
+- Nested calls through Rust share the outer JavaScript stack limit. When indexed prototype properties force the recursive `JSON.stringify` path, it also limits nesting to 6,144 levels.
 
 ### `WEBIDL`
 
@@ -357,6 +389,7 @@ The runtime uses QuickJS, a native SEA container, a restricted inspector and com
 
 ### `node:events`
 
+- `EventTarget.addEventListener` reads the `passive` option even for a null listener. Removal only considers capture. Emitting an unhandled `error` retains the original exception, including frozen errors.
 - `EventTarget` accepts objects with `handleEvent`. Capture mode participates in listener identity. Removing or aborting a registration during dispatch skips its callback. A stopped event retains its propagation state on redispatch. A listener exception is reported on a later tick and other listeners still run.
 - `events.getEventListeners()` returns original callbacks, including those on `MessagePort`. `events.on()` works with both emitters and event targets. Queued events are delivered in order. One pending or subsequent `next()` receives the terminal error and the remaining requests finish.
 - `AbortSignal.any()` follows the original sources even through nested combinations. Timeout and composite signals remain reachable while they have a strong abort listener. Internal cancellation handlers still run when another listener stops propagation.
@@ -397,6 +430,7 @@ The runtime uses QuickJS, a native SEA container, a restricted inspector and com
 
 ### `node:tls`
 
+- Server `sessionTimeout` accepts a nonnegative signed 32-bit number of seconds. Zero or an omitted value selects 300 seconds. The Rustls backend checks age on resumption and caps ticket lifetime hints at the provider limit. A legacy ClientHello offering only protocol versions below TLS 1.2 receives a protocol-version alert.
 - `SecureContext()` and `new SecureContext()` accept the protocol, options mask and TLS version bounds. `createSecureContext(options)` accepts certificate and key options. The wrapper owns a `context` handle with `setOptions()` and `addCACert()`. SNI callbacks, HTTP/2 and TLS connections use the same credential representation.
 
 - `TLSSocket.setSession()` accepts session data before the handshake. `enableTrace()` and `--trace-tls` report record headers. They omit application payloads and OpenSSL's detailed handshake transcript. `getPeerX509Certificate()` and `getX509Certificate()` expose certificates when available.
@@ -413,6 +447,7 @@ The runtime uses QuickJS, a native SEA container, a restricted inspector and com
 
 ### `WEBCRYPTO`
 
+- `subtle.digest` reads the algorithm name before copying the input view. A getter can change the bytes or detach the buffer. A detached input contributes zero bytes.
 - WebCrypto copies the supplied input and signature ranges at invocation time. Reusing the backing buffer immediately after calling `digest`, `sign` or `verify` does not change the pending operation. Typed array offsets are honored.
 - Classic `Hash.update`, `Hmac.update` and RSA operations decode encoded strings and preserve binary views. The default crypto backend reads legacy DSA keys and supports DER and IEEE P1363 signature formats for interoperability.
 - Supports `AES-CBC`/`CTR`/`GCM`/`KW`, `HMAC`, `RSASSA-PKCS1-v1_5`, `RSA-PSS`, `RSA-OAEP`, `ECDSA`, `ECDH`, `Ed25519`, `Ed448`, `X25519`, `X448`, `HKDF`, `PBKDF2`, `Argon2d`/`Argon2i`/`Argon2id`, `ChaCha20-Poly1305`, and `SHA-*`.
@@ -420,13 +455,17 @@ The runtime uses QuickJS, a native SEA container, a restricted inspector and com
 
 ### `FETCH`
 
+- `fetch` normalizes the URL before dispatch, preserves extension method spelling, accepts `OPTIONS` and rejects credential-bearing URLs. HTTP/1 keeps the first spelling when combining duplicate fields. Network response headers are immutable.
+- A 421 response permits one retry on a fresh connection for replayable bodies. Streaming uploads are never retried. Buffered uploads snapshot the exact input view synchronously, so later mutation or transfer cannot change a retry.
+- Request and response helpers lock a materialized body and update `bodyUsed` before returning the promise. Empty bodies follow their MIME type for `formData()`. Buffered byte streams support BYOB reads. A connection failure after headers rejects the reader with a `TypeError`, including `reader.closed`.
+- `ReadableStream.from` rejects cancellation with a `TypeError` for a non-callable iterator `return` method.
 - For HTTP/1.1 redirects with `Location` and no `Connection` header, `fetch` retires that connection before the next hop. This avoids reusing it while a peer close is in flight. Lexe does not automatically replay a failed POST.
 - `--experimental-eventsource` enables `EventSource`. It decodes UTF-8 across input chunks, joins multiline data, and carries the event ID and retry delay across reconnections. A listener exception does not cause a network retry.
 - Each redirect resolves `Location` against the current URL. A `Request` carries its `redirect` mode, including `manual` and `error`. A manual response retains the original response URL. Repeated header values are combined, while `getSetCookie()` preserves separate cookies.
 - Aborting after headers arrive stops a pending reader or a body helper such as `text()`. Already delivered bytes are unaffected.
 - Supports HTTP/1.1 & HTTP/2 (`h2` over TLS ALPN) streaming `Request`/`Response` bodies (`duplex: "half"`, abort & mid-stream error reset propagation), `Response.clone()`/`Request.clone()`, `data:`, `blob:`, and local `file:` URLs (`GET`/`HEAD` reading with HTTP `200`/`403`/`404`/`500` status mapping).
 - Supports Subresource Integrity (`integrity` with `sha256`/`sha384`/`sha512` strongest-tier verification) and per-context in-memory `CacheStorage` (`caches`) / `Cache` (`open`, `has`, `keys`, `delete`, `match`, `matchAll`, `add`, `addAll`, `put`, `Vary` matching).
-- `Request` validates and clones `credentials`, `referrer` and `referrerPolicy`. These fields describe the request. The transport does not implement browser cookie policy, referrer policy, priority, CORS preflight or forbidden-header enforcement.
+- `Request` validates and clones cache, credentials and referrer settings. The transport strips credentials and fragments from explicit HTTP referrers, applies the selected policy per hop and handles a redirect’s `Referrer-Policy`. Browser cookie policy, priority, CORS preflight and full forbidden-header enforcement remain outside this implementation.
 
 ### `node:http2`
 
@@ -489,6 +528,8 @@ The runtime uses QuickJS, a native SEA container, a restricted inspector and com
 
 ### `node:process`
 
+- `process.config` and its nested objects are frozen. `getActiveResourcesInfo()` counts outstanding `fs.open` callback requests as `FSReqCallback`. Assignments to `debugPort` use numeric conversion and port range checks.
+- With `--permission`, `process.loadEnvFile()` checks read access before reporting a missing path. It also checks the resolved target before reading.
 - `util.parseEnv`, `process.loadEnvFile()` and `--env-file` share parsing of quoted multiline values, CRLF and repeated keys. The last occurrence in a file wins. Loading a file preserves values already in the environment.
 - With `--permission`, filesystem grants distinguish exact file names, directory trees and wildcard prefixes. Child processes, workers, native addons and WASI have separate grants. A denied filesystem callback reports `ERR_ACCESS_DENIED` asynchronously where the Node API uses asynchronous error delivery.
 - `--expose-internals` enables a limited set of diagnostic modules, including `internal/encoding` and selected option and event helpers. `internal/options` reports the test isolation mode and preserves Unicode warning paths from `NODE_OPTIONS`. Private bindings used by Node’s own tests, V8 intrinsics and OpenSSL-specific options remain incomplete. The [audit](../compat/audit/README.md#interpret-the-evidence) records the flags and the first failure for each case.

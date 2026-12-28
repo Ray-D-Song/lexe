@@ -421,7 +421,12 @@ fn module_prototype_load<'js>(
         module.set("path", &dir)?;
         module.set("paths", node_module_paths(&dir)?)?;
     }
-    super::extensions::call_extension_handler(&ctx, &module, &filename)?;
+    lexe_utils::ctx::with_host_frame(
+        &ctx,
+        c"node:internal/modules/cjs/loader",
+        c"Module.load",
+        || super::extensions::call_extension_handler(&ctx, &module, &filename),
+    )?;
     module.set("loaded", true)
 }
 
@@ -633,10 +638,37 @@ fn install_module_extras<'js>(
 ) -> Result<(Function<'js>, Function<'js>)> {
     super::compile_cache::init_from_env();
     let install: Function = ctx.eval(MODULE_EXTRAS_JS)?;
-    let extras: Object = install.call((Func::from(|source: String| {
-        let (_, url) = lexe_utils::js_lexer::parse_source_directives(&source);
-        (!url.is_empty()).then_some(url)
-    }),))?;
+    // Loading node:fs here would re-enter the module loader during ESM
+    // declaration. Diagnostics only consume regular, readable local files.
+    fn read_map_source(ctx: Ctx<'_>, name: String) -> Result<Option<String>> {
+        use lexe_utils::permissions::{ensure_fs_read, ensure_read_target};
+        use std::io::Read;
+        ensure_fs_read(&ctx, &name)?;
+        let Ok(target) = std::fs::canonicalize(&name) else {
+            return Ok(None);
+        };
+        ensure_read_target(&ctx, &name, &target)?;
+        if !target.is_file() {
+            return Ok(None);
+        }
+        let Ok(file) = std::fs::File::open(target) else {
+            return Ok(None);
+        };
+        const LIMIT: u64 = 64 * 1024 * 1024;
+        let mut text = String::new();
+        match file.take(LIMIT + 1).read_to_string(&mut text) {
+            Ok(n) if n <= LIMIT as usize => Ok(Some(text)),
+            _ => Ok(None),
+        }
+    }
+    let extras: Object = install.call((
+        Func::from(|source: String| {
+            let (name, map) = lexe_utils::js_lexer::parse_source_directives(&source);
+            vec![name, map]
+        }),
+        Func::from(read_map_source),
+        lexe_utils::ctx::host_data(ctx)?,
+    ))?;
     for name in MODULE_EXTRA_EXPORTS {
         if matches!(
             name,
@@ -920,7 +952,13 @@ fn module_run_main<'js>(ctx: Ctx<'js>, main: Opt<String>) -> Result<Value<'js>> 
             .is_cjs()
     {
         let parent = global_require_parent(&ctx, &path)?;
-        match super::require::require_from_module(ctx.clone(), parent, path.clone(), false) {
+        let result = lexe_utils::ctx::with_host_frame(
+            &ctx,
+            c"node:internal/modules/run_main",
+            c"Function.runMain",
+            || super::require::require_from_module(ctx.clone(), parent, path.clone(), false),
+        );
+        match result {
             Ok(_) => return Ok(Value::new_undefined(ctx)),
             Err(err) if err.is_exception() => {
                 // A typeless .js can turn out to be an async ES module.
@@ -954,7 +992,12 @@ pub fn run_entry<'js>(ctx: &Ctx<'js>, entry: &str) -> Result<Value<'js>> {
         .constructor
         .clone();
     let run: Function = ctor.get("runMain")?;
-    run.call((This(ctor), entry))
+    lexe_utils::ctx::with_host_frame(
+        ctx,
+        c"node:internal/main/run_main_module",
+        c"runEntry",
+        || run.call((This(ctor), entry)),
+    )
 }
 
 /// Copy the live properties of each loaded builtin's `module.exports` back into
@@ -1005,7 +1048,7 @@ pub fn init_module_facade<'js>(
         rquickjs::object::Accessor::from(is_preloading),
     )?;
     let mut options = rquickjs::context::EvalOptions::default();
-    options.filename = Some("lexe:module".to_string());
+    options.filename = Some("node:internal/modules/cjs/loader".to_string());
     let make_compile:Function=ctx.eval_with_options(
         "(compile => function _compile(source, filename, format = undefined) { Reflect.apply(compile, this, [source, filename, format]) })",
         options,

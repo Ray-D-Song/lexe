@@ -187,12 +187,15 @@ extern "C" {
     pub fn JS_IsUnsettledImport(ctx: *mut JSContext, value: JSValue) -> bool;
     pub fn JS_ThrowUnsettledImport(ctx: *mut JSContext);
     pub fn JS_SetNextModuleScope(ctx: *mut JSContext, scope: i32);
+    pub fn JS_SetNextModuleURL(ctx: *mut JSContext, url: *const c_char, len: size_t) -> c_int;
     pub fn JS_PreviewCollection(
         ctx: *mut JSContext,
         value: JSValueConst,
         pairs: *mut bool,
     ) -> JSValue;
     pub fn JS_HasStackSpace(rt: *mut JSRuntime, reserve: size_t) -> bool;
+    pub fn JS_MarkIntrinsic(ctx: *mut JSContext, value: JSValueConst);
+    pub fn JS_SetIntrinsicConstructors(ctx: *mut JSContext, ctors: JSValueConst);
     pub fn JS_SetLocalDateFormatter(ctx: *mut JSContext, value: JSValueConst);
     pub fn JS_SetTimeZoneOffsetHandler(
         rt: *mut JSRuntime,
@@ -282,8 +285,12 @@ extern "C" {
         name: *const core::ffi::c_char,
     ) -> core::ffi::c_int;
     pub fn JS_SetDefaultPrepareStackTrace(ctx: *mut JSContext, handler: JSValueConst);
+    pub fn JS_EnterHostFrame(ctx: *mut JSContext, frame: *mut JSHostFrame, file: *const c_char, name: *const c_char, line: c_int, column: c_int);
+    pub fn JS_LeaveHostFrame(ctx: *mut JSContext, frame: *mut JSHostFrame);
     pub fn JS_SetTraceUncaught(ctx: *mut JSContext, trace: bool);
     pub fn JS_TakeThrowTrace(ctx: *mut JSContext) -> JSValue;
+    pub fn JS_GetThrowSite(ctx: *mut JSContext, error: JSValue) -> JSValue;
+    pub fn JS_GetCallSites(ctx: *mut JSContext, skip: JSValueConst, limit: u32) -> JSValue;
     pub fn JS_GetDetachedConstructorName(obj: JSValueConst) -> JSValue;
     pub fn JS_GetTypedArrayExtraKeys(
         ctx: *mut JSContext,
@@ -344,6 +351,17 @@ extern "C" {
     pub fn JS_UncloneableName(val: JSValueConst) -> *const c_char;
     pub fn JS_IsNonDetachableArrayBuffer(obj: JSValueConst) -> c_int;
     pub fn JS_SetNonDetachableArrayBuffer(obj: JSValueConst, non_detachable: bool) -> c_int;
+    pub fn JS_IsDetachedBufferSource(obj: JSValueConst) -> bool;
     pub fn JS_IsSharedArrayBuffer(obj: JSValueConst) -> bool;
     pub fn JS_GetBufferRange(obj: JSValueConst, data: *mut *mut u8, size: *mut usize) -> bool;
+}
+
+#[repr(C)]
+pub struct JSHostFrame {
+    prev: *mut JSHostFrame,
+    boundary: *const c_void,
+    file: *const c_char,
+    name: *const c_char,
+    line: c_int,
+    column: c_int,
 }
