@@ -235,7 +235,7 @@ impl ModuleBuilder {
         {
             builder = builder.with_module(crate::modules::string_decoder::StringDecoderModule);
         }
-        #[cfg(feature = "temporal")]
+        #[cfg(all(feature = "temporal", not(feature = "intl")))]
         {
             builder = builder.with_global(crate::modules::temporal::init);
         }

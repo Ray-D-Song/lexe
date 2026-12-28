@@ -106,6 +106,7 @@ strip = false
 opt-level = 3
 
 [patch.crates-io]
+temporal_rs = { path = "vendor/temporal_rs" }
 aes-kw = { path = "vendor/aes-kw" }
 h2 = { path = "vendor/h2" }
 rustls = { path = "vendor/rustls" }

@@ -4,6 +4,10 @@
   "test262": "ce7e72d2107f99d165f4259571f10aa75753d997",
   "wpt": "078ddfbdf50e1444e3de9f3f47de93bee84e28c0",
   "optional": ["wpt", "test262"],
+  "temporal": {
+    "count": 9149,
+    "selection": "e35d8850bfca26c71061a5caf585efbf06d7fc2b5eea482ad1831332a41f3e01"
+  },
   "lanes": {
     "upstream": {
       "count": 4160,

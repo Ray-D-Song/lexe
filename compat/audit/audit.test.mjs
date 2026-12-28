@@ -293,6 +293,45 @@ test("changing the array iterator cannot suppress Test262 completion or assertio
   assert.doesNotMatch(fail.stdout, /Test262:Complete/);
 });
 
+test("Temporal uses Test262 assertions even when the Node control would fail", async (t) => {
+  const tree = await scratch(t);
+  const dir = path.join(tree, "test");
+  await mkdir(path.join(dir, "built-ins/Temporal"), { recursive: true });
+  await mkdir(path.join(tree, "harness"));
+  for (const file of ["assert.js", "sta.js", "temporalHelpers.js"])
+    await writeFile(path.join(tree, "harness", file), "var helper = 42;");
+  async function fixture(name, meta, body) {
+    await writeFile(path.join(dir, name + ".js"), "/*---\n" + meta + "\n---*/\n" + body);
+  }
+  await fixture("built-ins/Temporal/invalid", "flags: [noStrict]", 'throw new RangeError("candidate");');
+  await fixture("interop", "features: [Temporal]\nincludes: [temporalHelpers.js]", "if (helper !== 42) throw Error();");
+  await fixture("negative", "features:\n  - Temporal\nflags: [onlyStrict]\nnegative:\n  phase: runtime\n  type: RangeError", "throw new RangeError();");
+  await fixture("early", "features: [Temporal]\nflags: [noStrict]", "process.exit(0);");
+  await fixture("ordinary", "description: Temporal is mentioned only in prose\nflags: [noStrict]", "throw new Error();");
+  const opts = { tree, lexe: process.execPath, timeout: 5000 };
+  const tests = await languageCases(opts);
+  assert.deepEqual(tests.filter((v) => v.temporal).map((v) => v.id), [
+    "test262/built-ins/Temporal/invalid.js#sloppy",
+    "test262/early.js#sloppy",
+    "test262/interop.js#sloppy",
+    "test262/interop.js#strict",
+    "test262/negative.js#strict",
+  ]);
+  const rows = await Promise.all(tests.map((v) => runLanguage(v, opts)));
+  assert.deepEqual(rows.map((v) => v.status), ["failed", "bad-output", "pass", "pass", "pass", "baseline-failed"]);
+  for (const row of rows.slice(0, -1)) {
+    assert.equal(row.oracle, "test262");
+    assert.equal(row.lexe.status, row.status);
+    assert.ok(!("node" in row));
+  }
+  assert.equal(rows.at(-1).oracle, "node");
+  assert.equal(classify(rows[0]).group, "temporal.conversion");
+  const run = (row) => parseRun(serialize([row], { lane: "test262" }), "example");
+  assert.throws(() => run({ ...rows[0], status: "pass" }));
+  assert.throws(() => run({ ...rows[0], node: rows.at(-1).node }));
+  assert.equal(run(rows[0]).rows[0].oracle, "test262");
+});
+
 test("the independent language control selects positive scripts and actually uses CommonJS", async (t) => {
   const tree = await scratch(t);
   const dir = path.join(tree, "test");

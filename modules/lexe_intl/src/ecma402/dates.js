@@ -54,7 +54,7 @@ function timeZone(value) {
     namedZones.set(timeZone, new native.DateZone(timeZone));
   return { timeZone, zone: namedZones.get(timeZone) };
 }
-function dateOptions(locale, opts, usage, required = "any") {
+function dateOptions(locale, opts, usage, required = "any", ownZone) {
   const ca = unicodeOption(opts, "calendar");
   const calendar = relevant(
     locale,
@@ -78,7 +78,10 @@ function dateOptions(locale, opts, usage, required = "any") {
         : "h23";
   } else hourCycle = relevant(locale, "hc", cycleOption, hourCycles, preferred);
   const hour12 = hourCycle === "h11" || hourCycle === "h12";
-  const zone = timeZone(opts.timeZone);
+  const tz = opts.timeZone;
+  if (ownZone !== undefined && tz !== undefined)
+    throw new TypeError("Cannot override a ZonedDateTime time zone");
+  const zone = timeZone(ownZone ?? tz);
   const requested = create(null);
   for (const key of components) {
     const v = fields[key]
@@ -86,6 +89,9 @@ function dateOptions(locale, opts, usage, required = "any") {
       : integer(opts[key], 1, 3);
     if (v !== undefined) requested[key] = v;
   }
+  // ECMA-402 defaults differ for each kind of Temporal input. Keep the
+  // original fields before resolving the Date/number defaults.
+  const explicit = native.temporal && { __proto__: null, ...requested };
   option(opts, "formatMatcher", ["best fit", "basic"]);
   const dateStyle = option(opts, "dateStyle", dateStyles);
   const timeStyle = option(opts, "timeStyle", dateStyles);
@@ -139,6 +145,7 @@ function dateOptions(locale, opts, usage, required = "any") {
     base: locale.base,
     resolved,
     zone,
+    explicit,
     requested,
     calendar,
     hourCycle,
@@ -211,7 +218,8 @@ function datePattern(data) {
           cldr.skeletons[core] ||
           (core ? join(core.match(/y|M+|d/g), "/") : "");
         if (o.weekday) date = "E" + (date ? ", " + date : "");
-        if (o.era) date += (date ? " " : "") + "G";
+        if (o.era && !["chinese", "dangi"].includes(data.calendar))
+          date += (date ? " " : "") + "G";
       }
       if (data.calendar === "iso8601" && skeleton === "yMd") date = "y-MM-dd";
       if (
@@ -286,8 +294,10 @@ function zoneLabel(data, info, style) {
     if (periods) {
       for (let i = 0; i < periods.length; ++i) {
         const p = periods[i];
-        if ((p[1] === null || info.instant >= p[1]) &&
-            (p[2] === null || info.instant < p[2])) {
+        if (
+          (p[1] === null || info.instant >= p[1]) &&
+          (p[2] === null || info.instant < p[2])
+        ) {
           region = p[0];
           break;
         }
@@ -339,11 +349,55 @@ function yearName(info, base) {
     ][n % 12]
   );
 }
+// Month codes identify the same month in common and leap years.
+const hebrewMonths = [
+  "Tishri",
+  "Heshvan",
+  "Kislev",
+  "Tevet",
+  "Shevat",
+  "Adar",
+  "Nisan",
+  "Iyar",
+  "Sivan",
+  "Tamuz",
+  "Av",
+  "Elul",
+];
+const hijriMonths = [
+  "Muharram",
+  "Safar",
+  "Rabiʻ I",
+  "Rabiʻ II",
+  "Jumada I",
+  "Jumada II",
+  "Rajab",
+  "Shaʻban",
+  "Ramadan",
+  "Shawwal",
+  "Dhuʻl-Qiʻdah",
+  "Dhuʻl-Hijjah",
+];
+function monthText(data, info, width, cldr) {
+  const index = info.month - 1;
+  if (data.calendar === "hebrew") {
+    const name = info.leapMonth ? "Adar I" : hebrewMonths[index];
+    return width === "narrow" ? name[0] : name;
+  }
+  if (sizes.includes(width)) return dateNumber(data, info.month, width);
+  if (data.calendar.startsWith("islamic")) {
+    const name = hijriMonths[index];
+    return width === "narrow" ? name[0] : name;
+  }
+  return cldr.months[width][index] ?? String(info.month);
+}
 function formatDateTokens(data, info, pattern) {
   const { cldr } = data.patterns,
     o = data.requested,
     out = [];
   const addPart = (type, value) => {
+    // Keep format, formatRange and their parts variants consistent.
+    if (type === "literal") value = value.replaceAll("\u202f", " ");
     if (type === "literal" && out.at(-1)?.type === type)
       out.at(-1).value += value;
     else add(out, { type, value });
@@ -360,16 +414,23 @@ function formatDateTokens(data, info, pattern) {
         const custom = {
           be: "BE",
           ah: "AH",
-          am: "AM",
-          saka: "Saka",
-          reiwa: "Reiwa",
-          heisei: "Heisei",
-          showa: "Shōwa",
+          bh: "AH",
+          shaka: "Saka",
+          ap: "AP",
+          roc: "Minguo",
+          broc: "B.R.O.C.",
+          reiwa: o.era || data.dateStyle ? "Reiwa" : "R",
+          heisei: o.era || data.dateStyle ? "Heisei" : "H",
+          showa: o.era || data.dateStyle ? "Shōwa" : "S",
+          taisho: o.era || data.dateStyle ? "Taishō" : "T",
+          meiji: o.era || data.dateStyle ? "Meiji" : "M",
         };
-        addPart(
-          "era",
-          custom[era] ?? cldr.era[index][info.isoYear <= 0 ? 0 : 1]
-        );
+        let name = custom[era];
+        if (data.calendar === "coptic" || data.calendar === "ethiopic")
+          name = info.extendedYear > 0 ? "ERA1" : "ERA0";
+        if (data.calendar === "ethioaa") name = "ERA0";
+        if (data.calendar === "hebrew") name = "AM";
+        addPart("era", name ?? cldr.era[index][info.isoYear <= 0 ? 0 : 1]);
         break;
       }
       case "u":
@@ -395,16 +456,22 @@ function formatDateTokens(data, info, pattern) {
           (token.length > 2
             ? dateTextWidth(undefined, token)
             : dateWidth(undefined, token));
+        const padded = data.calendar === "iso8601" && token === "MM";
         addPart(
           "month",
-          sizes.includes(width)
-            ? dateNumber(data, info.month, width)
-            : (cldr.months[width][info.month - 1] ?? String(info.month))
+          monthText(data, info, padded ? "2-digit" : width, cldr)
         );
         break;
       }
       case "d":
-        addPart("day", dateNumber(data, info.day, dateWidth(o.day, token)));
+        addPart(
+          "day",
+          dateNumber(
+            data,
+            info.day,
+            dateWidth(data.calendar === "iso8601" ? undefined : o.day, token)
+          )
+        );
         break;
       case "E":
       case "c":
@@ -496,18 +563,121 @@ function formatDateTokens(data, info, pattern) {
   }
   return out;
 }
+const temporal = native.temporal;
+function temporalPattern(data, kind) {
+  const isInstant = kind === "Instant" || kind === "ZonedDateTime";
+  const date = kind !== "PlainTime";
+  const time = isInstant || kind === "PlainTime" || kind === "PlainDateTime";
+  const year = date && kind !== "PlainMonthDay";
+  const day = date && kind !== "PlainYearMonth";
+  const partial = date && !(year && day);
+  const requested = create(null);
+  const copy = (key) => {
+    if (data.explicit[key] !== undefined) requested[key] = data.requested[key];
+  };
+  if (year) {
+    copy("era");
+    copy("year");
+  }
+  if (date) copy("month");
+  if (day) copy("day");
+  if (day && year) copy("weekday");
+  if (time) {
+    for (const key of [
+      "hour",
+      "minute",
+      "second",
+      "fractionalSecondDigits",
+      "dayPeriod",
+    ])
+      copy(key);
+  }
+  if (isInstant) copy("timeZoneName");
+  let dateStyle = date ? data.dateStyle : undefined;
+  // Plain values have no zone. The long/full time patterns include one.
+  let timeStyle = time ? data.timeStyle : undefined;
+  if (!isInstant && (timeStyle === "long" || timeStyle === "full"))
+    timeStyle = "medium";
+  if (data.dateStyle || data.timeStyle) {
+    if (!dateStyle && !timeStyle)
+      throw new TypeError("No matching Temporal date or time style");
+    if (dateStyle && partial) {
+      if (year) requested.year = dateStyle === "short" ? "2-digit" : "numeric";
+      if (day) requested.day = "numeric";
+      requested.month =
+        dateStyle === "short"
+          ? "numeric"
+          : dateStyle === "medium"
+            ? "short"
+            : "long";
+      dateStyle = undefined;
+    }
+  } else {
+    if (!keys(requested).length && keys(data.explicit).length)
+      throw new TypeError("No fields match the Temporal value");
+    if (
+      keys(requested).every((key) => key === "era" || key === "timeZoneName")
+    ) {
+      if (year) requested.year = "numeric";
+      if (date) requested.month = "numeric";
+      if (day) requested.day = "numeric";
+      if (time) {
+        requested.hour =
+          !data.hour12 && !/^ja(-|$)/.test(data.base) ? "2-digit" : "numeric";
+        requested.minute = requested.second = "2-digit";
+      }
+      if (kind === "ZonedDateTime") requested.timeZoneName ??= "short";
+    }
+  }
+  return { ...data, requested, dateStyle, timeStyle, patterns: undefined };
+}
+function temporalMillis(data, value, kind) {
+  if (kind !== "PlainTime" && kind !== "Instant") {
+    const calendar = temporal.get(value, "calendarId");
+    if (
+      calendar !== data.calendar &&
+      (calendar !== "iso8601" ||
+        kind === "PlainYearMonth" ||
+        kind === "PlainMonthDay")
+    )
+      throw new RangeError("Temporal and formatter calendars must match");
+  }
+  return temporal.epoch(value, data.zone.timeZone);
+}
+function dateKind(value) {
+  const kind = temporal?.brand(value);
+  if (kind === "ZonedDateTime" || kind === "Duration")
+    throw new TypeError("Unsupported Temporal type for Intl.DateTimeFormat");
+  return kind;
+}
 function dateParts(data, value) {
-  const ms = value === undefined ? now() : timeClip(value);
+  const kind = dateKind(value);
+  if (kind) data = temporalPattern(data, kind);
+  const ms = kind
+    ? temporalMillis(data, value, kind)
+    : value === undefined
+      ? now()
+      : timeClip(value);
   data.patterns ??= datePattern(data);
   return formatDateTokens(data, dateFields(data, ms), data.patterns.pattern);
 }
 function dateRange(data, from, to) {
   if (from === undefined || to === undefined)
     throw new TypeError("Both range endpoints are required");
-  const start = +from,
-    end = +to;
-  const left = dateFields(data, timeClip(start)),
-    right = dateFields(data, timeClip(end));
+  const kind = temporal?.brand(from);
+  const start = kind ? from : +from;
+  const other = temporal?.brand(to);
+  const end = other ? to : +to;
+  if (kind !== other) throw new TypeError("Range endpoint types must match");
+  if (kind) data = temporalPattern(data, dateKind(from));
+  const left = dateFields(
+      data,
+      kind ? temporalMillis(data, start, kind) : timeClip(start)
+    ),
+    right = dateFields(
+      data,
+      kind ? temporalMillis(data, end, kind) : timeClip(end)
+    );
   const { pattern, cldr, skeleton, time } = (data.patterns ??=
     datePattern(data));
   const a = formatDateTokens(data, left, pattern),
@@ -521,8 +691,18 @@ function dateRange(data, from, to) {
         : "d";
   const range = !time && cldr.ranges[skeleton]?.[difference];
   if (range && data.calendar === "gregory") {
-    const first = formatDateTokens(data, left, range);
-    const second = formatDateTokens(data, right, range);
+    // The interval pattern can stipulate a wider field than the ordinary
+    // date skeleton (e.g. dd.MM.y in a German date range).
+    const interval = { ...data, requested: { ...data.requested } };
+    if (interval.requested.day === "numeric" && range.includes("dd"))
+      interval.requested.day = "2-digit";
+    if (
+      interval.requested.month === "numeric" &&
+      /(?:^|[^M])MM(?!M)/.test(range)
+    )
+      interval.requested.month = "2-digit";
+    const first = formatDateTokens(interval, left, range);
+    const second = formatDateTokens(interval, right, range);
     // CLDR interval patterns repeat the fields belonging to both endpoints.
     // Prefixes and suffixes outside the repeated spans are shared.
     const seen = create(null);
@@ -549,25 +729,63 @@ function dateRange(data, from, to) {
       });
   }
   const separator = cldr.interval.replace("{0}", "").replace("{1}", "");
+  // A date shared by two times is printed once, including its join literal.
+  if (
+    time &&
+    data.patterns.date &&
+    left.year === right.year &&
+    left.era === right.era &&
+    left.month === right.month &&
+    left.day === right.day &&
+    pattern.endsWith(time)
+  ) {
+    const prefix = formatDateTokens(data, left, pattern.slice(0, -time.length));
+    return [
+      ...sourced(prefix, "shared"),
+      ...sourced(formatDateTokens(data, left, time), "startRange"),
+      { type: "literal", value: separator, source: "shared" },
+      ...sourced(formatDateTokens(data, right, time), "endRange"),
+    ];
+  }
   return [
     ...sourced(a, "startRange"),
     { type: "literal", value: separator, source: "shared" },
     ...sourced(b, "endRange"),
   ];
 }
-function dateString(parts) {
-  return partString(parts).replaceAll("\u202f", " ");
+if (temporal) {
+  // Use the same per-runtime override as Date after process.env.TZ changes.
+  temporal.systemZone = () => timeZone(undefined).timeZone;
+  temporal.localeString = (kind, value, locales, input) => {
+    const requested = canonicalLocales(locales);
+    const opts = options(input, kind !== "Duration");
+    option(opts, "localeMatcher", matchers);
+    const locale = resolve(requested);
+    if (kind === "Duration")
+      return partString(durationParts(durationOptions(locale, opts), value));
+    const zone =
+      kind === "ZonedDateTime" ? temporal.get(value, "timeZoneId") : undefined;
+    const data = temporalPattern(
+      dateOptions(locale, opts, undefined, "any", zone),
+      kind
+    );
+    const ms = temporalMillis(data, value, kind);
+    data.patterns = datePattern(data);
+    return partString(
+      formatDateTokens(data, dateFields(data, ms), data.patterns.pattern)
+    );
+  };
 }
 service(
   "DateTimeFormat",
   dateOptions,
   {
     format(data, value) {
-      return dateString(dateParts(data, value));
+      return partString(dateParts(data, value));
     },
     formatToParts: dateParts,
     formatRange(data, start, end) {
-      return dateString(dateRange(data, start, end));
+      return partString(dateRange(data, start, end));
     },
     formatRangeToParts: dateRange,
   },
@@ -589,13 +807,12 @@ for (const [key, required] of [
           opts = options(input, true);
         option(opts, "localeMatcher", matchers);
         const data = dateOptions(resolve(requested), opts, undefined, required);
-        return dateString(dateParts(data, ms));
+        return partString(dateParts(data, ms));
       },
     }.format,
     0
   );
 }
-
 
 // Date(), toTimeString and toString share the engine's local offset.
 // Resolve the current zone on each call, even for a previously created Date.

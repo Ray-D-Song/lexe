@@ -1,108 +1,137 @@
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-mod duration;
-mod instant;
-mod now;
-mod plain_date;
-mod plain_date_time;
-mod plain_month_day;
-mod plain_time;
-mod plain_year_month;
-mod utils;
-mod zoned_date_time;
+//! JavaScript observes field reads, coercion and option order. Keep those
+//! steps in the realm. Pass only normalized records to the calendar engine.
+pub use temporal_rs::calendar_rules;
+mod fields;
+mod format;
+mod operations;
+mod properties;
 
-use std::str::FromStr;
+use rquickjs::{
+    class::Trace, function::Func, Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object,
+    Result, Value,
+};
+use temporal_rs::{
+    error::ErrorKind, Calendar, Duration, Instant, PlainDate, PlainDateTime, PlainMonthDay,
+    PlainTime, PlainYearMonth, TemporalResult, TimeZone, ZonedDateTime,
+};
 
-use jiff::civil::Time;
-use lexe_utils::result::ResultExt;
-use rquickjs::{Class, Ctx, Exception, Object, Result, Value};
+// A single opaque class keeps brand checks independent of the prototype,
+// constructor, realm and any user-defined Symbol.toStringTag.
+#[derive(Clone, Trace, JsLifetime)]
+#[rquickjs::class]
+struct TemporalObject {
+    #[qjs(skip_trace)]
+    inner: Slot,
+}
 
-use crate::duration::Duration;
-use crate::instant::Instant;
-use crate::plain_date::PlainDate;
-use crate::plain_date_time::PlainDateTime;
-use crate::plain_month_day::PlainMonthDay;
-use crate::plain_time::PlainTime;
-use crate::plain_year_month::PlainYearMonth;
-use crate::zoned_date_time::ZonedDateTime;
+#[derive(Clone)]
+enum Slot {
+    Duration(Duration),
+    Instant(Instant),
+    Date(PlainDate),
+    DateTime(PlainDateTime),
+    MonthDay(PlainMonthDay),
+    Time(PlainTime),
+    YearMonth(PlainYearMonth),
+    Zoned(ZonedDateTime),
+}
+
+type Handle<'js> = Class<'js, TemporalObject>;
+
+impl Slot {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Duration(_) => "Duration",
+            Self::Instant(_) => "Instant",
+            Self::Date(_) => "PlainDate",
+            Self::DateTime(_) => "PlainDateTime",
+            Self::MonthDay(_) => "PlainMonthDay",
+            Self::Time(_) => "PlainTime",
+            Self::YearMonth(_) => "PlainYearMonth",
+            Self::Zoned(_) => "ZonedDateTime",
+        }
+    }
+}
+
+impl<'js> IntoJs<'js> for Slot {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        Ok(Class::instance(ctx.clone(), TemporalObject { inner: self })?.into_value())
+    }
+}
+
+fn brand(value: Value<'_>) -> Option<&'static str> {
+    let object = Handle::from_object(value.as_object()?)?;
+    let kind = object.borrow().inner.kind();
+    Some(kind)
+}
+
+fn copy(object: Handle<'_>) -> Slot {
+    object.borrow().inner.clone()
+}
+
+trait JsResult<T> {
+    fn js(self, ctx: &Ctx<'_>) -> Result<T>;
+}
+
+impl<T> JsResult<T> for TemporalResult<T> {
+    fn js(self, ctx: &Ctx<'_>) -> Result<T> {
+        self.map_err(|error| match error.kind() {
+            ErrorKind::Type => Exception::throw_type(ctx, error.into_message()),
+            _ => Exception::throw_range(ctx, error.into_message()),
+        })
+    }
+}
+
+fn invalid(ctx: &Ctx<'_>) -> rquickjs::Error {
+    Exception::throw_range(ctx, "Invalid Temporal value")
+}
+
+fn calendar(ctx: Ctx<'_>, name: String, identifier: bool) -> Result<&'static str> {
+    let cal = if identifier {
+        Calendar::try_from_utf8(name.as_bytes())
+    } else {
+        name.parse()
+    };
+    Ok(cal.js(&ctx)?.identifier())
+}
+
+fn timezone(ctx: Ctx<'_>, name: String, identifier: bool) -> Result<String> {
+    let zone = if identifier {
+        TimeZone::try_from_identifier_str(&name)
+    } else {
+        TimeZone::try_from_str(&name)
+    };
+    zone.js(&ctx)?.identifier().js(&ctx)
+}
 
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
-    let temporal = Object::new(ctx.clone())?;
-
-    Class::<Duration>::define(&temporal)?;
-    Class::<Instant>::define(&temporal)?;
-    Class::<PlainDate>::define(&temporal)?;
-    Class::<PlainDateTime>::define(&temporal)?;
-    Class::<PlainMonthDay>::define(&temporal)?;
-    Class::<PlainTime>::define(&temporal)?;
-    Class::<PlainYearMonth>::define(&temporal)?;
-    Class::<ZonedDateTime>::define(&temporal)?;
-    temporal.set("Now", now::define_object(ctx)?)?;
-
-    ctx.globals().set("Temporal", temporal)?;
-    Ok(())
+    install(ctx).map(drop)
 }
 
-pub(crate) fn extract_bigint_or_number(ctx: &Ctx<'_>, value: &Value<'_>) -> Result<i128> {
-    if let Some(num) = value.as_number() {
-        if !num.is_finite() {
-            return Err(Exception::throw_message(ctx, "Invalid value"));
-        }
-        Ok(num as i128)
-    } else if let Some(bigint) = value.as_big_int() {
-        match bigint.clone().to_i64() {
-            Ok(v) => Ok(v as i128),
-            Err(_) => Err(Exception::throw_message(ctx, "BigInt value out of range")),
-        }
-    } else {
-        Err(Exception::throw_message(ctx, "Expected number or BigInt"))
-    }
-}
-
-pub(crate) fn extract_time(ctx: &Ctx<'_>, val: &Option<Value<'_>>) -> Result<Time> {
-    let mut tm = Time::MIN;
-
-    let Some(val) = &val else {
-        return Ok(tm);
-    };
-
-    if let Some(str) = val.as_string() {
-        if let Ok(v) = str.to_string() {
-            tm = Time::from_str(&v).or_throw_range(ctx, "")?;
-        }
-    } else if let Some(obj) = val.as_object() {
-        if let Some(v) = Class::<PlainTime>::from_object(obj) {
-            let pt = v.borrow().clone();
-            tm = pt.into_inner();
-        }
-    }
-    Ok(tm)
-}
-
-pub(crate) fn extract_time_and_timezone(ctx: &Ctx<'_>, val: &Value<'_>) -> Result<(Time, String)> {
-    let (mut tm, mut tz) = (Time::MIN, None);
-
-    if let Some(str) = val.as_string() {
-        if let Ok(v) = str.to_string() {
-            tz = Some(v);
-        }
-    } else if let Some(obj) = val.as_object() {
-        if let Ok(v) = obj.get::<_, String>("plainTime") {
-            tm = Time::from_str(&v).or_throw_range(ctx, "")?;
-        } else if let Ok(v) = obj.get::<_, PlainTime>("plainTime") {
-            tm = v.into_inner();
-        }
-
-        if let Ok(v) = obj.get::<_, String>("timeZone") {
-            tz = Some(v);
-        } else if let Ok(v) = obj.get::<_, ZonedDateTime>("timeZone") {
-            tz = Some(v.into_inner().time_zone().iana_name().unwrap().into());
-        }
-    }
-
-    let tz = tz.or_throw_type(
-        ctx,
-        "timeZone is not a string or a Temporal.ZonedDateTime instance",
-    )?;
-    Ok((tm, tz))
+/// The return value is a private bridge for the Intl intrinsic algorithms.
+/// Do not expose it on the global object or on either namespace.
+pub fn install<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    let native = Object::new(ctx.clone())?;
+    native.set("brand", Func::from(brand))?;
+    native.set("copy", Func::from(copy))?;
+    native.set("calendar", Func::from(calendar))?;
+    native.set("timezone", Func::from(timezone))?;
+    native.set("epoch", Func::from(operations::epoch))?;
+    native.set("get", Func::from(properties::get))?;
+    native.set("now", Func::from(properties::now))?;
+    native.set("systemZone", Func::from(properties::system_zone))?;
+    native.set("create", Func::from(fields::create))?;
+    native.set("parse", Func::from(fields::parse))?;
+    native.set("validateField", Func::from(fields::validate_field))?;
+    native.set("with", Func::from(fields::with))?;
+    native.set("convert", Func::from(operations::convert))?;
+    native.set("compare", Func::from(operations::compare))?;
+    native.set("add", Func::from(operations::add))?;
+    native.set("difference", Func::from(operations::difference))?;
+    native.set("round", Func::from(operations::round))?;
+    native.set("total", Func::from(operations::total))?;
+    native.set("format", Func::from(format::format))?;
+    let install: Function = ctx.eval(include_str!("temporal.js"))?;
+    install.call((native,))
 }

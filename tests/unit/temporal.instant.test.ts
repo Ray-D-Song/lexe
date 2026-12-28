@@ -146,26 +146,21 @@ describe("Instance methods", () => {
   });
 
   describe("Temporal.Instant.prototype.since()", () => {
-    it.skip("Using since()", () => {
-      const lastUpdated = Temporal.Instant.fromEpochMilliseconds(1735235418000);
-      const now = Temporal.Now.instant();
-      const duration = now.since(lastUpdated, { smallestUnit: "minute" });
-      console.log(`Last updated ${duration.toLocaleString("en-US")} ago`);
+    it("truncates incomplete minutes, including negative differences", () => {
+      const start = Temporal.Instant.fromEpochMilliseconds(0);
+      const end = Temporal.Instant.fromEpochMilliseconds(119999);
+      expect(start.since(end, { smallestUnit: "minute" }).toString()).toBe("-PT1M");
     });
 
-    it.skip("Balancing the resulting duration", () => {
-      const lastUpdated = Temporal.Instant.fromEpochMilliseconds(1735235418000);
-      const now = Temporal.Now.instant();
-      const duration = now.since(lastUpdated, { smallestUnit: "minutes" });
-      const roundedDuration = duration.round({
+    it("balances elapsed time using the actual length of a leap year", () => {
+      const start = Temporal.Instant.from("2024-01-01T00:00Z");
+      const end = Temporal.Instant.from("2025-01-03T01:02:45Z");
+      const duration = end.since(start, { smallestUnit: "minutes" });
+      const rounded = duration.round({
         largestUnit: "years",
-        // Use the ISO calendar; you can convert to another calendar using
-        // withCalendar()
-        relativeTo: now.toZonedDateTimeISO("UTC"),
+        relativeTo: start.toZonedDateTimeISO("UTC"),
       });
-      console.log(
-        `Last updated ${roundedDuration.toLocaleString("en-US")} ago`
-      );
+      expect(rounded.toString()).toBe("P1Y2DT1H2M");
     });
 
     it("since() returns correct duration", () => {
@@ -207,8 +202,8 @@ describe("Instance methods", () => {
   describe("Temporal.Instant.prototype.toString()", () => {
     it("Using toString()", () => {
       const instant = Temporal.Instant.fromEpochMilliseconds(1627814412345);
-      // expect(instant.toString()).toBe("2021-08-01T10:40:12.345Z"); // TODO: Expected value
-      expect(instant.toString()).toBe("2021-08-01T10:40:12.344999936Z");
+      expect(instant.epochNanoseconds).toBe(1627814412345000000n);
+      expect(instant.toString()).toBe("2021-08-01T10:40:12.345Z");
     });
   });
 
@@ -228,13 +223,15 @@ describe("Instance methods", () => {
   });
 
   describe("Temporal.Instant.prototype.until()", () => {
-    it.skip("Using until()", () => {
-      const launch = Temporal.Instant.fromEpochMilliseconds(2051222400000);
-      const now = Temporal.Now.instant();
-      const duration = now.until(launch, { smallestUnit: "minutes" });
-      console.log(
-        `It will be ${duration.toLocaleString("en-US")} until the launch`
-      );
+    it("honors plural units and rounding increments", () => {
+      const start = Temporal.Instant.from("2024-01-01T00:00Z");
+      const end = Temporal.Instant.from("2024-01-01T01:23Z");
+      expect(start.until(end, {
+        largestUnit: "hours",
+        smallestUnit: "minutes",
+        roundingIncrement: 15,
+        roundingMode: "halfExpand",
+      }).toString()).toBe("PT1H30M");
     });
 
     it("until() returns correct duration", () => {

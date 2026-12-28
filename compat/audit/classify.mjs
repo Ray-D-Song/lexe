@@ -438,6 +438,31 @@ function wpt(r, log) {
   return observed("P1", key, action);
 }
 
+// Attribute each failed assertion once. Prefer the contract named by the
+// test to an incidental exception from the operation that exercised it.
+function temporalIssue(r) {
+  const id = r.id.toLowerCase();
+  const group = (name, action) =>
+    issue(id.startsWith("test262/staging/") ? "P2" : "P1", "temporal." + name, action);
+  if (/prop-desc|descriptor|this-value|wrong-receiver|invalid-receiver|not-a-constructor|tostringtag|\/(?:length|name|keys|builtin|constructor|prototype)\.js/.test(id))
+    return group("intrinsics", "Check receiver slots, intrinsic prototypes and property descriptors.");
+  if (/tolocalestring|datetimeformat|durationformat|date-time-format/.test(id))
+    return group("intl", "Check calendar matching, requested fields and time zone handling in ECMA-402.");
+  if (/calendar|weekofyear|yearofweek|\/era|monthcode|leap-month|chinese|hebrew|islamic|japanese/.test(id))
+    return group("calendar", "Check calendar field resolution, era, leap month and reference date.");
+  if (/observable|order-of|arguments-order|to-primitive|toprimitive|valueof|coercion|options?-(?:wrong|invalid|type)|throws-if|missing-arguments/.test(id))
+    return group("coercion", "Check the observable order of field reads, option validation and conversions.");
+  if (/time-?zone|offset|disambiguation|transition|startofday|hoursinday|daylight|dst-|\/now\//.test(id))
+    return group("zone", "Verify zone parsing, local time resolution and offset transitions.");
+  if (/fractional|epoch|nanoseconds|\/tostring\/|\/tojson\/|precision|limits|out-of-range/.test(id))
+    return group("precision", "Check the exact epoch, range limits and precision of serialized values.");
+  if (/string|parse|annotation|separator|iso-?8601|expanded-year|unicode-minus/.test(id))
+    return group("parse", "Verify ISO/IXDTF parsing, annotations and invalid input rejection.");
+  if (/\/(?:since|until|round|total|add|subtract)\/|relativeto|rounding|smallestunit|largestunit/.test(id))
+    return group("arithmetic", "Check balancing, relative dates, difference units and rounding.");
+  return group("conversion", "Check constructors, property bags, field replacement and cross-type conversion.");
+}
+
 function language(r, log) {
   const [, set, name, part] = r.id.split("/");
   const builtin = name.includes(".js#") ? "Intl" : name;
@@ -448,6 +473,7 @@ function language(r, log) {
     );
   if (/dynamic import callback|ERR_VM_DYNAMIC_IMPORT/.test(log))
     return blocked("test262.import", "Verify support for dynamic import in the VM adapter.");
+  if (r.oracle === "test262") return temporalIssue(r);
   if (set === "harness" || set === "staging")
     return issue(
       "P2",
@@ -956,7 +982,7 @@ export function classify(r) {
     };
   if (r.status.startsWith("baseline-")) {
     if (r.kind === "test262" && r.id.includes("/Temporal/"))
-      return blocked("baseline.temporal", "Check Temporal support on the pinned Node baseline.");
+      return blocked("baseline.temporal", "Replay this historical observation with the Test262 assertion runner.");
     if (r.kind === "test262")
       return blocked(
         "baseline.language",

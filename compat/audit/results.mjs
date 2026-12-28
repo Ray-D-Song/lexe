@@ -71,6 +71,10 @@ export function parseRun(contents, filename) {
       !statuses.has(row.status.replace(/^baseline-/, "")) ||
       (row.status.startsWith("baseline-") &&
         !/^baseline-(?:failed|signal|timeout|skip|launch-error|bad-output)$/.test(row.status)) ||
+      (row.oracle !== undefined && (row.kind !== "test262" || !["test262", "node"].includes(row.oracle))) ||
+      (row.oracle === "test262" &&
+        (row.node || row.status.startsWith("baseline-") ||
+          (row.status !== "host-blocked" && row.lexe?.status !== row.status))) ||
       (row.status === "diff" && !row.diff?.length)
     )
       throw Error("Duplicate ID or invalid row in " + filename + ":" + (i + 2));
@@ -187,6 +191,11 @@ export async function loadResults({ files, retry = [], previous = [], previousRe
     for (const [lane, spec] of Object.entries(expected.lanes)) {
       if (!scope[lane] && expected.optional.includes(lane)) continue;
       if (!isDeepStrictEqual(spec, scope[lane])) throw Error("Incomplete frozen selection: " + lane);
+    }
+    if (scope.test262) {
+      const ids = [...runs.values()].filter((r) => r.oracle === "test262").map((r) => r.id);
+      if (ids.length !== expected.temporal.count || selection(ids) !== expected.temporal.selection)
+        throw Error("Missing or incorrect Temporal assertion coverage");
     }
     if (control.node !== expected.node || control.direct)
       throw Error("Wrong Node or harness mode for --full");

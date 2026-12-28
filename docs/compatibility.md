@@ -5,6 +5,8 @@
 >
 > The API probe checks 58 built-in modules and 58 globals. The 28 December audit with original startup flags repeated the [same 100,265 IDs](../compat/audit/README.md#run-the-frozen-scope) on Linux arm64. All 87,885 passes from the [P2 audit](../compat/audit/p2/README.md) held. The new run recorded 88,152 passes, 0 P0, 170 P1, 27 P2 and 11,916 awaiting review.
 >
+> The [Temporal follow-up](#temporal) resolved 9,148 of those review entries, including 61 under Date and Intl. One additional case had passed previously. All 9,149 invocations passed the Test262 assertions on Lexe. This leaves 2,768 entries from that historical review list outside the Temporal check. The full audit totals above remain the original snapshot.
+>
 > The [updated scanner](../compat/audit/README.md#isolate-or-replay) ran 579 files previously excluded by their startup flags. With the same flags on both builds, passes rose from 136 to 265. The 170 P1 observations include 51 previously known cases and 119 from this group. Of those 119, 115 request `--expose-internals`. A missing private binding prevents the test from checking subsequent public calls.
 >
 > Follow-up checks on later patches are separate from the totals above. Three more P1 files passed in the 135-case UDP and CLI rerun. The HTTP/2 rerun preserved all 300 upstream outcomes (267 passes) and passed all 33 interoperability cases. The file and path rerun preserved all 337 outcomes (306 passes). Separate public API tests cover [directory option changes](../tests/unit/fs.test.ts) even when a Node test requires private filesystem bindings.
@@ -107,7 +109,7 @@
 | esm | ✔︎ | — |
 | cjs | ✔︎ | — |
 | Intl | ✔︎⚠️ | Implements `DateTimeFormat`, `Collator`, `NumberFormat`, `ListFormat`, `Segmenter`, `Locale`, `PluralRules`, `RelativeTimeFormat`, `DisplayNames`, `DurationFormat`, and `supportedValuesOf`; compact built-in CLDR subset without full ICU tables ([details](#intl)) |
-| Temporal | ✔︎⚠️ | Implements `Duration`, `Instant`, `PlainDate`, `PlainDateTime`, `PlainTime`, `PlainYearMonth`, `PlainMonthDay`, `ZonedDateTime`, and `Now`; ISO-8601 calendar only, without non-ISO calendars or full ICU `toLocaleString()` ([details](#temporal)) |
+| Temporal | ✔︎⚠️ | All 9,149 pinned Test262 invocations pass, including non-ISO calendars and Intl integration. Locale and historical calendar data have [documented limits](#temporal). |
 
 ### Database driver compatibility
 
@@ -196,8 +198,34 @@ See [`compat/README.md`](../compat/README.md) for exact fixture scope, commands,
 
 #### `Temporal`
 
-- Implements `Duration`, `Instant`, `PlainDate`, `PlainDateTime`, `PlainTime`, `PlainYearMonth`, `PlainMonthDay`, `ZonedDateTime`, and `Now` (backed by `jiff`), including `PlainDate.prototype.toPlainYearMonth()` / `toPlainMonthDay()`.
-- Supports the `iso8601` calendar only (no non-ISO calendar systems or full ICU-backed `toLocaleString()`).
+Lexe implements `Duration`, `Instant`, `PlainDate`, `PlainDateTime`, `PlainMonthDay`, `PlainTime`, `PlainYearMonth`, `ZonedDateTime`, `Now` and `Date.prototype.toTemporalInstant()`. JavaScript performs the observable property reads and coercions. Rust holds the internal slots and uses [temporal_rs and ICU4X](../vendor/temporal_rs/README.md#lexe-calendar-integration) for arithmetic, calendar conversion and time zones. The Date, Intl and Temporal APIs share the runtime's default time zone. An instant preserves nanoseconds across the entire ±100,000,000-day range.
+
+The [Temporal audit](../compat/audit/README.md#temporal-assertions) uses the assertions in Test262 revision `ce7e72d2107f99d165f4259571f10aa75753d997`. Node schedules tests without supplying expected results. Each execution mode counts once. The original 9,087 previously blocked IDs cover 4,551 files in sloppy mode and 4,536 strict-mode invocations. The pre-fix build from `2c1be685` and the updated Linux arm64 release build ran in isolation with the same seed, timeout and pinned test tree.
+
+| Original cohort | Invocations | Passed before | Passed after |
+| --- | ---: | ---: | ---: |
+| Built-ins | 8,338 | 3,240 | 8,338 |
+| Intl402 | 620 | 86 | 620 |
+| Staging | 129 | 20 | 129 |
+| **Total** | **9,087** | **3,346** | **9,087** |
+
+The [classifier](../compat/audit/classify.mjs) assigns one primary cause per failed invocation according to the contract exercised. Multiple tests and modes can exercise the same defect. All 5,741 previously failing invocations passed after the changes.
+
+| Primary cause | Failures before | Implementation change |
+| --- | ---: | --- |
+| Arithmetic and rounding | 1,340 | Balance differences and durations using the requested units, increments and relative date. Account for days with 23 or 25 hours. |
+| Calendar fields | 935 | Resolve eras, leap months, partial reference dates, ISO and Gregorian week years. |
+| Construction and conversion | 713 | Convert property bags and internal slots separately. Apply overflow rules before narrowing numeric fields. |
+| Time zones | 618 | Resolve named zones, numeric offsets, gaps, overlaps and transitions. |
+| Precision and serialization | 602 | Preserve integer nanoseconds and handle negative epochs, fractional digits and range limits. |
+| Intrinsics and receivers | 574 | Check native slots across realms and supply the required descriptors, prototypes and method arities. |
+| String parsing | 534 | Parse ISO strings, durations and IXDTF annotations and reject invalid combinations. |
+| Observable conversions | 296 | Read fields and validate options in specification order, preserving exceptions from user code. |
+| Intl integration | 129 | Choose fields by Temporal type, enforce calendar matching, and format single values, ranges, parts and durations. |
+
+A further 62 invocations cover one previously passing Temporal script and 61 cases tagged `Temporal` outside its directories. These include Date conversion and Intl integration. The combined **9,149/9,149** result includes all 62 with no skips, timeouts or host blocks. These IDs are a subset of the frozen 95,448 Test262 invocations.
+
+The result applies to this Test262 revision. Staging expectations can change. Locale data remains limited to the bundled CLDR tables, and historical calendars use the [documented arithmetic and astronomical rules](../vendor/temporal_rs/src/calendar_rules.rs). See the [focused regressions](../tests/unit/temporal.compat.test.ts) for observable edge cases.
 
 ## Pending Decisions
 

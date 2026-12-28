@@ -1,6 +1,6 @@
 # Node compatibility audit
 
-This scanner compares Lexe with the pinned Node executable. The curated [CI manifest](../node-upstream/manifest.json) stays read-only during discovery and audit. CI updates still require the separate explicit `--update-manifest` command.
+This scanner compares Lexe with the pinned Node executable and checks [Temporal directly against Test262](#temporal-assertions). The curated [CI manifest](../node-upstream/manifest.json) stays read-only during discovery and audit. CI updates still require the separate explicit `--update-manifest` command.
 
 The [stability gate](stability/README.md) and the [five safety boundaries](safety/README.md) define the fixed Node 24 scope. The [P1 inventory](p1/README.md) tracks 3,184 failures from the [safety audit](safety/RESULTS.md). The [P2 inventory](p2/README.md) groups the 327 remaining P2 observations from the [P1 results](p1/RESULTS.md). See the [earlier stability run](stability/RESULTS.md). The [0.1.18 baseline](BASELINE.md) retains the original reproductions.
 
@@ -96,6 +96,32 @@ compat/audit/full.sh /path/to/lexe-linux-arm64-gnu refs/node target/audit-all
 ```
 
 Both optional lanes are required for full stability acceptance. With both trees, `full.sh` verifies all six inventories on Linux arm64 and the 415 original required results (411 native checks and four pressure files). It also checks the 18 additional upstream IDs and the supplemental probes. The [process lifecycle suite](../process-lifecycle/check.mjs) runs in a separate container. It checks the observed exit, the final bytes of large or paused pipes and nine file write paths in a child with a low file size limit. Run the unit suite separately.
+
+## Temporal assertions
+
+Temporal has its own source of truth. The scanner selects scripts in a `Temporal/` directory and scripts whose Test262 metadata declares the `Temporal` feature. This covers Date and Intl integration outside the directory. The ordinary Test262 lane applies this rule automatically. Use `--temporal` to run just these cases.
+
+Node starts the runner and schedules processes. Only Lexe loads the Test262 harness, helpers and test body. Each record has `oracle: "test262"`, a Lexe outcome and no Node outcome. Script negatives must match the declared exception type and phase. A zero exit needs exactly one completion marker. A timeout, crash, missing marker or failed assertion fails the check. A missing host feature remains visible as `host-blocked`. Other Test262 tests still run the pinned Node control first.
+
+Use a clean checkout of the Test262 revision in [scope.json](scope.json) and a Linux executable. The 9,149 invocations are part of the existing 95,448 Test262 IDs. The full audit checks their count and sorted ID digest separately so a return to Node-based filtering cannot hide them.
+
+```sh
+bin=/path/to/lexe-linux-arm64-gnu
+tree=/path/to/test262
+compat/audit/isolated.sh "$bin" "$tree" --lane test262 --temporal --require-pass > target/temporal.jsonl
+node compat/audit/report.mjs --out target/temporal-report target/temporal.jsonl
+```
+
+To replay exactly the 9,087 rows originally marked `baseline.temporal`, extract the IDs from the original report. The new report and the archived report can coexist. A historical Node failure does not supply evidence about Lexe.
+
+```sh
+jq -r 'select(.group == "baseline.temporal") | .id' "$old_report/cases.jsonl" > target/temporal-original.ids
+compat/audit/isolated.sh "$bin" "$tree" --lane test262 --temporal --select - --require-pass \
+  < target/temporal-original.ids > target/temporal-original.jsonl
+```
+
+The original selection has SHA-256 `971a1fd752ad030b57be7e8e188ae20598006d7c33d65b0daa8a43222b50cd65` over sorted IDs separated by LF with no trailing LF. [Compatibility results](../../docs/compatibility.md#temporal) distinguish this cohort from the 62 other invocations.
+
 
 ## Isolate or replay
 

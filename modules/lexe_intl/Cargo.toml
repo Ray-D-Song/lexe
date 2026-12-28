@@ -12,6 +12,7 @@ name = "lexe_intl"
 path = "src/lib.rs"
 
 [dependencies]
+lexe_temporal = { version = "0.1.21", path = "../lexe_temporal", optional = true }
 icu_collator = "=2.1.1"
 icu_casemap = "~2.1.1"
 icu_calendar = "~2.1.1"

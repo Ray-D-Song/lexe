@@ -43,6 +43,9 @@ use rquickjs::{Class, Ctx, Object, Result, Value};
 /// Keep native helpers private to this realm's Intl implementation.
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     let native = Object::new(ctx.clone())?;
+    // Share private Temporal slots with ECMA-402, including in VM contexts.
+    #[cfg(feature = "lexe_temporal")]
+    native.set("temporal", lexe_temporal::install(ctx)?)?;
     if ctx
         .userdata::<lexe_utils::env_store::TimeZoneChange>()
         .is_none()

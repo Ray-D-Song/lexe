@@ -1,4 +1,4 @@
-// Supplemental language differential. Use the Test262 revision pinned by the
+// Supplemental language checks. Use the Test262 revision pinned by the
 // Node tree (deps/v8/DEPS), not the moving default branch.
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
@@ -53,7 +53,8 @@ export function metadata(source) {
         : flags.includes("noStrict")
           ? ["sloppy"]
           : ["sloppy", "strict"];
-  return { modes, includes, negative, async: flags.includes("async"), unsupported };
+  const temporal = data.includes("Temporal") && list("features").includes("Temporal");
+  return { modes, includes, negative, async: flags.includes("async"), unsupported, temporal };
 }
 
 export async function cases(opts) {
@@ -71,7 +72,13 @@ export async function cases(opts) {
         // A CommonJS diagnostic cannot distinguish parse and runtime negatives
         // and cannot preserve module resolution or a raw global environment.
         if (opts.direct && (meta.negative || !["sloppy", "strict"].includes(mode))) continue;
-        batches.push({ id: "test262/" + name + "#" + mode, file, mode, ...meta });
+        batches.push({
+          id: "test262/" + name + "#" + mode,
+          file,
+          mode,
+          ...meta,
+          temporal: meta.temporal || name.includes("/Temporal/"),
+        });
       }
     } catch (error) {
       throw Error(rel + ": " + error.message);
@@ -81,8 +88,10 @@ export async function cases(opts) {
 }
 
 export async function run(test, opts) {
-  const { id, unsupported, ...input } = test;
-  const row = { kind: "test262", id };
+  const { id, unsupported, temporal, ...input } = test;
+  // The pinned Node runner does not expose Temporal. The standard's own
+  // assertions are the oracle for these suites, including staging tests.
+  const row = { kind: "test262", id, oracle: temporal ? "test262" : "node" };
   if (unsupported) return { ...row, status: "host-blocked", reason: unsupported };
   if (opts.direct) input.direct = true;
   async function one(exe) {
@@ -105,8 +114,10 @@ export async function run(test, opts) {
     }
     return { ...brief(r, status !== "pass"), status };
   }
-  const node = await one(process.execPath);
-  if (node.status !== "pass") return { ...row, node, status: "baseline-" + node.status };
+  if (!temporal) {
+    row.node = await one(process.execPath);
+    if (row.node.status !== "pass") return { ...row, status: "baseline-" + row.node.status };
+  }
   const lexe = await one(opts.lexe);
-  return { ...row, node, lexe, status: lexe.status };
+  return { ...row, lexe, status: lexe.status };
 }

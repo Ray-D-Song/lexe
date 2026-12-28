@@ -58,9 +58,12 @@ describe("Temporal.PlainYearMonth", () => {
     expect(pd.toPlainYearMonth().toString()).toBe("2023-11");
   });
 
-  it("rejects invalid units and valueOf", () => {
+  it("balances lower units from the first or last day of the month", () => {
     const ym = Temporal.PlainYearMonth.from("2024-01");
-    expect(() => ym.add({ days: 5 })).toThrow();
-    expect(() => ym.valueOf()).toThrow();
+    expect(ym.add({ days: 5 }).toString()).toBe("2024-01");
+    expect(ym.add({ hours: 31 * 24 }).toString()).toBe("2024-02");
+    expect(ym.subtract({ days: 31 }).toString()).toBe("2023-12");
+    expect(() => ym.until("2024-02", { smallestUnit: "day" })).toThrow(RangeError);
+    expect(() => ym.valueOf()).toThrow(TypeError);
   });
 });

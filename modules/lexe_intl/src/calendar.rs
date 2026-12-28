@@ -107,20 +107,56 @@ pub(super) fn convert<'js>(
     let locale = format!("und-u-ca-{calendar}")
         .parse::<icu_locale::Locale>()
         .map_err(|_| Exception::throw_range(&ctx, "Invalid calendar"))?;
-    let calendar = AnyCalendar::new(AnyCalendarKind::new(locale.into()));
+    // "islamic" and "islamic-rgsa" are observational. The locale
+    // default in ICU4X for an unspecified Hijri algorithm is civil.
+    let kind = if calendar == "islamic" {
+        AnyCalendarKind::HijriSimulatedMecca
+    } else {
+        AnyCalendarKind::new(locale.into())
+    };
+    let calendar = AnyCalendar::new(kind);
     let iso = Date::try_new_iso(year, month, day)
         .map_err(|_| Exception::throw_range(&ctx, "Invalid date"))?;
-    let date = Date::new_from_iso(iso, calendar);
-    let info = date.year();
+    macro_rules! parts {
+        ($calendar:expr) => {{
+            let date = Date::new_from_iso(iso, $calendar);
+            (date.year(), date.month(), date.day_of_month().0)
+        }};
+    }
+    #[cfg(feature = "lexe_temporal")]
+    let (info, month, day) = {
+        use icu_calendar::cal::{east_asian_traditional::EastAsianTraditional, Hijri};
+        use lexe_temporal::calendar_rules::{EastAsian, Observational};
+        match kind {
+            AnyCalendarKind::Chinese => parts!(EastAsianTraditional(EastAsian::Chinese)),
+            AnyCalendarKind::Dangi => parts!(EastAsianTraditional(EastAsian::Korean)),
+            AnyCalendarKind::HijriSimulatedMecca => parts!(Hijri(Observational)),
+            _ => parts!(calendar),
+        }
+    };
+    #[cfg(not(feature = "lexe_temporal"))]
+    let (info, month, day) = parts!(calendar);
     let result = Object::new(ctx)?;
-    result.set("year", info.era_year_or_related_iso())?;
+    // The Hijri calendars use a signed year with AH. Coptic uses two
+    // eras numbered forwards and backwards on either side of year 1.
+    let year = match kind {
+        AnyCalendarKind::HijriSimulatedMecca
+        | AnyCalendarKind::HijriTabularTypeIIFriday
+        | AnyCalendarKind::HijriTabularTypeIIThursday
+        | AnyCalendarKind::HijriUmmAlQura => info.extended_year(),
+        AnyCalendarKind::Coptic if info.extended_year() <= 0 => 1 - info.extended_year(),
+        _ => info.era_year_or_related_iso(),
+    };
+    result.set("year", year)?;
+    result.set("extendedYear", info.extended_year())?;
     if let Some(era) = info.era() {
         result.set("era", era.era.as_str())?;
     }
     if let Some(cycle) = info.cyclic() {
         result.set("cycle", cycle.year)?;
     }
-    result.set("month", date.month().month_number())?;
-    result.set("day", date.day_of_month().0)?;
+    result.set("month", month.month_number())?;
+    result.set("leapMonth", month.is_leap())?;
+    result.set("day", day)?;
     Ok(result)
 }

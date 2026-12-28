@@ -19,6 +19,7 @@ const { values: args, positionals } = parseArgs({
     filter: { type: "string" },
     select: { type: "string" },
     direct: { type: "boolean" },
+    temporal: { type: "boolean" },
     "checkout-cwd": { type: "boolean" },
     "file-stdio": { type: "boolean" },
     list: { type: "boolean" },
@@ -28,7 +29,7 @@ const { values: args, positionals } = parseArgs({
   allowPositionals: true,
 });
 const usage =
-  "node compat/audit/run.mjs <lexe> --lane upstream|behavior|surface|interop|wpt|test262|safety [--tree refs/node] [--out FILE] [--jobs 6] [--timeout-ms 15000] [--seed 12345] [--list] [--require-pass] [--filter REGEXP | --select FILE] [--direct] [--checkout-cwd] [--file-stdio]";
+  "node compat/audit/run.mjs <lexe> --lane upstream|behavior|surface|interop|wpt|test262|safety [--tree refs/node] [--out FILE] [--jobs 6] [--timeout-ms 15000] [--seed 12345] [--list] [--require-pass] [--filter REGEXP | --select FILE] [--temporal] [--direct] [--checkout-cwd] [--file-stdio]";
 if (args.help) {
   console.log(usage);
   process.exit(0);
@@ -50,13 +51,10 @@ const opts = {
 };
 const jobs = integer("jobs", 64);
 const lane = args.lane;
-const baseline = JSON.parse(
-  await readFile(new URL("../node-upstream/manifest.json", import.meta.url))
-).nodeVersion;
-if (process.version !== baseline) throw Error("Use Node " + baseline + " (observed " + process.version + ")");
 if (
   !["upstream", "surface", "behavior", "interop", "wpt", "test262", "safety"].includes(lane) ||
   (opts.fileStdio && lane !== "upstream") ||
+  (args.temporal && lane !== "test262") ||
   (opts.direct && lane !== "upstream" && (lane !== "test262" || opts.checkoutCwd)) ||
   (opts.checkoutCwd && !["upstream", "test262"].includes(lane))
 )
@@ -72,6 +70,7 @@ if (lane === "upstream") {
   items = await module.cases(opts);
   run = module.run;
 }
+if (args.temporal) items = items.filter((t) => t.temporal);
 const names = new Set(items.map((t) => t.id));
 if (names.size !== items.length) throw Error("Duplicate case ID");
 if (args.filter) {
@@ -88,6 +87,14 @@ if (args.select) {
   items = items.filter((t) => ids.has(t.id));
 }
 if (!items.length) throw Error("Empty selection");
+// For a standards-only selection Node orchestrates processes, but its own
+// implementation of the feature (and its pinned version) is irrelevant.
+if (lane !== "test262" || items.some((test) => !test.temporal)) {
+  const baseline = JSON.parse(
+    await readFile(new URL("../node-upstream/manifest.json", import.meta.url))
+  ).nodeVersion;
+  if (process.version !== baseline) throw Error("Use Node " + baseline + " (observed " + process.version + ")");
+}
 const out = args.out === "-" ? null : await open(args.out, "wx");
 let writing = Promise.resolve();
 async function line(s) {

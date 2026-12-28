@@ -12,6 +12,6 @@ name = "lexe_temporal"
 path = "src/lib.rs"
 
 [dependencies]
-jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-concatenated"] }
-lexe_utils = { version = "0.1.21", path = "../../libs/lexe_utils", default-features = false }
 rquickjs = { version = "=0.12.1", features = ["macro"], default-features = false }
+# Share the ICU4X 2.1 calendar data with lexe_intl. JS durations use Number fields.
+temporal_rs = { version = "=0.2.1", features = ["float64_representable_durations"] }

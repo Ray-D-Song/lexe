@@ -105,6 +105,7 @@ for (const [key, r] of runs) {
   const entry = {
     kind: r.kind,
     id: r.id,
+    oracle: r.oracle,
     status: r.status,
     area: area(r),
     ...rule,
@@ -168,6 +169,7 @@ for (const [lane, items] of Object.entries(Object.groupBy(cases, (r) => r.kind))
   lanes[lane] = {
     ...scope[lane],
     status: tally(items, (r) => r.status),
+    oracle: lane === "test262" ? tally(items, (r) => r.oracle ?? "node") : undefined,
     priority: tally(items, (r) => r.priority),
     origin: tally(
       items.filter((r) => r.origin),
@@ -206,6 +208,14 @@ const lines = [
   "# Lexe compatibility audit",
   "",
   control.lexe + " · Node " + control.node + " · seed " + control.seed,
+  ...(lanes.test262?.oracle.test262
+    ? [
+        "",
+        "Lexe runs the Test262 harness and assertions directly for " +
+          lanes.test262.oracle.test262 +
+          " Temporal cases. Node orchestrates these cases without supplying an expected result.",
+      ]
+    : []),
   "",
   opts.full
     ? "All required frozen selections verified."

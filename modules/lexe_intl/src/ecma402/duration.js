@@ -67,14 +67,18 @@ function durationOptions(locale, opts) {
   return { base: locale.base, resolved };
 }
 function durationRecord(input) {
-  if (typeof input === "string") throw new RangeError("Invalid duration");
+  if (typeof input === "string") {
+    if (!native.temporal) throw new RangeError("Invalid duration");
+    input = native.temporal.duration(input);
+  }
   if (!object(input)) throw new TypeError("Duration must be an object");
   const values = create(null);
   let empty = true,
     sign = 0,
     mixed = false;
+  const duration = native.temporal?.brand(input) === "Duration";
   for (const field of durationReadOrder) {
-    const raw = input[field];
+    const raw = duration ? native.temporal.get(input, field) : input[field];
     if (raw !== undefined) empty = false;
     const n = raw === undefined ? 0 : +raw;
     if (!Number.isInteger(n))

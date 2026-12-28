@@ -482,7 +482,7 @@ describe("Instance methods", () => {
         );
       });
 
-      it.skip("If you use offset: `use`, then the offset will be used as-is to obtain the exact time first, and then recalculate the offset", () => {
+      it("If you use offset: `use`, then the offset will be used as-is to obtain the exact time first, and then recalculate the offset", () => {
         const zdt = Temporal.ZonedDateTime.from(
           "2021-07-01T12:00:00-04:00[America/New_York]"
         );
@@ -493,7 +493,7 @@ describe("Instance methods", () => {
         );
       });
 
-      it.skip("You can also set offset: `reject` to throw an error if the original offset is invalid, forcing an explicit new offset to be specified", () => {
+      it("You can also set offset: `reject` to throw an error if the original offset is invalid, forcing an explicit new offset to be specified", () => {
         const zdt = Temporal.ZonedDateTime.from(
           "2021-07-01T12:00:00-04:00[America/New_York]"
         );
