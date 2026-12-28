@@ -4,12 +4,15 @@ All notable changes to Lexe are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.21] - 2026-12-28
+
 - Fix QuickJS scope, iterator, RegExp, resizable buffer and function metadata behavior. Preserve module bindings across bytecode cache loads.
 - Add startup snapshots for supported JavaScript state, trace event files, environment access tracing and heap diagnostics. Snapshot files contain executable code and must come from a trusted source.
 - Align REPL evaluation, test runner reporting, console formatting, warning handling and performance measurements with Node.js 24.3.0.
 - Preserve byte paths on directory handles and entries. Match Node's recursive listing order for synchronous, callback and promise reads.
 - Align built-in exports, property descriptors, constructors and method receivers. Restore the legacy `node:punycode` module and expand TypeScript declarations for Node APIs.
 - Deliver socket EOF in the same async context as incoming data. Send queued HTTP/2 settings in order and detach the client socket proxy when the last stream closes.
+- Resolve 311 of 327 frozen Node.js 24.3 P2 cases. All 87,572 previously passing cases remained green in the Linux arm64 audit.
 
 ## [0.1.20] - 2026-12-27
 

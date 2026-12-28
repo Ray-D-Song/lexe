@@ -1,7 +1,7 @@
 [package]
 name = "lexe_x509"
 description = "Shared X.509 certificate representations for Lexe crypto and TLS"
-version = "0.1.20"
+version = "0.1.21"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/Ray-D-Song/lexe"
@@ -10,10 +10,10 @@ repository = "https://github.com/Ray-D-Song/lexe"
 aes = "0.9"
 cbc = { version = "0.2", features = ["alloc"] }
 der = { version = "0.8", features = ["pem"], default-features = false }
-lexe_encoding = { version = "0.1.20", path = "../lexe_encoding" }
+lexe_encoding = { version = "0.1.21", path = "../lexe_encoding" }
 md-5 = { version = "0.11", default-features = false }
 zeroize = "1"
-lexe_buffer = { version = "0.1.20", path = "../../modules/lexe_buffer" }
+lexe_buffer = { version = "0.1.21", path = "../../modules/lexe_buffer" }
 rquickjs = { version = "=0.12.1", default-features = false }
 sha1 = { version = "0.11.0", default-features = false }
 sha2 = { version = "0.11.0", default-features = false }
