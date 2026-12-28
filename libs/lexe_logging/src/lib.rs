@@ -16,6 +16,7 @@ use lexe_numbers::float_to_string;
 use lexe_utils::{
     class::CUSTOM_INSPECT_SYMBOL_DESCRIPTION,
     error::ErrorExtensions,
+    object::own_property_value,
     primordials::{BasePrimordials, Primordial},
 };
 use rquickjs::{
@@ -192,45 +193,17 @@ pub enum GettersMode {
     Set,
 }
 
-// Looking up an inspection label must not invoke a constructor, an
-// inherited accessor, or a proxy trap. Read only own data descriptors.
-fn own_data<'js>(object: &Object<'js>, key: qjs::JSAtom) -> Result<Option<Value<'js>>> {
-    if unsafe { qjs::JS_IsProxy(object.as_raw()) } {
-        return Ok(None);
-    }
-    let ctx = object.ctx();
-    let raw = ctx.as_raw().as_ptr();
-    let mut desc = qjs::JSPropertyDescriptor {
-        flags: 0,
-        value: qjs::JS_UNDEFINED,
-        getter: qjs::JS_UNDEFINED,
-        setter: qjs::JS_UNDEFINED,
-    };
-    let rc = unsafe { qjs::JS_GetOwnProperty(raw, &mut desc, object.as_raw(), key) };
-    if rc < 0 {
-        return Err(Error::Exception);
-    }
-    if rc == 0 {
-        return Ok(None);
-    }
-    unsafe {
-        qjs::JS_FreeValue(raw, desc.getter);
-        qjs::JS_FreeValue(raw, desc.setter);
-        Ok(Some(Value::from_raw(ctx.clone(), desc.value)))
-    }
-}
-
 fn get_class_name(value: &Value<'_>) -> Result<Option<String>> {
     let mut proto = value.as_object().cloned();
     while let Some(object) = proto {
         if unsafe { qjs::JS_IsProxy(object.as_raw()) } {
             break;
         }
-        if let Some(ctor) = own_data(&object, qjs::JS_ATOM_constructor)? {
+        if let Some(ctor) = own_property_value(&object, PredefinedAtom::Constructor)? {
             let Some(func) = ctor.as_object() else {
                 break;
             };
-            let Some(name) = own_data(func, qjs::JS_ATOM_name)? else {
+            let Some(name) = own_property_value(func, PredefinedAtom::Name)? else {
                 break;
             };
             return name.as_string().map(|s| s.to_string()).transpose();
@@ -1119,7 +1092,7 @@ fn format_checked<'js>(
                         class_name = if obj.get_prototype().is_none() {
                             None
                         } else {
-                            own_data(obj, qjs::JS_ATOM_Symbol_toStringTag)?
+                            own_property_value(obj, PredefinedAtom::SymbolToStringTag)?
                                 .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
                                 .filter(|s| !s.is_empty() && s != "Object")
                                 .map(|s| format!("Object [{s}]"))

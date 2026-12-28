@@ -9,6 +9,41 @@ use rquickjs::{
 
 use crate::primordials::{BasePrimordials, Primordial};
 
+/// Read an own property without invoking JS getters or proxy traps. An accessor
+/// shadows inherited values with `undefined`. Missing keys and proxies yield `None`.
+pub fn own_property_value<'js>(
+    object: &Object<'js>,
+    key: PredefinedAtom,
+) -> Result<Option<Value<'js>>> {
+    if unsafe { qjs::JS_IsProxy(object.as_raw()) } {
+        return Ok(None);
+    }
+    let ctx = object.ctx();
+    let raw = ctx.as_raw().as_ptr();
+    let mut desc = qjs::JSPropertyDescriptor {
+        flags: 0,
+        value: qjs::JS_UNDEFINED,
+        getter: qjs::JS_UNDEFINED,
+        setter: qjs::JS_UNDEFINED,
+    };
+    // bindgen uses signed atom constants on MSVC and unsigned ones on Unix.
+    // PredefinedAtom normalizes both to the same QuickJS atom ID.
+    let atom = key as qjs::JSAtom;
+    let rc = unsafe { qjs::JS_GetOwnProperty(raw, &mut desc, object.as_raw(), atom) };
+    if rc < 0 {
+        return Err(Error::Exception);
+    }
+    if rc == 0 {
+        return Ok(None);
+    }
+    // The descriptor owns all three references. Transfer only the value.
+    unsafe {
+        qjs::JS_FreeValue(raw, desc.getter);
+        qjs::JS_FreeValue(raw, desc.setter);
+        Ok(Some(Value::from_raw(ctx.clone(), desc.value)))
+    }
+}
+
 /// Follow proxies for native brand checks. Property access should still go
 /// through the original receiver so application traps run normally.
 pub fn proxy_target<'js>(value: &Value<'js>) -> Result<Value<'js>> {
@@ -181,4 +216,37 @@ pub fn object_from_entries<'js>(ctx: &Ctx<'js>, array: Array<'js>) -> Result<Obj
         }
     }
     Ok(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{own_property_value, Object, PredefinedAtom};
+    use lexe_test::test_sync_with;
+
+    #[tokio::test]
+    async fn inspection_reads_predefined_keys_without_running_user_code() {
+        test_sync_with(|ctx| {
+            use PredefinedAtom::{Constructor, Name, SymbolToStringTag};
+
+            let object: Object = ctx.eval(
+                "({ constructor: class Box {}, [Symbol.toStringTag]: 42,
+                    get name() { throw Error('getter called') } })",
+            )?;
+            let ctor = own_property_value(&object, Constructor)?.unwrap();
+            let name = own_property_value(ctor.as_object().unwrap(), Name)?.unwrap();
+            assert_eq!(name.as_string().unwrap().to_string()?, "Box");
+            let tag = own_property_value(&object, SymbolToStringTag)?.unwrap();
+            assert_eq!(tag.as_int(), Some(42));
+            assert!(own_property_value(&object, Name)?.unwrap().is_undefined());
+
+            let plain: Object = ctx.eval("({})")?;
+            assert!(own_property_value(&plain, Constructor)?.is_none());
+            let proxy: Object = ctx.eval(
+                "new Proxy({}, { getOwnPropertyDescriptor() { throw Error('trap called') } })",
+            )?;
+            assert!(own_property_value(&proxy, Name)?.is_none());
+            Ok(())
+        })
+        .await;
+    }
 }
