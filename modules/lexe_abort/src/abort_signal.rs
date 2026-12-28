@@ -106,6 +106,15 @@ impl<'js> Emitter<'js> for AbortSignal<'js> {
 #[rquickjs::methods(rename_all = "camelCase")]
 impl<'js> AbortSignal<'js> {
     #[qjs(constructor)]
+    pub fn illegal_constructor(ctx: Ctx<'js>) -> Result<Self> {
+        Err(lexe_utils::error::with_code(
+            &ctx,
+            Exception::throw_type(&ctx, "Illegal constructor"),
+            "ERR_ILLEGAL_CONSTRUCTOR",
+        ))
+    }
+
+    #[qjs(skip)]
     pub fn new() -> Self {
         let (sender, _) = mc_oneshot::channel::<Value<'js>>();
         Self {
@@ -120,12 +129,8 @@ impl<'js> AbortSignal<'js> {
         }
     }
 
-    #[qjs(get, rename = "onabort")]
-    pub fn get_on_abort(&self) -> Option<Function<'js>> {
-        Self::get_listeners_str(self, "abort").first().cloned()
-    }
-
-    #[qjs(set, rename = "onabort")]
+    // Native pipeTo cancellation is independent of the onabort IDL attribute.
+    #[qjs(skip)]
     pub fn set_on_abort(
         this: This<Class<'js, Self>>,
         ctx: Ctx<'js>,
@@ -135,6 +140,7 @@ impl<'js> AbortSignal<'js> {
         Ok(())
     }
 
+    #[qjs(skip)]
     pub fn remove_on_abort(
         this: This<Class<'js, Self>>,
         ctx: Ctx<'js>,
@@ -229,12 +235,12 @@ impl<'js> AbortSignal<'js> {
         Class::from_value(&lexe_utils::object::proxy_target(&value)?)
     }
 
-    #[qjs(get, rename = "aborted")]
+    #[qjs(get, enumerable, configurable, rename = "aborted")]
     fn get_aborted(this: This<Value<'js>>) -> Result<bool> {
         Ok(Self::receiver(this.0)?.try_borrow()?.aborted())
     }
 
-    #[qjs(get, rename = "reason")]
+    #[qjs(get, configurable, rename = "reason")]
     fn get_reason(this: This<Value<'js>>) -> Result<Option<Value<'js>>> {
         Ok(Self::receiver(this.0)?.try_borrow()?.reason())
     }
@@ -249,7 +255,7 @@ impl<'js> AbortSignal<'js> {
         self.reason.clone()
     }
 
-    #[qjs(set, rename = "reason")]
+    #[qjs(skip)]
     pub fn set_reason(&mut self, reason: Opt<Value<'js>>) {
         match reason.0 {
             Some(new_reason) if !new_reason.is_undefined() => self.reason.replace(new_reason),

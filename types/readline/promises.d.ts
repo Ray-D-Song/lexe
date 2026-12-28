@@ -2,11 +2,22 @@
  * Promise-based `node:readline/promises` API (Node 24.3).
  */
 declare module "readline/promises" {
-  import { Interface as CallbackInterface, InterfaceOptions, Key } from "readline";
+  import { Interface as CallbackInterface, InterfaceOptions, Key, Completer, AsyncCompleter } from "readline";
 
-  class Interface extends CallbackInterface {
+  interface Interface extends Omit<CallbackInterface, "question"> {
     question(query: string, options?: { signal?: AbortSignal }): Promise<string>;
   }
+
+  const Interface: {
+    prototype: Interface;
+    new (options: InterfaceOptions): Interface;
+    new (
+      input: NodeJS.ReadableStream,
+      output?: NodeJS.WritableStream,
+      completer?: Completer | AsyncCompleter,
+      terminal?: boolean
+    ): Interface;
+  };
 
   class Readline {
     constructor(
@@ -24,13 +35,18 @@ declare module "readline/promises" {
   function createInterface(
     input: NodeJS.ReadableStream,
     output?: NodeJS.WritableStream,
-    completer?: any,
+    completer?: Completer | AsyncCompleter,
     terminal?: boolean
   ): Interface;
   function createInterface(options: InterfaceOptions): Interface;
 
   export { Interface, Readline, createInterface, Key };
-  export default { Interface, Readline, createInterface };
+  const promises: {
+    Interface: typeof Interface;
+    Readline: typeof Readline;
+    createInterface: typeof createInterface;
+  };
+  export default promises;
 }
 
 declare module "node:readline/promises" {

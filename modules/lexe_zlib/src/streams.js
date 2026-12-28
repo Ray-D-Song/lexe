@@ -5,6 +5,7 @@
     // Node exposes zlib mode/flush/strategy constants; callers mostly pass them
     // straight back, so stable numeric values are enough.
     const c = {
+      __proto__: null,
       DEFLATE: 1,
       INFLATE: 2,
       GZIP: 3,
@@ -19,7 +20,6 @@
       Z_FULL_FLUSH: 3,
       Z_FINISH: 4,
       Z_BLOCK: 5,
-      Z_TREES: 6,
       Z_OK: 0,
       Z_STREAM_END: 1,
       Z_NEED_DICT: 2,
@@ -162,6 +162,197 @@
       return crc32(data, value);
     };
 
+    class ZlibBase extends Transform {
+      get bytesWritten() {
+        return this._handle ? this._handle.bytesWritten() : this._bytesWritten;
+      }
+
+      _transform(chunk, _enc, cb) {
+        this._pump(chunk, cb);
+      }
+
+      _read(size) {
+        const cb = this._resumeDecode;
+        if (!cb) return super._read(size);
+        this._resumeDecode = null;
+        this._pump(undefined, cb);
+      }
+
+      _pump(chunk, cb) {
+        try {
+          if (this._finished) return process.nextTick(cb);
+          if (!this._handle) throw new Error("zlib handle is closed");
+          const opts = this._options;
+          const kind = chunk && chunk[flushKind];
+          if (chunk) this._submitted += chunk.length;
+          let out;
+          if (chunk === undefined) {
+            out = this._pendingOutput || this._handle.push();
+            this._pendingOutput = null;
+          } else if (kind !== undefined) {
+            // A flush queued behind the last write must include the trailer
+            // before its callback can read the compressed data.
+            if (this.writableEnded && !this.writableLength) out = this._finish();
+            else out = this._handle.flush(kind);
+          } else {
+            out = this._handle.push(chunk);
+            if (opts.flush && !this._decompress) out = Buffer.concat([out, this._handle.flush(opts.flush)]);
+          }
+          // A consumer may attach its pipe immediately after end(). Give
+          // it the chance to cancel before queuing more compressed data.
+          if (chunk !== undefined && out.length) process.nextTick(() => this._deliver(out, cb));
+          else this._deliver(out, cb);
+        } catch (err) {
+          cb(err);
+        }
+      }
+
+      _deliver(out, cb) {
+        try {
+          while (this._handle) {
+            const size = Math.min(this._options.chunkSize, out.length);
+            const ready = !size || this.push(size === out.length ? out : out.subarray(0, size));
+            if (!this._handle) break;
+            const rest = size < out.length;
+            if (!rest && !this._handle.hasMoreOutput()) break;
+            if (!ready) {
+              if (rest) this._pendingOutput = out.subarray(size);
+              this._resumeDecode = cb;
+              return;
+            }
+            out = rest ? out.subarray(size) : this._handle.push();
+          }
+          // An unconsumed suffix means the decoder saw the last member,
+          // even when the writer hasn't called end() yet.
+          if (this._handle && this._decompress && !this._finished && this.bytesWritten < this._submitted) {
+            this._finished = true;
+            this.push(null);
+          }
+          process.nextTick(cb);
+        } catch (err) {
+          cb(err);
+        }
+      }
+
+      _finish() {
+        this._finished = true;
+        this._bytesWritten = this._handle.bytesWritten();
+        const { finishFlush, pledgedSrcSize } = this._options;
+        if (
+          this._encoding === "zstd" &&
+          !this._decompress &&
+          pledgedSrcSize !== undefined &&
+          this._bytesWritten !== pledgedSrcSize
+        )
+          throw coded(Error, "ZSTD_error_srcSize_wrong", "Src size is incorrect");
+        if (finishFlush !== (this._encoding === "br" || this._encoding === "zstd" ? 2 : 4))
+          return this._handle.flush(finishFlush);
+        return this._handle.finish();
+      }
+
+      _flush(cb) {
+        try {
+          if (!this._finished && this._handle) {
+            const tail = this._finish();
+            if (tail.length) this.push(tail);
+          }
+          cb();
+        } catch (err) {
+          cb(err);
+        }
+      }
+
+      _destroy(err, cb) {
+        const pending = this._resumeDecode;
+        this._pendingOutput = null;
+        this._resumeDecode = null;
+        if (this._handle) {
+          this._bytesWritten = this._handle.bytesWritten();
+          this._handle.close();
+          this._handle = null;
+        }
+        this._closed = true;
+        if (pending) pending(err);
+        cb(err);
+      }
+
+      flush(kind, cb) {
+        if (typeof kind === "function") {
+          cb = kind;
+          kind = undefined;
+        }
+        if (kind === undefined) {
+          kind = this._encoding === "br" || this._encoding === "zstd" ? 1 : 3;
+        }
+        if (this.writableFinished) {
+          if (typeof cb === "function") process.nextTick(cb);
+        } else if (this.writableEnded) {
+          if (typeof cb === "function") this.once("end", cb);
+        } else {
+          // A flush belongs in the write queue. This preserves ordering
+          // across cork/uncork and lets Writable emit drain before cb.
+          const marker = Buffer.alloc(0);
+          marker[flushKind] = kind;
+          this.write(marker, "", cb);
+        }
+      }
+
+      reset() {
+        if (this._closed || this.destroyed) return;
+        if (this._handle && this._handle.alive()) {
+          this._handle.reset();
+        } else {
+          const prev = this._bytesWritten;
+          this._handle = this._decompress
+            ? createDecoder(this._encoding, this._options)
+            : createEncoder(this._encoding, this._options);
+          this._bytesWritten = prev;
+        }
+        this._finished = false;
+        this._submitted = this.bytesWritten;
+      }
+
+      close(cb) {
+        if (this._closed || this.destroyed) {
+          if (typeof cb === "function") queueMicrotask(cb);
+          return;
+        }
+        if (typeof cb === "function") {
+          this.once("close", cb);
+        }
+        this.destroy();
+      }
+    }
+
+    class Zlib extends ZlibBase {
+      params(level, strategy, cb) {
+        level = number("level", level, -1, 9);
+        strategy = number("strategy", strategy, 0, 4);
+        if (!this._handle || !this._handle.alive() || (level === this._level && strategy === this._strategy)) {
+          if (typeof cb === "function") process.nextTick(cb);
+          return;
+        }
+        // Do not publish bytes from the new parameters ahead of an
+        // earlier write, including when that write is still corked.
+        this.flush(2 /* Z_SYNC_FLUSH */, (err) => {
+          if (!err && this._handle) {
+            try {
+              const out = this._handle.params(level, strategy);
+              this._level = level;
+              this._strategy = strategy;
+              if (out?.length) this.push(out);
+            } catch (error) {
+              err = error;
+            }
+          }
+          if (typeof cb === "function") cb(err);
+          else if (err) this.destroy(err);
+        });
+      }
+    }
+    class Brotli extends Zlib {}
+    class Zstd extends ZlibBase {}
+
     function makeTransform(encoding, decompress) {
       function Engine(options, state, consumed) {
         if (!(this instanceof Engine)) return new Engine(options);
@@ -185,196 +376,10 @@
         this._bytesWritten = state === completed ? consumed : 0;
         this._submitted = this._bytesWritten;
       }
-      Object.setPrototypeOf(Engine, Transform);
-      // Keep classic inherited constructors (e.g. Deflate.call(this, opts))
-      // usable alongside ES subclasses.
-      class Codec extends Transform {
-        get bytesWritten() {
-          return this._handle ? this._handle.bytesWritten() : this._bytesWritten;
-        }
-
-        _transform(chunk, _enc, cb) {
-          this._pump(chunk, cb);
-        }
-
-        _read(size) {
-          const cb = this._resumeDecode;
-          if (!cb) return super._read(size);
-          this._resumeDecode = null;
-          this._pump(undefined, cb);
-        }
-
-        _pump(chunk, cb) {
-          try {
-            if (this._finished) return process.nextTick(cb);
-            if (!this._handle) throw new Error("zlib handle is closed");
-            const opts = this._options;
-            const kind = chunk && chunk[flushKind];
-            if (chunk) this._submitted += chunk.length;
-            let out;
-            if (chunk === undefined) {
-              out = this._pendingOutput || this._handle.push();
-              this._pendingOutput = null;
-            } else if (kind !== undefined) {
-              // A flush queued behind the last write must include the trailer
-              // before its callback can read the compressed data.
-              if (this.writableEnded && !this.writableLength) out = this._finish();
-              else out = this._handle.flush(kind);
-            } else {
-              out = this._handle.push(chunk);
-              if (opts.flush && !this._decompress) out = Buffer.concat([out, this._handle.flush(opts.flush)]);
-            }
-            // A consumer may attach its pipe immediately after end(). Give
-            // it the chance to cancel before queuing more compressed data.
-            if (chunk !== undefined && out.length) process.nextTick(() => this._deliver(out, cb));
-            else this._deliver(out, cb);
-          } catch (err) {
-            cb(err);
-          }
-        }
-
-        _deliver(out, cb) {
-          try {
-            while (this._handle) {
-              const size = Math.min(this._options.chunkSize, out.length);
-              const ready = !size || this.push(size === out.length ? out : out.subarray(0, size));
-              if (!this._handle) break;
-              const rest = size < out.length;
-              if (!rest && !this._handle.hasMoreOutput()) break;
-              if (!ready) {
-                if (rest) this._pendingOutput = out.subarray(size);
-                this._resumeDecode = cb;
-                return;
-              }
-              out = rest ? out.subarray(size) : this._handle.push();
-            }
-            // An unconsumed suffix means the decoder saw the last member,
-            // even when the writer hasn't called end() yet.
-            if (this._handle && this._decompress && !this._finished && this.bytesWritten < this._submitted) {
-              this._finished = true;
-              this.push(null);
-            }
-            process.nextTick(cb);
-          } catch (err) {
-            cb(err);
-          }
-        }
-
-        _finish() {
-          this._finished = true;
-          this._bytesWritten = this._handle.bytesWritten();
-          const { finishFlush, pledgedSrcSize } = this._options;
-          if (
-            encoding === "zstd" &&
-            !decompress &&
-            pledgedSrcSize !== undefined &&
-            this._bytesWritten !== pledgedSrcSize
-          )
-            throw coded(Error, "ZSTD_error_srcSize_wrong", "Src size is incorrect");
-          if (finishFlush !== (encoding === "br" || encoding === "zstd" ? 2 : 4))
-            return this._handle.flush(finishFlush);
-          return this._handle.finish();
-        }
-
-        _flush(cb) {
-          try {
-            if (!this._finished && this._handle) {
-              const tail = this._finish();
-              if (tail.length) this.push(tail);
-            }
-            cb();
-          } catch (err) {
-            cb(err);
-          }
-        }
-
-        _destroy(err, cb) {
-          const pending = this._resumeDecode;
-          this._pendingOutput = null;
-          this._resumeDecode = null;
-          if (this._handle) {
-            this._bytesWritten = this._handle.bytesWritten();
-            this._handle.close();
-            this._handle = null;
-          }
-          this._closed = true;
-          if (pending) pending(err);
-          cb(err);
-        }
-
-        flush(kind, cb) {
-          if (typeof kind === "function") {
-            cb = kind;
-            kind = undefined;
-          }
-          if (kind === undefined) {
-            kind = encoding === "br" || encoding === "zstd" ? 1 : 3;
-          }
-          if (this.writableFinished) {
-            if (typeof cb === "function") process.nextTick(cb);
-          } else if (this.writableEnded) {
-            if (typeof cb === "function") this.once("end", cb);
-          } else {
-            // A flush belongs in the write queue. This preserves ordering
-            // across cork/uncork and lets Writable emit drain before cb.
-            const marker = Buffer.alloc(0);
-            marker[flushKind] = kind;
-            this.write(marker, "", cb);
-          }
-        }
-
-        params(level, strategy, cb) {
-          level = number("level", level, -1, 9);
-          strategy = number("strategy", strategy, 0, 4);
-          if (!this._handle || !this._handle.alive() || (level === this._level && strategy === this._strategy)) {
-            if (typeof cb === "function") process.nextTick(cb);
-            return;
-          }
-          // Do not publish bytes from the new parameters ahead of an
-          // earlier write, including when that write is still corked.
-          this.flush(2 /* Z_SYNC_FLUSH */, (err) => {
-            if (!err && this._handle) {
-              try {
-                const out = this._handle.params(level, strategy);
-                this._level = level;
-                this._strategy = strategy;
-                if (out?.length) this.push(out);
-              } catch (error) {
-                err = error;
-              }
-            }
-            if (typeof cb === "function") cb(err);
-            else if (err) this.destroy(err);
-          });
-        }
-
-        reset() {
-          if (this._closed || this.destroyed) return;
-          if (this._handle && this._handle.alive()) {
-            this._handle.reset();
-          } else {
-            const prev = this._bytesWritten;
-            this._handle = this._decompress
-              ? createDecoder(this._encoding, this._options)
-              : createEncoder(this._encoding, this._options);
-            this._bytesWritten = prev;
-          }
-          this._finished = false;
-          this._submitted = this.bytesWritten;
-        }
-
-        close(cb) {
-          if (this._closed || this.destroyed) {
-            if (typeof cb === "function") queueMicrotask(cb);
-            return;
-          }
-          if (typeof cb === "function") {
-            this.once("close", cb);
-          }
-          this.destroy();
-        }
-      }
-      Engine.prototype = Codec.prototype;
+      // Legacy .call(this, opts) and ES subclasses share the same base.
+      const Parent = encoding === "br" ? Brotli : encoding === "zstd" ? Zstd : Zlib;
+      Object.setPrototypeOf(Engine, Parent);
+      Engine.prototype = Object.create(Parent.prototype);
       Object.defineProperty(Engine.prototype, "constructor", { value: Engine, configurable: true, writable: true });
       Engine.normalize = (opts) => normalize(encoding, decompress, opts);
       return Engine;
@@ -439,5 +444,10 @@
     return Object.assign({}, classes, factories);
   }
 
-  return { build, constants };
+  function lockConstants(table) {
+    for (const key of Object.keys(table))
+      Object.defineProperty(table, key, { configurable: false, writable: false });
+  }
+
+  return { build, constants, lockConstants };
 })();

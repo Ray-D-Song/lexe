@@ -43,20 +43,31 @@ it("should log module", () => {
   clearInterval: [Function: clearInterval],
   clearTimeout: [Function: clearTimeout],
   default: {
-    setTimeout: [Function: setTimeout],
+    setTimeout: [Function: setTimeout] {
+      Symbol(nodejs.util.promisify.custom): [Getter]
+    },
     clearTimeout: [Function: clearTimeout],
+    setImmediate: [Function: setImmediate] {
+      Symbol(nodejs.util.promisify.custom): [Getter]
+    },
+    clearImmediate: [Function: clearImmediate],
     setInterval: [Function: setInterval],
     clearInterval: [Function: clearInterval],
-    setImmediate: [Function: setImmediate],
-    clearImmediate: [Function: clearImmediate],
-    queueMicrotask: [Function: queueMicrotask],
-    promises: { setTimeout: [Function: setTimeout], setInterval: [AsyncGeneratorFunction: setInterval], setImmediate: [Function: setImmediate], scheduler: Scheduler {} }
+    promises: [Getter]
   },
-  promises: [Circular],
-  queueMicrotask: [Function: queueMicrotask],
-  setImmediate: [Function: setImmediate],
+  promises: {
+    setTimeout: [Function: setTimeout],
+    setImmediate: [Function: setImmediate],
+    setInterval: [AsyncGeneratorFunction: setInterval],
+    scheduler: Scheduler { Symbol(kScheduler): true }
+  },
+  setImmediate: [Function: setImmediate] {
+    Symbol(nodejs.util.promisify.custom): [Getter]
+  },
   setInterval: [Function: setInterval],
-  setTimeout: [Function: setTimeout]
+  setTimeout: [Function: setTimeout] {
+    Symbol(nodejs.util.promisify.custom): [Getter]
+  }
 }
 `.trim()
   );
@@ -167,26 +178,22 @@ it("should log complex object", () => {
 
   expect(stringObj).toEqual(
     `
-{
+<ref *1> {
   '1': Symbol(foo),
   '2': Promise { <pending> },
   '3': {},
   '4': [ 1, 2, 3 ],
-  '5': Promise {
-    <rejected> 1
-  },
-  '6': Promise {
-    1
-  },
+  '5': Promise { <rejected> 1 },
+  '6': Promise { 1 },
   a: 1,
-  b: \'foo\',
+  b: 'foo',
   c: {
     d: ${date.toISOString()},
     e: [ 2.2, true, [], {} ],
-    f: { g: 1, h: 2, i: 3, j: { k: [Object], m: [Array] } },
+    f: { g: 1, h: 2, i: 3, j: [Object] },
     n: [ 1, 2, 3 ]
   },
-  o: [Circular],
+  o: [Circular *1],
   p: {},
   q: Foo {},
   r: [Function: r],
@@ -212,15 +219,13 @@ it("should log Proxy object", () => {
       return true;
     },
   });
-  expect(util.format(proxy)).toEqual(`{\n  a: 1,\n  b: 'foo'\n}`);
+  expect(util.format(proxy)).toEqual(`{ a: 1, b: 'foo' }`);
 });
 
 it("should log Headers", () => {
   const headers = new Headers();
   headers.append("foo", "bar");
-  expect(util.format(headers)).toEqual(`Headers {
-  foo: 'bar'
-}`);
+  expect(util.format(headers)).toEqual(`Headers { foo: 'bar' }`);
 });
 
 it("should handle broken utf8 surrogate pairs", () => {
@@ -472,16 +477,31 @@ describe("Console constructor, streams, and options", () => {
     }
   });
 
+  it("guards only console writes and removes its temporary error listener", async () => {
+    const { Writable } = await import("node:stream");
+    const out = new Writable({
+      write(_data, _encoding, done) {
+        process.nextTick(done, new Error("failed write"));
+      },
+    });
+    const closed = new Promise<void>((resolve) => out.once("close", resolve));
+    const { log } = new Console(out);
+    expect(log.name).toBe("log");
+    log("message");
+    await closed;
+    expect(out.listenerCount("error")).toBe(0);
+  });
+
   it("honors colorMode, groupIndentation, ignoreErrors, and inspectOptions", () => {
     const outTrue = makeMemorySink();
     const cTrue = new Console({ stdout: outTrue, colorMode: true });
     cTrue.log(42);
-    expect(outTrue.getOutput()).toBe("\u001b[33m42\u001b[0m\n");
+    expect(outTrue.getOutput()).toBe("\u001b[33m42\u001b[39m\n");
 
     const outAuto = makeMemorySink({ isTTY: true });
     const cAuto = new Console({ stdout: outAuto, colorMode: "auto" });
     cAuto.log(42);
-    expect(outAuto.getOutput()).toBe("\u001b[33m42\u001b[0m\n");
+    expect(outAuto.getOutput()).toBe("\u001b[33m42\u001b[39m\n");
 
     const outIndent = makeMemorySink();
     const cIndent = new Console({

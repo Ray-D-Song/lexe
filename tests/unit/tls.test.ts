@@ -1,4 +1,5 @@
 import { constants } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import defaultImport from "node:tls";
 import legacyImport from "tls";
 
@@ -16,6 +17,24 @@ it("should export TLSSocket and Server classes", () => {
   expect(typeof legacyImport.Server).toBe("function");
 });
 
+it("keeps TLS credential methods on an independent native handle for each context", () => {
+  const { SecureContext, createSecureContext } = legacyImport;
+  const first = SecureContext();
+  const second = new SecureContext(undefined, 0, "TLSv1.2", "TLSv1.3");
+  const third = createSecureContext(Object.freeze({ minVersion: "TLSv1.2" }));
+  for (const wrapper of [first, second, third]) {
+    expect(wrapper instanceof SecureContext).toBe(true);
+    expect(Object.keys(wrapper)).toEqual(["context"]);
+    expect(wrapper.context).not.toBe(wrapper);
+    expect("setOptions" in wrapper).toBe(false);
+    expect(typeof wrapper.context.addCACert).toBe("function");
+    wrapper.context.setOptions(0);
+  }
+  expect(first.context).not.toBe(second.context);
+  expect(() => SecureContext("TLS_method", 0, "TLSv1.2")).toThrow(/conflicts/);
+  expect(() => SecureContext(undefined, 1.5)).toThrow(/integer/);
+});
+
 it("should export constants", () => {
   expect(legacyImport.CLIENT_RENEG_LIMIT).toBe(3);
   expect(legacyImport.CLIENT_RENEG_WINDOW).toBe(600);
@@ -30,19 +49,42 @@ it("ESM import works", async () => {
   expect(typeof tls.connect).toBe("function");
 });
 
+it("resolves the TLS trace default from NODE_OPTIONS and CLI flags before creating sockets", () => {
+  const source = `
+    const { TLSSocket } = require("node:tls");
+    TLSSocket.prototype.enableTrace = () => process.stdout.write("trace");
+    new TLSSocket().destroy();
+    new TLSSocket(null, { enableTrace: false }).destroy();
+  `;
+  const trace = (...args: string[]) => execFileSync(process.execPath, [...args, "-e", source], {
+    env: { ...process.env, NODE_OPTIONS: "--trace-tls" }, encoding: "utf8",
+  });
+  expect(trace()).toBe("trace");
+  expect(trace("--no-trace-tls")).toBe("");
+});
+
 it("TLSSocket exposes setKeepAlive, setNoDelay, and live TLS getters", () => {
   const sock = new legacyImport.TLSSocket();
+  expect(() => (sock as any).setSession({})).toThrow(TypeError);
+  sock.disableRenegotiation();
+  expect(sock.renegotiate({}, () => {})).toBe(false);
   expect(sock.getFinished()).toBeUndefined();
   expect(sock.getPeerFinished()).toBeUndefined();
   expect(() => (sock as any).renegotiate({}, false)).toThrow(TypeError);
   expect(() => (sock as any).renegotiate()).toThrow(TypeError);
   expect(sock.encrypted).toBe(true);
+  for (const key of ["encrypted", "ssl", "servername", "secureConnecting", "authorized", "authorizationError", "alpnProtocol"]) {
+    expect(Object.hasOwn(sock, key)).toBe(true);
+  }
+  expect(sock.secureConnecting).toBe(true);
   expect(sock.alpnProtocol).toBe(false);
   expect(sock.authorized).toBe(false);
   expect(sock.autoSelectFamilyAttemptedAddresses).toBeUndefined();
   expect(sock.setNoDelay(true)).toBe(sock);
   expect(sock.setKeepAlive(true, 1000)).toBe(sock);
   sock.destroy();
+  expect(sock.ssl).toBeNull();
+  expect(sock.bufferSize).toBeUndefined();
 });
 
 const ROOT_CA = `-----BEGIN CERTIFICATE-----
@@ -164,6 +206,17 @@ it("exposes rootCertificates and getCACertificates", () => {
   expect(Object.isFrozen(legacyImport.rootCertificates)).toBe(true);
   expect(Array.isArray(legacyImport.getCACertificates("default"))).toBe(true);
   expect(() => (legacyImport as any).getCACertificates("bogus")).toThrow();
+});
+
+it("checks the certificate issuer and private key independently", () => {
+  const { X509Certificate, createPrivateKey } = require("node:crypto");
+  const peer = new X509Certificate(SERVER_CERT);
+  const root = new X509Certificate(ROOT_CA);
+  const key = createPrivateKey(SERVER_KEY);
+  expect(peer.checkIssued(root)).toBe(true);
+  expect(peer.checkIssued(peer)).toBe(false);
+  expect(peer.checkPrivateKey(key)).toBe(true);
+  expect(root.checkPrivateKey(key)).toBe(false);
 });
 
 it("releases a half-open socket connected after wrapping it in TLS", async () => {
@@ -458,6 +511,8 @@ it("supports async SNICallback, ALPNCallback, soft mTLS, write backpressure, and
   try {
     const port = (server.address() as any).port;
 
+    const clientContext = legacyImport.createSecureContext();
+    clientContext.context.addCACert(ROOT_CA);
     // First connection: ALPN + session capture + large write backpressure
     const { body: b1, session } = await new Promise<{ body: string; session: Buffer }>(
       (resolve, reject) => {
@@ -467,7 +522,7 @@ it("supports async SNICallback, ALPNCallback, soft mTLS, write backpressure, and
             host: "127.0.0.1",
             port,
             servername: "localhost",
-            ca: ROOT_CA,
+            secureContext: clientContext,
             ALPNProtocols: ["custom-proto", "http/1.1"],
           },
           () => {
@@ -506,7 +561,7 @@ it("supports async SNICallback, ALPNCallback, soft mTLS, write backpressure, and
             host: "127.0.0.1",
             port,
             servername: "localhost",
-            ca: ROOT_CA,
+            secureContext: clientContext,
             ALPNProtocols: ["custom-proto", "http/1.1"],
             session,
           },
@@ -537,8 +592,9 @@ it("resumes only a verified session with matching peer and policy, and rotates t
   const dial = (session?: Buffer, overrides: Record<string, unknown> = {}) =>
     new Promise<{ reused: boolean; session?: Buffer; authorized: boolean }>((resolve, reject) => {
       const socket = legacyImport.connect({
-        port, host: "127.0.0.1", servername: "localhost", ca: ROOT_CA, session, ...overrides,
+        port, host: "127.0.0.1", servername: "localhost", ca: ROOT_CA, ...overrides,
       });
+      if (session) socket.setSession(session);
       let ticket: Buffer | undefined;
       const order: string[] = [];
       socket.on("secureConnect", () => {
@@ -600,6 +656,8 @@ it("exposes matching TLS exporter output and the peer chain for the negotiated c
         let local: Buffer;
         client.on("secureConnect", () => {
           expect(client.authorized).toBe(true);
+          expect(client.secureConnecting).toBe(false);
+          expect(client.servername).toBe("localhost");
           expect(client.getPeerX509Certificate()?.raw.equals(client.getPeerCertificate().raw)).toBe(true);
           local = client.exportKeyingMaterial(32, label, context);
           const withoutContext = client as typeof client & {

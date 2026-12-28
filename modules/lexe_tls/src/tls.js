@@ -2,10 +2,10 @@
 // from the caller's object, which may be reused or frozen.
 (function (tls, validators) {
   "use strict";
-  const { coded, invalidType, validateFunction } = validators;
+  const { coded, invalidType, outOfRange, validateFunction } = validators;
   const {
     connect,
-    createSecureContext,
+    createSecureContext: createNativeContext,
     checkServerIdentity,
     convertALPNProtocols,
     Server: NativeServer,
@@ -22,7 +22,7 @@
   };
   Object.defineProperty(tls, "rootCertificates", {
     enumerable: true,
-    value: tls.getCACertificates("bundled"),
+    get: () => tls.getCACertificates("bundled"),
   });
 
   tls.convertALPNProtocols = function (protocols, out) {
@@ -61,7 +61,19 @@
       opts.minVersion ??= tls.DEFAULT_MIN_VERSION;
       opts.maxVersion ??= tls.DEFAULT_MAX_VERSION;
     }
+    if (opts.secureOptions) {
+      if (typeof opts.secureOptions !== "number")
+        throw invalidType("secureOptions", "of type number", opts.secureOptions);
+      if (!Number.isSafeInteger(opts.secureOptions))
+        throw outOfRange("secureOptions", "an integer", opts.secureOptions);
+    } else {
+      delete opts.secureOptions;
+    }
     if (!opts.session) delete opts.session;
+    else if (typeof opts.session === "string") opts.session = Buffer.from(opts.session, "latin1");
+    if (opts.enableTrace != null && typeof opts.enableTrace !== "boolean") {
+      throw invalidType("options.enableTrace", "of type boolean", opts.enableTrace);
+    }
     for (const key of [
       "ciphers",
       "ecdhCurve",
@@ -104,7 +116,7 @@
     }
     if (opts.secureProtocol) {
       const method = opts.secureProtocol;
-      if (opts.minVersion || opts.maxVersion)
+      if (opts.minVersion != null || opts.maxVersion != null)
         throw coded(
           TypeError,
           "ERR_TLS_PROTOCOL_VERSION_CONFLICT",
@@ -143,8 +155,22 @@
     return opts;
   }
 
-  tls.createSecureContext = function (opts) {
-    return createSecureContext(options(opts));
+  // The public context is a container. Native credential methods belong to
+  // its handle, shared with the handshake for as long as the caller reuses it.
+  function SecureContext(secureProtocol, secureOptions, minVersion, maxVersion) {
+    if (!(this instanceof SecureContext))
+      return new SecureContext(secureProtocol, secureOptions, minVersion, maxVersion);
+    const opts =
+      secureProtocol && typeof secureProtocol === "object"
+        ? secureProtocol
+        : { secureProtocol, secureOptions, minVersion, maxVersion };
+    this.context = createNativeContext(options(opts));
+  }
+  tls.SecureContext = SecureContext;
+  tls.createSecureContext = function createSecureContext(opts) {
+    const wrapper = Object.create(SecureContext.prototype);
+    wrapper.context = createNativeContext(options(opts));
+    return wrapper;
   };
   let warnedIp = false;
   tls.connect = function (...args) {
@@ -242,6 +268,7 @@
         server,
         highWaterMark: raw.readableHighWaterMark,
         _tlsConfig: server[configKey],
+        enableTrace: opts.enableTrace,
       });
       // A handed-off socket no longer drives the transport. An explicit
       // destroy on it should still close the secure owner on the next tick.

@@ -27,7 +27,7 @@ fn disable_raw_mode() -> io::Result<()> {
 }
 use lexe_buffer::Buffer;
 use lexe_context::CtxExtension;
-use lexe_events::{Emitter, EventEmitter};
+use lexe_events::{Emitter, EventEmitter, EventKey};
 use lexe_utils::bytes::ObjectBytes;
 use lexe_utils::event_loop::{self, EventLoopRef};
 use lexe_utils::module::{export_default, ModuleInfo};
@@ -37,7 +37,7 @@ use rquickjs::{
     function::Opt,
     module::{Declarations, Exports, ModuleDef},
     prelude::{Func, This},
-    Class, Ctx, Exception, IntoJs, JsLifetime, Object, Result, Value,
+    Class, Ctx, Exception, IntoJs, JsLifetime, Result, Value,
 };
 use tokio::sync::{mpsc, Notify};
 
@@ -46,7 +46,7 @@ use tokio::sync::{mpsc, Notify};
 // ---------------------------------------------------------------------------
 
 #[cfg(unix)]
-fn isatty(fd: i32) -> bool {
+pub fn isatty(fd: i32) -> bool {
     if fd < 0 {
         return false;
     }
@@ -54,7 +54,7 @@ fn isatty(fd: i32) -> bool {
 }
 
 #[cfg(windows)]
-fn isatty(fd: i32) -> bool {
+pub fn isatty(fd: i32) -> bool {
     use std::io::{stderr, stdin, stdout, IsTerminal};
     if fd < 0 {
         return false;
@@ -68,7 +68,7 @@ fn isatty(fd: i32) -> bool {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn isatty(_fd: i32) -> bool {
+pub fn isatty(_fd: i32) -> bool {
     false
 }
 
@@ -812,6 +812,13 @@ impl<'js> Emitter<'js> for ReadStream<'js> {
     fn get_event_list(&self) -> lexe_events::Events<'js> {
         self.emitter.get_event_list()
     }
+
+    fn listener_changed(this: Class<'js, Self>, key: &EventKey<'js>, added: bool) -> Result<()> {
+        if added && matches!(key, EventKey::String(s) if s.as_ref() == "data") {
+            Self::resume_inner(this.clone(), this.ctx().clone())?;
+        }
+        Ok(())
+    }
 }
 
 #[rquickjs::methods(rename_all = "camelCase")]
@@ -1003,32 +1010,9 @@ impl<'js> ReadStream<'js> {
 
     fn ensure_prototype(ctx: &Ctx<'js>) -> Result<()> {
         let _ = BasePrimordials::init(ctx);
-        let Some(proto) = Class::<ReadStream>::prototype(ctx)? else {
-            return Ok(());
-        };
-        if proto
-            .get::<_, Option<bool>>("__lexeTtyDataHooked")?
-            .unwrap_or(false)
-        {
-            return Ok(());
-        }
-        ReadStream::add_event_emitter_prototype(ctx)?;
-        let install: rquickjs::Function = ctx.eval(
-            r#"(function (proto) {
-  Object.defineProperty(proto, "__lexeTtyDataHooked", { value: true });
-  for (const m of ["on", "once", "addListener", "prependListener", "prependOnceListener"]) {
-    const orig = proto[m];
-    if (typeof orig === "function") {
-      proto[m] = function (ev) {
-        const ret = orig.apply(this, arguments);
-        if (ev === "data" && typeof this.resume === "function") this.resume();
-        return ret;
-      };
-    }
-  }
-})"#,
-        )?;
-        install.call::<_, ()>((proto,))
+        let proto = Self::inherit_event_emitter(ctx)?;
+        proto.prop("setRawMode", lexe_utils::class::Enumerable)?;
+        Ok(())
     }
 
     fn resume_inner(this: Class<'js, Self>, ctx: Ctx<'js>) -> Result<()> {
@@ -1515,6 +1499,17 @@ impl<'js> Emitter<'js> for WriteStream<'js> {
     fn get_event_list(&self) -> lexe_events::Events<'js> {
         self.emitter.get_event_list()
     }
+
+    fn listener_changed(this: Class<'js, Self>, key: &EventKey<'js>, added: bool) -> Result<()> {
+        if matches!(key, EventKey::String(s) if s.as_ref() == "resize") {
+            if added {
+                Self::start_resize_watch(This(this.clone()), this.ctx().clone())?;
+            } else {
+                Self::stop_resize_watch(This(this));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[rquickjs::methods(rename_all = "camelCase")]
@@ -1578,9 +1573,7 @@ impl<'js> WriteStream<'js> {
         }
 
         let bytes = ObjectBytes::from(&ctx, &chunk)?;
-        let data = bytes.as_bytes(&ctx)?.to_vec();
-
-        match write_all_fd(fd, &data) {
+        match write_all_fd(fd, bytes.as_bytes(&ctx)?) {
             Ok(()) => {
                 if let Some(cb) = callback {
                     // Node: success callback is invoked with zero arguments.
@@ -1753,82 +1746,6 @@ impl<'js> WriteStream<'js> {
         Self::write(this, ctx, val, Opt(None), cb)
     }
 
-    pub fn has_colors(
-        this: This<Value<'js>>,
-        ctx: Ctx<'js>,
-        count_or_env: Opt<Value<'js>>,
-        env: Opt<Value<'js>>,
-    ) -> Result<bool> {
-        let mut required_colors: Option<i64> = None;
-        let mut env_arg = env.0;
-        if let Some(arg) = count_or_env.0 {
-            if let Some(n) = arg.as_number() {
-                required_colors = Some(n as i64);
-            } else if arg.is_object() {
-                env_arg = Some(arg);
-            }
-        }
-        let depth = Self::get_color_depth(this, ctx, Opt(env_arg))?;
-        let min_colors = required_colors.unwrap_or(16);
-        let available_colors = 1i64.checked_shl(depth.min(30)).unwrap_or(i64::MAX);
-        Ok(available_colors >= min_colors)
-    }
-
-    pub fn get_color_depth(
-        this: This<Value<'js>>,
-        ctx: Ctx<'js>,
-        env_or_count: Opt<Value<'js>>,
-    ) -> Result<u32> {
-        use lexe_utils::object::ObjectExt;
-        let env: Option<Object> = match env_or_count.0.and_then(|v| v.into_object()) {
-            Some(obj) => Some(obj),
-            None => ctx
-                .globals()
-                .get::<_, Option<Object>>("process")
-                .ok()
-                .flatten()
-                .and_then(|process| process.get::<_, Option<Object>>("env").ok().flatten()),
-        };
-
-        if let Some(env) = env {
-            let force: Option<String> = env.get_optional("FORCE_COLOR")?;
-            if let Some(v) = force {
-                return Ok(match v.as_str() {
-                    "" | "1" | "true" => 4,
-                    "2" => 8,
-                    "3" => 24,
-                    _ => 1,
-                });
-            }
-            let no_color: Option<String> = env.get_optional("NO_COLOR")?;
-            if no_color.as_deref().is_some_and(|s| !s.is_empty()) {
-                return Ok(1);
-            }
-            let node_disable: Option<String> = env.get_optional("NODE_DISABLE_COLORS")?;
-            if node_disable.as_deref().is_some_and(|s| !s.is_empty()) {
-                return Ok(1);
-            }
-            let term: Option<String> = env.get_optional("TERM")?;
-            if term.as_deref() == Some("dumb") {
-                return Ok(1);
-            }
-        }
-        let is_tty = Class::<Self>::from_value(&this.0)
-            .map(|c| c.borrow().is_tty)
-            .unwrap_or(false);
-        Ok(if is_tty { 4 } else { 1 })
-    }
-
-    #[qjs(get, rename = "isTTY")]
-    pub fn is_tty_prop(&self) -> bool {
-        self.is_tty
-    }
-
-    #[qjs(set, rename = "isTTY")]
-    pub fn set_is_tty(&mut self, value: bool) {
-        self.is_tty = value;
-    }
-
     #[qjs(get)]
     pub fn fd(&self) -> i32 {
         self.fd
@@ -1961,46 +1878,22 @@ impl<'js> WriteStream<'js> {
 
     fn ensure_prototype(ctx: &Ctx<'js>) -> Result<()> {
         let _ = BasePrimordials::init(ctx);
-        let Some(proto) = Class::<WriteStream>::prototype(ctx)? else {
-            return Ok(());
-        };
-        if proto
-            .get::<_, Option<bool>>("__lexeTtyResizeHooked")?
-            .unwrap_or(false)
-        {
-            return Ok(());
+        let proto = Self::inherit_event_emitter(ctx)?;
+        if !proto.contains_key("isTTY")? {
+            proto.set("isTTY", true)?;
+            let colors: rquickjs::Function = ctx.eval(include_str!("colors.js"))?;
+            colors.call::<_, ()>((proto.clone(),))?;
         }
-        WriteStream::add_event_emitter_prototype(ctx)?;
-        let start_watch = rquickjs::Function::new(ctx.clone(), WriteStream::start_resize_watch)?;
-        let stop_watch = rquickjs::Function::new(ctx.clone(), WriteStream::stop_resize_watch)?;
-        let install: rquickjs::Function = ctx.eval(
-            r#"(function (proto, startWatch, stopWatch) {
-  Object.defineProperty(proto, "__lexeTtyResizeHooked", { value: true });
-  for (const m of ["on", "once", "addListener", "prependListener", "prependOnceListener"]) {
-    const orig = proto[m];
-    if (typeof orig === "function") {
-      proto[m] = function (ev) {
-        const ret = orig.apply(this, arguments);
-        if (ev === "resize") startWatch.call(this);
-        return ret;
-      };
-    }
-  }
-  for (const m of ["off", "removeListener", "removeAllListeners"]) {
-    const orig = proto[m];
-    if (typeof orig === "function") {
-      proto[m] = function () {
-        const ret = orig.apply(this, arguments);
-        if (typeof this.listenerCount === "function" && this.listenerCount("resize") === 0) {
-          stopWatch.call(this);
+        for key in [
+            "clearLine",
+            "clearScreenDown",
+            "cursorTo",
+            "getWindowSize",
+            "moveCursor",
+        ] {
+            proto.prop(key, lexe_utils::class::Enumerable)?;
         }
-        return ret;
-      };
-    }
-  }
-})"#,
-        )?;
-        install.call::<_, ()>((proto, start_watch, stop_watch))
+        Ok(())
     }
 
     pub fn new(ctx: Ctx<'js>, fd: i32) -> Result<Class<'js, Self>> {
@@ -2030,6 +1923,10 @@ impl<'js> WriteStream<'js> {
             },
         )?;
         WriteStream::ensure_prototype(&ctx)?;
+        if !is_tty {
+            // Pipes use the same writer but must not advertise a TTY.
+            instance.set("isTTY", false)?;
+        }
         Ok(instance)
     }
 }
@@ -2061,17 +1958,8 @@ impl ModuleDef for TtyModule {
                 Class::<ReadStream>::create_constructor(ctx)?.expect("ReadStream constructor");
             let ws_ctor =
                 Class::<WriteStream>::create_constructor(ctx)?.expect("WriteStream constructor");
-            let inherit: rquickjs::Function = ctx.eval(r#"(function(a,b){
-                const attach = socket => {
-                    Object.setPrototypeOf(a, socket);
-                    Object.setPrototypeOf(b, socket);
-                };
-                if (globalThis.__lexeNetSocketClass) attach(globalThis.__lexeNetSocketClass);
-                else Object.defineProperty(globalThis,"__lexeAttachTty",{value:attach,configurable:true});
-            })"#)?;
-            inherit.call::<_, ()>((rs_ctor.clone(), ws_ctor.clone()))?;
-            default.set("ReadStream", rs_ctor)?;
-            default.set("WriteStream", ws_ctor)?;
+            let install: rquickjs::Function = ctx.eval(include_str!("streams.js"))?;
+            install.call::<_, ()>((default.clone(), rs_ctor, ws_ctor))?;
             Ok(())
         })
     }
@@ -2094,6 +1982,7 @@ impl From<TtyModule> for ModuleInfo<TtyModule> {
 mod tests {
     use super::*;
     use lexe_test::{call_test, test_async_with, ModuleEvaluator};
+    use rquickjs::Object;
     use std::io::{stderr, stdin, stdout, IsTerminal};
     use std::sync::atomic::Ordering;
     // ObjectBytes / WriteStream JS paths need a full runtime; covered by pure helpers above.

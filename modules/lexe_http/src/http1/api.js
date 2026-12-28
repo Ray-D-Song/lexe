@@ -1,5 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
+const requestTraces = new WeakMap();
+function beginRequest(message, serverSide) {
+  message._startedAt = perfStart();
+  const id = traceRequest(serverSide, null);
+  if (id != null) {
+    requestTraces.set(message, id);
+    message.once("close", () => finishTrace(message, serverSide));
+  }
+}
+function finishTrace(message, serverSide) {
+  const id = requestTraces.get(message);
+  if (id != null) {
+    requestTraces.delete(message);
+    traceRequest(serverSide, id);
+  }
+}
 function reportPerf(message, serverSide) {
+  finishTrace(message, serverSide);
   if (message._startedAt == null) return;
   const req = serverSide ? message.req : message;
   const res = serverSide ? message : message.res;
@@ -49,9 +66,19 @@ Object.assign(http, {
   get,
   validateHeaderName,
   validateHeaderValue,
-  globalAgent: new Agent(defaults),
   _connectionListener: connectionListener,
 });
+let httpAgent = new Agent(defaults);
+Object.defineProperty(http, "globalAgent", {
+  enumerable: true,
+  configurable: true,
+  get: () => httpAgent,
+  set(value) { httpAgent = value; },
+});
+for (const name of ["maxHeaderSize", "CloseEvent", "MessageEvent", "WebSocket"]) {
+  const value = http[name];
+  Object.defineProperty(http, name, { enumerable: true, configurable: true, get: () => value });
+}
 return function installHttps(https, NativeAgent, globalAgent) {
   const tls = require("node:tls");
   function HttpsServer(options, listener) {

@@ -1084,14 +1084,18 @@ where
     }
 }
 
-/// Hand `chunk` to the JS `Duplex` owner via `push`.
+/// Let the socket account for transport reads before calling the user's `push`.
 ///
 /// `Some(true)` — accepted and the consumer wants more.
 /// `Some(false)` — accepted, but the Duplex is at its high-water mark.
 /// `None` — the owner has no usable `push`; caller falls back to emitting.
 fn duplex_push<'js>(owner: &Object<'js>, ctx: &Ctx<'js>, chunk: &[u8]) -> Result<Option<bool>> {
-    let Some(push) = owner.get::<_, Value>("push")?.as_function().cloned() else {
-        return Ok(None);
+    let push = match owner.get::<_, Option<Function>>("_onSocketData")? {
+        Some(receive) => receive,
+        None => match owner.get::<_, Value>("push")?.into_function() {
+            Some(push) => push,
+            None => return Ok(None),
+        },
     };
     let payload = Buffer(chunk.to_vec()).into_js(ctx)?;
     Ok(Some(push.call((This(owner.clone()), payload))?))

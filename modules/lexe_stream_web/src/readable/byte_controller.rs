@@ -45,7 +45,6 @@ use crate::{
 #[rquickjs::class]
 pub struct ReadableByteStreamController<'js> {
     auto_allocate_chunk_size: Option<usize>,
-    #[qjs(get)]
     byob_request: Option<Class<'js, ReadableStreamBYOBRequest<'js>>>,
     cancel_algorithm: Option<CancelAlgorithm<'js>>,
     close_requested: bool,
@@ -1631,7 +1630,7 @@ impl<'js> ReadableByteStreamController<'js> {
     }
 
     // readonly attribute unrestricted double? desiredSize;
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn byob_request(
         ctx: Ctx<'js>,
         controller: This<OwnedBorrowMut<'js, Self>>,
@@ -1642,7 +1641,7 @@ impl<'js> ReadableByteStreamController<'js> {
     }
 
     // readonly attribute unrestricted double? desiredSize;
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn desired_size(&self) -> Null<f64> {
         let stream = OwnedBorrow::from_class(self.stream.clone());
         self.readable_byte_stream_controller_get_desired_size(&stream)
@@ -1896,7 +1895,7 @@ impl<'js> ReadableStreamBYOBRequest<'js> {
         Err(Exception::throw_type(&ctx, "Illegal constructor"))
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn view(&self) -> Null<ViewBytes<'js>> {
         Null(self.view.clone())
     }

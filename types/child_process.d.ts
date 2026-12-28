@@ -1,9 +1,6 @@
 declare module "child_process" {
   import { EventEmitter } from "events";
-  import {
-    DefaultReadableStream as Readable,
-    DefaultWritableStream as Writable,
-  } from "stream";
+  import { Readable, Writable } from "stream";
 
   /**
    * Instances of the `ChildProcess` represent spawned child processes.

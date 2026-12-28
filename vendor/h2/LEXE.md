@@ -13,6 +13,9 @@ Keep the MIT license and review these changes on each upgrade.
   first response HEADERS, without using a concurrent stream slot early.
 * Allow a client to skip unused odd stream IDs, without allowing reuse.
 * Expose explicit GOAWAY frames with last stream ID, reason and debug data.
+* Allow Lexe to queue multiple SETTINGS updates and apply acknowledged
+  receive windows in order. The ordinary h2 setters retain their single
+  outstanding frame limit. Lexe enforces `maxOutstandingSettings`.
 * Support optional HEADERS and DATA padding. Account for the pad length and
   bytes in both flow-control windows, without consuming user data or credit
   already allocated to a different stream.

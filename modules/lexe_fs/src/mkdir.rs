@@ -111,6 +111,7 @@ impl Mkdir {
 }
 
 async fn mkdir_async<'js>(ctx: Ctx<'js>, op: Mkdir) -> Result<Value<'js>> {
+    let _event = crate::trace::request("mkdir");
     let (op, result) = tokio::task::spawn_blocking(move || {
         let result = op.create();
         (op, result)
@@ -143,6 +144,7 @@ pub fn mkdir_sync<'js>(
     path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let _event = crate::trace::sync("fs.sync.mkdir");
     let op = Mkdir::parse(&ctx, path, options)?;
     op.finish(&ctx, op.create())
 }
@@ -189,6 +191,7 @@ async fn temp_async<'js>(
     prefix: String,
     opts: realpath::RealpathOptions,
 ) -> Result<Value<'js>> {
+    let _event = crate::trace::request("mkdtemp");
     let base = prefix.clone();
     let path = tokio::task::spawn_blocking(move || create_temp(&base))
         .await
@@ -222,6 +225,7 @@ pub fn mkdtemp_sync<'js>(
     prefix: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let _event = crate::trace::sync("fs.sync.mkdtemp");
     let prefix = temp_prefix(&ctx, prefix)?;
     let opts = realpath::parse_options(&ctx, options.0)?;
     let path = create_temp(&prefix).map_err(|e| throw_fs_error(&ctx, e, "mkdtemp", &prefix))?;

@@ -53,6 +53,14 @@ static PENDING_SIGNALS: LazyLock<Mutex<VecDeque<String>>> =
 /// Wakes the drain loop out of `Vm::idle` so a queued signal is dispatched.
 static SIGNAL_WAKE: LazyLock<Arc<Notify>> = LazyLock::new(|| Arc::new(Notify::new()));
 
+// Ordinary Unix signals coalesce. Preserve separate diagnostic requests
+// issued by the process itself, dispatching via the normal signal listeners.
+#[cfg(all(unix, feature = "base"))]
+pub fn queue_snapshot_signal() {
+    PENDING_SIGNALS.lock().unwrap().push_back("SIGUSR2".into());
+    SIGNAL_WAKE.notify_one();
+}
+
 /// Notified whenever an OS signal is queued. Permits are retained, so a signal
 /// that arrives between loop turns is not lost.
 pub fn wake_handle() -> Arc<Notify> {
@@ -106,11 +114,7 @@ pub async fn install(
                 let names = listeners.read().unwrap();
                 names.contains(&name) || names.contains("signal")
             };
-            #[cfg(feature = "base")]
-            let snapshot = name == "SIGUSR2" && crate::diagnostics_cli::snapshot_signal();
-            #[cfg(not(feature = "base"))]
-            let snapshot = false;
-            if !handled && !ignored_by_default(&name) && !snapshot {
+            if !handled && !ignored_by_default(&name) {
                 lexe_process::lifecycle::terminate_by_default(&name);
             }
             PENDING_SIGNALS.lock().unwrap().push_back(name);

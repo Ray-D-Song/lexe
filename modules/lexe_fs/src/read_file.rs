@@ -119,7 +119,9 @@ async fn read_chunks<'js>(
 ) -> Result<Vec<u8>> {
     const CHUNK: u64 = 512 * 1024;
     check_abort(ctx, signal)?;
+    let meta = crate::trace::request("fstat");
     let size = file.metadata().await.map_or(0, |meta| meta.len());
+    drop(meta);
     check_size(ctx, size)?;
     // The cursor may be near EOF, or the file may be a pipe with no known size.
     let mut bytes = Vec::with_capacity((size.min(8 * 1024 * 1024) + 1) as usize);
@@ -128,6 +130,7 @@ async fn read_chunks<'js>(
         if let Some(req) = request {
             req.advance("FSREQCALLBACK")?;
         }
+        let _read = crate::trace::request("read");
         let n = (&mut *file)
             .take(CHUNK)
             .read_to_end(&mut bytes)
@@ -206,6 +209,7 @@ async fn execute_read<'js>(
     check_abort(&ctx, signal)?;
     let bytes = match target {
         FileTarget::Fd(fd) => {
+            let _event = crate::trace::request("read");
             fd.blocking(&ctx, "read", |mut file| {
                 let mut buf = Vec::new();
                 file.read_to_end(&mut buf)?;
@@ -215,10 +219,12 @@ async fn execute_read<'js>(
         },
         FileTarget::Path(path) => {
             let options = open_options(&ctx, &path, &options)?;
+            let open = crate::trace::request("open");
             let mut file = fs::OpenOptions::from(options)
                 .open(&path)
                 .await
                 .map_err(|err| throw_fs_error(&ctx, err, "open", &path.to_string_lossy()))?;
+            drop(open);
             // Opening, fstat, each bounded read, and closing are separate
             // requests. A caller-owned descriptor is never closed here.
             if let Some(req) = request.as_mut() {
@@ -233,10 +239,14 @@ async fn execute_read<'js>(
                     None
                 };
                 req.advance("FSREQCALLBACK")?;
+                let _close = crate::trace::request("close");
                 drop(file);
                 if let Some(error) = error {
                     return Err(ctx.throw(error));
                 }
+            } else {
+                let _close = crate::trace::request("close");
+                drop(file);
             }
             result?
         },
@@ -253,19 +263,43 @@ pub fn read_file_sync<'js>(
 ) -> Result<Value<'js>> {
     let bytes = match parse_file_target(&ctx, path, "read")? {
         FileTarget::Fd(fd) => fd.with(&ctx, "read", |entry| {
+            let _read = crate::trace::sync("fs.sync.read");
             let mut buf = Vec::new();
             (&entry.file).read_to_end(&mut buf)?;
             Ok(buf)
         })?,
         FileTarget::Path(path) => {
+            let open = crate::trace::sync("fs.sync.open");
             let mut file = open_options(&ctx, &path, &options)?
                 .open(&path)
-                .map_err(|err| throw_fs_error(&ctx, err, "open", &path.to_string_lossy()))?;
+                .map_err(|err| {
+                    crate::errors::sync_error(
+                        &ctx,
+                        err,
+                        "open",
+                        &path.to_string_lossy(),
+                        "readFileSync",
+                    )
+                })?;
+            drop(open);
+            let meta = crate::trace::sync("fs.sync.fstat");
             let size = file.metadata().map_or(0, |meta| meta.len());
+            drop(meta);
             check_size(&ctx, size)?;
             let mut buf = Vec::with_capacity(size.min(8 * 1024 * 1024) as usize);
-            file.read_to_end(&mut buf)
-                .map_err(|err| throw_fs_error(&ctx, err, "read", &path.to_string_lossy()))?;
+            let read = crate::trace::sync("fs.sync.read");
+            file.read_to_end(&mut buf).map_err(|err| {
+                crate::errors::sync_error(
+                    &ctx,
+                    err,
+                    "read",
+                    &path.to_string_lossy(),
+                    "readFileSync",
+                )
+            })?;
+            drop(read);
+            let _close = crate::trace::sync("fs.sync.close");
+            drop(file);
             buf
         },
     };

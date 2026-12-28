@@ -29,8 +29,8 @@ use p521::{
 };
 use pkcs8::DecodePrivateKey;
 use rquickjs::{
-    atom::PredefinedAtom, class::Trace, function::Opt, prelude::This, ArrayBuffer, Class, Ctx,
-    Exception, FromJs, Function, IntoJs, JsLifetime, Null, Object, Result, Value,
+    class::Trace, function::Opt, prelude::This, ArrayBuffer, Class, Ctx, Exception, FromJs,
+    Function, IntoJs, JsLifetime, Null, Object, Result, Value,
 };
 use rsa::{
     pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey},
@@ -47,7 +47,7 @@ use crate::{
     key_object::KeyCurve,
     key_object::{
         ec_coord_len, encode_bytes_to_output, normalize_ec_point, optional_encoding,
-        parse_ec_curve_name, parse_private_key_value, parse_public_key_value,
+        parse_ec_curve_name, parse_private_key_value, parse_public_key_value, throw_code_error,
         value_to_bytes_with_encoding, KeyMaterial, KeyObject,
     },
     provider::{CryptoProvider, SimpleDigest},
@@ -192,7 +192,7 @@ pub fn hkdf<'js>(
     let params = parse_hkdf(&ctx, digest, ikm, salt, info, keylen)?;
     let request = lexe_async_hooks::NativeRequest::new(&ctx, "HKDFREQUEST")?;
     ctx.clone().spawn_exit(async move {
-        let derived = tokio::task::spawn_blocking(move || params.derive())
+        let derived = lexe_utils::trace_events::spawn_blocking("crypto", move || params.derive())
             .await
             .map_err(|e| e.to_string())
             .and_then(|v| v.map_err(|e| e.to_string()));
@@ -227,18 +227,20 @@ impl EcPointFormat {
         if v.is_undefined() || v.is_null() {
             return Ok(Self::Uncompressed);
         }
-        let s = v
-            .as_string()
-            .ok_or_else(|| Exception::throw_type(ctx, "format must be a string"))?
-            .to_string()?;
-        match s.as_str() {
-            "uncompressed" => Ok(Self::Uncompressed),
-            "compressed" => Ok(Self::Compressed),
-            "hybrid" => Ok(Self::Hybrid),
-            other => Err(Exception::throw_type(
+        let text: String = ctx
+            .globals()
+            .get::<_, Function>("String")?
+            .call((v.clone(),))?;
+        match (v.is_string(), text.as_str()) {
+            (true, "uncompressed") => Ok(Self::Uncompressed),
+            (true, "compressed") => Ok(Self::Compressed),
+            (true, "hybrid") => Ok(Self::Hybrid),
+            _ => throw_code_error(
                 ctx,
-                &format!("Invalid ECDH point format: {other}"),
-            )),
+                "TypeError",
+                "ERR_CRYPTO_ECDH_INVALID_FORMAT",
+                &format!("Invalid ECDH format: {text}"),
+            ),
         }
     }
 }
@@ -250,6 +252,7 @@ pub struct ECDH {
     curve: KeyCurve,
     private_scalar: Option<Vec<u8>>,
     public_uncompressed: Option<Vec<u8>>,
+    matching_pair: bool,
 }
 
 impl ECDH {
@@ -334,11 +337,6 @@ impl ECDH {
         Err(Exception::throw_type(&ctx, "Illegal constructor"))
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
-        "ECDH"
-    }
-
     #[qjs(rename = "generateKeys")]
     pub fn generate_keys<'js>(
         &mut self,
@@ -386,6 +384,7 @@ impl ECDH {
         let formatted = Self::format_point(self.curve, &pub_uncompressed, fmt).or_throw(&ctx)?;
         self.private_scalar = Some(priv_bytes);
         self.public_uncompressed = Some(pub_uncompressed);
+        self.matching_pair = true;
         encode_bytes_to_output(&ctx, formatted, enc.as_deref())
     }
 
@@ -399,7 +398,12 @@ impl ECDH {
         let enc = optional_encoding(&ctx, encoding.0)?;
         let fmt = EcPointFormat::from_opt(&ctx, format.0)?;
         let Some(ref pub_uncompressed) = self.public_uncompressed else {
-            return Err(Exception::throw_message(&ctx, "Failed to convert key"));
+            return throw_code_error(
+                &ctx,
+                "Error",
+                "ERR_CRYPTO_OPERATION_FAILED",
+                "Failed to get ECDH public key",
+            );
         };
         let formatted = Self::format_point(self.curve, pub_uncompressed, fmt).or_throw(&ctx)?;
         encode_bytes_to_output(&ctx, formatted, enc.as_deref())
@@ -413,7 +417,12 @@ impl ECDH {
     ) -> Result<Value<'js>> {
         let enc = optional_encoding(&ctx, encoding.0)?;
         let Some(ref priv_bytes) = self.private_scalar else {
-            return Err(Exception::throw_message(&ctx, "Failed to convert key"));
+            return throw_code_error(
+                &ctx,
+                "Error",
+                "ERR_CRYPTO_OPERATION_FAILED",
+                "Failed to get ECDH private key",
+            );
         };
         encode_bytes_to_output(&ctx, priv_bytes.clone(), enc.as_deref())
     }
@@ -429,10 +438,46 @@ impl ECDH {
         let raw = value_to_bytes_with_encoding(&ctx, &private_key, enc.as_deref(), "privateKey")?;
         {
             let mut inner = this.0.borrow_mut();
-            let (scalar, pub_bytes) =
-                Self::derive_pub_from_scalar(inner.curve, &raw).or_throw(&ctx)?;
+            let Ok((scalar, pub_bytes)) = Self::derive_pub_from_scalar(inner.curve, &raw) else {
+                return throw_code_error(
+                    &ctx,
+                    "RangeError",
+                    "ERR_CRYPTO_INVALID_KEYTYPE",
+                    "Private key is not valid for specified curve.",
+                );
+            };
             inner.private_scalar = Some(scalar);
             inner.public_uncompressed = Some(pub_bytes);
+            inner.matching_pair = true;
+        }
+        Ok(this.0)
+    }
+
+    #[qjs(rename = "setPublicKey")]
+    pub fn set_public_key<'js>(
+        this: This<Class<'js, Self>>,
+        ctx: Ctx<'js>,
+        public_key: Value<'js>,
+        encoding: Opt<Value<'js>>,
+    ) -> Result<Class<'js, Self>> {
+        let enc = optional_encoding(&ctx, encoding.0)?;
+        let raw = value_to_bytes_with_encoding(&ctx, &public_key, enc.as_deref(), "publicKey")?;
+        let curve = this.0.try_borrow()?.curve;
+        // Validate before modifying either half of the existing pair.
+        let Ok(point) = normalize_ec_point(curve, &raw) else {
+            return throw_code_error(
+                &ctx,
+                "Error",
+                "ERR_CRYPTO_OPERATION_FAILED",
+                "Failed to convert Buffer to EC_POINT",
+            );
+        };
+        {
+            let mut inner = this.0.try_borrow_mut()?;
+            inner.matching_pair = inner.private_scalar.as_deref().is_some_and(|secret| {
+                Self::derive_pub_from_scalar(curve, secret).is_ok_and(|(_, public)| point == public)
+            });
+            inner.public_uncompressed = Some(point);
         }
         Ok(this.0)
     }
@@ -447,11 +492,13 @@ impl ECDH {
     ) -> Result<Value<'js>> {
         let in_enc = optional_encoding(&ctx, input_encoding.0)?;
         let out_enc = optional_encoding(&ctx, output_encoding.0)?;
-        let Some(ref priv_bytes) = self.private_scalar else {
-            return Err(Exception::throw_message(
+        let Some(priv_bytes) = self.private_scalar.as_ref().filter(|_| self.matching_pair) else {
+            return throw_code_error(
                 &ctx,
-                "Both private and public keys must be set",
-            ));
+                "RangeError",
+                "ERR_CRYPTO_INVALID_KEYPAIR",
+                "Invalid key pair",
+            );
         };
         let peer_raw = value_to_bytes_with_encoding(
             &ctx,
@@ -459,7 +506,14 @@ impl ECDH {
             in_enc.as_deref(),
             "otherPublicKey",
         )?;
-        let peer_sec1 = normalize_ec_point(self.curve, &peer_raw).or_throw(&ctx)?;
+        let Ok(peer_sec1) = normalize_ec_point(self.curve, &peer_raw) else {
+            return throw_code_error(
+                &ctx,
+                "Error",
+                "ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY",
+                "Public key is not valid for specified curve",
+            );
+        };
         let shared = match self.curve {
             KeyCurve::P256 => {
                 let sk = P256Secret::from_slice(priv_bytes).or_throw(&ctx)?;
@@ -524,6 +578,7 @@ pub fn create_ecdh<'js>(ctx: Ctx<'js>, curve_name: String) -> Result<Class<'js, 
             curve,
             private_scalar: None,
             public_uncompressed: None,
+            matching_pair: false,
         },
     )
 }
@@ -541,7 +596,7 @@ pub fn diffie_hellman<'js>(
     };
     let request = lexe_async_hooks::NativeRequest::new(&ctx, "DERIVEBITSREQUEST")?;
     ctx.clone().spawn_exit(async move {
-        let result = tokio::task::spawn_blocking(derive)
+        let result = lexe_utils::trace_events::spawn_blocking("crypto", derive)
             .await
             .map_err(|e| e.to_string())
             .and_then(|v| v);

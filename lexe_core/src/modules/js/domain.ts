@@ -9,7 +9,7 @@ export let _stack: Domain[] = [];
 
 function setStack(next: Domain[], empty: null | undefined = undefined) {
   _stack = next;
-  active = next.at(-1) ?? empty;
+  api.active = active = next.at(-1) ?? empty;
 }
 
 function associate(target: any, domain: Domain | null) {
@@ -50,10 +50,10 @@ export class Domain extends EventEmitter {
   }
 
   run<T>(callback: (...args: any[]) => T, ...args: any[]): T {
-    return this.invoke(callback, this, args);
+    return this.#invoke(callback, this, args);
   }
 
-  private invoke(callback: Function, receiver: any, args: any[]) {
+  #invoke(callback: Function, receiver: any, args: any[]) {
     this.enter();
     try {
       const result = Reflect.apply(callback, receiver, args);
@@ -70,7 +70,7 @@ export class Domain extends EventEmitter {
   bind(callback: Function) {
     const domain = this;
     function bound(this: any, ...args: any[]) {
-      return domain.invoke(callback, this, args);
+      return domain.#invoke(callback, this, args);
     }
     associate(bound, domain);
     return bound;
@@ -84,7 +84,7 @@ export class Domain extends EventEmitter {
         if (Object.isExtensible(error)) (error as any).domainBound = callback;
         domain.emit("error", error);
       } else {
-        return domain.invoke(callback, this, args);
+        return domain.#invoke(callback, this, args);
       }
     };
   }
@@ -116,9 +116,16 @@ export class Domain extends EventEmitter {
     setStack(original.slice(0, end), null);
     this.emit("error", error);
     _stack = original;
-    active = outer;
+    api.active = active = outer;
     return false;
   }
+}
+
+Object.defineProperty(Domain.prototype, "members", {
+  value: undefined, enumerable: true, configurable: true, writable: true,
+});
+for (const name of ["add", "bind", "enter", "exit", "intercept", "remove", "run"]) {
+  Object.defineProperty(Domain.prototype, name, { enumerable: true });
 }
 
 export function create() {
@@ -172,7 +179,7 @@ Object.defineProperty(process, "domain", {
     return active;
   },
   set(value) {
-    active = value;
+    api.active = active = value;
   },
 });
 (EventEmitter as any).usingDomains = true;
@@ -199,14 +206,13 @@ const hook = createHook({
   },
 });
 
-export default {
+const api = {
   Domain,
   create,
   createDomain,
-  get active() {
-    return active;
-  },
+  active: active as Domain | null | undefined,
   get _stack() {
     return _stack;
   },
 };
+export default api;

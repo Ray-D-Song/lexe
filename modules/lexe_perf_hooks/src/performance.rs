@@ -48,7 +48,7 @@ impl<'js> Performance<'js> {
         }
     }
 
-    #[qjs(get)]
+    #[qjs(get, configurable, enumerable)]
     fn time_origin() -> f64 {
         let time_origin = time::origin_nanos() as f64;
 

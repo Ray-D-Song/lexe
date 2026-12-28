@@ -1,6 +1,6 @@
 // The public Node stream APIs share the same incremental native contexts
 // as the direct update/digest and update/final APIs.
-(function installCrypto(crypto, validators) {
+(function installCrypto(crypto, validators, keyTypes) {
   "use strict";
   const { invalidType, coded, outOfRange, validateFunction, received } = validators;
   const bytes = "of type string or an instance of Buffer, TypedArray, or DataView";
@@ -198,15 +198,101 @@
     }
     if (enabled) throw coded(Error, "ERR_CRYPTO_UNSUPPORTED_OPERATION", "fips mode not supported");
   };
-  Object.defineProperty(crypto, "fips", {
+  for (const name of ["webcrypto", "subtle", "getRandomValues"]) {
+    const value = crypto[name];
+    Object.defineProperty(crypto, name, { enumerable: true, configurable: false, get() { return value; } });
+  }
+  const random = crypto.randomBytes;
+  for (const name of ["prng", "rng", "pseudoRandomBytes"]) {
+    function set(value) {
+      Object.defineProperty(this, name, { value, writable: true, configurable: true, enumerable: false });
+    }
+    Object.defineProperty(crypto, name, {
+      enumerable: false, configurable: true,
+      get() {
+        const value = process.execArgv.includes("--pending-deprecation")
+          ? require("node:util").deprecate(random, "crypto." + name + " is deprecated.", "DEP0115")
+          : random;
+        set.call(this, value);
+        return value;
+      },
+      set,
+    });
+  }
+
+  // The effective cipher list is a per-module override. Reading or
+  // assigning it materializes an ordinary writable property.
+  const { constants } = crypto;
+  const defaultList = constants.defaultCipherList;
+  function setCipherList(value) {
+    Object.defineProperty(this, "defaultCipherList", {
+      value, enumerable: true, configurable: true, writable: true,
+    });
+  }
+  Object.defineProperty(constants, "defaultCipherList", {
     enumerable: true,
     configurable: true,
+    get() { setCipherList.call(this, defaultList); return defaultList; },
+    set: setCipherList,
+  });
+
+  Object.defineProperty(crypto, "fips", {
+    enumerable: false,
+    configurable: false,
     get: crypto.getFips,
     set: crypto.setFips,
   });
 
   // Only full providers expose the remaining classic APIs.
   if (!crypto.hkdf) return;
+
+  crypto.setEngine = function setEngine(id, flags) {
+    string("id", id);
+    if (flags && typeof flags !== "number") throw invalidType("flags", "of type number", flags);
+    // The crypto provider is selected at build time. Never report a
+    // successful switch to an engine this build cannot load.
+    throw coded(Error, "ERR_CRYPTO_CUSTOM_ENGINE_NOT_SUPPORTED", "Custom engines are not supported");
+  };
+
+  const certificate = crypto.X509Certificate.prototype;
+  const issuer = Symbol.for("lexe.x509.issuer");
+  Object.defineProperty(certificate, "issuerCertificate", {
+    configurable: true,
+    get() { return this[issuer]; },
+  });
+  for (const [method, name] of [["checkHost", "name"], ["checkEmail", "email"], ["checkIP", "ip"]]) {
+    const check = certificate[method];
+    certificate[method] = function (input, options = {}) {
+      string(name, input);
+      object("options", options);
+      const { subject = "default" } = options;
+      const flags = { __proto__: null, subject };
+      string("options.subject", flags.subject);
+      if (!["default", "always", "never"].includes(flags.subject)) throw invalidValue("options.subject", flags.subject);
+      for (const key of ["wildcards", "partialWildcards", "multiLabelWildcards", "singleLabelSubdomains"]) {
+        flags[key] = options[key];
+        if (flags[key] !== undefined && typeof flags[key] !== "boolean")
+          throw invalidType("options." + key, "of type boolean", flags[key]);
+      }
+      if (input.includes("\0")) throw invalidValue(name, input);
+      return check.call(this, input, method === "checkEmail" ? flags.subject : flags);
+    };
+  }
+  const { checkIssued, checkPrivateKey, verify: verifyCertificate } = certificate;
+  const X509Certificate = crypto.X509Certificate;
+  certificate.checkIssued = function checkIssuer(other) {
+    if (!(other instanceof X509Certificate)) throw invalidType("otherCert", "an instance of X509Certificate", other);
+    return checkIssued.call(this, other);
+  };
+  certificate.checkPrivateKey = function checkKey(key) {
+    if (!(key instanceof KeyObject)) throw invalidType("pkey", "an instance of KeyObject", key);
+    return checkPrivateKey.call(this, key);
+  };
+  certificate.verify = function verify(key) {
+    if (!(key instanceof KeyObject)) throw invalidType("pkey", "an instance of KeyObject", key);
+    if (key.type !== "public") throw invalidValue("pkey", key);
+    return verifyCertificate.call(this, key);
+  };
 
   const { hkdf, hkdfSync, pbkdf2, pbkdf2Sync, scrypt, scryptSync, generateKey, generateKeySync } = crypto;
   const byteSource = (name, value) => {
@@ -396,11 +482,23 @@
     return createDiffieHellman(sizeOrKey, encoding, generator, genEncoding);
   }
   const group = (name) => createDiffieHellmanGroup(string("name", name).toLowerCase());
-  crypto.createDiffieHellman = callable("DiffieHellman", dh);
-  crypto.createDiffieHellmanGroup = crypto.getDiffieHellman = callable("DiffieHellmanGroup", group);
-  crypto.createECDH = callable("ECDH", (curve) => createECDH(string("curve", curve)));
+  callable("DiffieHellman", dh);
+  callable("DiffieHellmanGroup", group);
+  const ecdh = (curve) => createECDH(string("curve", curve));
+  callable("ECDH", ecdh);
+  crypto.createDiffieHellman = function createDiffieHellman(...args) { return dh(...args); };
+  crypto.createDiffieHellmanGroup = crypto.getDiffieHellman = function getDiffieHellman(name) { return group(name); };
+  crypto.createECDH = function createECDH(curve) { return ecdh(curve); };
+  for (const ctor of [crypto.DiffieHellman, crypto.DiffieHellmanGroup, crypto.ECDH, crypto.Sign, crypto.Verify]) {
+    const proto = ctor.prototype;
+    for (const key of Object.getOwnPropertyNames(proto)) {
+      if (key !== "constructor" && typeof Object.getOwnPropertyDescriptor(proto, key).value === "function")
+        Object.defineProperty(proto, key, { enumerable: true });
+    }
+  }
   Object.defineProperty(crypto.ECDH, "convertKey", {
     configurable: true,
+    enumerable: true,
     writable: true,
     value(key, curve, inputEncoding, outputEncoding, format) {
       byteSource("key", key);
@@ -442,6 +540,22 @@
     return getCipherInfo(nameOrNid, { keyLength, ivLength });
   };
 
+  function uintOption(options, key) {
+    const n = options?.[key];
+    if (n == null) return undefined;
+    if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) {
+      throw coded(TypeError, "ERR_INVALID_ARG_VALUE",
+        `The property 'options.${key}' is invalid. Received ${require("node:util").inspect(n)}`);
+    }
+    return n;
+  }
+  function invalidState(operation) {
+    return coded(Error, "ERR_CRYPTO_INVALID_STATE", `Invalid state for operation ${operation}`);
+  }
+  function checkMessageLength(state, length) {
+    if (length > state.maxLength)
+      throw coded(RangeError, "ERR_CRYPTO_INVALID_MESSAGELEN", "Invalid message length");
+  }
   function cipherError(err) {
     switch (err.message) {
       case "Invalid key length":
@@ -461,7 +575,7 @@
       }
     }
     if (err.message?.startsWith("Unknown cipher:")) return coded(Error, "ERR_CRYPTO_UNKNOWN_CIPHER", "Unknown cipher");
-    if (err.message?.startsWith("Invalid authentication tag length"))
+    if (err.message?.startsWith("Invalid authentication tag length") || err.message?.startsWith("authTagLength required"))
       return coded(TypeError, "ERR_CRYPTO_INVALID_AUTH_TAG", err.message);
     return err;
   }
@@ -479,13 +593,18 @@
       input("data", data);
       const decode = decoder(state, outputEncoding);
       if (typeof data === "string") data = Buffer.from(data, inputEncoding === "buffer" ? undefined : inputEncoding);
+      checkMessageLength(state, state.processed + data.byteLength);
       const result = state.ctx.update(data);
+      state.updated = true;
       state.processed += data.byteLength;
       return decode ? decode.write(result) : result;
     },
     final(outputEncoding) {
       const state = streams.get(this);
-      const decode = decoder(state, outputEncoding);
+      if (state.finalized) throw invalidState("final");
+      state.finalized = true;
+      if (state.ccm && !state.updated && state.encrypt)
+        throw coded(Error, "ERR_OSSL_TAG_NOT_SET", "error:1C800077:Provider routines::tag not set");
       if (state.length !== undefined && state.processed !== state.length)
         throw new Error("Unsupported state or unable to authenticate data");
       let result;
@@ -494,6 +613,9 @@
       } catch (err) {
         throw cipherError(err);
       }
+      // Finish authentication before choosing an output decoder. A bad
+      // tag must never be masked by a change in the encoding argument.
+      const decode = decoder(state, outputEncoding);
       return decode ? decode.end(result) : result;
     },
     setAutoPadding(autoPadding = true) {
@@ -503,14 +625,21 @@
     setAAD(aad, options) {
       const state = streams.get(this);
       byteSource("buffer", aad);
-      const length = options?.plaintextLength;
-      if (length !== undefined) integer("options.plaintextLength", length, 0, maxInt);
+      const length = uintOption(options, "plaintextLength");
+      if (state.finalized) throw invalidState("setAAD");
       if (state.ccm) {
         if (length === undefined)
           throw coded(TypeError, "ERR_MISSING_ARGS", "options.plaintextLength required for CCM mode with AAD");
-        state.length = length;
+        checkMessageLength(state, length);
       }
-      state.ctx.setAAD(typeof aad === "string" ? Buffer.from(aad, options?.encoding) : aad);
+      if (typeof aad === "string") aad = Buffer.from(aad, options?.encoding);
+      try {
+        state.ctx.setAAD(aad);
+      } catch (err) {
+        if (/^Invalid state|^setAAD /.test(err.message)) throw invalidState("setAAD");
+        throw err;
+      }
+      if (state.ccm) state.length = length;
       return this;
     },
     _transform(data, encoding, callback) {
@@ -540,18 +669,20 @@
       key = secret(key, encoding);
       if (iv !== null) byteSource("iv", iv);
       if (typeof iv === "string") iv = Buffer.from(iv, encoding);
-      const authTagLength = options?.authTagLength;
-      if (authTagLength !== undefined) integer("options.authTagLength", authTagLength);
+      const authTagLength = uintOption(options, "authTagLength");
       let ctx;
       try {
         ctx = create(cipher, key, iv, { authTagLength });
       } catch (err) {
         throw cipherError(err);
       }
+      const ccm = /-ccm$/i.test(cipher);
       return initialize(self, {
         ctx,
         options,
-        ccm: /-ccm$/i.test(cipher),
+        ccm,
+        encrypt: name === "Cipheriv",
+        maxLength: ccm ? 2 ** (8 * (15 - iv.byteLength)) - 1 : Infinity,
         processed: 0,
         implicitGcm: authTagLength === undefined && /-gcm$/i.test(cipher),
       });
@@ -569,14 +700,21 @@
   installCipher("Cipheriv", "createCipheriv");
   installCipher("Decipheriv", "createDecipheriv");
   crypto.Cipheriv.prototype.getAuthTag = function getAuthTag() {
-    return streams.get(this).ctx.getAuthTag();
+    try {
+      return streams.get(this).ctx.getAuthTag();
+    } catch (err) {
+      if (/^Invalid state|^getAuthTag /.test(err.message)) throw invalidState("getAuthTag");
+      throw err;
+    }
   };
   crypto.Decipheriv.prototype.setAuthTag = function setAuthTag(tag, encoding) {
     const state = streams.get(this);
     byteSource("buffer", tag);
     if (typeof tag === "string") tag = Buffer.from(tag, encoding);
+    if (state.finalized || state.tagSet) throw invalidState("setAuthTag");
     try {
       state.ctx.setAuthTag(tag);
+      state.tagSet = true;
     } catch (err) {
       throw cipherError(err);
     }
@@ -593,7 +731,8 @@
   };
 
   const { KeyObject, createPrivateKey, createPublicKey, createSecretKey } = crypto;
-  const { equals, export: exportKey, toCryptoKey } = KeyObject.prototype;
+  const { equals } = KeyObject.prototype;
+  const { export: exportKey, toCryptoKey } = keyTypes.secret;
   const invalidOption = (name, value) =>
     coded(
       TypeError,
@@ -617,11 +756,11 @@
     if (!(other instanceof KeyObject)) throw invalidType("otherKeyObject", "an instance of KeyObject", other);
     return equals.call(this, other);
   };
-  KeyObject.prototype.export = function serialize(options) {
+  keyTypes.secret.export = keyTypes.private.export = keyTypes.public.export = function serialize(options) {
     if (this.type !== "secret" || options !== undefined) object("options", options);
     return options === undefined ? exportKey.call(this) : exportKey.call(this, options);
   };
-  KeyObject.prototype.toCryptoKey = function convert(algorithm, extractable, usages) {
+  keyTypes.secret.toCryptoKey = keyTypes.asymmetric.toCryptoKey = function convert(algorithm, extractable, usages) {
     const name = (typeof algorithm === "string" ? algorithm : algorithm?.name)?.toUpperCase();
     if (name === "HKDF" || name === "PBKDF2") {
       if (extractable) throw new DOMException(name + " keys are not extractable", "SyntaxError");

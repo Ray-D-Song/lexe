@@ -26,13 +26,13 @@ impl<'js> ByteLengthQueuingStrategy<'js> {
 
     // readonly attribute Function size;
     // size is an attribute, not a method, so this function is not itself the size function, but instead returns one
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub(crate) fn size(&self) -> Class<'js, NativeSizeFunction> {
         self.size.clone()
     }
 
     // readonly attribute unrestricted double highWaterMark;
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub(crate) fn high_water_mark(&self) -> f64 {
         self.high_water_mark
     }

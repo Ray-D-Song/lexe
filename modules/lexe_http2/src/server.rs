@@ -113,12 +113,6 @@ impl<'js> ServerHttp2Session<'js> {
             },
         )
     }
-
-    pub fn define_module(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<()> {
-        Class::<Self>::define(obj)?;
-        Self::add_event_emitter_prototype(ctx)?;
-        Ok(())
-    }
 }
 
 #[rquickjs::methods(rename_all = "camelCase")]
@@ -925,7 +919,7 @@ where
         if let Some(window) = control.target_change() {
             connection.set_target_window_size(window);
         }
-        control.submit(|window| connection.set_initial_window_size(window));
+        control.submit(|window| connection.queue_initial_window_size(window));
         tokio::select! {
             // A close requested by a response callback must enqueue GOAWAY
             // before the connection flushes the last response.
@@ -937,7 +931,7 @@ where
                 } else {
                     std::future::pending::<()>().await;
                 }
-            }, if srv_close_rx.is_some() && !graceful_closing => {
+            }, if srv_close_rx.is_some() && !graceful_closing && !control.settings_queued() => {
                 graceful_closing = true;
                 // Preserve in-flight responses. An idle connection only needs
                 // the final GOAWAY. Starting h2's two-stage shutdown here
@@ -1526,10 +1520,6 @@ pub struct Http2Module;
 
 impl ModuleDef for Http2Module {
     fn declare(declare: &Declarations) -> Result<()> {
-        declare.declare(stringify!(Http2Server))?;
-        declare.declare(stringify!(Http2Stream))?;
-        declare.declare(stringify!(ClientHttp2Session))?;
-        declare.declare(stringify!(ServerHttp2Session))?;
         declare.declare("Http2ServerRequest")?;
         declare.declare("Http2ServerResponse")?;
         declare.declare("createServer")?;
@@ -1548,11 +1538,12 @@ impl ModuleDef for Http2Module {
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
         lexe_utils::module::export_default(ctx, exports, |default| {
             lexe_buffer::init(ctx)?;
-            Class::<Http2Server>::define(default)?;
-            Http2Server::add_event_emitter_prototype(ctx)?;
-            Class::<Http2Stream>::define(default)?;
-            crate::client::ClientHttp2Session::define_module(ctx, default)?;
-            ServerHttp2Session::define_module(ctx, default)?;
+            // Session, stream and server objects are obtained through
+            // factories. Their native bindings are private to this module.
+            Class::<Http2Server>::create_constructor(ctx)?;
+            Http2Server::inherit_event_emitter(ctx)?;
+            crate::client::ClientHttp2Session::add_event_emitter_prototype(ctx)?;
+            ServerHttp2Session::add_event_emitter_prototype(ctx)?;
             crate::compat::init_compat_classes(ctx, default)?;
 
             default.set("createServer", Func::from(create_server))?;

@@ -310,11 +310,6 @@ async fn schedule_signals(vm: &Vm) -> Result<bool, Box<dyn std::error::Error + S
             let handled = vm
                 .ctx
                 .with(|ctx| {
-                    #[cfg(feature = "base")]
-                    if name == "SIGUSR2" && crate::diagnostics_cli::snapshot_signal() {
-                        crate::diagnostics_cli::snapshot(&ctx);
-                        return true;
-                    }
                     emit_os_signal(&ctx, &name).unwrap_or_else(|err| {
                         report_signal_error(&ctx, err);
                         true

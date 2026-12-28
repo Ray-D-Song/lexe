@@ -59,6 +59,47 @@ pub fn json_parse<'js, T: Into<Vec<u8>>>(ctx: &Ctx<'js>, json: T) -> Result<Valu
     let tape = match simd_json::to_tape(&mut json) {
         Ok(tape) => tape,
         Err(err) => {
+            // A malformed object key or a leading zero can be diagnosed
+            // unambiguously from the untouched ASCII prefix. Avoid printing
+            // document contents for these common failures.
+            let ws = |c: &u8| matches!(*c, b' ' | b'\r' | b'\n' | b'\t');
+            let start = json.iter().position(|c| !ws(c)).unwrap_or(json.len());
+            let first = &json[start..];
+            let position = if first.first() == Some(&b'{') {
+                let key = first[1..]
+                    .iter()
+                    .position(|c| !ws(c))
+                    .map_or(json.len(), |i| start + 1 + i);
+                (!matches!(json.get(key), Some(b'"' | b'}')))
+                    .then_some((key, "Expected property name or '}'"))
+            } else {
+                let digits = first.strip_prefix(b"-").unwrap_or(first);
+                (digits.first() == Some(&b'0') && digits.get(1).is_some_and(u8::is_ascii_digit))
+                    .then_some((json.len() - digits.len() + 1, "Unexpected number"))
+            };
+            if let Some((at, reason)) = position {
+                let mut row = 1;
+                let mut col = 1;
+                for (idx, b) in json[..at].iter().enumerate() {
+                    match *b {
+                        b'\r' => {
+                            row += 1;
+                            col = 1;
+                        },
+                        b'\n' => {
+                            if idx == 0 || json[idx - 1] != b'\r' {
+                                row += 1;
+                            }
+                            col = 1;
+                        },
+                        _ => col += 1,
+                    }
+                }
+                return Err(Exception::throw_syntax(
+                    ctx,
+                    &format!("{reason} in JSON at position {at} (line {row} column {col})"),
+                ));
+            }
             let mut itoa = itoa::Buffer::new();
             let mut error_msg = String::with_capacity(256);
             let json_length = json.len();

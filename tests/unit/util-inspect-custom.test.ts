@@ -141,7 +141,8 @@ describe("util.inspect dispatches to custom inspect", () => {
 
   it("renders a URL nested in an object", () => {
     const out = util.inspect({ u: new URL("file:///tmp/a") });
-    expect(out.startsWith("{ u: URL {\n")).toBe(true);
+    expect(out.startsWith("{\n  u: URL {\n    href: 'file:///tmp/a',")).toBe(true);
+    expect(out.endsWith("\n  }\n}")).toBe(true);
   });
 
   it("keeps Headers on its existing rendering", () => {

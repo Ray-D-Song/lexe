@@ -40,17 +40,20 @@ describe("TextDecoder", () => {
     expect(encoded).toEqual(bomPlusSmile);
   });
 
-  it("should be generated fatal error", () => {
-    const illegalString = new Uint8Array([0xff, 0xfe, 0xfd]);
+  it("reports invalid UTF-8 with the fatal decoder error code", () => {
+    const decoded = new TextDecoder("utf-8", { fatal: true });
+    expect(decoded.fatal).toBe(true);
+    let error;
     try {
-      const decoded = new TextDecoder("utf-8", { fatal: true });
-      expect(decoded.fatal).toBeTruthy();
-      const a = decoded.decode(illegalString);
+      decoded.decode(new Uint8Array([0xff, 0xfe, 0xfd]));
     } catch (ex) {
-      expect(ex.message).toEqual(
-        "invalid utf-8 sequence of 1 bytes from index 0"
-      );
+      error = ex;
     }
+    expect(error).toBeInstanceOf(TypeError);
+    expect(error).toMatchObject({
+      code: "ERR_ENCODING_INVALID_ENCODED_DATA",
+      message: "The encoded data was not valid for encoding utf-8",
+    });
   });
 
   it("should be generated unsupported error", () => {

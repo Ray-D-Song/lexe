@@ -4,7 +4,7 @@
 //!
 //! Values come from QuickJS `JS_ComputeMemoryUsage`, not from Google V8.
 //! Heap graph export is QuickJS-backed and has documented ownership coverage limits.
-//! `setFlagsFromString` is a compatibility no-op.
+//! Only the explicitly supported diagnostic flags affect QuickJS.
 
 pub mod diagnostics;
 pub mod heap;
@@ -46,32 +46,88 @@ fn heap_limit(usage: &qjs::JSMemoryUsage) -> f64 {
     }
 }
 
-fn get_heap_statistics(ctx: Ctx<'_>) -> Result<Object<'_>> {
-    let (usage, buffers) = lexe_utils::sysinfo::heap_usage(&ctx);
-    let malloc_size = safe_number_i64(usage.malloc_size);
+fn query_objects<'js>(ctx: Ctx<'js>, proto: Object<'js>, summary: bool) -> Result<Value<'js>> {
+    let result = unsafe {
+        let value = qjs::JS_QueryInstances(ctx.as_raw().as_ptr(), proto.as_raw(), summary);
+        if qjs::JS_IsException(value) {
+            return Err(rquickjs::Error::Exception);
+        }
+        Value::from_raw(ctx.clone(), value)
+    };
+    if !summary {
+        return Ok(result);
+    }
+    // Keep object references private. No user inspect method or getter may
+    // run while producing a diagnostic summary.
+    let mut options = lexe_logging::FormatOptions::new(&ctx, false, false)?;
+    options.max_depth = Some(0);
+    options.custom_inspect = false;
+    let summaries = Array::new(ctx.clone())?;
+    for (i, object) in result.as_array().unwrap().iter::<Value>().enumerate() {
+        summaries.set(
+            i,
+            lexe_logging::format_inspect(&ctx, object?, &mut options)?,
+        )?;
+    }
+    Ok(summaries.into_value())
+}
+
+fn record_gc(ctx: Ctx<'_>) -> Result<Function<'_>> {
+    let limit = heap_limit(&lexe_utils::sysinfo::heap_usage(&ctx).0);
+    let profile = std::sync::Mutex::new(Some(lexe_utils::perf::start_gc_profile(&ctx)));
+    Function::new(ctx, move || {
+        let mut events = Vec::new();
+        if let Some(profile) = profile.lock().unwrap().take() {
+            for event in profile.lock().unwrap().drain(..) {
+                events.push([event.before as u64, event.after as u64, event.elapsed_ns]);
+            }
+        }
+        serde_json::json!({"limit":limit,"events":events}).to_string()
+    })
+}
+
+/// Capture only numeric data in the owning runtime. Workers can pass the
+/// result across threads without sending handles from a QuickJS context.
+pub fn heap_statistics(ctx: &Ctx<'_>) -> [(&'static str, f64); 14] {
+    let (usage, buffers) = lexe_utils::sysinfo::heap_usage(ctx);
+    let allocated = safe_number_i64(usage.malloc_size);
     let used = safe_number_i64(usage.memory_used_size);
     let limit = heap_limit(&usage);
-    let available = (limit - used).max(0.0);
+    [
+        ("total_heap_size", allocated),
+        (
+            "total_heap_size_executable",
+            safe_number_i64(usage.js_func_code_size),
+        ),
+        ("total_physical_size", allocated),
+        ("total_available_size", (limit - used).max(0.0)),
+        ("used_heap_size", used),
+        ("heap_size_limit", limit),
+        ("malloced_memory", allocated),
+        ("peak_malloced_memory", allocated),
+        ("does_zap_garbage", 0.0),
+        ("number_of_native_contexts", 1.0),
+        ("number_of_detached_contexts", 0.0),
+        ("total_global_handles_size", 0.0),
+        ("used_global_handles_size", 0.0),
+        ("external_memory", safe_number_i64(buffers)),
+    ]
+}
 
+fn get_heap_statistics(ctx: Ctx<'_>) -> Result<Object<'_>> {
     let obj = Object::new(ctx.clone())?;
-    obj.set("total_heap_size", malloc_size)?;
-    obj.set(
-        "total_heap_size_executable",
-        safe_number_i64(usage.js_func_code_size),
-    )?;
-    obj.set("total_physical_size", malloc_size)?;
-    obj.set("total_available_size", available)?;
-    obj.set("used_heap_size", used)?;
-    obj.set("heap_size_limit", limit)?;
-    obj.set("malloced_memory", malloc_size)?;
-    obj.set("peak_malloced_memory", malloc_size)?;
-    obj.set("does_zap_garbage", 0)?;
-    obj.set("number_of_native_contexts", 1)?;
-    obj.set("number_of_detached_contexts", 0)?;
-    obj.set("total_global_handles_size", 0)?;
-    obj.set("used_global_handles_size", 0)?;
-    obj.set("external_memory", safe_number_i64(buffers))?;
-    obj.set("total_allocated_bytes", malloc_size)?;
+    for (key, value) in heap_statistics(&ctx) {
+        obj.set(key, value)?;
+        if key == "malloced_memory" {
+            // Keep Lexe's legacy allocation field outside the Node 24 key list.
+            obj.prop(
+                "total_allocated_bytes",
+                rquickjs::object::Property::from(value)
+                    .writable()
+                    .configurable(),
+            )?;
+        }
+    }
     Ok(obj)
 }
 
@@ -100,6 +156,17 @@ fn get_heap_space_statistics(ctx: Ctx<'_>) -> Result<Array<'_>> {
             0.0,
         ),
         ("code_space", code_size, code, 0.0),
+        // No allocations have a separate V8-only backing space in QuickJS.
+        ("read_only_space", 0.0, 0.0, 0.0),
+        ("shared_space", 0.0, 0.0, 0.0),
+        ("trusted_space", 0.0, 0.0, 0.0),
+        ("shared_trusted_space", 0.0, 0.0, 0.0),
+        ("new_large_object_space", 0.0, 0.0, 0.0),
+        ("large_object_space", 0.0, 0.0, 0.0),
+        ("code_large_object_space", 0.0, 0.0, 0.0),
+        ("shared_large_object_space", 0.0, 0.0, 0.0),
+        ("trusted_large_object_space", 0.0, 0.0, 0.0),
+        ("shared_trusted_large_object_space", 0.0, 0.0, 0.0),
     ]
     .into_iter()
     .enumerate()
@@ -132,25 +199,40 @@ fn get_heap_code_statistics(ctx: Ctx<'_>) -> Result<Object<'_>> {
     Ok(obj)
 }
 
-/// Compatibility no-op: Lexe does not run V8 and does not apply flags to QuickJS.
-fn set_flags_from_string(ctx: Ctx<'_>, flags: Opt<Value<'_>>) -> Result<()> {
-    let Some(value) = flags.0 else {
-        return Err(Exception::throw_type(
-            &ctx,
-            "The \"flags\" argument must be of type string",
-        ));
-    };
+fn string_argument<'js>(ctx: &Ctx<'js>, name: &str, value: Opt<Value<'js>>) -> Result<Value<'js>> {
+    let value = value.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
     if value.as_string().is_none() {
-        return Err(Exception::throw_type(
-            &ctx,
-            "The \"flags\" argument must be of type string",
+        return Err(lexe_utils::error::invalid_arg(
+            ctx,
+            name,
+            "string",
+            Some(&value),
         ));
+    }
+    Ok(value)
+}
+
+fn is_string_one_byte<'js>(ctx: Ctx<'js>, content: Opt<Value<'js>>) -> Result<bool> {
+    let string = string_argument(&ctx, "content", content)?;
+    Ok(unsafe { qjs::JS_IsOneByteString(string.as_raw()) })
+}
+
+fn set_flags_from_string<'js>(ctx: Ctx<'js>, flags: Opt<Value<'js>>) -> Result<()> {
+    let value = string_argument(&ctx, "flags", flags)?;
+    let flags = value.as_string().unwrap().to_string()?;
+    for flag in flags.split_whitespace() {
+        let enabled = match flag.replace('_', "-").as_str() {
+            "--allow-natives-syntax" => true,
+            "--noallow-natives-syntax" | "--no-allow-natives-syntax" => false,
+            _ => continue,
+        };
+        unsafe { qjs::JS_AllowNativesSyntax(qjs::JS_GetRuntime(ctx.as_raw().as_ptr()), enabled) };
     }
     Ok(())
 }
 
 /// Deterministic non-zero 32-bit cached-data version tag derived from runtime metadata.
-fn cached_data_version_tag() -> u32 {
+fn cached_data_version_tag(ctx: Ctx<'_>) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
     for &b in b"lexe-v8-cache:"
         .iter()
@@ -158,6 +240,9 @@ fn cached_data_version_tag() -> u32 {
     {
         hash ^= b as u32;
         hash = hash.wrapping_mul(0x0100_0193);
+    }
+    if unsafe { qjs::JS_NativesSyntaxEnabled(qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) } {
+        hash = (hash ^ 1).wrapping_mul(0x0100_0193);
     }
     if hash == 0 {
         1
@@ -476,6 +561,13 @@ const V8_SERIALIZER_FACTORY_JS: &str = r#"(function(encodeValueWire, decodeValue
     }
   }
 
+  for (const ctor of [Serializer, Deserializer]) {
+    for (const name of Object.getOwnPropertyNames(ctor.prototype)) {
+      if (name !== "constructor" && !name.startsWith("_"))
+        Object.defineProperty(ctor.prototype, name, { enumerable: true });
+    }
+  }
+
   class DefaultSerializer extends Serializer {}
   class DefaultDeserializer extends Deserializer {}
 
@@ -522,6 +614,11 @@ pub struct V8Module;
 
 impl ModuleDef for V8Module {
     fn declare(declare: &Declarations) -> Result<()> {
+        declare.declare("takeCoverage")?;
+        declare.declare("stopCoverage")?;
+        declare.declare("queryObjects")?;
+        declare.declare("GCProfiler")?;
+        declare.declare("startupSnapshot")?;
         declare.declare("promiseHooks")?;
         declare.declare("cachedDataVersionTag")?;
         declare.declare("writeHeapSnapshot")?;
@@ -532,6 +629,7 @@ impl ModuleDef for V8Module {
         declare.declare("getHeapSpaceStatistics")?;
         declare.declare("getHeapCodeStatistics")?;
         declare.declare("setFlagsFromString")?;
+        declare.declare("isStringOneByteRepresentation")?;
         declare.declare("Serializer")?;
         declare.declare("Deserializer")?;
         declare.declare("DefaultSerializer")?;
@@ -556,16 +654,24 @@ impl ModuleDef for V8Module {
         let deserialize_fn: Value = ser_api.get("deserialize")?;
 
         export_default(ctx, exports, |default| {
-            default.set("promiseHooks", promise_hooks(ctx)?)?;
-            default.set("writeHeapSnapshot", Func::from(heap::write_heap_snapshot))?;
             default.set(
-                "getHeapSnapshot",
-                ctx.eval::<Function, _>(heap::SNAPSHOT_STREAM_FACTORY)?
-                    .call::<_, Function>((Function::new(
-                        ctx.clone(),
-                        heap::write_heap_snapshot,
-                    )?,))?,
+                "startupSnapshot",
+                ctx.eval::<Object, _>(include_str!("startup.js"))?,
             )?;
+            default.set(
+                "queryObjects",
+                ctx.eval::<Function, _>(include_str!("objects.js"))?
+                    .call::<_, Function>((Function::new(ctx.clone(), query_objects)?,))?,
+            )?;
+            default.set(
+                "GCProfiler",
+                ctx.eval::<Function, _>(include_str!("gc_profile.js"))?
+                    .call::<_, Function>((Function::new(ctx.clone(), record_gc)?,))?,
+            )?;
+            default.set("takeCoverage", Func::from(lexe_utils::coverage::take))?;
+            default.set("stopCoverage", Func::from(lexe_utils::coverage::stop))?;
+            default.set("promiseHooks", promise_hooks(ctx)?)?;
+            heap::install(ctx, default)?;
             default.set("cachedDataVersionTag", Func::from(cached_data_version_tag))?;
             default.set("getHeapStatistics", Func::from(get_heap_statistics))?;
             // QuickJS does not own a separate managed C++ (cppgc) heap.
@@ -598,6 +704,10 @@ impl ModuleDef for V8Module {
                 Func::from(get_heap_code_statistics),
             )?;
             default.set("setFlagsFromString", Func::from(set_flags_from_string))?;
+            default.set(
+                "isStringOneByteRepresentation",
+                Func::from(is_string_one_byte),
+            )?;
             default.set("Serializer", serializer)?;
             default.set("Deserializer", deserializer)?;
             default.set("DefaultSerializer", default_serializer)?;
@@ -681,7 +791,7 @@ mod tests {
                             throw new Error('total_available_size < 0');
                           }
 
-                          if (!Array.isArray(spaces) || spaces.map(s => s.space_name).join() !== 'new_space,old_space,code_space') {
+                          if (!Array.isArray(spaces) || spaces.length !== 13 || spaces.slice(0, 3).map(s => s.space_name).join() !== 'new_space,old_space,code_space') {
                             throw new Error('unexpected heap spaces');
                           }
                           for (const space of spaces) for (const key of [
@@ -717,7 +827,7 @@ mod tests {
                           try {
                             setFlagsFromString(42);
                           } catch (e) {
-                            typeError = e instanceof TypeError;
+                            typeError = e instanceof TypeError && e.code === "ERR_INVALID_ARG_TYPE";
                           }
                           if (!typeError) throw new Error('expected TypeError for non-string flags');
 

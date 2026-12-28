@@ -17,7 +17,6 @@ fn retain_file_transfer(ctx: Ctx<'_>) -> Result<Function<'_>> {
 
 pub fn init_compat_classes<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result<()> {
     let factory: Function = ctx.eval(include_str!("compat.js"))?;
-    let stream_ctor: Value = default.get("Http2Stream")?;
     let init: Function = ctx.eval(include_str!("stream_lifecycle.js"))?;
     let proto = Class::<Http2Stream>::prototype(ctx)?
         .ok_or_else(|| Exception::throw_type(ctx, "Http2Stream prototype missing"))?;
@@ -40,7 +39,7 @@ pub fn init_compat_classes<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result
         use lexe_events::{Emitter, EventEmitter};
         proto.set_prototype(Some(&EventEmitter::add_event_emitter_prototype(ctx)?))?;
     }
-    let helper: Object = factory.call((default.clone(), stream_ctor, validators, fields))?;
+    let helper: Object = factory.call((default.clone(), proto, validators, fields))?;
     let wrap_fn: Function = helper.get("wrapRequestResponse")?;
     if let Some(proto) = Class::<Http2Server>::prototype(ctx)? {
         let define_prop: Function = ctx.eval(

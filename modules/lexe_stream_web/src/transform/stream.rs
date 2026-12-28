@@ -175,12 +175,12 @@ impl<'js> TransformStream<'js> {
         Ok(stream_class)
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn readable(&self) -> Option<Class<'js, ReadableStream<'js>>> {
         self.readable.clone()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn writable(&self) -> Option<Class<'js, WritableStream<'js>>> {
         self.writable.clone()
     }

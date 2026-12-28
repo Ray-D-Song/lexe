@@ -5,6 +5,38 @@
   const Duplex = typeof require === "function" && require("node:stream").Duplex;
   if (Duplex) Object.setPrototypeOf(proto, Duplex.prototype);
 
+  // The native frame log carries only stream metadata. Allocate labels
+  // on demand and keep session identities local to the current isolate.
+  let debug;
+  let logStream;
+  if (Duplex && typeof process !== "undefined") {
+    debug = require("node:util").debuglog("http2", (log) => { debug = log; });
+    if (process.env.NODE_DEBUG_NATIVE?.split(/[,\s]+/).some(v => v === "*" || v.toLowerCase() === "http2")) {
+      let seq = 0;
+      const labels = new WeakMap();
+      logStream = (stream, session, server) => {
+        if (!labels.has(session)) labels.set(session, ++seq);
+        const peer = `Http2Session ${server ? "server" : "client"} (${labels.get(session)})`;
+        const serial = ++seq;
+        const log = message => process._rawDebug(`HttpStream ${stream.id} (${serial}) [${peer}] ${message}`);
+        if (stream.pending) stream.once("ready", () => log("reading starting"));
+        else log("reading starting");
+        stream.once("close", () => {
+          log(`closed with code ${stream.rstCode}`);
+          log("tearing down stream");
+        });
+      };
+      const push = proto.push;
+      proto.push = function pushFrame(chunk, encoding) {
+        if (chunk !== null && labels.has(this.session)) {
+          const role = this instanceof ServerHttp2Stream ? "server" : "client";
+          process._rawDebug(`Http2Session ${role} (${labels.get(this.session)}) handling data frame for stream ${this.id}`);
+        }
+        return push.call(this, chunk, encoding);
+      };
+    }
+  }
+
   let priorityWarned = false;
   function warnPriority(message) {
     if (priorityWarned) return;
@@ -119,6 +151,8 @@
         if (Duplex && server) this.once("finish", onResponseFinish);
         this.session = session;
         this.id = id;
+        debug?.("creating %s stream", server ? "server" : "client");
+        logStream?.(this, session, server);
         if (Duplex && server && this.method === "HEAD" && id && !(id & 1)) {
           this._writableState.ended = true;
         }
@@ -160,6 +194,7 @@
     [Symbol.for("lexe.http2.release")]: {
       value() {
         this.session[streams].delete(this instanceof ServerHttp2Stream ? this.id : this);
+        if (this.session.closed) this.session[Symbol.for("lexe.http2.detach")]?.();
         if (Duplex && this.destroyed) this._destroy(null, () => {});
         this[cleanup]?.();
         this[cleanup] = undefined;

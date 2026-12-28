@@ -323,7 +323,7 @@ fn wire_abort_signal<'js>(
 
 #[rquickjs::methods(rename_all = "camelCase")]
 impl<'js> Socket<'js> {
-    #[qjs(get)]
+    #[qjs(skip)]
     pub fn fd(&self) -> i32 {
         #[cfg(unix)]
         {
@@ -336,6 +336,7 @@ impl<'js> Socket<'js> {
         }
     }
 
+    #[qjs(skip)]
     pub fn cluster_options(&self, ctx: Ctx<'js>) -> Result<Object<'js>> {
         let options = Object::new(ctx)?;
         options.set("reuseAddr", self.bind_options.reuse_addr)?;
@@ -343,7 +344,7 @@ impl<'js> Socket<'js> {
         options.set("ipv6Only", self.bind_options.ipv6_only)?;
         Ok(options)
     }
-    #[qjs(get, rename = "type")]
+    #[qjs(skip)]
     pub fn socket_type(&self) -> &'static str {
         if self.is_ipv6 {
             "udp6"
@@ -397,15 +398,17 @@ impl<'js> Socket<'js> {
         let mut signal_val: Option<Value<'js>> = None;
 
         let mut lookup = None;
+        let bad_type = || {
+            throw_coded(
+                &ctx,
+                "TypeError",
+                "ERR_SOCKET_BAD_TYPE",
+                "Bad socket type specified. Valid types are: udp4, udp6",
+            )
+        };
         let socket_type = if let Some(obj) = type_or_options.as_object() {
-            let ty = obj.get_optional::<_, String>("type")?.ok_or_else(|| {
-                throw_coded(
-                    &ctx,
-                    "TypeError",
-                    "ERR_INVALID_ARG_TYPE",
-                    "The \"options.type\" property must be 'udp4' or 'udp6'.",
-                )
-            })?;
+            let ty: Value = obj.get("type")?;
+            let ty = ty.as_string().ok_or_else(bad_type)?.to_string()?;
             let provided: Value = obj.get("lookup")?;
             if !provided.is_undefined() {
                 lookup = Some(provided.as_function().cloned().ok_or_else(|| {
@@ -415,8 +418,26 @@ impl<'js> Socket<'js> {
             bind_options.reuse_addr = obj.get_optional::<_, bool>("reuseAddr")?.unwrap_or(false);
             bind_options.reuse_port = obj.get_optional::<_, bool>("reusePort")?.unwrap_or(false);
             bind_options.ipv6_only = obj.get_optional::<_, bool>("ipv6Only")?.unwrap_or(false);
-            bind_options.recv_buffer_size = obj.get_optional::<_, usize>("recvBufferSize")?;
-            bind_options.send_buffer_size = obj.get_optional::<_, usize>("sendBufferSize")?;
+            let buffer_size = |key: &str| -> Result<Option<usize>> {
+                let value: Value = obj.get(key)?;
+                if value.is_undefined() {
+                    return Ok(None);
+                }
+                let size = value.as_number().ok_or_else(|| {
+                    lexe_utils::error::invalid_arg(&ctx, key, "number", Some(&value))
+                })?;
+                if size.fract() != 0.0 || !(0.0..=u32::MAX as f64).contains(&size) {
+                    return Err(throw_coded(
+                        &ctx,
+                        "RangeError",
+                        "ERR_SOCKET_BAD_BUFFER_SIZE",
+                        format!("{key} should be a positive integer"),
+                    ));
+                }
+                Ok(Some(size as usize))
+            };
+            bind_options.recv_buffer_size = buffer_size("recvBufferSize")?;
+            bind_options.send_buffer_size = buffer_size("sendBufferSize")?;
             send_block_list = BlockList::option(obj, "sendBlockList")?;
             receive_block_list = BlockList::option(obj, "receiveBlockList")?;
             if let Some(sig) = obj.get_optional::<_, Value<'js>>("signal")? {
@@ -428,21 +449,11 @@ impl<'js> Socket<'js> {
         } else if let Some(type_str) = type_or_options.as_string() {
             type_str.to_string()?
         } else {
-            return Err(throw_coded(
-                &ctx,
-                "TypeError",
-                "ERR_INVALID_ARG_TYPE",
-                "Socket type must be 'udp4' or 'udp6'.",
-            ));
+            return Err(bad_type());
         };
 
         if socket_type != "udp4" && socket_type != "udp6" {
-            return Err(throw_coded(
-                &ctx,
-                "Error",
-                "ERR_SOCKET_BAD_TYPE",
-                format!("Bad socket type specified. Valid types are: udp4, udp6. Received: {socket_type}"),
-            ));
+            return Err(bad_type());
         }
 
         if lookup.is_none() {
@@ -490,7 +501,9 @@ impl<'js> Socket<'js> {
             unref: false,
         };
 
+        let kind = instance.socket_type();
         let cls = Class::instance(ctx.clone(), instance)?;
+        cls.set("type", kind)?;
         cls.borrow().loop_ref.register_owner(&cls)?;
         let resource = lexe_async_hooks::NativeAsyncResource::new(&ctx, (*cls).clone(), "UDPWRAP")?;
         cls.borrow_mut().resource = Some(resource);

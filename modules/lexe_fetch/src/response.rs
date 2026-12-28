@@ -269,27 +269,27 @@ impl<'js> Response<'js> {
         Self::from_body(ctx, body, options.0.flatten(), MIME_TYPE_TEXT)
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn status(&self) -> u64 {
         self.status.into()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn url(&self) -> String {
         self.url.clone()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn ok(&self) -> bool {
         self.status > 199 && self.status < 300
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn redirected(&self) -> bool {
         self.redirected
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn body(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         // Return cached stream if available
         if let Some(stream) = self.body_stream.read().unwrap().as_ref() {
@@ -336,12 +336,12 @@ impl<'js> Response<'js> {
         }
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn headers(&self) -> Class<'js, Headers> {
         self.headers.clone()
     }
 
-    #[qjs(get, rename = "type")]
+    #[qjs(get, enumerable, configurable, rename = "type")]
     fn response_type(&self) -> &'js str {
         match &self.status {
             0 => "error",
@@ -350,12 +350,12 @@ impl<'js> Response<'js> {
         }
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
+    #[qjs(prop, configurable, rename = PredefinedAtom::SymbolToStringTag)]
+    pub fn to_string_tag() -> &'static str {
         stringify!(Response)
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn status_text(&self) -> String {
         if let Some(text) = &self.status_text {
             return text.to_string();
@@ -363,7 +363,7 @@ impl<'js> Response<'js> {
         STATUS_TEXTS.get(&self.status).unwrap_or(&"").to_string()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn body_used(&self) -> bool {
         if crate::body_helpers::is_body_stream_disturbed(&self.body_stream) {
             return true;

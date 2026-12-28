@@ -15,6 +15,7 @@ name = "lexe_process"
 path = "src/lib.rs"
 
 [dependencies]
+serde_json = "1"
 lexe_events = { version = "0.1.20", path = "../lexe_events" }
 lexe_hooking = { version = "0.1.20", path = "../../libs/lexe_hooking" }
 lexe_tty = { version = "0.1.20", path = "../lexe_tty" }

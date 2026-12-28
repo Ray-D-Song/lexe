@@ -20,6 +20,7 @@ declare module "fs" {
   import * as promises from "fs/promises";
   import { Buffer, BufferEncoding } from "buffer";
   import { EventEmitter } from "events";
+  import { Readable, Writable } from "stream";
   export { promises };
 
   /**
@@ -70,6 +71,12 @@ declare module "fs" {
     birthtime: Date;
   }
   export interface Stats extends StatsBase<number> {}
+  export interface BigIntStats extends StatsBase<bigint> {
+    atimeNs: bigint;
+    mtimeNs: bigint;
+    ctimeNs: bigint;
+    birthtimeNs: bigint;
+  }
   /**
    * A `fs.Stats` object provides information about a file.
    *
@@ -106,7 +113,8 @@ declare module "fs" {
    * Additionally, when {@link promises.readdir} or {@link readdirSync} is called with
    * the `withFileTypes` option set to `true`, the resulting array is filled with `fs.Dirent` objects, rather than strings.
    */
-  export class Dirent {
+  export class Dirent<Name extends string | Buffer = string, Parent extends string | Uint8Array = string> {
+    constructor(name?: Name, type?: number, parentPath?: Parent);
     /**
      * Returns `true` if the `fs.Dirent` object describes a regular file.
      */
@@ -140,11 +148,11 @@ declare module "fs" {
     /**
      * The file name that this `fs.Dirent` object refers to.
      */
-    name: string;
+    name: Name;
     /**
      * The base path that this `fs.Dirent` object refers to.
      */
-    parentPath: string;
+    parentPath: Parent;
   }
 
   export type WatchEventType = "rename" | "change";
@@ -160,7 +168,7 @@ declare module "fs" {
     filename: T | null
   ) => void;
 
-  export class FSWatcher extends EventEmitter {
+  export interface FSWatcher extends EventEmitter {
     close(): void;
     ref(): this;
     unref(): this;
@@ -175,13 +183,18 @@ declare module "fs" {
   export function watch(filename: PathLike, listener?: WatchListener): FSWatcher;
 
   export interface StatSyncFn extends Function {
-    (path: PathLike, options?: StatOptions | null): Stats;
+    (path: PathLike, options: { bigint: true; throwIfNoEntry: false }): BigIntStats | undefined;
+    (path: PathLike, options: { bigint?: false; throwIfNoEntry: false }): Stats | undefined;
+    (path: PathLike, options: { bigint: true; throwIfNoEntry?: true }): BigIntStats;
+    (path: PathLike, options?: { bigint?: false; throwIfNoEntry?: true } | null): Stats;
+    (path: PathLike, options: StatOptions & { throwIfNoEntry?: boolean }): Stats | BigIntStats | undefined;
   }
   /**
    * Synchronous stat - Get file status.
    * @param path A path to a file.
    */
   export const statSync: StatSyncFn;
+  export const lstatSync: StatSyncFn;
 
   export interface RmDirOptions {
     /**
@@ -266,33 +279,60 @@ declare module "fs" {
    */
   export function mkdtempSync(prefix: string): string;
 
-  /**
-   * Reads the contents of the directory.
-   *
-   * See the POSIX [`readdir(3)`](http://man7.org/linux/man-pages/man3/readdir.3.html) documentation for more details.
-   *
-   * If `options.withFileTypes` is set to `true`, the result will contain `fs.Dirent` objects.
-   */
-  export function readdirSync(
-    path: PathLike,
-    options?: {
-      withFileTypes?: false | undefined;
-      recursive?: boolean | undefined;
-    }
-  ): string[];
+  export type DirectoryPath = string | Uint8Array | import("url").URL;
+  export type DirectoryParent<P> = P extends Uint8Array ? P : string;
+  type DirectoryEncoding = BufferEncoding | "buffer" | null;
+  export type ReadDirOptions = DirectoryEncoding | {
+    encoding?: DirectoryEncoding;
+    withFileTypes?: boolean;
+    recursive?: boolean;
+  };
+  export interface OpenDirOptions {
+    encoding?: DirectoryEncoding;
+    recursive?: boolean;
+    bufferSize?: number;
+  }
+  type NameFor<E> = E extends "buffer" ? Buffer : string;
+  export type DirectoryName<O> = O extends { encoding?: infer E } ? NameFor<E> : NameFor<O>;
+  type DirectoryItem<P, O, WithTypes> = WithTypes extends true
+    ? Dirent<DirectoryName<O>, DirectoryParent<P>>
+    : DirectoryName<O>;
+  export type ReadDirEntry<P, O> = O extends { withFileTypes?: infer F }
+    ? DirectoryItem<P, O, F>
+    : DirectoryName<O>;
 
-  /**
-   * Synchronous readdir (2) - read a directory.
-   * @param path A path to a file. If a URL is provided, it must use the `file:` protocol.
-   * @param options If called with `withFileTypes: true` the result data will be an array of Dirent.
-   */
-  export function readdirSync(
-    path: PathLike,
-    options: {
-      withFileTypes: true;
-      recursive?: boolean | undefined;
-    }
-  ): Dirent[];
+  /** A byte path is preserved as the parent even when the names are strings. */
+  export function readdirSync<P extends DirectoryPath, const O extends ReadDirOptions | undefined = undefined>(
+    path: P, options?: O
+  ): ReadDirEntry<P, O>[];
+  export function readdir(path: DirectoryPath, callback: (err: NodeJS.ErrnoException | null, names: string[]) => void): void;
+  export function readdir<P extends DirectoryPath, const O extends ReadDirOptions | undefined>(
+    path: P, options: O, callback: (err: NodeJS.ErrnoException | null, entries: ReadDirEntry<P, O>[]) => void
+  ): void;
+
+  export class Dir<Name extends string | Buffer = string, Parent extends string | Uint8Array = string>
+    implements AsyncIterable<Dirent<Name, Parent>> {
+    private constructor();
+    readonly path: Parent;
+    read(): Promise<Dirent<Name, Parent> | null>;
+    read(callback: (err: NodeJS.ErrnoException | null, entry: Dirent<Name, Parent> | null) => void): void;
+    readSync(): Dirent<Name, Parent> | null;
+    close(): Promise<void>;
+    close(callback: (err?: NodeJS.ErrnoException | null) => void): void;
+    closeSync(): void;
+    [Symbol.asyncIterator](): AsyncIterableIterator<Dirent<Name, Parent>>;
+    [Symbol.dispose](): void;
+    [Symbol.asyncDispose](): Promise<void>;
+  }
+  export function opendirSync<P extends DirectoryPath, const O extends OpenDirOptions | undefined = undefined>(
+    path: P, options?: O
+  ): Dir<DirectoryName<O>, DirectoryParent<P>>;
+  export function opendir<P extends DirectoryPath>(
+    path: P, callback: (err: NodeJS.ErrnoException | null, dir: Dir<string, DirectoryParent<P>>) => void
+  ): void;
+  export function opendir<P extends DirectoryPath, const O extends OpenDirOptions | undefined>(
+    path: P, options: O, callback: (err: NodeJS.ErrnoException | null, dir: Dir<DirectoryName<O>, DirectoryParent<P>>) => void
+  ): void;
 
   /**
    * Returns the contents of the `path`.
@@ -520,10 +560,15 @@ declare module "fs" {
 
   /**
    * Asynchronous [`stat(2)`](http://man7.org/linux/man-pages/man2/stat.2.html).
-   * `{ bigint: true }` is rejected (BigIntStats is not supported).
+   * `{ bigint: true }` returns integer fields as BigInts, including nanosecond timestamps.
    *
    * Callback-only overload is last for `util.promisify` inference.
    */
+  export function stat(
+    path: PathLike,
+    options: { bigint: true },
+    callback: (err: Error | null, stats: BigIntStats) => void
+  ): void;
   export function stat(
     path: PathLike,
     options: StatOptions | undefined | null,
@@ -536,10 +581,15 @@ declare module "fs" {
 
   /**
    * Asynchronous [`lstat(2)`](http://man7.org/linux/man-pages/man2/lstat.2.html).
-   * `{ bigint: true }` is rejected (BigIntStats is not supported).
+   * `{ bigint: true }` returns integer fields as BigInts, including nanosecond timestamps.
    *
    * Callback-only overload is last for `util.promisify` inference.
    */
+  export function lstat(
+    path: PathLike,
+    options: { bigint: true },
+    callback: (err: Error | null, stats: BigIntStats) => void
+  ): void;
   export function lstat(
     path: PathLike,
     options: StatOptions | undefined | null,
@@ -556,42 +606,59 @@ declare module "fs" {
    */
   export function existsSync(path: PathLike): boolean;
 
-  /**
-   * Options for {@link createReadStream}.
-   *
-   * Unsupported and rejected at runtime: `fd`, AbortSignal, custom `fs`
-   * providers, and `autoClose: false` (no ReadStream.close()/fd surface).
-   */
-  export interface CreateReadStreamOptions {
-    flags?: string | undefined;
-    encoding?: BufferEncoding | null | undefined;
+  interface FileStreamOptions {
+    autoClose?: boolean;
+    emitClose?: boolean;
+    flags?: string | number;
+    highWaterMark?: number;
+    mode?: number | string;
+    signal?: AbortSignal;
     /** Inclusive start byte offset. */
-    start?: number | undefined;
-    /** Inclusive end byte offset. */
-    end?: number | undefined;
-    highWaterMark?: number | undefined;
-    /**
-     * Must be `true` or omitted. `false` is rejected: Lexe returns a plain
-     * `stream.Readable` without Node's `ReadStream.close()`/`fd` API.
-     */
-    autoClose?: true | undefined;
+    start?: number;
   }
+  type FileStreamSource =
+    | { fd?: number | null; fs?: object }
+    | { fd: promises.FileHandle; fs?: never };
+  export type CreateReadStreamOptions = FileStreamOptions & FileStreamSource & {
+    encoding?: BufferEncoding | "buffer" | null;
+    /** Inclusive end byte offset. */
+    end?: number;
+  };
+  export type CreateWriteStreamOptions = FileStreamOptions & FileStreamSource & {
+    encoding?: BufferEncoding | null;
+    defaultEncoding?: BufferEncoding;
+    flush?: boolean;
+  };
 
-  /**
-   * Creates a readable stream for `path` backed by `stream.Readable.from` and
-   * `fs/promises` FileHandle chunked reads. Default `highWaterMark` is 64 KiB.
-   *
-   * `path` accepts string, Buffer, or file: URL (same as {@link realpath}).
-   * Returns a `stream.Readable` with a `path` property. Open/read errors are
-   * emitted on the stream's `error` event.
-   */
-  export function createReadStream(
-    path: RealpathPathLike,
-    options?: BufferEncoding | CreateReadStreamOptions
-  ): import("stream").Readable;
+  export class ReadStream extends Readable {
+    constructor(path: RealpathPathLike, options?: BufferEncoding | CreateReadStreamOptions);
+    readonly path: string | Buffer | undefined;
+    readonly fd: number | null;
+    readonly pending: boolean;
+    readonly bytesRead: number;
+    readonly closed: boolean;
+    autoClose: boolean;
+    close(callback?: (error?: NodeJS.ErrnoException | null) => void): void;
+  }
+  export class WriteStream extends Writable {
+    constructor(path: RealpathPathLike, options?: BufferEncoding | CreateWriteStreamOptions);
+    readonly path: string | Buffer | undefined;
+    readonly fd: number | null;
+    readonly pending: boolean;
+    readonly bytesWritten: number;
+    readonly closed: boolean;
+    autoClose: boolean;
+    close(callback?: (error?: NodeJS.ErrnoException | null) => void): void;
+  }
+  export { ReadStream as FileReadStream, WriteStream as FileWriteStream };
+  export function createReadStream(path: RealpathPathLike, options?: BufferEncoding | CreateReadStreamOptions): ReadStream;
+  export function createReadStream(path: null | undefined, options: CreateReadStreamOptions & { fd: number | promises.FileHandle }): ReadStream;
+  export function createWriteStream(path: RealpathPathLike, options?: BufferEncoding | CreateWriteStreamOptions): WriteStream;
+  export function createWriteStream(path: null | undefined, options: CreateWriteStreamOptions & { fd: number | promises.FileHandle }): WriteStream;
 }
 
 declare module "node:fs" {
   export * from "fs";
-  export { default } from "fs";
+  import * as fs from "fs";
+  export default fs;
 }

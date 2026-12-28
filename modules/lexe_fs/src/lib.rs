@@ -70,7 +70,7 @@ pub const CONSTANT_X_OK: u32 = 1;
 
 /// Pure-JS base classes and helpers that have no external `require()` dependency
 /// at registration time (`Dir` and lazy `FileHandle` stream methods).
-const FS_BASE_CLASSES_JS: &str = r#"(function () {
+const FS_BASE_CLASSES_JS: &str = r#"(function (Dirent, readDirSync) {
   "use strict";
 
   function makeDirClosedError() {
@@ -80,9 +80,15 @@ const FS_BASE_CLASSES_JS: &str = r#"(function () {
   }
 
   class Dir {
-    constructor(path, entries) {
+    #path;
+    #children = [];
+    #joinError;
+    get path() { return this.#path; }
+
+    constructor(path, entries, joinError) {
       if (arguments.length === 0) throw Object.assign(new TypeError('The "handle" argument must be specified'), {code:"ERR_MISSING_ARGS"});
-      this.path = path;
+      this.#path = path;
+      this.#joinError = joinError;
       this._entries = entries || [];
       this._index = 0;
       this._closed = false;
@@ -95,7 +101,27 @@ const FS_BASE_CLASSES_JS: &str = r#"(function () {
     }
 
     _next() {
-      return this._index < this._entries.length ? this._entries[this._index++] : null;
+      while (this._index >= this._entries.length) {
+        if (!this.#children.length) return null;
+        this._entries = readDirSync(this.#children.shift(), { withFileTypes: true });
+        this._index = 0;
+      }
+      const entry = this._entries[this._index++];
+      if (this.#joinError && entry.isDirectory()) {
+        throw Object.assign(new TypeError(this.#joinError), { code: "ERR_INVALID_ARG_TYPE" });
+      }
+      return entry;
+    }
+
+    processReadResult(path, result) {
+      for (let i = 0; i < result.length; i += 2) {
+        this._entries.push(new Dirent(result[i], result[i + 1], path));
+      }
+    }
+
+    readSyncRecursive(dirent) {
+      this._checkSync();
+      this.#children.push(require("node:path").join(dirent.parentPath, dirent.name));
     }
 
     _enqueue(close, cb) {
@@ -118,6 +144,7 @@ const FS_BASE_CLASSES_JS: &str = r#"(function () {
         if (this._closed) throw makeDirClosedError();
         if (!close) return this._next();
         this._closed = true;
+        this.#children = [];
         this._entries = [];
       });
       if (!cb) return op;
@@ -135,43 +162,34 @@ const FS_BASE_CLASSES_JS: &str = r#"(function () {
     closeSync() {
       this._checkSync();
       this._closed = true;
+      this.#children = [];
       this._entries = [];
     }
 
-    [Symbol.asyncIterator]() {
-      const dir = this;
-      let done = false;
-      return {
-        [Symbol.asyncIterator]() { return this; },
-        async next() {
-          if (!done) {
-            const value = await dir.read();
-            if (value !== null) return { value, done };
-            return this.return();
-          }
-          return { value: undefined, done };
-        },
-        async return(value) {
-          if (!done) {
-            done = true;
-            if (!dir._closed) await dir.close();
-          }
-          return { value, done };
+    async *entries() {
+      try {
+        for (;;) {
+          const value = await this.read();
+          if (value === null) break;
+          yield value;
         }
-      };
+      } finally {
+        if (!this._closed) await this.close();
+      }
+    }
+
+    [Symbol.dispose]() {
+      if (!this._closed) this.closeSync();
+    }
+
+    async [Symbol.asyncDispose]() {
+      if (!this._closed) await this.close();
     }
   }
 
-  if (typeof Symbol.dispose === "symbol") {
-    Dir.prototype[Symbol.dispose] = function () {
-      if (!this._closed) this.closeSync();
-    };
-  }
-  if (typeof Symbol.asyncDispose === "symbol") {
-    Dir.prototype[Symbol.asyncDispose] = async function () {
-      if (!this._closed) await this.close();
-    };
-  }
+  Object.defineProperty(Dir.prototype, Symbol.asyncIterator, {
+    configurable: true, writable: true, value: Dir.prototype.entries,
+  });
 
   if (typeof globalThis.__lexeFsDefer2 !== "function") {
     Object.defineProperty(globalThis, "__lexeFsDefer2", {
@@ -183,7 +201,7 @@ const FS_BASE_CLASSES_JS: &str = r#"(function () {
   }
 
   return { Dir };
-})()"#;
+})"#;
 
 /// Stream subclasses (`ReadStream`, `WriteStream`) registered when `node:fs` loads.
 const FS_STREAM_CLASSES_JS: &str = include_str!("stream_classes.js");
@@ -729,45 +747,55 @@ const FS_WATCH_FILE_JS: &str = r#"(function (statSync, zeroedStats, checkedPath)
   return { StatWatcher, watchFile, unwatchFile };
 })"#;
 
-fn ensure_fs_base_classes_registered<'js>(ctx: &Ctx<'js>) -> Result<()> {
-    let globals = ctx.globals();
+// Both entry points can be imported first. Keep their constructors together
+// without publishing or looking up class names on the application global.
+#[derive(rquickjs::JsLifetime)]
+struct FsClasses<'js>(Object<'js>);
 
-    // Only the module exports these constructors. Initializing the class
-    // prototypes must not create globalThis.FileHandle (or Dirent).
+fn fs_classes<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    if let Some(classes) = ctx.userdata::<FsClasses>() {
+        return Ok(classes.0.clone());
+    }
     let holder = Object::new(ctx.clone())?;
-    Class::<Dirent>::define(&holder)?;
     file_transfer::register();
     Class::<FileHandle>::define(&holder)?;
     file_transfer::install(ctx)?;
-
-    if !globals.contains_key("FSWatcher")? {
-        let fs_watcher_ctor = Class::<FSWatcher>::create_constructor(ctx)?
-            .expect("Can't create FSWatcher constructor");
-        globals.prop(
-            "FSWatcher",
-            rquickjs::object::Property::from(fs_watcher_ctor)
-                .configurable()
-                .writable(),
-        )?;
-        FSWatcher::add_event_emitter_prototype(ctx)?;
-    }
-
-    if !globals.contains_key("__lexeFsDirClass")? {
-        let base_classes: Object = ctx.eval(FS_BASE_CLASSES_JS)?;
-        let dir_ctor: Function = base_classes.get("Dir")?;
-        globals.prop(
-            "__lexeFsDirClass",
-            rquickjs::object::Property::from(dir_ctor)
-                .configurable()
-                .writable(),
-        )?;
-    }
-
-    Ok(())
+    Class::<FSWatcher>::define(&holder)?;
+    FSWatcher::inherit_event_emitter(ctx)?;
+    Class::<Dirent>::define(&holder)?;
+    let factory: Function = ctx.eval(FS_BASE_CLASSES_JS)?;
+    let base_classes: Object = factory.call((
+        holder.get::<_, Function>("Dirent")?,
+        Func::from(read_dir_sync),
+    ))?;
+    holder.set("Dir", base_classes.get::<_, Function>("Dir")?)?;
+    ctx.store_userdata(FsClasses(holder.clone()))
+        .map_err(|_| Exception::throw_message(ctx, "Cannot register fs constructors"))?;
+    Ok(holder)
 }
 
 #[derive(rquickjs::JsLifetime)]
 struct FsPromises<'js>(Object<'js>);
+
+// Trace the native operation so promise and callback APIs share a span.
+// Paths and buffer contents never enter the diagnostic stream.
+mod trace {
+    use lexe_utils::trace_events::{json, Span};
+    #[inline]
+    pub(super) fn sync(name: &'static str) -> Option<Span> {
+        Span::begin("node,node.fs,node.fs.sync", name, || json!({}))
+    }
+
+    #[inline]
+    pub(super) fn request(name: &'static str) -> Option<Span> {
+        let group = if name == "opendir" {
+            "node,node.fs_dir,node.fs_dir.async"
+        } else {
+            "node,node.fs,node.fs.async"
+        };
+        Span::begin(group, name, || json!({}))
+    }
+}
 
 fn promises_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     if let Some(promises) = ctx.userdata::<FsPromises>() {
@@ -822,8 +850,7 @@ impl ModuleDef for FsPromisesModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-        ensure_fs_base_classes_registered(ctx)?;
-
+        fs_classes(ctx)?;
         lexe_utils::module::export_object(exports, promises_object(ctx)?)
     }
 }
@@ -951,29 +978,31 @@ impl ModuleDef for FsModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-        ensure_fs_base_classes_registered(ctx)?;
-        let globals = ctx.globals();
-
-        let fs_watcher_ctor: Function = globals.get("FSWatcher")?;
+        let classes = fs_classes(ctx)?;
         let stats = stats::classes(ctx)?;
-        let dirent_ctor = Class::<Dirent>::prototype(ctx)?
-            .and_then(|p| p.get::<_, Value>("constructor").ok())
-            .and_then(|c| c.as_function().cloned());
-        let file_handle_ctor = Class::<FileHandle>::prototype(ctx)?
-            .and_then(|p| p.get::<_, Value>("constructor").ok())
-            .and_then(|c| c.as_function().cloned());
-
         let module = Object::new(ctx.clone())?;
         {
             let default = &module;
             let promises = promises_object(ctx)?;
-            default.set("constants", promises.get::<_, Object>("constants")?)?;
+            default.prop(
+                "constants",
+                rquickjs::object::Property::from(promises.get::<_, Object>("constants")?)
+                    .enumerable(),
+            )?;
             default.set("F_OK", CONSTANT_F_OK)?;
             default.set("R_OK", CONSTANT_R_OK)?;
             default.set("W_OK", CONSTANT_W_OK)?;
             default.set("X_OK", CONSTANT_X_OK)?;
 
-            default.set("promises", promises.clone())?;
+            fn get_promises(ctx: Ctx<'_>) -> Result<Object<'_>> {
+                promises_object(&ctx)
+            }
+            default.prop(
+                "promises",
+                rquickjs::object::Accessor::new_get(get_promises)
+                    .enumerable()
+                    .configurable(),
+            )?;
 
             default.set("access", Function::new(ctx.clone(), access_callback)?)?;
             default.set("accessSync", Func::from(access_sync))?;
@@ -1029,7 +1058,7 @@ impl ModuleDef for FsModule {
             default.set("watch", Function::new(ctx.clone(), watch)?)?;
             default.prop(
                 "FSWatcher",
-                rquickjs::object::Property::from(fs_watcher_ctor)
+                rquickjs::object::Property::from(classes.get::<_, Function>("FSWatcher")?)
                     .configurable()
                     .writable(),
             )?;
@@ -1070,23 +1099,18 @@ impl ModuleDef for FsModule {
                     .configurable()
                     .writable(),
             )?;
-            if let Some(ctor) = dirent_ctor {
-                default.set("Dirent", ctor)?;
-            }
-            if let Some(ctor) = file_handle_ctor {
-                default.prop(
-                    "FileHandle",
-                    rquickjs::object::Property::from(ctor)
-                        .configurable()
-                        .writable(),
-                )?;
-            }
-
-            let dir_ctor: Function = globals.get("__lexeFsDirClass")?;
-            default.set("Dir", dir_ctor)?;
+            default.set("Dirent", classes.get::<_, Function>("Dirent")?)?;
+            default.prop(
+                "FileHandle",
+                rquickjs::object::Property::from(classes.get::<_, Function>("FileHandle")?)
+                    .configurable()
+                    .writable(),
+            )?;
+            default.set("Dir", classes.get::<_, Function>("Dir")?)?;
 
             let stream_factory: Function = ctx.eval(FS_STREAM_CLASSES_JS)?;
-            let fs_stream_classes: Object = stream_factory.call((
+            stream_factory.call::<_, ()>((
+                default.clone(),
                 ctx.eval::<Function, _>(read_stream::CREATE_READ_STREAM_IMPL_JS)?,
                 ctx.eval::<Function, _>(write_stream::CREATE_WRITE_STREAM_IMPL_JS)?,
                 Func::from(path_argument),
@@ -1094,15 +1118,6 @@ impl ModuleDef for FsModule {
                 default.get::<_, Function>("read")?,
                 Func::from(fd_async::read_stream_callback),
             ))?;
-            for name in ["createReadStream", "createWriteStream"] {
-                default.set(name, fs_stream_classes.get::<_, Function>(name)?)?;
-            }
-            let read_stream_ctor: Function = fs_stream_classes.get("ReadStream")?;
-            let write_stream_ctor: Function = fs_stream_classes.get("WriteStream")?;
-            default.set("ReadStream", read_stream_ctor.clone())?;
-            default.set("WriteStream", write_stream_ctor.clone())?;
-            default.set("FileReadStream", read_stream_ctor)?;
-            default.set("FileWriteStream", write_stream_ctor)?;
             let cp_factory: Function = ctx.eval(FS_CP_HELPER_JS)?;
             let cp_fns: Object = cp_factory.call((
                 default.clone(),
@@ -1241,8 +1256,9 @@ impl ModuleDef for FsModule {
     }
   }
 
-  exists[Symbol.for("nodejs.util.promisify.custom")] = (path) =>
-    new Promise((resolve) => exists(path, resolve));
+  const existsPromise = (path) => new Promise((resolve) => exists(path, resolve));
+  Object.defineProperty(existsPromise, "name", { value: "exists" });
+  exists[Symbol.for("nodejs.util.promisify.custom")] = existsPromise;
 
   function glob(pattern, options, callback) {
     if (typeof options === "function") {
@@ -1312,7 +1328,7 @@ impl ModuleDef for FsModule {
   };
 })"#,
             )?;
-            let close_sync_val: Value = default.get("closeSync")?;
+            let close_sync_val = Func::from(fd_sync::close_callback);
             let exists_sync_val: Value = default.get("existsSync")?;
             let glob_sync_val: Value = default.get("globSync")?;
             let checked = Object::new(ctx.clone())?;
@@ -1603,6 +1619,7 @@ async fn statfs<'js>(
     path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Object<'js>> {
+    let _event = crate::trace::request("statfs");
     let path = realpath::validated_path(&ctx, path)?;
     statfs_impl(&ctx, &path, parse_statfs_bigint(options.0))
 }
@@ -1613,6 +1630,7 @@ fn statfs_sync<'js>(
     path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Object<'js>> {
+    let _event = crate::trace::sync("fs.sync.statfs");
     let path = realpath::validated_path(&ctx, path)?;
     statfs_impl(&ctx, &path, parse_statfs_bigint(options.0))
 }
@@ -1636,6 +1654,7 @@ fn readlink_callback<'js>(
     let encoding = realpath::parse_options(&ctx, options.0)?;
     realpath::authorize(&ctx, &path, false)?;
     rquickjs::Promise::wrap_future(&ctx.clone(), async move {
+        let _event = crate::trace::request("readlink");
         let target = tokio::fs::read_link(&path).await.map_err(|err| {
             errors::throw_fs_error(&ctx, err, "readlink", &path.to_string_lossy())
         })?;
@@ -1648,6 +1667,7 @@ fn readlink_sync_call<'js>(
     path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let _event = crate::trace::sync("fs.sync.readlink");
     let path = realpath::file_path(&ctx, path)?;
     let encoding = realpath::parse_options(&ctx, options.0)?;
     realpath::authorize(&ctx, &path, false)?;
@@ -1751,61 +1771,47 @@ fn dir_options<'js>(ctx: &Ctx<'js>, options: Opt<Value<'js>>) -> Result<Opt<Valu
     Ok(Opt(Some(opts.into_value())))
 }
 
-fn dir_instance<'js>(
-    ctx: &Ctx<'js>,
-    path: String,
-    entries: read_dir::ReadDir,
-) -> Result<Value<'js>> {
-    let ctor: Value = ctx.globals().get("__lexeFsDirClass")?;
-    let Some(ctor) = ctor.as_constructor() else {
-        return Err(Exception::throw_message(ctx, "fs.Dir is not registered"));
-    };
-    ctor.construct((path, entries))
+fn dir_instance<'js>(ctx: &Ctx<'js>, entries: read_dir::ReadDir<'js>) -> Result<Value<'js>> {
+    let ctor: rquickjs::function::Constructor = fs_classes(ctx)?.get("Dir")?;
+    ctor.construct(entries.for_handle(ctx)?)
 }
 
 async fn open_dir_async<'js>(
     ctx: Ctx<'js>,
-    path: String,
+    path: read_dir::DirectoryPath<'js>,
     opts: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
-    lexe_utils::permissions::ensure_fs_read(&ctx, &path)?;
-    let entries = read_dir(ctx.clone(), path.as_str().into_js(&ctx)?, opts).await?;
-    dir_instance(&ctx, path, entries)
+    let _event = crate::trace::request("opendir");
+    let entries = read_dir(ctx.clone(), path, opts).await?;
+    dir_instance(&ctx, entries)
 }
 
 async fn opendir<'js>(
     ctx: Ctx<'js>,
-    path: Value<'js>,
+    path: read_dir::DirectoryPath<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
-    let path = realpath::validated_path(&ctx, path)?;
     let opts = dir_options(&ctx, options)?;
     open_dir_async(ctx, path, opts).await
 }
 
 fn opendir_callback<'js>(
     ctx: Ctx<'js>,
-    path: Value<'js>,
+    path: read_dir::DirectoryPath<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<rquickjs::Promise<'js>> {
-    let path = realpath::validated_path(&ctx, path)?;
     let opts = dir_options(&ctx, options)?;
     rquickjs::Promise::wrap_future(&ctx, open_dir_async(ctx.clone(), path, opts))
 }
 
 fn opendir_sync<'js>(
     ctx: Ctx<'js>,
-    path: Value<'js>,
+    path: read_dir::DirectoryPath<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
-    let path = realpath::validated_path(&ctx, path)?;
-    lexe_utils::permissions::ensure_fs_read(&ctx, &path)?;
-    let entries = read_dir_sync(
-        ctx.clone(),
-        path.as_str().into_js(&ctx)?,
-        dir_options(&ctx, options)?,
-    )?;
-    dir_instance(&ctx, path, entries)
+    let _event = crate::trace::sync("fs.sync.opendir");
+    let entries = read_dir_sync(ctx.clone(), path, dir_options(&ctx, options)?)?;
+    dir_instance(&ctx, entries)
 }
 
 pub use self::constants::{create_constants, visit_fs_constants};

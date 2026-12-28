@@ -87,7 +87,7 @@ impl WasmGlobal {
         })
     }
 
-    #[qjs(get)]
+    #[qjs(get, configurable, enumerable)]
     pub fn value<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         let realm = require_same_realm(&ctx, self.realm_id)?;
         let host = realm.state.clone();
@@ -95,7 +95,7 @@ impl WasmGlobal {
         crate::value_conv::val_to_js(&ctx, &host, self.funcref_owner.get(), &val)
     }
 
-    #[qjs(set, rename = "value")]
+    #[qjs(set, configurable, enumerable, rename = "value")]
     pub fn set_value<'js>(&self, ctx: Ctx<'js>, value: Value<'js>) -> Result<()> {
         let realm = require_same_realm(&ctx, self.realm_id)?;
         let host = realm.state.clone();
@@ -121,8 +121,8 @@ impl WasmGlobal {
         self.value(ctx)
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
+    #[qjs(prop, configurable, rename = PredefinedAtom::SymbolToStringTag)]
+    pub fn to_string_tag() -> &'static str {
         "WebAssembly.Global"
     }
 }

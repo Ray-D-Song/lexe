@@ -212,6 +212,8 @@ fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
         }
         #[cfg(unix)]
         watch::observe_dependencies();
+        #[cfg(not(target_family = "wasm"))]
+        watch::observe_test_dependencies();
         options = cli.options;
         lexe_process::set_env_flags(cli.env_flags);
         set_argv(cli.argv);
@@ -268,10 +270,19 @@ fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     };
 
     #[cfg(not(target_family = "wasm"))]
-    if embedded_bytecode.is_none() && snapshot::prepare(&argv()[1..])? {
-        return Ok(ExitCode::SUCCESS);
+    if embedded_bytecode.is_none() {
+        match snapshot::prepare(&argv()[1..], &mut options.snapshot) {
+            Ok(true) => return Ok(ExitCode::SUCCESS),
+            Ok(false) => {},
+            Err(err) => {
+                eprintln!("{err}");
+                return Ok(ExitCode::FAILURE);
+            },
+        }
     }
-    run(now, embedded_bytecode, options, sqlite_enabled)
+    let result = run(now, embedded_bytecode, options, sqlite_enabled);
+    lexe_utils::trace_events::finish();
+    result
 }
 
 #[cfg_attr(not(target_family = "wasm"), tokio::main)]
@@ -284,7 +295,10 @@ async fn run(
 ) -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     #[cfg(not(target_family = "wasm"))]
     if let Some(path) = &options.sea_config {
-        executable::emit_sea_blob(std::path::Path::new(path)).await?;
+        if let Err(error) = executable::emit_sea_blob(std::path::Path::new(path)).await {
+            eprintln!("{error}");
+            return Ok(ExitCode::FAILURE);
+        }
         return Ok(ExitCode::SUCCESS);
     }
     let mut module_builder = ModuleBuilder::with_config(ModuleBuilderConfig { sqlite_enabled })
@@ -310,11 +324,9 @@ async fn run(
     })
     .await?;
     #[cfg(all(feature = "base", not(target_family = "wasm")))]
-    if let Some(port) = options.inspect {
-        if let Err(err) = inspector::start(&vm, port).await {
-            eprintln!("Starting inspector on 127.0.0.1:{port} failed: {err}");
-        }
-    }
+    inspector::install(&vm, options.inspect)
+        .await
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
     #[cfg(not(target_family = "wasm"))]
     vm.ctx
         .with(|ctx| node_cli::initialize_isolate(&ctx, 0))
@@ -365,7 +377,9 @@ async fn run(
         })
         .await;
     }
-    if !options.requires.is_empty() {
+    // The in-process test runner loads user modules in the root suite's
+    // async scope after globalSetup. Isolated tests import them in the child.
+    if !options.requires.is_empty() && !(options.test && options.test_in_process) {
         vm.run_with(|ctx| lexe_core::modules::module::facade::preload(ctx, &options.requires))
             .await;
     }
@@ -381,7 +395,7 @@ async fn run(
         .await;
     }
     let mut ready = true;
-    for file in &options.imports {
+    for file in options.imports.iter().filter(|_| !options.test) {
         vm.preload(file).await;
         if !drain::finish_preload(&vm).await? {
             ready = false;
@@ -391,6 +405,14 @@ async fn run(
     if ready && lexe_process::has_exec_flag("--frozen-intrinsics") {
         vm.run_with(|ctx| ctx.eval::<(), _>(include_str!("freeze_intrinsics.js")))
             .await;
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(plan) = options
+        .snapshot
+        .as_ref()
+        .filter(|_| ready && !options.check)
+    {
+        ready = !plan.start(&vm).await;
     }
     if ready && options.test {
         vm.run_with(|ctx| {
@@ -529,10 +551,12 @@ Options:
   --prof            Sample QuickJS functions in a log per isolate
   --prof-process [--preprocess] <log>
                     Print sample counts, or JSON with --preprocess
-  --build-snapshot node:generate_default_snapshot
-                    Write Lexe startup bytecode to snapshot.blob
+  --build-snapshot <script>
+                    Save startup state, or use node:generate_default_snapshot
+  --build-snapshot-config <path>
+                    Read a JSON builder configuration
   --snapshot-blob <path>
-                    Select a startup snapshot matching this build
+                    Read or write a snapshot for this build (trusted code only)
 
   --import <file>   Load and execute the module before running the main script.
                     This can be used to register module hooks or modify global
@@ -616,6 +640,12 @@ async fn start_cli(vm: &Vm, embedded_bytecode: Option<&[u8]>, options: &node_cli
         return vm.run_with(|ctx| profiler::print(ctx, &args[1..])).await;
     }
 
+    if options.input_type.is_some()
+        && (options.interactive || (args.len() <= 1 && std::io::stdin().is_terminal()))
+    {
+        eprintln!("Cannot specify --input-type for REPL");
+        exit(1);
+    }
     if args.len() <= 1 {
         #[cfg(not(target_family = "wasm"))]
         {

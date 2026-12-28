@@ -91,8 +91,9 @@ Windows uses the JavaScript API instead of Unix signals.
 
 In-process `node:inspector.Session` supports HeapProfiler enable/disable,
 collectGarbage, takeHeapSnapshot and sampling start/get/stop. Snapshot data is
-emitted as `HeapProfiler.addHeapSnapshotChunk`. Other commands remain unsupported.
-There is no remote debugger endpoint or cross-thread Inspector session routing.
+emitted as `HeapProfiler.addHeapSnapshotChunk`. The [loopback endpoint](compatibility.md#nodeinspector)
+supports heap counters and garbage collection. Heap snapshots and allocation
+sampling require an in-process session. Cross-thread sessions are unavailable.
 
 ## Analyze files
 

@@ -611,6 +611,12 @@ mod imp {
                             })?;
                             let drc =
                                 unsafe { z::inflateSetDictionary(self.strm, dict.as_ptr(), len) };
+                            if drc == z::Z_DATA_ERROR {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "Bad dictionary (Z_NEED_DICT)",
+                                ));
+                            }
                             if drc != z::Z_OK {
                                 return Err(unsafe { zlib_err(drc, self.strm) });
                             }

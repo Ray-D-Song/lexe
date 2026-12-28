@@ -73,4 +73,5 @@ declare module "qjs" {
     binary_object_size: number;
   }
   function ComputeMemoryUsage(): MemoryInfo;
+  function createRegExpScope(): <T>(callback: () => T) => T;
 }

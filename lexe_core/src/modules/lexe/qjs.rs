@@ -53,11 +53,20 @@ fn compute_memory_usage(ctx: Ctx) -> Result<Value> {
     obj.into_js(&ctx)
 }
 
+fn regexp_scope(ctx: Ctx) -> Result<Value> {
+    let func = unsafe { qjs::JS_NewRegExpScope(ctx.as_raw().as_ptr()) };
+    if unsafe { qjs::JS_IsException(func) } {
+        return Err(rquickjs::Error::Exception);
+    }
+    Ok(unsafe { Value::from_raw(ctx, func) })
+}
+
 pub struct LexeQjsModule;
 
 impl ModuleDef for LexeQjsModule {
     fn declare(declare: &Declarations) -> Result<()> {
         declare.declare("ComputeMemoryUsage")?;
+        declare.declare("createRegExpScope")?;
         declare.declare("default")?;
         Ok(())
     }
@@ -65,6 +74,7 @@ impl ModuleDef for LexeQjsModule {
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
         export_default(ctx, exports, |default| {
             default.set("ComputeMemoryUsage", Func::from(compute_memory_usage))?;
+            default.set("createRegExpScope", Func::from(regexp_scope))?;
             Ok(())
         })
     }

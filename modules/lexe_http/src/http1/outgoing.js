@@ -8,17 +8,32 @@ const removed = Symbol("removed");
 const unique = Symbol("uniqueHeaders");
 const rawFields = Symbol("rawFields");
 const sent = Symbol("sent");
+const kSocket = Symbol("socket");
 
 function validateHeaderName(name, label = "Header name") {
   if (typeof name !== "string" || !token.test(name))
     throw coded(TypeError, "ERR_INVALID_HTTP_TOKEN", `${label} must be a valid HTTP token ["${name}"]`);
 }
-function validateHeaderValue(name, value) {
+function validateHeaderValue(name, value, kind = "header") {
   if (value === undefined)
     throw coded(TypeError, "ERR_HTTP_INVALID_HEADER_VALUE", `Invalid value "undefined" for header "${name}"`);
   if (invalidChar.test(value))
-    throw coded(TypeError, "ERR_INVALID_CHAR", `Invalid character in header content ["${name}"]`);
+    throw coded(TypeError, "ERR_INVALID_CHAR", `Invalid character in ${kind} content ["${name}"]`);
 }
+function withoutStackTrace(validate) {
+  return function (name, value) {
+    try {
+      return validate(name, value);
+    } catch (error) {
+      if (error instanceof TypeError && error.code) {
+        error.stack = `${error.name} [${error.code}]: ${error.message}`;
+      }
+      throw error;
+    }
+  };
+}
+validateHeaderName.withoutStackTrace = withoutStackTrace(validateHeaderName);
+validateHeaderValue.withoutStackTrace = withoutStackTrace(validateHeaderValue);
 function headerKey(name) {
   if (typeof name !== "string") throw invalidType("name", "of type string", name);
   return name.toLowerCase();
@@ -47,13 +62,13 @@ function addHeaders(message, input) {
     replace.add(key);
   }
 }
-function formatField(name, value, join) {
-  validateHeaderName(name);
+function formatField(name, value, join, trailer = false) {
+  validateHeaderName(name, trailer ? "Trailer name" : "Header name");
   if (Array.isArray(value)) {
     if (join) value = value.join("; ");
-    else return value.map((item) => formatField(name, item, false)).join("");
+    else return value.map((item) => formatField(name, item, false, trailer)).join("");
   }
-  validateHeaderValue(name, value);
+  validateHeaderValue(name, value, trailer ? "trailer" : "header");
   return name + ": " + value + "\r\n";
 }
 
@@ -69,7 +84,7 @@ function OutgoingMessage(options) {
   this.sendDate = this.strictContentLength = false;
   this._hasBody = true;
   this._trailer = "";
-  this._header = this.socket = null;
+  this._header = this[kSocket] = null;
   this._contentLength = null;
   this._keepAliveTimeout = 0;
   this._defaultHeaders = true;
@@ -83,8 +98,23 @@ function OutgoingMessage(options) {
 inherit(OutgoingMessage, Stream);
 const outgoing = OutgoingMessage.prototype;
 Object.defineProperties(outgoing, {
+  socket: {
+    get() {
+      return this[kSocket];
+    },
+    set(value) {
+      const previous = this[kSocket];
+      if (value === previous) return;
+      // Carry the message's corks across assignment and release only
+      // those corks on the old socket, leaving the owner's corks intact.
+      for (let i = 0; i < this._corked; i++) {
+        value?.cork?.();
+        previous?.uncork?.();
+      }
+      this[kSocket] = value;
+    },
+  },
   connection: {
-    configurable: true,
     get() {
       return this.socket;
     },
@@ -93,6 +123,8 @@ Object.defineProperties(outgoing, {
     },
   },
   headersSent: {
+    configurable: true,
+    enumerable: true,
     get() {
       return !!this._header;
     },
@@ -124,7 +156,7 @@ Object.defineProperties(outgoing, {
   },
   writableCorked: {
     get() {
-      return this._corked + (this.socket?.writableCorked || 0);
+      return this._corked;
     },
   },
   writableNeedDrain: {
@@ -140,11 +172,6 @@ Object.defineProperties(outgoing, {
   errored: {
     get() {
       return this._error;
-    },
-  },
-  writableAborted: {
-    get() {
-      return this.destroyed && !this.writableFinished;
     },
   },
   _headers: {
@@ -221,7 +248,7 @@ outgoing.removeHeader = function (name) {
 };
 outgoing.addTrailers = function (list) {
   let text = "";
-  for (const [name, value] of pairs(list)) text += formatField(name, value, this[unique]?.has(headerKey(name)));
+  for (const [name, value] of pairs(list)) text += formatField(name, value, this[unique]?.has(headerKey(name)), true);
   this._trailer = text;
 };
 outgoing._implicitHeader = function () {
@@ -301,12 +328,13 @@ function drainMessage() {
   }
 }
 outgoing.cork = function () {
-  if (this.socket?.cork) this.socket.cork();
-  else this._corked++;
+  this._corked++;
+  this.socket?.cork?.();
 };
 outgoing.uncork = function () {
-  if (this._corked) this._corked--;
-  else this.socket?.uncork?.();
+  if (!this._corked) return;
+  this._corked--;
+  this.socket?.uncork?.();
 };
 outgoing.setTimeout = function (ms, cb) {
   if (cb) this.on("timeout", cb);
@@ -335,10 +363,6 @@ outgoing.flushHeaders = function () {
 outgoing._flush = function () {
   const socket = this.socket;
   if (!socket || this.destroyed) return;
-  while (this._corked && socket.cork) {
-    this._corked--;
-    socket.cork();
-  }
   if (this.outputData.length) {
     const queued = this.outputData;
     this.outputData = [];

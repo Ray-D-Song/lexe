@@ -324,8 +324,21 @@ fn swap<'js>(ctx: Ctx<'js>, buf: Value<'js>, width: usize) -> Result<Value<'js>>
     Ok(buf)
 }
 
+fn extra_keys<'js>(ctx: Ctx<'js>, value: Value<'js>, hidden: bool) -> Result<Value<'js>> {
+    use rquickjs::qjs;
+    // The engine returns a new array in this context, or an exception.
+    unsafe {
+        let keys = qjs::JS_GetTypedArrayExtraKeys(ctx.as_raw().as_ptr(), value.as_raw(), hidden);
+        if qjs::JS_IsException(keys) {
+            return Err(rquickjs::Error::Exception);
+        }
+        Ok(Value::from_raw(ctx, keys))
+    }
+}
+
 pub(crate) fn natives<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let natives = Object::new(ctx.clone())?;
+    natives.set("extraKeys", Func::from(extra_keys))?;
     natives.set("compare", Func::from(compare))?;
     natives.set("compareOffset", Func::from(compare_offset))?;
     natives.set("indexOfString", Func::from(index_of_string))?;

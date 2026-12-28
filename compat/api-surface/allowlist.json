@@ -13,11 +13,6 @@
         "_maxListeners"
       ]
     },
-    "crypto": {
-      "missingExports": [
-        "setEngine"
-      ]
-    },
     "dgram": {
       "missingExports": [
         "_createSocketHandle"
@@ -30,24 +25,6 @@
           "lchmodSync:undefined!=function"
         ]
       }
-    },
-    "inspector": {
-      "missingExports": [
-        "Network",
-        "close",
-        "console",
-        "open",
-        "waitForDebugger"
-      ]
-    },
-    "inspector/promises": {
-      "missingExports": [
-        "Network",
-        "close",
-        "console",
-        "open",
-        "waitForDebugger"
-      ]
     },
     "net": {
       "missingExports": [
@@ -67,8 +44,7 @@
         "_preload_modules",
         "_startProfilerIdleNotifier",
         "_stopProfilerIdleNotifier",
-        "_tickCallback",
-        "domain"
+        "_tickCallback"
       ],
       "esmExtraOverCjs": [
         "addListener",
@@ -83,16 +59,6 @@
         "prependOnceListener",
         "removeAllListeners",
         "removeListener"
-      ]
-    },
-    "v8": {
-      "missingExports": [
-        "GCProfiler",
-        "isStringOneByteRepresentation",
-        "queryObjects",
-        "startupSnapshot",
-        "stopCoverage",
-        "takeCoverage"
       ]
     }
   },

@@ -9,6 +9,7 @@ interface NativeWorkerHandle {
   threadId: number;
   eventLoopStats: () => { idle: number; active: number };
   postMessage: (data: unknown, transfer?: { transfer?: TransferList }) => void;
+  getHeapStatistics: () => Promise<Record<string, number | boolean>>;
   getHeapSnapshot: (filename: string) => Promise<string>;
   terminate: () => void;
   writeStdin: (chunk: unknown) => void;
@@ -230,6 +231,13 @@ function validateExecArgv(flags: string[], fromEnv = false): string[] {
     const flag = result[i].replace(/^[^=]*/, (key) => key.replaceAll("_", "-"));
     if (flag === "--" && !fromEnv) return result.slice(0, i);
     if (workerFlags.has(flag)) continue;
+    if (flag === "--heapsnapshot-near-heap-limit" || flag.startsWith("--heapsnapshot-near-heap-limit=")) {
+      const value = flag.includes("=") ? flag.slice(flag.indexOf("=") + 1) : result[++i];
+      if (/^\d+$/.test(value) && Number(value) <= 0xffffffff) continue;
+      throw Object.assign(new Error("Invalid Worker option " + flag), {
+        code: "ERR_WORKER_INVALID_EXEC_ARGV",
+      });
+    }
     if (fromEnv && process.allowedNodeEnvironmentFlags.has(flag)) {
       if (["--title", "-r", "--import", "--require", "--input-type", "--disable-warning"].includes(flag)) {
         if (result[i + 1]) {
@@ -617,6 +625,9 @@ export type MessagePort = MessagePortImpl;
 export const MessagePort = new Proxy(MessagePortImpl, { apply: invalidPortConstructor });
 Object.defineProperty(MessagePort, "name", { value: "MessagePort", configurable: true });
 Object.defineProperty(MessagePort.prototype, "constructor", { value: MessagePort });
+for (const key of ["close", "hasRef", "postMessage", "ref", "start", "unref", "onmessage", "onmessageerror"]) {
+  Object.defineProperty(MessagePort.prototype, key, { enumerable: true });
+}
 const realmPorts = new WeakMap<object, (id: number) => object>();
 const initPortResource = globalThis.__lexeInstallPortCodec(
   lookupPort,
@@ -647,9 +658,12 @@ export class Worker extends EventEmitter {
   get threadId(): number {
     return this.#exited ? -1 : this.#handle.threadId;
   }
-  readonly stdin: unknown;
-  readonly stdout: unknown;
-  readonly stderr: unknown;
+  readonly #stdin: unknown;
+  readonly #stdout: unknown;
+  readonly #stderr: unknown;
+  get stdin() { return this.#stdin; }
+  get stdout() { return this.#stdout; }
+  get stderr() { return this.#stderr; }
   #exited = false;
   readonly #messages: MessagePort;
   #resourceLimits: Required<ResourceLimits>;
@@ -671,6 +685,10 @@ export class Worker extends EventEmitter {
 
   constructor(filename: string | URL, options: WorkerOptions = {}) {
     super();
+    if ((process as any)[Symbol.for("lexe.startupSnapshot")])
+      throw Object.assign(new Error("Creating workers is not supported in startup snapshot"), {
+        code: "ERR_NOT_SUPPORTED_IN_SNAPSHOT",
+      });
     if (typeof globalThis.__lexeWorkerSpawn !== "function") {
       throw new Error("worker_threads.Worker is unavailable in this build");
     }
@@ -759,9 +777,9 @@ export class Worker extends EventEmitter {
           },
         })
       : null;
-    this.stdin = stdinStream;
-    this.stdout = stdoutStream;
-    this.stderr = stderrStream;
+    this.#stdin = stdinStream;
+    this.#stdout = stdoutStream;
+    this.#stderr = stderrStream;
 
     const handle = globalThis.__lexeWorkerSpawn(path, spawnOptions, (event, arg) => {
       if (event === "message") {
@@ -800,6 +818,13 @@ export class Worker extends EventEmitter {
 
   postMessage(value: unknown, transfer?: MessageTransfer): void {
     this.#handle.postMessage(value, transferOptions(transfer));
+  }
+
+  async getHeapStatistics(): Promise<Record<string, number | boolean>> {
+    if (this.#exited) {
+      throw Object.assign(new Error("Worker instance not running"), { code: "ERR_WORKER_NOT_RUNNING" });
+    }
+    return this.#handle.getHeapStatistics();
   }
 
   getHeapSnapshot(options: Record<string, unknown> = {}): Promise<unknown> {
@@ -968,27 +993,28 @@ const vmPortFactoryScript = `(function(bridge, cloneError) {
       if (this._attached || this._closed || this._detached) return;
       this._attached = true;
       if (!this._explicitUnref) this.#loopRef.ref();
-      attach(this.#id, (data, closed, ports) => {
+      attach(this.#id, (data, closed, ports, remaining, failed) => {
         if (closed) return this.close();
         if (this._closed || this._detached) return;
-        this._dispatch(data, ports);
+        this._dispatch(data, ports, failed ? "messageerror" : "message");
       });
     }
-    _dispatch(data, ports) {
+    _dispatch(data, ports, type) {
       if (this._closed || this._detached) return;
-      if (typeof this._onmessage === "function") {
-        try { this._onmessage({ data, ports }); } catch (error) { reportListenerError(error); }
+      const handler = type === "message" ? this._onmessage : this.onmessageerror;
+      if (typeof handler === "function") {
+        try { handler.call(this, { type, data, ports }); } catch (error) { reportListenerError(error); }
       }
-      const set = this._listeners.get("message");
+      const set = this._listeners.get(type);
       if (set) {
         for (const fn of [...set]) {
           try { fn(data); } catch (error) { reportListenerError(error); }
         }
       }
-      const evSet = this._listeners.get("__event__message");
+      const evSet = this._listeners.get("__event__" + type);
       if (evSet) {
         for (const fn of [...evSet]) {
-          try { fn({ type: "message", data, ports, target: this, currentTarget: this }); } catch (error) { reportListenerError(error); }
+          try { fn({ type, data, ports, target: this, currentTarget: this }); } catch (error) { reportListenerError(error); }
         }
       }
     }
@@ -1059,7 +1085,9 @@ export function moveMessagePortToContext(port: unknown, contextifiedSandbox: unk
   }
   const { id: portId, detach } = state;
   if (detach.call(port, true)) {
-    throw new DOMException("MessagePort has already been detached", "DataCloneError");
+    throw Object.assign(new Error("Cannot send data on closed MessagePort"), {
+      code: "ERR_CLOSED_MESSAGE_PORT",
+    });
   }
   // A rejected context must leave ownership and pending messages intact.
   const moved = globalThis.__lexeVmMovePort(contextifiedSandbox, vmPortFactoryScript, {

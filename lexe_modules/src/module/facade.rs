@@ -256,10 +256,6 @@ fn populate_module_instance<'js>(
     let exports = Object::new(ctx.clone())?;
     let children = Array::new(ctx.clone())?;
 
-    module.prop(
-        "isPreloading",
-        rquickjs::object::Accessor::from(is_preloading).configurable(),
-    )?;
     module.set("id", id)?;
     module.set("filename", filename)?;
     module.set("path", dir)?;
@@ -315,6 +311,13 @@ pub(super) fn module_constructor<'js>(
         }
     };
     let module = Object::new(ctx.clone())?;
+    let constructor = ctx
+        .userdata::<RefCell<ModuleFacadeState>>()
+        .or_throw(&ctx)?
+        .borrow()
+        .constructor
+        .clone();
+    module.set_prototype(Some(&constructor.get("prototype")?))?;
     populate_module_instance(&ctx, &module, &filename, &filename, parent_object)?;
     Ok(module)
 }
@@ -353,6 +356,31 @@ fn string_request(ctx: &Ctx<'_>, name: &str, value: Opt<Value<'_>>) -> Result<St
         ));
     }
     Ok(request)
+}
+
+fn module_prototype_load<'js>(
+    ctx: Ctx<'js>,
+    This(module): This<Object<'js>>,
+    filename: Opt<Value<'js>>,
+) -> Result<()> {
+    if module.get::<_, Option<bool>>("loaded")?.unwrap_or(false) {
+        return Err(lexe_utils::error::with_code(
+            &ctx,
+            Exception::throw_message(&ctx, "Module has already been loaded"),
+            "ERR_INTERNAL_ASSERTION",
+        ));
+    }
+    let filename = string_request(&ctx, "filename", filename)?;
+    // A public Module instance may be created with just an id. Cache
+    // records already have a filename and their lookup paths set up.
+    if module.get::<_, Option<String>>("filename")?.as_deref() != Some(&filename) {
+        let dir = path::dirname(&filename);
+        module.set("filename", filename.as_str())?;
+        module.set("path", &dir)?;
+        module.set("paths", node_module_paths(&dir)?)?;
+    }
+    super::extensions::call_extension_handler(&ctx, &module, &filename)?;
+    module.set("loaded", true)
 }
 
 fn module_prototype_require<'js>(
@@ -512,13 +540,6 @@ fn create_require_impl<'js>(ctx: Ctx<'js>, filename: Value<'js>) -> Result<Value
         filename
     };
     let module = module_constructor(ctx.clone(), Opt(Some(filename.clone())), Opt(None))?;
-    let ctor = ctx
-        .userdata::<RefCell<ModuleFacadeState>>()
-        .or_throw(&ctx)?
-        .borrow()
-        .constructor
-        .clone();
-    module.set_prototype(Some(&ctor.get("prototype")?))?;
     Ok(super::extensions::make_module_require(&ctx, &module, &filename)?.into_value())
 }
 
@@ -528,7 +549,6 @@ pub fn get_or_create_module_record<'js>(
     parent: Option<Object<'js>>,
 ) -> Result<Object<'js>> {
     let facade = ctx.userdata::<RefCell<ModuleFacadeState>>().or_throw(ctx)?;
-    let constructor = facade.borrow().constructor.clone();
     let cache = facade.borrow().cache.clone();
 
     if let Ok(record) = cache.get::<_, Object>(filename) {
@@ -540,8 +560,6 @@ pub fn get_or_create_module_record<'js>(
         Opt(Some(filename.to_string())),
         Opt(parent.clone().map(|p| p.into_value())),
     )?;
-    let prototype: Object = constructor.get("prototype")?;
-    record.set_prototype(Some(&prototype))?;
     cache.set(filename, record.clone())?;
 
     if let Some(parent) = parent {
@@ -900,6 +918,11 @@ pub fn init_module_facade<'js>(
 ) -> Result<Constructor<'js>> {
     let prototype = Object::new(ctx.clone())?;
     prototype.set("require", Func::from(module_prototype_require))?;
+    prototype.set("load", Func::from(module_prototype_load))?;
+    prototype.prop(
+        "isPreloading",
+        rquickjs::object::Accessor::from(is_preloading),
+    )?;
     let mut options = rquickjs::context::EvalOptions::default();
     options.filename = Some("lexe:module".to_string());
     let make_compile:Function=ctx.eval_with_options(
@@ -956,10 +979,7 @@ pub fn init_module_facade<'js>(
     )?;
     module_ctor.set("runMain", Func::from(module_run_main))?;
     let wrapper = Array::new(ctx.clone())?;
-    wrapper.set(
-        0,
-        "(function (exports, require, module, __filename, __dirname) { ",
-    )?;
+    wrapper.set(0, super::compile_cache::CJS_PREFIX)?;
     wrapper.set(1, "\n});")?;
     module_ctor.set("wrapper", wrapper)?;
     module_ctor.set("builtinModules", builtin_modules.clone())?;
@@ -969,7 +989,9 @@ pub fn init_module_facade<'js>(
     module_ctor.set("Module", module_ctor.clone())?;
     let cache_source_map = install_module_extras(ctx, &module_ctor)?;
 
-    let maker: Function = ctx.eval(include_str!("require.js"))?;
+    let mut options = rquickjs::context::EvalOptions::default();
+    options.filename = Some("node:internal/modules/helpers".into());
+    let maker: Function = ctx.eval_with_options(include_str!("require.js"), options)?;
     let make_require: Function = maker.call((
         Func::from(resolve_from_module),
         Func::from(require_lookup_paths),

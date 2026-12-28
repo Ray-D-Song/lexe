@@ -5,7 +5,6 @@
   // A named import of stdin can run while QuickJS is linking node:stream.
   // Keep one object for both exports and resolve Readable only on first use.
   const stdin = { fd: source.fd, isTTY: false };
-  proc.stdin = stdin;
   const lazy = new Proxy(
     {},
     {
@@ -72,4 +71,5 @@
       return stdin;
     };
   }
+  return stdin;
 });

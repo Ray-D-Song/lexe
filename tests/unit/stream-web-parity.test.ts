@@ -1,3 +1,4 @@
+import { Readable, isDisturbed } from "node:stream";
 import * as streamWeb from "node:stream/web";
 import vm from "node:vm";
 
@@ -20,6 +21,22 @@ const {
   WritableStreamDefaultController,
   WritableStreamDefaultWriter,
 } = streamWeb as any;
+
+it("tracks reads and cancellation independently of locking a Web stream", async () => {
+  const source = ReadableStream.from(["x"]);
+  const reader = source.getReader();
+  expect(isDisturbed).toBe(Readable.isDisturbed);
+  expect(isDisturbed(source)).toBe(false);
+  await reader.read();
+  reader.releaseLock();
+  expect(isDisturbed(source)).toBe(true);
+  const other = new ReadableStream();
+  await other.cancel();
+  expect(isDisturbed(other)).toBe(true);
+  expect(Object.hasOwn(ReadableStream.prototype, "disturbed")).toBe(false);
+  expect(Object.keys(ReadableStream.prototype)).toContain("getReader");
+  expect(Object.keys(ReadableByteStreamController.prototype)).toContain("byobRequest");
+});
 
 async function readAllBytes(readable: any): Promise<Uint8Array> {
   const reader = readable.getReader();

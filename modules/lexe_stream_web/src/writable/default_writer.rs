@@ -63,13 +63,13 @@ impl<'js> WritableStreamDefaultWriter<'js> {
         Ok(writer)
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn closed(writer: This<OwnedBorrowMut<'js, Self>>) -> Promise<'js> {
         // Return this.[[closedPromise]].
         writer.0.closed_promise.promise.clone()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn desired_size(ctx: Ctx<'js>, writer: This<OwnedBorrowMut<'js, Self>>) -> Result<Null<f64>> {
         match writer.0.stream {
             // If this.[[stream]] is undefined, throw a TypeError exception.
@@ -86,7 +86,7 @@ impl<'js> WritableStreamDefaultWriter<'js> {
         }
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn ready(writer: This<OwnedBorrowMut<'js, Self>>) -> Promise<'js> {
         // Return this.[[readyPromise]].
         writer.0.ready_promise.promise.clone()

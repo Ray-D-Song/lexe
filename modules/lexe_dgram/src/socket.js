@@ -1,6 +1,6 @@
 // Node handles overload resolution and type errors synchronously, even
 // when binding or resolving the destination will finish asynchronously.
-(function (proto, state, receiving, stopReceiving, validators) {
+(function (proto, state, fd, clusterOptions, receiving, stopReceiving, validators) {
   "use strict";
   const { coded, invalidType } = validators;
   const { bind, send, close, setMulticastLoopback } = proto;
@@ -13,7 +13,10 @@
     if (typeof value !== type) throw invalidType(name, "of type " + type, value);
   }
   proto[Symbol.for("lexe.ipc.handle")] = function () {
-    return [this.type, this.fd];
+    return [this.type, fd(this)];
+  };
+  proto[Symbol.for("lexe.cluster.options")] = function () {
+    return clusterOptions(this);
   };
   proto.bind = function (...args) {
     if (typeof args.at(-1) !== "function") return bind.apply(this, args);

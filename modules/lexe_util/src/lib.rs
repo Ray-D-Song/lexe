@@ -3,7 +3,7 @@
 pub mod text_decoder;
 pub mod text_encoder;
 
-use lexe_logging::{format_inspect, format_plain, format_values_with_options, FormatOptions};
+use lexe_logging::{format_inspect, format_values_with_options, FormatOptions};
 use lexe_utils::{
     class::CUSTOM_INSPECT_SYMBOL_DESCRIPTION,
     module::{export_default, ModuleInfo},
@@ -18,14 +18,6 @@ use rquickjs::{
 use std::collections::HashMap;
 use text_decoder::TextDecoder;
 use text_encoder::TextEncoder;
-
-fn inherits<'js>(ctor: Function<'js>, super_ctor: Function<'js>) -> Result<()> {
-    let super_proto: Object<'js> = super_ctor.get("prototype")?;
-    let proto: Object<'js> = ctor.get("prototype")?;
-    proto.set_prototype(Some(&super_proto))?;
-    ctor.set("super_", super_ctor)?;
-    Ok(())
-}
 
 fn create_promisify<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
     ctx.eval(
@@ -96,46 +88,56 @@ fn create_debuglog<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
     ctx.eval(
         r#"(function () {
   const cache = new Map();
-
-  function matchesPattern(set, pattern) {
-    if (pattern === set) return true;
-    if (pattern.endsWith("*")) {
-      return set.startsWith(pattern.slice(0, -1));
+  const patterns = (globalThis.process?.env?.NODE_DEBUG || "").toUpperCase().split(",").filter(Boolean);
+  // Only '*' is special. Scan with one backtracking point instead of
+  // compiling an unbounded regular expression from an environment value.
+  function matches(section, pattern) {
+    let i = 0, j = 0, star = -1, retry = 0;
+    while (i < section.length) {
+      if (pattern[j] === "*") {
+        star = j++;
+        retry = i;
+      } else if (section[i] === pattern[j]) {
+        i++;
+        j++;
+      } else if (star >= 0) {
+        i = ++retry;
+        j = star + 1;
+      } else return false;
     }
-    return false;
+    while (pattern[j] === "*") j++;
+    return j === pattern.length;
   }
-
-  function isEnabled(set) {
-    const env = (globalThis.process && process.env && process.env.NODE_DEBUG) || "";
-    for (const part of env.split(/[,\s]+/)) {
-      if (!part) continue;
-      if (matchesPattern(set, part.toUpperCase())) {
-        return true;
-      }
+  const noop = () => {};
+  function logger(set, enabled) {
+    if (!enabled) return noop;
+    if (cache.has(set)) return cache.get(set);
+    if (set === "HTTP" || set === "HTTP2") {
+      process.emitWarning(`Setting the NODE_DEBUG environment variable to '${set.toLowerCase()}' can expose sensitive data ` +
+        "(such as passwords, tokens and authentication headers) in the resulting log.");
     }
-    return false;
-  }
-
-  return function debuglog(set) {
-    set = String(set).toUpperCase();
-    if (cache.has(set)) {
-      return cache.get(set);
-    }
-
-    const fn = function (...args) {
-      if (!fn.enabled) return;
-      const prefix = set + " " + (globalThis.process && process.pid != null ? process.pid : "") + " ";
-      console.error(prefix + require("util").format(...args));
+    const { formatWithOptions, inspect } = require("node:util");
+    const log = (...args) => {
+      const colors = !!process.stderr.hasColors?.();
+      const pid = colors ? inspect(process.pid, { colors }) : process.pid;
+      process.stderr.write(`${set} ${pid}: ${formatWithOptions({ colors }, ...args)}\n`);
     };
-    Object.defineProperty(fn, "enabled", {
-      configurable: true,
-      enumerable: true,
-      get() {
-        return isEnabled(set);
-      },
-    });
-    cache.set(set, fn);
-    return fn;
+    cache.set(set, log);
+    return log;
+  }
+  return function debuglog(set, callback) {
+    set = String(set).toUpperCase();
+    let enabled, log;
+    const isEnabled = () => enabled ??= patterns.some(pattern => matches(set, pattern));
+    function debug(...args) {
+      if (!log) {
+        log = logger(set, isEnabled());
+        if (callback) callback(log);
+      }
+      log(...args);
+    }
+    Object.defineProperty(debug, "enabled", { configurable: true, enumerable: true, get: isEnabled });
+    return debug;
   };
 })()"#,
     )
@@ -380,6 +382,9 @@ fn get_or_create_types_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     },
   };
 
+  for (const key of ["isKeyObject", "isCryptoKey"]) {
+    Object.defineProperty(types, key, { configurable: false, writable: false });
+  }
   Object.defineProperty(globalThis, KEY, {
     value: types,
     enumerable: false,
@@ -860,21 +865,51 @@ const UTIL_EXTRAS_JS: &str = r#"(function (validators) {
     });
   }
 
-  // --- callbackify --------------------------------------------------------
-  function callbackify(original) {
-    if (typeof original !== "function") {
-      throw new TypeError('The "original" argument must be of type function');
+  function inherits(ctor, superCtor) {
+    if (ctor == null) throw invalidType("ctor", "of type function", ctor);
+    if (superCtor == null) throw invalidType("superCtor", "of type function", superCtor);
+    if (superCtor.prototype === undefined)
+      throw invalidType("superCtor.prototype", "of type object", undefined);
+    Object.defineProperty(ctor, "super_", {
+      value: superCtor, writable: true, configurable: true
+    });
+    Object.setPrototypeOf(ctor.prototype, superCtor.prototype);
+  }
+
+  function rejectCallback(reason, cb) {
+    if (!reason) {
+      const error = Object.assign(new Error("Promise was rejected with falsy value"), {
+        code: "ERR_FALSY_VALUE_REJECTION", reason
+      });
+      Error.captureStackTrace?.(error, rejectCallback);
+      cb(error);
+    } else {
+      cb(reason);
     }
-    return function (...args) {
+  }
+
+  function callbackify(original) {
+    validators.validateFunction(original, "original");
+    function callbackified(...args) {
       const callback = args.pop();
       if (typeof callback !== "function") {
-        throw new TypeError('The last argument must be of type function');
+        throw validators.coded(TypeError, "ERR_INVALID_ARG_TYPE",
+          "The last argument must be of type function. Received " + validators.received(callback));
       }
-      Promise.resolve().then(() => original.apply(this, args)).then(
-        (value) => queueMicrotask(() => callback(null, value)),
-        (error) => queueMicrotask(() => callback(error))
+      const cb = callback.bind(this);
+      Reflect.apply(original, this, args).then(
+        value => process.nextTick(cb, null, value),
+        reason => process.nextTick(rejectCallback, reason, cb)
       );
-    };
+    }
+    const descriptors = Object.getOwnPropertyDescriptors(original);
+    if (typeof descriptors.name?.value === "string")
+      descriptors.name.value += "Callbackified";
+    if (typeof descriptors.length?.value === "number")
+      descriptors.length.value++;
+    for (const key of Reflect.ownKeys(descriptors))
+      Object.setPrototypeOf(descriptors[key], null);
+    return Object.defineProperties(callbackified, descriptors);
   }
 
   // --- _extend ------------------------------------------------------------
@@ -898,6 +933,7 @@ const UTIL_EXTRAS_JS: &str = r#"(function (validators) {
     _errnoException,
     _exceptionWithHostPort,
     aborted,
+    inherits,
     callbackify,
     _extend,
   };
@@ -909,8 +945,8 @@ const UTIL_EXTRAS_JS: &str = r#"(function (validators) {
 /// directly (`util.inspect.colors.green[0]`, `defaultOptions.depth`).
 fn attach_inspect_metadata<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result<()> {
     let inspect: Function = default.get("inspect")?;
-    let metadata: Object = ctx.eval(
-        r#"(function () {
+    let install: Function = ctx.eval(
+        r#"(function (inspect, validators) {
   // ANSI open/close pairs, matching Node's names and codes.
   const colors = {
     bold: [1, 22], italic: [3, 23], underline: [4, 24], inverse: [7, 27],
@@ -941,16 +977,19 @@ fn attach_inspect_metadata<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result
     getters: false,
     numericSeparator: false,
   };
-  return { colors, styles, defaultOptions };
-})()"#,
+  Object.seal(defaultOptions);
+  Object.assign(inspect, { colors, styles });
+  Object.defineProperty(inspect, "defaultOptions", {
+    get() { return defaultOptions; },
+    set(options) {
+      if (!options || typeof options !== "object")
+        throw validators.invalidType("options", "of type object", options);
+      Object.assign(defaultOptions, options);
+    }
+  });
+})"#,
     )?;
-    inspect.set("colors", metadata.get::<_, Object>("colors")?)?;
-    inspect.set("styles", metadata.get::<_, Object>("styles")?)?;
-    inspect.set(
-        "defaultOptions",
-        metadata.get::<_, Object>("defaultOptions")?,
-    )?;
-    Ok(())
+    install.call::<_, ()>((inspect, lexe_utils::error::validators(ctx)?))
 }
 
 /// `MIMEType` / `MIMEParams`, plus the `util` entries that were missing.
@@ -973,6 +1012,7 @@ fn install_util_extras<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result<()>
         "_errnoException",
         "_exceptionWithHostPort",
         "aborted",
+        "inherits",
         "callbackify",
         "_extend",
     ] {
@@ -1365,6 +1405,11 @@ fn create_is_deep_strict_equal<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
     return true;
   }
 
+  const boxed = {
+    Number: Number.prototype.valueOf, String: String.prototype.valueOf,
+    Boolean: Boolean.prototype.valueOf, BigInt: BigInt.prototype.valueOf,
+    Symbol: Symbol.prototype.valueOf
+  };
   function inner(a, b, seen) {
     if (Object.is(a, b)) return true;
     if (!isObjectLike(a) || !isObjectLike(b)) return false;
@@ -1392,7 +1437,14 @@ fn create_is_deep_strict_equal<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
       case "Boolean":
       case "BigInt":
       case "Symbol":
-        if (!Object.is(a.valueOf(), b.valueOf())) return false;
+        // A forged @@toStringTag or prototype does not confer the
+        // internal slot of a boxed primitive. Never invoke user valueOf.
+        try {
+          const unbox = boxed[tagA];
+          if (!Object.is(unbox.call(a), unbox.call(b))) return false;
+        } catch {
+          return false;
+        }
         return keysEqual(a, b, ownEnumerableKeys(a), ownEnumerableKeys(b), nextSeen);
       case "ArrayBuffer":
       case "SharedArrayBuffer":
@@ -1458,13 +1510,14 @@ fn create_strip_vt_control_characters<'js>(ctx: &Ctx<'js>) -> Result<Function<'j
     // ANSI/VT stripper aligned with Node's inspect.stripVTControlCharacters.
     ctx.eval(
         r#"(function () {
-  // CSI / OSC / ESC sequences (practical subset used by Node).
-  const VT = /[\u001b\u009b][[\]()#;?]*(?:(?:(?:(?:;[-a-zA-Z\d\/#&.:=?%@~_]+)*|[a-zA-Z\d]+(?:;[-a-zA-Z\d\/#&.:=?%@~_]*)*)?\u0007)|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g;
+  // Consume whole OSC strings before CSI/escape commands. An OSC may
+  // end with BEL, ST or ESC followed by backslash.
+  const VT = /(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[()][0-2A-Z]|\x1b[78=>DEHMNOZc]/g;
   return function stripVTControlCharacters(str) {
     if (typeof str !== "string") {
       throw new TypeError('The "str" argument must be of type string. Received type ' + typeof str);
     }
-    if (str.indexOf("\u001B") === -1 && str.indexOf("\u009B") === -1) return str;
+    if (str.indexOf("\u001B") === -1 && str.indexOf("\u009B") === -1 && str.indexOf("\u009D") === -1) return str;
     return str.replace(VT, "");
   };
 })()"#,
@@ -1755,20 +1808,26 @@ fn format_with_options<'js>(
     options: Value<'js>,
     args: rquickjs::prelude::Rest<Value<'js>>,
 ) -> Result<String> {
-    let opts_obj = options.as_object();
-    let mut format_opts = FormatOptions::from_js_options(&ctx, false, false, opts_obj)?;
+    let Some(opts_obj) = options
+        .as_object()
+        .filter(|o| !o.is_function() && !o.is_array())
+    else {
+        let invalid: Function = lexe_utils::error::validators(&ctx)?.get("invalidType")?;
+        return Err(ctx.throw(invalid.call(("inspectOptions", "of type object", options))?));
+    };
+    let mut format_opts = FormatOptions::from_js_options(&ctx, false, false, Some(opts_obj))?;
     format_values_with_options(&ctx, args, &mut format_opts)
 }
 
 fn format_export<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
-    let mut formatted = format_plain(ctx, true, args)?;
-    if formatted.ends_with('\n') {
-        formatted.pop();
-    }
-    if formatted.ends_with('\r') {
-        formatted.pop();
-    }
-    Ok(formatted)
+    let default_options = ctx
+        .globals()
+        .get::<_, Object>("__lexeInspectForCustom")
+        .and_then(|obj| obj.get::<_, Function>("fn"))
+        .and_then(|inspect| inspect.get::<_, Object>("defaultOptions"))
+        .ok();
+    let mut options = FormatOptions::from_js_options(&ctx, false, false, default_options.as_ref())?;
+    format_values_with_options(&ctx, args, &mut options)
 }
 
 /// `util.parseArgs` implementation aligned with Node 24 CLI argument parsing.
@@ -1800,6 +1859,16 @@ pub fn define_text_encoding_constructors(ctx: &Ctx<'_>) -> Result<()> {
 
     Class::<TextEncoder>::define(&globals)?;
     Class::<TextDecoder>::define(&globals)?;
+    ctx.eval::<(), _>(r#"(() => {
+      for (const ctor of [TextEncoder, TextDecoder]) {
+        Object.defineProperty(ctor.prototype, Symbol.toStringTag, {
+          value: ctor.name, configurable: true
+        });
+        for (const key of Object.getOwnPropertyNames(ctor.prototype)) {
+          if (key !== "constructor") Object.defineProperty(ctor.prototype, key, { enumerable: true });
+        }
+      }
+    })()"#)?;
     Ok(())
 }
 
@@ -1820,6 +1889,10 @@ fn install_transferable_abort<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Res
     }
     return globalThis.__lexeTransferableAbortSignal(signal);
   };
+  for (const key of ["aborted", "transferableAbortController", "transferableAbortSignal"]) {
+    const value = target[key];
+    Object.defineProperty(target, key, { get: () => value, configurable: true, enumerable: true });
+  }
 })"#,
     )?;
     installer.call::<_, ()>((default.clone(),))
@@ -1887,7 +1960,6 @@ impl ModuleDef for UtilModule {
             default.set(stringify!(TextEncoder), encoder)?;
             default.set(stringify!(TextDecoder), decoder)?;
             default.set("format", Func::from(format_export))?;
-            default.set("inherits", Func::from(inherits))?;
             default.set("promisify", promisify)?;
             default.set("inspect", Func::from(inspect_value))?;
             // Node attaches these to the `inspect` function itself; callers read

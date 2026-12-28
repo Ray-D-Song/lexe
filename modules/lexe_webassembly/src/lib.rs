@@ -46,6 +46,14 @@ fn install_class<'js, C: rquickjs::class::JsClass<'js> + 'js>(
 ) -> Result<()> {
     let ctor = Class::<C>::create_constructor(ctx)?
         .expect("WebAssembly native classes always define a constructor");
+    if let Some(prototype) = Class::<C>::prototype(ctx)? {
+        lexe_utils::class::enumerable_members(&prototype)?;
+    }
+    if C::NAME == "Module" {
+        for method in ["imports", "exports", "customSections"] {
+            ctor.prop(method, lexe_utils::class::Enumerable)?;
+        }
+    }
     namespace.prop(C::NAME, Property::from(ctor).writable().configurable())?;
     Ok(())
 }
@@ -95,6 +103,10 @@ fn rebuild_wasm_module_value<'js>(
     Ok(Some(instance.into_js(ctx)?))
 }
 
+fn is_exported_function<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<bool> {
+    Ok(realm::realm(&ctx)?.state.unwrap_func_key(&value).is_some())
+}
+
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     lexe_utils::clone_wire::register_native_codec(lexe_utils::clone_wire::NativeCloneCodec {
         name: "WasmModule",
@@ -119,17 +131,19 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     install_class::<WasmMemory>(ctx, &namespace)?;
     install_class::<WasmTable>(ctx, &namespace)?;
     install_class::<WasmGlobal>(ctx, &namespace)?;
+    let tags: rquickjs::Function = ctx.eval(include_str!("tags.js"))?;
+    let resolver: rquickjs::Function = tags.call((
+        namespace.clone(),
+        rquickjs::prelude::Func::from(is_exported_function),
+    ))?;
+    realm::realm_data(ctx)?.prop("resolveWasmTag", Property::from(resolver))?;
 
     namespace.prop(
         PredefinedAtom::SymbolToStringTag,
         Property::from("WebAssembly").configurable(),
     )?;
 
-    // `top_level::install`'s JS glue resolves `WebAssembly` by reading this
-    // global, so the namespace must already be published before it runs.
-    ctx.globals().set("WebAssembly", namespace.clone())?;
-
     top_level::install(ctx, &namespace)?;
-
+    ctx.globals().set("WebAssembly", namespace)?;
     Ok(())
 }

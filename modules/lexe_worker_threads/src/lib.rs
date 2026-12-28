@@ -244,6 +244,16 @@ fn spawn_worker<'js>(
     options: Object<'js>,
     on_event: Function<'js>,
 ) -> Result<Object<'js>> {
+    let trace_name = if lexe_utils::trace_events::active() {
+        Some(
+            options
+                .get::<_, Option<String>>("name")?
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "WorkerThread".into()),
+        )
+    } else {
+        None
+    };
     let runner = WORKER_ISOLATE_RUNNER.get().ok_or_else(|| {
         Exception::throw_type(&ctx, "worker_threads.Worker is unavailable in this build")
     })?;
@@ -364,6 +374,12 @@ fn spawn_worker<'js>(
         .spawn({
             let script = script.clone();
             move || {
+                if let Some(name) = trace_name {
+                    lexe_utils::trace_events::metadata(
+                        "thread_name",
+                        &format!("[worker {thread_id}] {name}"),
+                    );
+                }
                 runner(WorkerIsolateStart {
                     thread_id,
                     performance,
@@ -430,6 +446,46 @@ fn spawn_worker<'js>(
                 Ok::<(), rquickjs::Error>(())
             },
         ),
+    )?;
+
+    let state_stats = handle.clone();
+    out.set(
+        "getHeapStatistics",
+        Func::from(rquickjs::prelude::Async(move |ctx: Ctx<'js>| {
+            let worker = state_stats.clone();
+            async move {
+                let not_running = || {
+                    lexe_utils::error::with_code(
+                        &ctx,
+                        rquickjs::Exception::throw_message(&ctx, "Worker instance not running"),
+                        "ERR_WORKER_NOT_RUNNING",
+                    )
+                };
+                let (response, receiver) = tokio::sync::oneshot::channel();
+                worker
+                    .upgrade()
+                    .and_then(|state| {
+                        state
+                            .to_worker
+                            .send(MainToWorker::HeapStatistics { response })
+                            .ok()
+                    })
+                    .ok_or_else(not_running)?;
+                let stats = receiver
+                    .await
+                    .map_err(|_| not_running())?
+                    .map_err(|message| rquickjs::Exception::throw_message(&ctx, &message))?;
+                let object = Object::new(ctx.clone())?;
+                for (name, value) in stats {
+                    if name == "does_zap_garbage" {
+                        object.set(name, value != 0.0)?;
+                    } else {
+                        object.set(name, value)?;
+                    }
+                }
+                Ok::<_, rquickjs::Error>(object)
+            }
+        })),
     )?;
 
     let state_snapshot = handle.clone();

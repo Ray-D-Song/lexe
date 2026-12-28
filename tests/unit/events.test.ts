@@ -6,6 +6,28 @@ import defaultImport, {
 import { AsyncLocalStorage } from "node:async_hooks";
 import legacyImport from "events";
 
+it("keeps the AbortSignal handler slot independent of regular listeners", () => {
+  const controller = new AbortController();
+  const { signal } = controller;
+  expect(signal).toBeInstanceOf(EventTarget);
+  expect(signal.addEventListener).toBe(EventTarget.prototype.addEventListener);
+  expect(() => new (AbortSignal as any)()).toThrow(TypeError);
+  const calls: string[] = [];
+  EventTarget.prototype.addEventListener.call(signal, "abort", () => calls.push("listener"));
+  expect(signal.onabort).toBeNull();
+  signal.onabort = () => calls.push("old");
+  signal.addEventListener("abort", () => calls.push("last"));
+  signal.onabort = function (event) {
+    if (event.target === signal && this === signal) calls.push("new");
+  };
+  controller.abort("reason");
+  expect(calls).toEqual(["listener", "new", "last"]);
+  signal.onabort = null;
+  expect(signal.onabort).toBeNull();
+  expect(Reflect.set(signal, "reason", "changed")).toBe(false);
+  expect(signal.reason).toBe("reason");
+});
+
 it("node:events should be the same as events", () => {
   expect(defaultImport).toStrictEqual(legacyImport);
 });
@@ -28,6 +50,30 @@ const Events = defaultImport as unknown as {
 };
 
 describe("EventEmitter", () => {
+  it("delegates once to overridden on with a removable, reentrant-safe wrapper", () => {
+    let observed: any;
+    class Subclass extends EventEmitter {
+      on(type: string, fn: (...args: any[]) => void) {
+        observed = fn;
+        return super.on(type, fn);
+      }
+    }
+    const e = new Subclass();
+    let calls = 0;
+    const listener = () => { calls++; e.emit("input"); };
+    e.once("input", listener);
+    expect(observed.listener).toBe(listener);
+    expect(e.rawListeners("input")[0]).toBe(observed);
+    expect(e.listeners("input")[0]).toBe(listener);
+    e.emit("input");
+    observed();
+    expect(calls).toBe(1);
+    expect(e.listenerCount("input")).toBe(0);
+    e.once("input", listener);
+    e.off("input", listener);
+    expect(e.listenerCount("input")).toBe(0);
+  });
+
   it("should use custom EventEmitter", () => {
     let called = 0;
     const symbolA = Symbol();
@@ -690,6 +736,14 @@ describe("max listener bookkeeping", () => {
     const ee = new EventEmitter();
     expect(() => ee.setMaxListeners(0)).not.toThrow();
     expect(ee.getMaxListeners()).toBe(0);
+  });
+
+  it("uses an unlimited AbortSignal default and honors an explicit target limit", () => {
+    const signal = new AbortController().signal;
+    expect(defaultImport.getMaxListeners(signal)).toBe(0);
+    defaultImport.setMaxListeners(2, signal);
+    expect(defaultImport.getMaxListeners(signal)).toBe(2);
+    expect(defaultImport.getMaxListeners(new EventTarget())).toBe(defaultImport.defaultMaxListeners);
   });
 
   it("getMaxListeners defaults to defaultMaxListeners", () => {

@@ -26,6 +26,47 @@ pub struct Options {
     pub preserve: bool,
 }
 
+fn loaded_path(name: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if name.starts_with("file:") {
+        let file = url::Url::parse(name).ok()?.to_file_path().ok()?;
+        Some(file.to_string_lossy().into_owned().into())
+    } else if Path::new(name).is_absolute() && !name.contains('\0') {
+        Some(name.into())
+    } else {
+        None
+    }
+}
+
+/// Send both ESM and CommonJS dependencies over the existing test event
+/// channel. require.cache alone misses dynamic imports and ESM dependencies.
+pub fn observe_test_dependencies() {
+    use std::{io::Write, sync::OnceLock};
+    static PREFIX: OnceLock<String> = OnceLock::new();
+    let Ok(context) = env::var("LEXE_TEST_CONTEXT") else {
+        return;
+    };
+    let Ok(options) = serde_json::from_str::<serde_json::Value>(&context) else {
+        return;
+    };
+    if options["watch"] != true {
+        return;
+    }
+    let Some(prefix) = options["prefix"].as_str() else {
+        return;
+    };
+    if !prefix.starts_with("\x1elexe-") || !prefix.ends_with(':') {
+        return;
+    }
+    let _ = PREFIX.set(prefix.to_owned());
+    lexe_core::modules::module::observe_loaded_files(|name| {
+        let Some(file) = loaded_path(name) else {
+            return;
+        };
+        let record = serde_json::json!({"type": "dependency", "data": {"file": file}});
+        let _ = writeln!(io::stdout().lock(), "{}{record}", PREFIX.get().unwrap());
+    });
+}
+
 #[cfg(unix)]
 mod dependencies {
     use std::{
@@ -35,7 +76,6 @@ mod dependencies {
             io::{AsRawFd, FromRawFd},
             net::UnixStream,
         },
-        path::Path,
         sync::{Mutex, OnceLock},
     };
     use tokio::process::Command;
@@ -88,24 +128,9 @@ mod dependencies {
         };
         let _ = CHANNEL.set(Mutex::new(stream));
         lexe_core::modules::module::observe_loaded_files(|name| {
-            let path;
-            let name = if name.starts_with("file:") {
-                let Some(file) = url::Url::parse(name)
-                    .ok()
-                    .and_then(|url| url.to_file_path().ok())
-                else {
-                    return;
-                };
-                path = file;
-                path.to_string_lossy()
-            } else if Path::new(name).is_absolute() {
-                name.into()
-            } else {
+            let Some(name) = super::loaded_path(name) else {
                 return;
             };
-            if name.contains('\0') {
-                return;
-            }
             if let Ok(mut channel) = CHANNEL.get().unwrap().lock() {
                 let _ = channel
                     .write_all(name.as_bytes())

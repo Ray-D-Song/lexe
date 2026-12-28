@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 use lexe_utils::{error::invalid_arg, string::usv_string};
-use rquickjs::{atom::PredefinedAtom, function::Opt, qjs, Ctx, Object, Result, TypedArray, Value};
+use rquickjs::{function::Opt, qjs, Ctx, Object, Result, TypedArray, Value};
 
 #[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
 #[rquickjs::class]
@@ -20,14 +20,9 @@ impl TextEncoder {
         Self {}
     }
 
-    #[qjs(get)]
+    #[qjs(get, configurable, enumerable)]
     fn encoding(&self) -> &str {
         "utf-8"
-    }
-
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
-        stringify!(TextEncoder)
     }
 
     pub fn encode<'js>(&self, ctx: Ctx<'js>, string: Opt<Value<'js>>) -> Result<Value<'js>> {

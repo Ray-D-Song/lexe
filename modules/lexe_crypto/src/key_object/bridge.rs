@@ -98,7 +98,7 @@ pub(super) fn material_from_crypto<'js>(
 }
 
 impl KeyObject {
-    pub(super) fn same_material(&self, ctx: &Ctx<'_>, other: &Self) -> Result<bool> {
+    pub(crate) fn same_material(&self, ctx: &Ctx<'_>, other: &Self) -> Result<bool> {
         match (&self.material, &other.material) {
             (KeyMaterial::Opaque(a), KeyMaterial::Opaque(b)) => Ok(a == b),
             (KeyMaterial::Opaque(a), _) => a.matches(ctx, other),

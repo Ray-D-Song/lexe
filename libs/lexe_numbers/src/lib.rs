@@ -188,6 +188,16 @@ fn f64_to_base_n(number: f64, radix: u8) -> String {
         let mut result = ryu::Buffer::new().format_finite(number).to_string();
         if result.ends_with(".0") {
             result.truncate(result.len() - 2);
+        } else if let Some(pos) = result.find('e') {
+            // ECMAScript prints finite decimals in [1e-6, 1e21) in
+            // fixed notation and includes the sign on positive exponents.
+            let exponent: i32 = result[pos + 1..].parse().unwrap();
+            if (-6..21).contains(&exponent) {
+                return number.to_string();
+            }
+            if exponent >= 0 {
+                result.insert(pos + 1, '+');
+            }
         }
         return result;
     }

@@ -133,7 +133,6 @@ pub struct Socket<'js> {
     // closes, even after the plaintext reader and writer have detached.
     pub(crate) handoff_closed: Option<tokio::sync::watch::Receiver<bool>>,
     tcp_options: TcpSocketOptions,
-    auto_select_family_attempted_addresses: Vec<String>,
     /// Control handle for TCP socket options and force-close.
     tcp_control: Option<Arc<std::net::TcpStream>>,
     #[cfg(unix)]
@@ -276,6 +275,9 @@ impl<'js> Socket<'js> {
 
     /// Bind the owning JS Duplex so native events reach its EventEmitter.
     pub fn set_owner(this: This<Class<'js, Self>>, owner: Object<'js>) -> Result<Class<'js, Self>> {
+        if let Some(list) = BlockList::option(&this, "blockList")? {
+            owner.set("blockList", list)?;
+        }
         this.borrow().loop_ref.register_owner(&owner)?;
         this.borrow_mut().js_owner = Some(owner);
         Ok(this.0)
@@ -607,11 +609,6 @@ impl<'js> Socket<'js> {
     }
 
     #[qjs(get, enumerable)]
-    pub fn auto_select_family_attempted_addresses(&self) -> Vec<String> {
-        self.auto_select_family_attempted_addresses.clone()
-    }
-
-    #[qjs(get, enumerable)]
     pub fn ready_state(&self) -> String {
         self.ready_state.to_string()
     }
@@ -639,7 +636,9 @@ impl<'js> Socket<'js> {
         let mut local_address = None;
         let mut local_port = None;
         let mut lookup = None;
-        let mut block_list = BlockList::option(&this, "blockList")?;
+        let owner = this.borrow().js_owner.clone();
+        let socket = owner.as_ref().unwrap_or(&this);
+        let mut block_list = BlockList::option(socket, "blockList")?;
         let mut auto_select_family = get_default_auto_select_family();
         let mut auto_select_family_attempt_timeout =
             get_default_auto_select_family_attempt_timeout();
@@ -652,7 +651,7 @@ impl<'js> Socket<'js> {
         if let Some(first) = args.next() {
             if let Some(opts) = first.as_object() {
                 if let Some(list) = BlockList::option(opts, "blockList")? {
-                    this.set("blockList", list.clone())?;
+                    socket.set("blockList", list.clone())?;
                     block_list = Some(list);
                 }
                 lookup = opts.get_optional("lookup")?;
@@ -749,7 +748,6 @@ impl<'js> Socket<'js> {
             if !borrow.unref {
                 borrow.loop_ref.reference();
             }
-            borrow.auto_select_family_attempted_addresses.clear();
         }
 
         let this2 = this.clone();
@@ -774,6 +772,14 @@ impl<'js> Socket<'js> {
             let detail_host = perf_start_ms.as_ref().map(|_| host.clone());
             let detail_port = port;
             let connect = async move {
+                use lexe_utils::trace_events::{Span,json};
+                let event = Span::begin("node,node.net,node.net.native", "connect", || {
+                    if let Some(name) = &path {
+                        json!({"path_type": if name.starts_with('\0') { "abstract" } else { "file" }, "pipe_path":name})
+                    } else {
+                        json!({"host":host,"port":port})
+                    }
+                });
                 let (readable_done, writable_done) = if let Some(path) = path {
                     #[cfg(unix)]
                     {
@@ -836,6 +842,7 @@ impl<'js> Socket<'js> {
                     unreachable!()
                 }?;
 
+                drop(event);
                 // Start the join/cleanup task *before* emitting `connect`.
                 // If a connect listener throws, tcp_control must still be released.
                 let this4 = this2.clone();
@@ -985,7 +992,6 @@ impl<'js> Socket<'js> {
                 transport_state: TransportState::Closed,
                 handoff_closed: None,
                 tcp_options: TcpSocketOptions::default(),
-                auto_select_family_attempted_addresses: Vec::new(),
                 tcp_control: None,
                 #[cfg(unix)]
                 unix_control: None,
@@ -1124,6 +1130,19 @@ impl<'js> Socket<'js> {
             ordered.extend(second_family.get(i).copied());
         }
         let multiple = multiple && ordered.len() > 1;
+        // One live array per address race. Single-address connects never
+        // install this property, and blocked destinations are not attempted.
+        let attempts = if multiple {
+            let addresses = rquickjs::Array::new(ctx.clone())?;
+            let owner = this.borrow().js_owner.clone();
+            owner
+                .as_ref()
+                .unwrap_or(this)
+                .set("autoSelectFamilyAttemptedAddresses", addresses.clone())?;
+            Some(addresses)
+        } else {
+            None
+        };
         let mut errors = Vec::new();
         for (index, &addr) in ordered.iter().enumerate() {
             let ip = addr.ip().to_string();
@@ -1145,10 +1164,8 @@ impl<'js> Socket<'js> {
                 errors.push(err);
                 continue;
             }
-            if multiple {
-                this.borrow_mut()
-                    .auto_select_family_attempted_addresses
-                    .push(format!("{ip}:{port}"));
+            if let Some(attempts) = &attempts {
+                attempts.set(attempts.len(), format!("{ip}:{port}"))?;
             }
             emit("connectionAttempt", None)?;
             if this.borrow().destroyed {

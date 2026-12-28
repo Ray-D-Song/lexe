@@ -32,7 +32,7 @@ use rquickjs::{
     class::Trace,
     prelude::{Opt, Rest, This},
     CatchResultExt, CaughtError, Class, Ctx, Exception, Function, JsLifetime, Null, Object, Result,
-    Undefined, Value,
+    Value,
 };
 #[cfg(unix)]
 use socket2::{Domain, SockAddr, Type};
@@ -84,7 +84,6 @@ pub struct Server<'js> {
     options: ServerOptions,
     already_listen: Arc<AtomicBool>,
     listening: Arc<AtomicBool>,
-    max_connections: Value<'js>,
     sockets: ReuseList<Class<'js, Socket<'js>>>,
     acceptor: Option<Acceptor>,
     should_close: Arc<AtomicBool>,
@@ -99,7 +98,6 @@ impl<'js> Trace<'js> for Server<'js> {
     fn trace<'a>(&self, tracer: rquickjs::class::Tracer<'a, 'js>) {
         self.emitter.trace(tracer);
         self.address.trace(tracer);
-        self.max_connections.trace(tracer);
         for socket_ref in self.sockets.iter() {
             socket_ref.trace(tracer);
         }
@@ -180,7 +178,6 @@ impl<'js> Server<'js> {
                 options,
                 already_listen: Arc::new(AtomicBool::new(false)),
                 listening: Arc::new(AtomicBool::new(false)),
-                max_connections: Undefined.into_value(ctx.clone()),
                 sockets: ReuseList::with_capacity(8),
                 acceptor: None,
                 should_close: Arc::new(AtomicBool::new(false)),
@@ -213,28 +210,9 @@ impl<'js> Server<'js> {
         self.address.clone()
     }
 
-    #[qjs(get, enumerable)]
+    #[qjs(get, enumerable, configurable)]
     pub fn listening(&self) -> bool {
         self.listening.load(Ordering::Relaxed)
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn max_connections(&self) -> Value<'js> {
-        self.max_connections.clone()
-    }
-
-    #[qjs(set, rename = "maxConnections")]
-    pub fn set_max_connections(&mut self, ctx: Ctx<'js>, value: Value<'js>) -> Result<()> {
-        if value.is_null() || value.is_undefined() || value.is_number() {
-            self.max_connections = value;
-            return Ok(());
-        }
-        Err(super::blocklist::throw_coded(
-            &ctx,
-            super::blocklist::CodedError::Type,
-            "ERR_INVALID_ARG_TYPE",
-            "The \"value\" argument must be of type number",
-        ))
     }
 
     pub fn get_connections(
@@ -271,12 +249,12 @@ impl<'js> Server<'js> {
         #[cfg(unix)]
         {
             let (notify, options) = {
+                let max_connections: Value = this.get("maxConnections")?;
                 let server = this.borrow();
                 if !server.listening.load(Ordering::Relaxed) {
                     return Ok(false);
                 }
-                if server
-                    .max_connections
+                if max_connections
                     .as_number()
                     .is_some_and(|max| server.sockets.len() as f64 >= max)
                 {
@@ -819,14 +797,10 @@ impl<'js> Server<'js> {
         ctx.clone().spawn_exit(async move {
             // Check admission and register the accepted socket in the same
             // turn. Several accepts can finish before the first task runs.
-            let drop_exceeded = {
-                let borrow = this.borrow();
-                if let Some(max) = borrow.max_connections.as_number() {
-                    (borrow.sockets.len() as f64) >= max
-                } else {
-                    false
-                }
-            };
+            let max_connections: Value = this.get("maxConnections")?;
+            let drop_exceeded = max_connections
+                .as_number()
+                .is_some_and(|max| this.borrow().sockets.len() as f64 >= max);
             if drop_exceeded {
                 let drop_info = net_stream.drop_info(&ctx)?;
                 drop(net_stream);

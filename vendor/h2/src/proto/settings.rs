@@ -1,12 +1,15 @@
 use crate::codec::UserError;
 use crate::error::Reason;
 use crate::proto::*;
+use std::collections::VecDeque;
 use std::task::{Context, Poll};
 
 #[derive(Debug)]
 pub(crate) struct Settings {
-    /// Our local SETTINGS sync state with the remote.
-    local: Local,
+    /// The first `sent` local SETTINGS await ACKs. The rest still need to be
+    /// buffered by poll_send. ACKs have no ID and apply in wire order.
+    local: VecDeque<frame::Settings>,
+    sent: usize,
     /// Received SETTINGS frame pending processing. The ACK must be written to
     /// the socket first then the settings applied **before** receiving any
     /// further frames.
@@ -16,23 +19,13 @@ pub(crate) struct Settings {
     has_received_remote_initial_settings: bool,
 }
 
-#[derive(Debug)]
-enum Local {
-    /// We want to send these SETTINGS to the remote when the socket is ready.
-    ToSend(frame::Settings),
-    /// We have sent these SETTINGS and are waiting for the remote to ACK
-    /// before we apply them.
-    WaitingAck(frame::Settings),
-    /// Our local settings are in sync with the remote.
-    Synced,
-}
-
 impl Settings {
     pub(crate) fn new(local: frame::Settings) -> Self {
         Settings {
             // We assume the initial local SETTINGS were flushed during
             // the handshake process.
-            local: Local::WaitingAck(local),
+            local: VecDeque::from([local]),
+            sent: 1,
             remote: None,
             has_received_remote_initial_settings: false,
         }
@@ -51,33 +44,23 @@ impl Settings {
         P: Peer,
     {
         if frame.is_ack() {
-            match &self.local {
-                Local::WaitingAck(local) => {
-                    tracing::debug!("received settings ACK; applying {:?}", local);
-
-                    if let Some(max) = local.max_frame_size() {
-                        codec.set_max_recv_frame_size(max as usize);
-                    }
-
-                    if let Some(max) = local.max_header_list_size() {
-                        codec.set_max_recv_header_list_size(max as usize);
-                    }
-
-                    if let Some(val) = local.header_table_size() {
-                        codec.set_recv_header_table_size(val as usize);
-                    }
-
-                    streams.apply_local_settings(local)?;
-                    self.local = Local::Synced;
-                    Ok(())
-                }
-                Local::ToSend(..) | Local::Synced => {
-                    // We haven't sent any SETTINGS frames to be ACKed, so
-                    // this is very bizarre! Remote is either buggy or malicious.
-                    proto_err!(conn: "received unexpected settings ack");
-                    Err(Error::library_go_away(Reason::PROTOCOL_ERROR))
-                }
+            if self.sent == 0 {
+                proto_err!(conn: "received unexpected settings ack");
+                return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
             }
+            self.sent -= 1;
+            let local = self.local.pop_front().unwrap();
+            tracing::debug!("received settings ACK; applying {:?}", local);
+            if let Some(max) = local.max_frame_size() {
+                codec.set_max_recv_frame_size(max as usize);
+            }
+            if let Some(max) = local.max_header_list_size() {
+                codec.set_max_recv_header_list_size(max as usize);
+            }
+            if let Some(val) = local.header_table_size() {
+                codec.set_recv_header_table_size(val as usize);
+            }
+            streams.apply_local_settings(&local)
         } else {
             // We always ACK before reading more frames, so `remote` should
             // always be none!
@@ -88,15 +71,17 @@ impl Settings {
     }
 
     pub(crate) fn send_settings(&mut self, frame: frame::Settings) -> Result<(), UserError> {
-        assert!(!frame.is_ack());
-        match &self.local {
-            Local::ToSend(..) | Local::WaitingAck(..) => Err(UserError::SendSettingsWhilePending),
-            Local::Synced => {
-                tracing::trace!("queue to send local settings: {:?}", frame);
-                self.local = Local::ToSend(frame);
-                Ok(())
-            }
+        // Preserve the public setters' single outstanding update contract.
+        if !self.local.is_empty() {
+            return Err(UserError::SendSettingsWhilePending);
         }
+        self.queue_settings(frame);
+        Ok(())
+    }
+
+    pub(crate) fn queue_settings(&mut self, frame: frame::Settings) {
+        assert!(!frame.is_ack());
+        self.local.push_back(frame);
     }
 
     /// Sets `true` to `self.has_received_remote_initial_settings`.
@@ -147,20 +132,14 @@ impl Settings {
 
         self.remote = None;
 
-        match &self.local {
-            Local::ToSend(settings) => {
-                if !dst.poll_ready(cx)?.is_ready() {
-                    return Poll::Pending;
-                }
-
-                // Buffer the settings frame
-                dst.buffer(settings.clone().into())
-                    .expect("invalid settings frame");
-                tracing::trace!("local settings sent; waiting for ack: {:?}", settings);
-
-                self.local = Local::WaitingAck(settings.clone());
+        while let Some(settings) = self.local.get(self.sent) {
+            if !dst.poll_ready(cx)?.is_ready() {
+                return Poll::Pending;
             }
-            Local::WaitingAck(..) | Local::Synced => {}
+            dst.buffer(settings.clone().into())
+                .expect("invalid settings frame");
+            tracing::trace!("local settings sent; waiting for ack: {:?}", settings);
+            self.sent += 1;
         }
 
         Poll::Ready(Ok(()))

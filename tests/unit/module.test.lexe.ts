@@ -96,6 +96,33 @@ it("Module.prototype.require.call resolves relative fixtures", () => {
   expect(hello.hello).toBe("hello world!");
 });
 
+it("Module.load dispatches through registered extensions and only marks successful loads", () => {
+  const mod = new Module();
+  const file = `${CWD}/fixtures/virtual.lexeload`;
+  const parent = new Module("parent");
+  mod.parent = parent;
+  expect(mod.parent).toBe(parent);
+  expect(Object.hasOwn(mod, "parent")).toBe(false);
+  expect(Object.hasOwn(mod, "isPreloading")).toBe(false);
+  _extensions[".lexeload"] = (record, name) => {
+    expect(record.loaded).toBe(false);
+    expect(record.filename).toBe(name);
+    record.exports = name;
+  };
+  try {
+    mod.load(file);
+    expect(mod.exports).toBe(file);
+    expect(mod.loaded).toBe(true);
+    expect(() => mod.load(file)).toThrow();
+    const failed = new Module();
+    _extensions[".lexeload"] = () => { throw new Error("extension failure"); };
+    expect(() => failed.load(file)).toThrow("extension failure");
+    expect(failed.loaded).toBe(false);
+  } finally {
+    delete _extensions[".lexeload"];
+  }
+});
+
 it("handles cyclic requires", () => {
   const a = _require(`${CWD}/fixtures/a.js`);
   const b = _require(`${CWD}/fixtures/b.js`);
@@ -110,6 +137,20 @@ it("deleting require.cache reloads a CommonJS file", () => {
   const second = _require(target);
   expect(first).not.toBe(second);
   expect(first.prop).toBe(second.prop);
+});
+
+it("distinguishes a literal star export, a namespace and native exports", async () => {
+  const local = "data:text/javascript," + encodeURIComponent('const n = 12; export { n as "*" }');
+  const source = `
+    import { "*" as named } from "${local}";
+    import * as namespace from "${local}";
+    import * as path from "node:path";
+    export { "*" as reexport } from "${local}";
+    export const values = [named, namespace["*"], path.basename("a/b")];
+  `;
+  const module = await import("data:text/javascript," + encodeURIComponent(source));
+  expect(module.values).toEqual([12, 12, "b"]);
+  expect(module.reexport).toBe(12);
 });
 
 it("a named-only ES module keeps its live namespace after CommonJS cache deletion", async () => {

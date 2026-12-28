@@ -309,3 +309,58 @@ JS_EXTERN void JS_LexeVisitObjectClasses(JSRuntime *rt,
         }
     }
 }
+
+/* Only native inspection uses this array. Never expose live heap references
+ * through the public v8.queryObjects interface. No JS execution or object
+ * allocation is permitted while iterating the GC list. */
+JSValue JS_QueryInstances(JSContext *ctx, JSValueConst proto, bool summary)
+{
+    JSRuntime *rt = ctx->rt;
+    struct list_head *el;
+    JSObject *target;
+    JSValue result, *objects = NULL;
+    int count = 0, capacity = 0, i;
+    if (!JS_IsObject(proto))
+        return JS_ThrowTypeError(ctx, "expected a prototype object");
+    target = JS_VALUE_GET_OBJ(proto);
+    JS_RunGC(rt);
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *h = list_entry(el, JSGCObjectHeader, link);
+        JSObject *obj, *p;
+        if (h->gc_obj_type != JS_GC_OBJ_TYPE_JS_OBJECT)
+            continue;
+        obj = (void *)h;
+        if (obj->class_id == JS_CLASS_PROXY)
+            continue;
+        for (p = obj->shape->proto; p; p = p->shape->proto) {
+            if (p != target)
+                continue;
+            if (summary) {
+                if (js_resize_array(ctx, (void **)&objects, sizeof(JSValue), &capacity, count + 1)) {
+                    result = JS_EXCEPTION;
+                    goto done;
+                }
+                objects[count] = js_dup(JS_MKPTR(JS_TAG_OBJECT, obj));
+            }
+            count++;
+            break;
+        }
+    }
+    if (!summary)
+        return JS_NewInt32(ctx, count);
+    result = JS_NewArray(ctx);
+    if (!JS_IsException(result)) {
+        for (i = 0; i < count; i++) {
+            if (JS_DefinePropertyValueUint32(ctx, result, i, js_dup(objects[i]), JS_PROP_C_W_E) < 0) {
+                JS_FreeValue(ctx, result);
+                result = JS_EXCEPTION;
+                break;
+            }
+        }
+    }
+ done:
+    for (i = 0; i < count; i++)
+        JS_FreeValue(ctx, objects[i]);
+    js_free(ctx, objects);
+    return result;
+}

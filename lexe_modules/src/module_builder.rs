@@ -222,7 +222,8 @@ impl ModuleBuilder {
             builder = builder
                 .with_global(crate::modules::process::init)
                 .with_global(crate::module::attach_process_get_builtin_module)
-                .with_module(crate::modules::process::ProcessModule);
+                .with_module(crate::modules::process::ProcessModule)
+                .with_module(crate::modules::process::trace_events::TraceEventsModule);
         }
         #[cfg(feature = "stream-web")]
         {

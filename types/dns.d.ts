@@ -121,6 +121,8 @@ declare module "dns" {
 
   export const promises: typeof import("dns/promises");
 }
-declare module "dns" {
+declare module "node:dns" {
   export * from "dns";
+  import * as dns from "dns";
+  export default dns;
 }

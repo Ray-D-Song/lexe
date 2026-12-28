@@ -6,7 +6,7 @@ use lexe_utils::{
     object::ObjectExt,
     string::usv_string,
 };
-use rquickjs::{atom::PredefinedAtom, function::Opt, qjs, Ctx, Exception, Object, Result, Value};
+use rquickjs::{function::Opt, qjs, Ctx, Exception, Object, Result, Value};
 
 #[rquickjs::class]
 #[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
@@ -71,24 +71,19 @@ impl<'js> TextDecoder {
         })
     }
 
-    #[qjs(get)]
+    #[qjs(get, configurable, enumerable)]
     fn encoding(&self) -> &str {
         self.encoder.as_label()
     }
 
-    #[qjs(get)]
+    #[qjs(get, configurable, enumerable)]
     fn fatal(&self) -> bool {
         self.fatal
     }
 
-    #[qjs(get, rename = "ignoreBOM")]
+    #[qjs(get, rename = "ignoreBOM", configurable, enumerable)]
     fn ignore_bom(&self) -> bool {
         self.ignore_bom
-    }
-
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
-        stringify!(TextDecoder)
     }
 
     pub fn decode(
@@ -159,9 +154,13 @@ impl<'js> TextDecoder {
                 }
                 Ok(text)
             });
-        decoded.map_err(|message| {
+        decoded.map_err(|_| {
             self.decoder.reset();
             self.do_not_flush = false;
+            let message = format!(
+                "The encoded data was not valid for encoding {}",
+                self.encoding()
+            );
             with_code(
                 &ctx,
                 Exception::throw_type(&ctx, &message),

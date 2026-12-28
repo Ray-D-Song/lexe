@@ -1,24 +1,9 @@
 export {};
 
 /**
- * Core `WebAssembly` JavaScript API, backed by `wasmi` 1.1.0.
- *
- * Scope of this implementation:
- * - `compile`, `instantiate`, `validate`, `compileStreaming`, `instantiateStreaming`.
- * - `Module`, `Instance`, `Memory`, `Table`, `Global`.
- * - `CompileError`, `LinkError`, `RuntimeError`.
- * - `Module.imports`/`exports`/`customSections`.
- * - JS function imports, Wasm function exports, multi-value results,
- *   `i64` <-> `BigInt`, `externref`, `funcref`, and SIMD (executed internally
- *   inside Wasm only -- `v128` values cannot cross the JS/Wasm boundary).
- * - A synchronously-mirrored, non-shared `wasm32` linear `Memory`.
- *
- * Explicitly NOT implemented (do not add ambient declarations for these):
- * - `WebAssembly.Function`, `WebAssembly.Tag`, `WebAssembly.Exception`.
- * - JSPI (`Suspending`, `promising`).
- * - The GC, exception-handling, and function-references proposals.
- * - Shared memory, threads, and `Memory64`.
- * - WASI and the `.wasm` ESM loader.
+ * Lexe's WebAssembly API uses wasmz. Function types and JS promise
+ * integration are unavailable. JavaScript cannot pass SIMD values or
+ * catch a native Wasm trap as a typed WebAssembly.Exception.
  *
  * @see [source](https://webassembly.github.io/spec/js-api/)
  */
@@ -34,7 +19,7 @@ declare global {
     type ValueType = "i32" | "i64" | "f32" | "f64" | "anyfunc" | "funcref" | "externref";
 
     /** The kind of an entry returned by {@link Module.imports} / {@link Module.exports}. */
-    type ImportExportKind = "function" | "table" | "memory" | "global";
+    type ImportExportKind = "function" | "table" | "memory" | "global" | "tag";
 
     interface ModuleImportDescriptor {
       readonly module: string;
@@ -50,8 +35,8 @@ declare global {
     interface MemoryDescriptor {
       readonly initial: number;
       readonly maximum?: number;
-      /** Shared memory is out of scope; passing `true` throws a `TypeError`. */
-      readonly shared?: false;
+      /** Shared memories require a maximum. */
+      readonly shared?: boolean;
     }
 
     interface TableDescriptor {
@@ -133,8 +118,7 @@ declare global {
 
     /**
      * A resizable `ArrayBuffer`-backed linear memory, synchronously
-     * mirrored between JS and the underlying `wasmi` store. Only
-     * non-shared `wasm32` memories are supported.
+     * mirrored between JS and the underlying wasmz store.
      */
     class Memory {
       constructor(descriptor: MemoryDescriptor);
@@ -208,6 +192,25 @@ declare global {
       valueOf(): GlobalValue;
 
       readonly [Symbol.toStringTag]: "WebAssembly.Global";
+    }
+
+    type TagParameter =
+      | Exclude<ValueType, "funcref">
+      | "v128" | "anyref" | "eqref" | "i31ref" | "arrayref" | "structref";
+
+    class Tag {
+      constructor(descriptor: { parameters: ArrayLike<TagParameter> });
+      readonly [Symbol.toStringTag]: "WebAssembly.Tag";
+    }
+
+    const JSTag: Tag;
+
+    class Exception {
+      constructor(tag: Tag, values: ArrayLike<unknown>, options?: { traceStack?: boolean });
+      is(tag: Tag): boolean;
+      getArg(tag: Tag, index: number): unknown;
+      readonly stack?: string;
+      readonly [Symbol.toStringTag]: "WebAssembly.Exception";
     }
 
     /** Thrown for invalid or unsupported Wasm bytes (malformed modules, disabled proposals, etc.). */

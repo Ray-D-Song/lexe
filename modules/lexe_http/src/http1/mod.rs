@@ -9,6 +9,24 @@ use rquickjs::{function::Constructor, Class, Ctx, Function, JsLifetime, Object, 
 #[derive(JsLifetime)]
 struct InstallHttps<'js>(Function<'js>);
 
+const HTTP_TRACE: &str = "node,node.http";
+
+fn trace_request(server: bool, id: Option<u64>) -> Option<u64> {
+    use lexe_utils::trace_events::{self as events, json};
+    if !events::enabled(HTTP_TRACE) {
+        return None;
+    }
+    let name = if server {
+        "http.server.request"
+    } else {
+        "http.client.request"
+    };
+    let phase = if id.is_some() { 'e' } else { 'b' };
+    let id = id.unwrap_or_else(events::next_id);
+    events::emit(HTTP_TRACE, name, phase, Some(id), || json!({}));
+    Some(id)
+}
+
 fn perf_start(ctx: Ctx<'_>) -> Option<f64> {
     perf::has_observers(perf::rt_key_for_ctx(&ctx), PerfEntryKind::Http)
         .then(time::monotonic_elapsed_ms)
@@ -22,7 +40,7 @@ fn perf_report<'js>(ctx: Ctx<'js>, server: bool, start: f64, detail: Value<'js>)
 pub(crate) fn install<'js>(ctx: &Ctx<'js>, module: &Object<'js>) -> Result<()> {
     let factory: Function =
         ctx.eval(concat!(
-        "(function (http, validators, allocateParser, perfStart, perfReport) {\n\"use strict\";\n",
+        "(function (http, validators, allocateParser, perfStart, perfReport, traceRequest) {\n\"use strict\";\n",
         include_str!("common.js"),include_str!("outgoing.js"),include_str!("server.js"),
         include_str!("agent.js"),include_str!("client.js"),include_str!("api.js"),"\n})"
     ))?;
@@ -32,6 +50,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, module: &Object<'js>) -> Result<()> {
         Function::new(ctx.clone(), parser::allocate)?,
         Function::new(ctx.clone(), perf_start)?,
         Function::new(ctx.clone(), perf_report)?,
+        Function::new(ctx.clone(), trace_request)?,
     ))?;
     ctx.store_userdata(InstallHttps(install))?;
     Ok(())

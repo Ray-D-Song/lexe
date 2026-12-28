@@ -11,7 +11,7 @@ import {
 } from "node:process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnCapture } from "./test-utils";
 
@@ -39,6 +39,22 @@ const {
   pid,
   id,
 } = defaultImport;
+
+it("traces environment operations and call sites without printing their values", async () => {
+  const script = [
+    'process.env.LEXE_TRACE_CHECK = "hidden-value";',
+    'void process.env.LEXE_TRACE_CHECK;',
+    '"LEXE_TRACE_CHECK" in process.env;',
+    'delete process.env.LEXE_TRACE_CHECK;',
+  ].join("\n");
+  const { code, stderr } = await spawnCapture(process.execPath, ["--trace-env-js-stack", "-e", script]);
+  expect(code).toBe(0);
+  for (const action of ["set", "get", "query", "delete"]) {
+    expect(stderr).toContain(`[--trace-env] ${action} "LEXE_TRACE_CHECK"`);
+  }
+  expect(stderr).toContain("[eval]:2:18");
+  expect(stderr).not.toContain("hidden-value");
+});
 
 it("should have a process env", () => {
   expect(env).toEqual(process.env);
@@ -132,7 +148,8 @@ describe("process.chdir", () => {
       throw new Error("expected chdir to throw");
     } catch (err: any) {
       expect(err.code).toBe("ENOENT");
-      expect(err.path).toBe(missing);
+      expect(err.path).toBe(original);
+      expect(err.dest).toBe(missing);
       expect(err.syscall).toBe("chdir");
       expect(String(err.message)).toContain("ENOENT");
       expect(String(err.message)).toContain("chdir");
@@ -151,7 +168,8 @@ describe("process.chdir", () => {
     } catch (err: any) {
       // Node uses ENOTDIR; some platforms may report a related code.
       expect(["ENOTDIR", "ENOENT", "EINVAL", "UNKNOWN"]).toContain(err.code);
-      expect(err.path).toBe(filePath);
+      expect(err.path).toBe(original);
+      expect(err.dest).toBe(filePath);
       expect(err.syscall).toBe("chdir");
     } finally {
       try {
@@ -225,6 +243,8 @@ describe("Node compat identity", () => {
     expect(process.release.name).toBe("lexe");
     expect(typeof process.versions.quickjs).toBe("string");
     const vars = process.config.variables;
+    expect(vars.node_use_amaro).toBe(true);
+    expect(process.versions.amaro).toBeUndefined();
     expect("node_builtin_shareable_builtins" in vars && Array.isArray(vars.node_builtin_shareable_builtins)).toBe(true);
     expect(Object.keys(process.versions)[0]).toBe("node");
     for (const prop of ["version", "versions", "release", "moduleLoadList"]) {
@@ -394,15 +414,34 @@ describe("extended Node process APIs", () => {
     expect(process.ppid).toBeGreaterThanOrEqual(0);
     const ppidDesc = Object.getOwnPropertyDescriptor(process, "ppid");
     expect(ppidDesc?.enumerable).toBe(true);
-    expect(ppidDesc?.writable).toBe(false);
+    expect(ppidDesc?.writable).toBe(true);
+    for (const key of ["platform", "arch", "argv0", "features", "config"] as const) {
+      expect(Object.getOwnPropertyDescriptor(process, key)?.writable).toBe(false);
+    }
+    for (const key of ["stdout", "stderr", "stdin", "report", "allowedNodeEnvironmentFlags", "finalization"] as const) {
+      const desc = Object.getOwnPropertyDescriptor(process, key);
+      expect(desc?.get?.call(process)).toBe(process[key]);
+    }
 
     expect(typeof process.uptime()).toBe("number");
     expect(process.uptime()).toBeGreaterThanOrEqual(0);
 
     const oldTitle = process.title;
-    process.title = "lexe-test-title";
-    expect(process.title).toBe("lexe-test-title");
-    process.title = oldTitle;
+    try {
+      process.title = "lexe-test-title";
+      expect(Object.getOwnPropertyDescriptor(process, "title")).toEqual({
+        value: "lexe-test-title", writable: true, configurable: true, enumerable: true,
+      });
+      const child = Object.create(process);
+      child.title = "child";
+      expect(child.title).toBe("child");
+      expect(process.title).toBe("lexe-test-title");
+      Object.defineProperty(process, "title", { value: 42, writable: false });
+      expect(process.title).toBe("42");
+      expect(Reflect.set(process, "title", "ignored")).toBe(false);
+    } finally {
+      Object.defineProperty(process, "title", { value: oldTitle, writable: true });
+    }
 
     expect(typeof process.config).toBe("object");
     expect(typeof process.config.variables).toBe("object");
@@ -425,6 +464,15 @@ describe("extended Node process APIs", () => {
     });
   });
 
+  it("keeps the TypeScript build capability when a flag disables stripping", async () => {
+    const { code, stdout } = await spawnCapture(process.execPath, [
+      "--no-experimental-strip-types", "-e",
+      "console.log(process.config.variables.node_use_amaro, process.features.typescript, typeof require('node:module').stripTypeScriptTypes)",
+    ]);
+    expect(code).toBe(0);
+    expect(stdout.trim()).toBe("true false function");
+  });
+
   it("captures deprecation policy before dispatching warnings on the next tick", async () => {
     const { code, stdout, stderr } = await spawnCapture(process.argv[0], ["-e", `
       const seen = [];
@@ -443,6 +491,7 @@ describe("extended Node process APIs", () => {
     expect(code).toBe(0);
     expect(stderr).not.toContain("hidden");
     expect(stderr).toContain("Warning: shown");
+    expect(stderr).toContain("Use `" + basename(process.argv[0], ".exe") + " --trace-warnings ...`");
     expect(JSON.parse(stdout)).toEqual(["sync", ["Warning", "TEST", "details"], "thrown"]);
     expect(() => process.emitWarning(1 as any)).toThrow(TypeError);
   });
@@ -652,7 +701,7 @@ describe("extended Node process APIs", () => {
     expect(finRes.code).toBe(0);
     expect(finRes.stderr).toContain("fin:");
     expect(finRes.stderr).toContain("b:beforeExit");
-    expect(finRes.stderr).toContain("b:exit");
+    expect(finRes.stderr).not.toContain("b:exit");
     expect(finRes.stderr).toContain("a:exit");
     expect(finRes.stderr).not.toContain("c:");
   });
@@ -688,7 +737,12 @@ describe("extended Node process APIs", () => {
           try { fs.readFileSync(${JSON.stringify(deniedFile)}, "utf8"); } catch (e) { out.readDeniedCode = e.code; }
           try { fs.writeFileSync(${JSON.stringify(allowedFile)}, "nope"); } catch (e) { out.writeDeniedCode = e.code; }
           try { cp.spawn("echo", ["hi"]); } catch (e) { out.childDeniedCode = e.code; }
-          console.log(JSON.stringify(out));
+          const parent = Buffer.from(${JSON.stringify(tmpdir())});
+          try { fs.readdirSync(parent); } catch (e) { out.listDeniedCode = e.code; }
+          fs.readdir(parent, (err) => {
+            out.listDeniedCallback = err?.code;
+            console.log(JSON.stringify(out));
+          });
         `,
       ]);
       expect(code).toBe(0);
@@ -700,6 +754,8 @@ describe("extended Node process APIs", () => {
         readOk: "allowed-content",
         readDeniedCode: "ERR_ACCESS_DENIED",
         writeDeniedCode: "ERR_ACCESS_DENIED",
+        listDeniedCode: "ERR_ACCESS_DENIED",
+        listDeniedCallback: "ERR_ACCESS_DENIED",
         childDeniedCode: "ERR_ACCESS_DENIED",
       });
     } finally {
@@ -838,6 +894,13 @@ it("observes new local time zones without changing earlier formatters or the sta
     assert.equal(new Intl.DateTimeFormat().resolvedOptions().locale, "fr-FR");
     process.env.TZ = "America/New_York";
     assert.equal(new Date(2024, 2, 10, 2, 30).getHours(), 3);
+    const summer = new Date("2024-07-01T00:00:00Z");
+    assert.ok(summer.toString().endsWith("GMT-0400 (Eastern Daylight Time)"));
+    const winter = new Date("2024-01-01T00:00:00Z");
+    assert.ok(winter.toLocaleTimeString("en", { timeZoneName: "long" }).endsWith("Eastern Standard Time"));
+    process.env.TZ = "Europe/Dublin";
+    assert.ok(summer.toTimeString().endsWith("GMT+0100 (Irish Standard Time)"));
+    process.env.TZ = "America/New_York";
     const { Worker } = require("node:worker_threads");
     new Worker('process.env.TZ="Europe/Berlin"', {eval:true}).once("exit", code => {
       assert.equal(code, 0);
@@ -866,4 +929,36 @@ it("keeps a closed standard descriptor unavailable inside its isolate", async ()
   expect(child.code).toBe(0);
   expect(child.stdout).toBe("");
   expect(child.stderr).toBe("ok");
+});
+
+it("preserves the original parser diagnostic for ambiguous eval input", async () => {
+  const run = await spawnCapture(process.execPath, ["-p", "function f() { await task() }"]);
+  expect(run.code).toBe(1);
+  expect(run.stderr).toContain("               ^^^^^\nawait isn't allowed in non-async function");
+  expect(run.stderr).toContain("SyntaxError: await is only valid");
+});
+
+it("honors the current Error stack data properties without invoking accessors on capture", () => {
+  const limit = Object.getOwnPropertyDescriptor(Error, "stackTraceLimit")!;
+  const prepare = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace")!;
+  expect(limit.writable).toBe(true);
+  expect(prepare.value).toBeTypeOf("function");
+  expect(prepare.enumerable).toBe(false);
+  let reads = 0;
+  let frames = -1;
+  try {
+    Object.defineProperty(Error, "stackTraceLimit", { value: 1 });
+    (Error as any).prepareStackTrace = (_e, stack) => { frames = stack.length; return "custom"; };
+    const stack = new Error("probe").stack;
+    expect(stack).toBe("custom");
+    expect(frames).toBe(1);
+    Object.defineProperty(Error, "stackTraceLimit", { get() { reads++; return 2; } });
+    void new Error("safe").stack;
+    delete (Error as any).prepareStackTrace;
+    void new Error("default").stack;
+  } finally {
+    Object.defineProperty(Error, "stackTraceLimit", limit);
+    Object.defineProperty(Error, "prepareStackTrace", prepare);
+  }
+  expect(reads).toBe(0);
 });

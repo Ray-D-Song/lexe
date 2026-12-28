@@ -20,6 +20,10 @@ declare module "events" {
 
   export class EventEmitter<T extends EventMap<T> = DefaultEventMap> {
     constructor();
+    listenerCount<K>(eventName: Key<K, T>, listener?: Listener1<K, T>): number;
+    static once: typeof once;
+    static on: typeof on;
+    static getEventListeners: typeof getEventListeners;
 
     /**
      * Alias for `emitter.on(eventName, listener)`.
@@ -241,5 +245,19 @@ declare module "events" {
     eventNames(): Array<EventKey & Key2<unknown, T>>;
   }
 
+  type EventSource = EventEmitter<any> | EventTarget;
+  export function once(source: EventSource, event: EventKey, options?: { signal?: AbortSignal }): Promise<any[]>;
+  export function on(source: EventSource, event: EventKey, options?: {
+    signal?: AbortSignal;
+    close?: EventKey[];
+    highWaterMark?: number;
+    lowWaterMark?: number;
+  }): AsyncIterableIterator<any[]>;
+  export function getEventListeners(source: EventSource, event: EventKey): Function[];
   export default EventEmitter;
+}
+
+declare module "node:events" {
+  export * from "events";
+  export { default } from "events";
 }

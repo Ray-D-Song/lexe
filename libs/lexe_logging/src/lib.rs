@@ -3,7 +3,7 @@
 #![allow(clippy::uninlined_format_args)]
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{stderr, stdout, IsTerminal, Write},
     mem,
     ops::Deref,
@@ -12,12 +12,10 @@ use std::{
     string::String,
 };
 
-use lexe_json::stringify::json_stringify;
 use lexe_numbers::float_to_string;
 use lexe_utils::{
-    class::{get_class_name, CUSTOM_INSPECT_SYMBOL_DESCRIPTION},
+    class::CUSTOM_INSPECT_SYMBOL_DESCRIPTION,
     error::ErrorExtensions,
-    hash,
     primordials::{BasePrimordials, Primordial},
 };
 use rquickjs::{
@@ -26,15 +24,14 @@ use rquickjs::{
     object::Filter,
     prelude::Rest,
     promise::PromiseState,
-    qjs, CatchResultExt, CaughtError, Coerced, Ctx,
+    qjs, CatchResultExt, CaughtError, Ctx,
     Error::{self},
-    Function, IntoJs, Null, Object, Result, Symbol, Type, Value,
+    Function, Null, Object, Result, Symbol, Type, Value,
 };
 
 pub const NEWLINE: char = '\n';
 pub const CARRIAGE_RETURN: char = '\r';
 const SPACING: char = ' ';
-const CIRCULAR: &str = "[Circular]";
 pub const TIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.3fZ";
 
 const DEFAULT_MAX_DEPTH: i64 = 3;
@@ -127,13 +124,12 @@ impl Color {
 
     #[inline(always)]
     fn reset(value: &mut String) {
-        value.push_str(Color::RESET.as_ref())
+        value.push_str("\x1b[39m")
     }
 }
 
 // Define the colors
 ascii_colors!(
-    RESET => 0,
     BOLD => 1,
     BLACK => 30,
     RED => 31,
@@ -153,16 +149,6 @@ pub enum LogLevel {
     Warn = 4,
     Error = 8,
     Fatal = 16,
-}
-
-trait PushByte {
-    fn push_byte(&mut self, byte: u8);
-}
-
-impl PushByte for String {
-    fn push_byte(&mut self, byte: u8) {
-        unsafe { self.as_mut_vec() }.push(byte);
-    }
 }
 
 impl LogLevel {
@@ -206,8 +192,57 @@ pub enum GettersMode {
     Set,
 }
 
+// Looking up an inspection label must not invoke a constructor, an
+// inherited accessor, or a proxy trap. Read only own data descriptors.
+fn own_data<'js>(object: &Object<'js>, key: qjs::JSAtom) -> Result<Option<Value<'js>>> {
+    if unsafe { qjs::JS_IsProxy(object.as_raw()) } {
+        return Ok(None);
+    }
+    let ctx = object.ctx();
+    let raw = ctx.as_raw().as_ptr();
+    let mut desc = qjs::JSPropertyDescriptor {
+        flags: 0,
+        value: qjs::JS_UNDEFINED,
+        getter: qjs::JS_UNDEFINED,
+        setter: qjs::JS_UNDEFINED,
+    };
+    let rc = unsafe { qjs::JS_GetOwnProperty(raw, &mut desc, object.as_raw(), key) };
+    if rc < 0 {
+        return Err(Error::Exception);
+    }
+    if rc == 0 {
+        return Ok(None);
+    }
+    unsafe {
+        qjs::JS_FreeValue(raw, desc.getter);
+        qjs::JS_FreeValue(raw, desc.setter);
+        Ok(Some(Value::from_raw(ctx.clone(), desc.value)))
+    }
+}
+
+fn get_class_name(value: &Value<'_>) -> Result<Option<String>> {
+    let mut proto = value.as_object().cloned();
+    while let Some(object) = proto {
+        if unsafe { qjs::JS_IsProxy(object.as_raw()) } {
+            break;
+        }
+        if let Some(ctor) = own_data(&object, qjs::JS_ATOM_constructor)? {
+            let Some(func) = ctor.as_object() else {
+                break;
+            };
+            let Some(name) = own_data(func, qjs::JS_ATOM_name)? else {
+                break;
+            };
+            return name.as_string().map(|s| s.to_string()).transpose();
+        }
+        proto = object.get_prototype();
+    }
+    Ok(None)
+}
+
 const DEFAULT_BREAK_LENGTH: usize = 80;
 
+#[derive(Clone)]
 pub struct FormatOptions<'js> {
     pub color: bool,
     pub newline: bool,
@@ -227,7 +262,6 @@ pub struct FormatOptions<'js> {
     number_function: Function<'js>,
     parse_float: Function<'js>,
     parse_int: Function<'js>,
-    object_filter: Filter,
     custom_inspect_symbol: Symbol<'js>,
 }
 
@@ -239,8 +273,6 @@ impl<'js> FormatOptions<'js> {
 
         let parse_float = primordials.function_parse_float.clone();
         let parse_int = primordials.function_parse_int.clone();
-
-        let object_filter = Filter::new().private().string().symbol();
 
         let custom_inspect_symbol =
             Symbol::new_global(ctx.clone(), CUSTOM_INSPECT_SYMBOL_DESCRIPTION)?;
@@ -265,7 +297,6 @@ impl<'js> FormatOptions<'js> {
                 Some(DEFAULT_BREAK_LENGTH)
             },
             quote_root_string: false,
-            object_filter,
             get_own_property_desc_fn,
             number_function,
             parse_float,
@@ -433,96 +464,106 @@ pub fn build_formatted_string<'js>(
     args: Rest<Value<'js>>,
     options: &mut FormatOptions<'js>,
 ) -> Result<()> {
-    let size = args.len();
-    let mut iter = args.0.into_iter().enumerate().peekable();
-
-    let current_filter = options.object_filter;
-    let default_filter = Filter::default();
-
-    while let Some((index, arg)) = iter.next() {
-        if index == 0 && size > 1 {
-            if let Some(str) = arg.as_string() {
-                let str = str.to_string()?;
-
-                //fast check for format any strings
-                if str.find('%').is_none() {
-                    format_raw_string(result, str, options);
-                    continue;
-                }
-                let bytes = str.as_bytes();
-                let mut i = 0;
-                let len = bytes.len();
-                let mut next_byte;
-                let mut byte;
-                while i < len {
-                    byte = bytes[i];
-                    if byte == b'%' && i + 1 < len {
-                        next_byte = bytes[i + 1];
-                        i += 1;
-                        if iter.peek().is_some() {
-                            i += 1;
-
-                            let mut next_value = || unsafe { iter.next().unwrap_unchecked() }.1;
-
-                            let value = match next_byte {
-                                b's' => {
-                                    let str = next_value().get::<Coerced<String>>()?;
-                                    result.push_str(str.as_str());
-                                    continue;
-                                },
-                                b'd' => options.number_function.call((next_value(),))?,
-                                b'i' => options.parse_int.call((next_value(),))?,
-                                b'f' => options.parse_float.call((next_value(),))?,
-                                b'j' => {
-                                    result.push_str(
-                                        &json_stringify(ctx, next_value())?
-                                            .unwrap_or("undefined".into()),
-                                    );
-                                    continue;
-                                },
-                                b'O' => {
-                                    options.object_filter = default_filter;
-                                    next_value()
-                                },
-                                b'o' => next_value(),
-                                b'c' => {
-                                    // CSS is ignored
-                                    continue;
-                                },
-                                b'%' => {
-                                    result.push_byte(byte);
-                                    continue;
-                                },
-                                _ => {
-                                    result.push_byte(byte);
-                                    result.push_byte(next_byte);
-                                    continue;
-                                },
-                            };
-                            options.color = false;
-
-                            format_raw(result, value, options)?;
-                            options.object_filter = current_filter;
-                            continue;
-                        }
-                        result.push_byte(byte);
-                        result.push_byte(next_byte);
-                    } else {
-                        result.push_byte(byte);
-                    }
-
-                    i += 1;
-                }
+    let mut iter = args.0.into_iter().peekable();
+    let Some(first) = iter.next() else {
+        return Ok(());
+    };
+    if first.is_string() && iter.peek().is_some() {
+        let format = get_lossy_string(first)?;
+        let mut chars = format.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '%' || chars.peek().is_none() {
+                result.push(c);
                 continue;
             }
+            let spec = chars.next().unwrap();
+            if spec == '%' {
+                result.push('%');
+                continue;
+            }
+            if iter.peek().is_none()
+                || !matches!(spec, 's' | 'd' | 'i' | 'f' | 'j' | 'o' | 'O' | 'c')
+            {
+                result.push('%');
+                result.push(spec);
+                continue;
+            }
+            let value = iter.next().unwrap();
+            match spec {
+                'c' => (), // CSS consumes its argument.
+                'j' => match ctx.json_stringify(value) {
+                    Ok(Some(json)) => result.push_str(&json.to_string()?),
+                    Ok(None) => result.push_str("undefined"),
+                    Err(err) if err.is_exception() => {
+                        let e = ctx.catch();
+                        if e.as_object().is_some_and(|obj| {
+                            obj.get::<_, String>("message")
+                                .is_ok_and(|s| s == "circular reference")
+                        }) {
+                            result.push_str("[Circular]");
+                        } else {
+                            return Err(ctx.throw(e));
+                        }
+                    },
+                    Err(err) => return Err(err),
+                },
+                's' | 'd' | 'i' | 'f' => {
+                    let mut opts = options.clone();
+                    opts.color = false;
+                    let rendered = match spec {
+                        's' => {
+                            if value.is_object() {
+                                let coerce =
+                                    BasePrimordials::get(ctx)?.function_format_primitive.clone();
+                                if let Some(text) =
+                                    coerce.call::<_, Option<String>>((value.clone(),))?
+                                {
+                                    result.push_str(&text);
+                                    continue;
+                                }
+                            }
+                            opts.max_depth = Some(0);
+                            opts.compact = Some(true);
+                            value
+                        },
+                        _ if value.is_symbol() => Value::new_float(ctx.clone(), f64::NAN),
+                        'd' | 'i' if value.type_of() == Type::BigInt => value,
+                        'i' => options.parse_int.call((value,))?,
+                        'f' => options.parse_float.call((value,))?,
+                        _ => options.number_function.call((value,))?,
+                    };
+                    format_raw(result, rendered, &opts)?;
+                },
+                _ => {
+                    let mut opts = options.clone();
+                    opts.quote_root_string = true;
+                    if spec == 'o' {
+                        opts.show_hidden = true;
+                        opts.show_proxy = true;
+                        opts.max_depth = Some(4);
+                    }
+                    format_raw(result, value, &opts)?;
+                },
+            }
         }
-        if index != 0 {
-            result.push(SPACING);
-        }
+    } else {
+        format_raw(result, first, options)?;
+    }
+    for arg in iter {
+        result.push(SPACING);
         format_raw(result, arg, options)?;
     }
-
     Ok(())
+}
+
+/// Only an active ancestor is circular. Shared siblings must be inspected
+/// independently, including objects returned by a getter.
+#[derive(Default)]
+struct Traversal<'js> {
+    bytes_formatted: usize,
+    stack_start: Option<usize>,
+    path: HashSet<Value<'js>>,
+    references: HashMap<Value<'js>, usize>,
 }
 
 #[inline(always)]
@@ -531,7 +572,7 @@ fn format_raw<'js>(
     value: Value<'js>,
     options: &FormatOptions<'js>,
 ) -> Result<()> {
-    format_raw_inner(result, value, options, &mut HashSet::default(), 0)?;
+    format_raw_inner(result, value, options, &mut Traversal::default(), 0)?;
     Ok(())
 }
 
@@ -542,21 +583,59 @@ fn format_raw_inner<'js>(
     result: &mut String,
     value: Value<'js>,
     options: &FormatOptions<'js>,
-    visited: &mut HashSet<usize>,
+    visited: &mut Traversal<'js>,
     depth: usize,
 ) -> Result<()> {
     // A custom inspector can re-enter at depth zero.
     {
         let rt = unsafe { qjs::JS_GetRuntime(value.ctx().as_raw().as_ptr()) };
-        // Hosts may disable the JS limit. Always bound traversal in that case.
-        if depth >= 1024 || !unsafe { qjs::JS_HasStackSpace(rt, 64 * 1024) } {
+        // Nested JS callbacks may update the engine's stack top. Also
+        // track the native stack consumed by this traversal independently.
+        let here = std::ptr::addr_of!(value) as usize;
+        let start = visited.stack_start.get_or_insert(here);
+        if depth >= 1024
+            || here.abs_diff(*start) > 1024 * 1024
+            || !unsafe { qjs::JS_HasStackSpace(rt, 128 * 1024) }
+        {
             result.push_str(
                 "[Object: Inspection interrupted because the maximum call stack size was exceeded]",
             );
             return Ok(());
         }
     }
-    format_checked(result, value, options, visited, depth)
+    if !value.is_object() {
+        return format_checked(result, value, options, visited, depth);
+    }
+    // Count bytes of intermediate renderings too. A highly shared graph
+    // can have exponentially many paths even without a single cycle.
+    if visited.bytes_formatted > (1 << 27) {
+        result.push_str(if value.is_array() {
+            "[Array]"
+        } else {
+            "[Object]"
+        });
+        return Ok(());
+    }
+    if !visited.path.insert(value.clone()) {
+        let next = visited.references.len() + 1;
+        let id = visited.references.entry(value).or_insert(next);
+        if options.color {
+            Color::CYAN.push(result);
+        }
+        result.push_str(&format!("[Circular *{id}]"));
+        if options.color {
+            Color::reset(result);
+        }
+        return Ok(());
+    }
+    let start = result.len();
+    let status = format_checked(result, value.clone(), options, visited, depth);
+    visited.bytes_formatted = visited.bytes_formatted.saturating_add(result.len() - start);
+    visited.path.remove(&value);
+    if let Some(id) = visited.references.get(&value) {
+        result.insert_str(start, &format!("<ref *{id}> "));
+    }
+    status
 }
 
 #[inline(never)]
@@ -564,7 +643,7 @@ fn format_checked<'js>(
     result: &mut String,
     value: Value<'js>,
     options: &FormatOptions<'js>,
-    visited: &mut HashSet<usize>,
+    visited: &mut Traversal<'js>,
     depth: usize,
 ) -> Result<()> {
     let color_enabled = options.color;
@@ -606,7 +685,7 @@ fn format_checked<'js>(
         },
         Type::Undefined => {
             if color_enabled {
-                Color::BLACK.push(result);
+                result.push_str("\x1b[90m");
             }
             result.push_str("undefined")
         },
@@ -625,18 +704,11 @@ fn format_checked<'js>(
             if color_enabled {
                 Color::YELLOW.push(result);
             }
-            let big_int = unsafe { value.as_big_int().unwrap_unchecked() };
-            let raw_str = if let Ok(v) = big_int.clone().to_i64() {
-                let mut buffer = itoa::Buffer::new();
-                buffer.format(v).to_string()
-            } else {
-                value
-                    .ctx()
-                    .globals()
-                    .get::<_, Function>("String")
-                    .and_then(|f| f.call::<_, String>((value.clone(),)))
-                    .unwrap_or_else(|_| "0".to_string())
-            };
+            // JS_ToBigInt64 wraps at 64 bits. String coercion preserves
+            // every digit, including for values outside the signed range.
+            let raw_str: String = BasePrimordials::get(value.ctx())?
+                .constructor_string
+                .call((value.clone(),))?;
             if options.numeric_separator {
                 result.push_str(&format_number_with_sep(&raw_str));
             } else {
@@ -660,7 +732,12 @@ fn format_checked<'js>(
             if color_enabled {
                 Color::YELLOW.push(result);
             }
-            let s = float_to_string(unsafe { value.as_float().unwrap_unchecked() });
+            let number = unsafe { value.as_float().unwrap_unchecked() };
+            let s = if number == 0.0 && number.is_sign_negative() {
+                "-0".to_owned()
+            } else {
+                float_to_string(number)
+            };
             if options.numeric_separator {
                 result.push_str(&format_number_with_sep(&s));
             } else {
@@ -688,7 +765,7 @@ fn format_checked<'js>(
         },
         Type::Symbol => {
             if color_enabled {
-                Color::YELLOW.push(result);
+                Color::GREEN.push(result);
             }
             let description = unsafe { value.as_symbol().unwrap_unchecked() }.description()?;
             result.push_str("Symbol(");
@@ -727,11 +804,34 @@ fn format_checked<'js>(
                     "AsyncFunction" => "[AsyncFunction: ",
                     "AsyncGeneratorFunction" => "[AsyncGeneratorFunction: ",
                     "GeneratorFunction" => "[GeneratorFunction: ",
+                    _ if name == ANONYMOUS => "[Function ",
                     _ => "[Function: ",
                 }
             });
             result.push_str(&name);
             result.push(']');
+            if (options.show_hidden
+                || obj
+                    .own_keys::<rquickjs::Atom>(Filter::new().string().symbol().enum_only())
+                    .len()
+                    > 0)
+                && options.max_depth.is_none_or(|max| depth as i64 <= max)
+            {
+                result.push(SPACING);
+                let mut properties = options.clone();
+                properties.break_length = options
+                    .break_length
+                    .map(|n| n.saturating_sub(name.len() + 13));
+                write_object(
+                    result,
+                    obj,
+                    &properties,
+                    visited,
+                    depth,
+                    color_enabled,
+                    false,
+                )?;
+            }
         },
         Type::Promise => {
             let promise = unsafe { value.as_promise().unwrap_unchecked() };
@@ -781,19 +881,6 @@ fn format_checked<'js>(
             return Ok(());
         },
         Type::Array | Type::Object | Type::Exception | Type::Proxy => {
-            let hash = hash::default_hash(&value);
-            if visited.contains(&hash) {
-                if color_enabled {
-                    Color::CYAN.push(result);
-                }
-                result.push_str(CIRCULAR);
-                if color_enabled {
-                    Color::reset(result);
-                }
-                return Ok(());
-            }
-            visited.insert(hash);
-
             let obj = unsafe { value.as_object().unwrap_unchecked() };
 
             let within_depth = options.max_depth.is_none_or(|max| (depth as i64) <= max);
@@ -861,11 +948,24 @@ fn format_checked<'js>(
                         }
                         call.push_arg(custom_options)?;
                         call.push_arg(inspect_fn)?;
-                        if let Ok(inspected) = f.call_arg::<Value>(call) {
-                            if let Some(text) = inspected.as_string() {
-                                result.push_str(&text.to_string()?);
-                                return Ok(());
+                        let inspected = f.call_arg::<Value>(call)?;
+                        if let Some(text) = inspected.as_string() {
+                            let text = text.to_string()?;
+                            if depth > 0 && text.contains('\n') {
+                                let mut lines = text.split('\n');
+                                result.push_str(lines.next().unwrap_or_default());
+                                for line in lines {
+                                    result.push(NEWLINE);
+                                    push_indentation(result, depth);
+                                    result.push_str(line);
+                                }
+                            } else {
+                                result.push_str(&text);
                             }
+                            return Ok(());
+                        }
+                        if inspected != value {
+                            return format_raw_inner(result, inspected, options, visited, depth);
                         }
                     }
                 }
@@ -874,34 +974,34 @@ fn format_checked<'js>(
             if value.is_error() {
                 let name: String = obj.get(PredefinedAtom::Name)?;
                 let message: String = obj.get(PredefinedAtom::Message)?;
-                let stack: Result<String> = obj.get(PredefinedAtom::Stack);
+                let code = obj.get::<_, String>("code").ok();
+                let stack = obj
+                    .get::<_, String>(PredefinedAtom::Stack)
+                    .catch(obj.ctx())
+                    .ok();
+                if let Some(stack) = stack.as_deref().filter(|stack| {
+                    !stack.trim().is_empty()
+                        && !stack.starts_with("    at ")
+                        && (code.is_none() || stack.starts_with(&format!("{name} [")))
+                }) {
+                    result.push_str(stack);
+                    return Ok(());
+                }
                 result.push_str(&name);
-                if let Ok(code) = obj.get::<_, String>("code") {
+                if let Some(code) = code {
                     if !code.is_empty() && !name.contains(&format!("[{code}]")) {
-                        result.push_str(" [");
-                        result.push_str(&code);
-                        result.push(']');
+                        result.push_str(&format!(" [{code}]"));
                     }
                 }
                 if !message.is_empty() {
                     result.push_str(": ");
                     result.push_str(&message);
                 }
-                if color_enabled {
-                    Color::BLACK.push(result);
-                }
-
-                if let Ok(stack) = stack {
-                    for line in stack.trim().split('\n') {
-                        // A stack is always laid out one frame per line, whatever
-                        // the surrounding separator mode is.
+                if let Some(stack) = stack {
+                    for line in stack.lines().filter(|s| s.starts_with("    at ")) {
                         result.push(NEWLINE);
-                        push_indentation(result, depth + 1);
                         result.push_str(line);
                     }
-                }
-                if color_enabled {
-                    Color::reset(result);
                 }
                 return Ok(());
             }
@@ -910,8 +1010,69 @@ fn format_checked<'js>(
             let mut is_object = false;
             if value_type == Type::Object {
                 is_object = true;
-                class_name = get_class_name(&value)?;
+                class_name = if let Some(proto) = obj.get_prototype() {
+                    get_class_name(proto.as_value())?
+                } else {
+                    None
+                };
                 match class_name.as_deref() {
+                    Some(_)
+                        if obj.is_instance_of(
+                            &BasePrimordials::get(value.ctx())?.constructor_error,
+                        ) =>
+                    {
+                        let name: String = obj.get("name")?;
+                        let msg: String = obj.get("message")?;
+                        result.push_str(&format!("[{name}: {msg}]"));
+                        return Ok(());
+                    },
+                    Some("ArrayBuffer" | "SharedArrayBuffer")
+                        if unsafe {
+                            qjs::JS_IsArrayBuffer(value.as_raw())
+                                || qjs::JS_IsSharedArrayBuffer(value.as_raw())
+                        } =>
+                    {
+                        let mut len = 0;
+                        let bytes = unsafe {
+                            qjs::JS_GetArrayBuffer(
+                                value.ctx().as_raw().as_ptr(),
+                                &mut len,
+                                value.as_raw(),
+                            )
+                        };
+                        result.push_str(class_name.as_deref().unwrap());
+                        result.push_str(" { ");
+                        if bytes.is_null() {
+                            if value.ctx().has_exception() {
+                                value.ctx().catch();
+                            }
+                            result.push_str("(detached)");
+                        } else {
+                            use std::sync::atomic::{AtomicU8, Ordering};
+                            result.push_str("[Uint8Contents]: <");
+                            let count =
+                                (len as usize).min(options.max_array_length.unwrap_or(usize::MAX));
+                            // No JS calls in this loop. Shared bytes may be changing.
+                            for i in 0..count {
+                                if i > 0 {
+                                    result.push(' ');
+                                }
+                                let byte = unsafe { AtomicU8::from_ptr(bytes.add(i)) }
+                                    .load(Ordering::Relaxed);
+                                result.push_str(&format!("{byte:02x}"));
+                            }
+                            if count < len as usize {
+                                let rest = len as usize - count;
+                                result.push_str(&format!(
+                                    " ... {rest} more byte{}",
+                                    if rest > 1 { "s" } else { "" }
+                                ));
+                            }
+                            result.push('>');
+                        }
+                        result.push_str(&format!(", byteLength: {len} }}"));
+                        return Ok(());
+                    },
                     Some("Date") if unsafe { qjs::JS_IsDate(value.as_raw()) } => {
                         if color_enabled {
                             Color::MAGENTA.push(result);
@@ -955,7 +1116,14 @@ fn format_checked<'js>(
                         class_name = Some("Object [Promise]".to_string());
                     },
                     None | Some("") | Some("Object") => {
-                        class_name = None;
+                        class_name = if obj.get_prototype().is_none() {
+                            None
+                        } else {
+                            own_data(obj, qjs::JS_ATOM_Symbol_toStringTag)?
+                                .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+                                .filter(|s| !s.is_empty() && s != "Object")
+                                .map(|s| format!("Object [{s}]"))
+                        };
                     },
                     _ => {},
                 }
@@ -981,29 +1149,37 @@ fn format_checked<'js>(
                     && !unsafe { qjs::JS_IsProxy(value.as_raw()) }
                     && obj.get_prototype().is_none()
                 {
-                    result.push_str("[Object: null prototype] ");
+                    let name = unsafe {
+                        Value::from_raw(
+                            value.ctx().clone(),
+                            qjs::JS_GetDetachedConstructorName(value.as_raw()),
+                        )
+                    };
+                    let name = name
+                        .as_string()
+                        .and_then(|s| s.to_string().ok())
+                        .filter(|s| !s.is_empty());
+                    result.push_str(&format!(
+                        "[{}: null prototype] ",
+                        name.as_deref().unwrap_or("Object")
+                    ));
                 }
-                let mut is_typed_array = false;
+                if value_type == Type::Array {
+                    class_name = obj
+                        .get_prototype()
+                        .map(|p| get_class_name(p.as_value()))
+                        .transpose()?
+                        .flatten()
+                        .filter(|n| n != "Array" && n != "Object" && !n.is_empty());
+                }
+                let is_typed_array = unsafe { qjs::JS_GetTypedArrayType(value.as_raw()) >= 0 };
                 if let Some(class_name) = class_name {
                     result.push_str(&class_name);
+                    if is_typed_array || value_type == Type::Array {
+                        let length = obj.get::<_, usize>("length").unwrap_or(0);
+                        result.push_str(&format!("({length})"));
+                    }
                     result.push(SPACING);
-
-                    //TODO fix when quickjs-ng exposes these types
-                    is_typed_array = matches!(
-                        class_name.as_str(),
-                        "Int8Array"
-                            | "Uint8Array"
-                            | "Uint8ClampedArray"
-                            | "Int16Array"
-                            | "Uint16Array"
-                            | "Int32Array"
-                            | "Uint32Array"
-                            | "Int64Array"
-                            | "Uint64Array"
-                            | "Float32Array"
-                            | "Float64Array"
-                            | "Buffer"
-                    );
                 }
 
                 let is_array = is_typed_array || obj.is_array();
@@ -1047,16 +1223,36 @@ fn format_checked<'js>(
                 if color_enabled {
                     Color::CYAN.push(result);
                 }
-                result.push_str(if is_object { "[Object]" } else { "[Array]" });
+                if !is_object && obj.get::<_, usize>("length").ok() == Some(0) {
+                    result.push_str("[]");
+                } else if is_object && class_name.is_none() && obj.keys::<String>().len() == 0 {
+                    result.push_str("{}");
+                } else {
+                    result.push_str(if is_object { "[Object]" } else { "[Array]" });
+                }
+                if color_enabled {
+                    Color::reset(result);
+                }
             }
         },
         _ => {},
     }
 
     if color_enabled {
-        Color::reset(result);
+        match value_type {
+            Type::Null | Type::Uninitialized => result.push_str("\x1b[22m"),
+            Type::Bool
+            | Type::BigInt
+            | Type::Int
+            | Type::Float
+            | Type::Symbol
+            | Type::Undefined
+            | Type::Function
+            | Type::Constructor => result.push_str("\x1b[39m"),
+            Type::String if !is_root || options.quote_root_string => Color::reset(result),
+            _ => (),
+        }
     }
-
     Ok(())
 }
 
@@ -1085,10 +1281,6 @@ pub fn get_lossy_string(string_value: Value) -> Result<String> {
     unsafe { qjs::JS_FreeCString(ctx_ptr, ptr) };
 
     Ok(string)
-}
-
-fn format_raw_string(result: &mut String, value: String, options: &FormatOptions<'_>) {
-    format_raw_string_inner(result, value, false, options.color, None);
 }
 
 fn format_raw_string_inner(
@@ -1177,63 +1369,32 @@ enum EntryKind<'js> {
     },
 }
 
-fn inspect_property_entry<'js>(
+fn property_entry<'js>(
     ctx: &Ctx<'js>,
-    obj: &Object<'js>,
-    key_val: Value<'js>,
-    key_str: Option<&str>,
-    sym_atom: Option<rquickjs::Atom<'js>>,
+    receiver: &Object<'js>,
+    desc: &Object<'js>,
     options: &FormatOptions<'js>,
-) -> EntryKind<'js> {
-    if let Some(mode) = options.getters {
-        if let Ok(desc) = options
-            .get_own_property_desc_fn
-            .call::<_, Object>((obj.clone(), key_val))
-        {
-            let get_val = desc.get::<_, Value>("get").ok();
-            let set_val = desc.get::<_, Value>("set").ok();
-            let get_fn = get_val.as_ref().and_then(|v| v.as_function());
-            let set_fn = set_val.as_ref().and_then(|v| v.as_function());
-            let has_get = get_fn.is_some();
-            let has_set = set_fn.is_some();
-            if has_get || has_set {
-                let tag = match (has_get, has_set) {
-                    (true, true) => "Getter/Setter",
-                    (true, false) => "Getter",
-                    (false, true) => "Setter",
-                    (false, false) => unreachable!(),
-                };
-                let evaluated = if let Some(getter) = get_fn {
-                    let should_eval = match mode {
-                        GettersMode::All => true,
-                        GettersMode::Get => !has_set,
-                        GettersMode::Set => has_set,
-                    };
-                    if should_eval {
-                        match getter.call::<_, Value>((This(obj.clone()),)).catch(ctx) {
-                            Ok(v) => Some(Ok(v)),
-                            Err(err) => Some(Err(format!("{err:?}"))),
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                return EntryKind::Accessor { tag, evaluated };
-            }
-        }
-    }
-    let val = if let Some(k) = key_str {
-        obj.get::<&str, Value>(k)
-            .unwrap_or_else(|_| Value::new_undefined(ctx.clone()))
-    } else if let Some(atom) = sym_atom {
-        obj.get::<_, Value>(atom)
-            .unwrap_or_else(|_| Value::new_undefined(ctx.clone()))
-    } else {
-        Value::new_undefined(ctx.clone())
+) -> Result<EntryKind<'js>> {
+    let getter = desc.get::<_, Option<Function>>("get")?;
+    let setter = desc.get::<_, Option<Function>>("set")?;
+    let tag = match (getter.is_some(), setter.is_some()) {
+        (true, true) => "Getter/Setter",
+        (true, false) => "Getter",
+        (false, true) => "Setter",
+        (false, false) => return Ok(EntryKind::Data(desc.get("value")?)),
     };
-    EntryKind::Data(val)
+    let evaluate = match options.getters {
+        Some(GettersMode::All) => true,
+        Some(GettersMode::Get) => setter.is_none(),
+        Some(GettersMode::Set) => setter.is_some(),
+        None => false,
+    };
+    let evaluated = getter.filter(|_| evaluate).map(|get| {
+        get.call::<_, Value>((This(receiver.clone()),))
+            .catch(ctx)
+            .map_err(|err| format!("{err:?}"))
+    });
+    Ok(EntryKind::Accessor { tag, evaluated })
 }
 
 fn collect_object_entries<'js>(
@@ -1241,88 +1402,61 @@ fn collect_object_entries<'js>(
     obj: &Object<'js>,
     options: &FormatOptions<'js>,
 ) -> Result<Vec<(String, String, EntryKind<'js>)>> {
-    // Each tuple is (sort_key, rendered_label, entry).
-    let mut entries: Vec<(String, String, EntryKind<'js>)> = Vec::new();
-    let get_desc = &options.get_own_property_desc_fn;
-    // rquickjs converts Atom -> Value through JS_AtomToString, losing
-    // symbol identity. Reflect.ownKeys preserves the keys for descriptors.
-    let keys: Vec<Value> = BasePrimordials::get(ctx)?
-        .function_own_keys
-        .call((obj.clone(),))?;
-
-    if options.show_hidden {
-        let object_ctor: Object = ctx.globals().get("Object")?;
-        if let Ok(names_fn) = object_ctor.get::<_, Function>("getOwnPropertyNames") {
-            if let Ok(names) = names_fn.call::<_, Vec<String>>((obj.clone(),)) {
-                for key in names {
-                    let key_js: Value = key.as_str().into_js(ctx)?;
-                    let enumerable = get_desc
-                        .call::<_, Object>((obj.clone(), key_js.clone()))
-                        .ok()
-                        .and_then(|d| d.get::<_, bool>(PredefinedAtom::Enumerable).ok())
-                        .unwrap_or(true);
-                    let entry =
-                        inspect_property_entry(ctx, obj, key_js, Some(key.as_str()), None, options);
-                    let label = if enumerable {
-                        key.clone()
-                    } else {
-                        format!("[{key}]")
-                    };
-                    entries.push((key, label, entry));
-                }
+    let mut entries = Vec::new();
+    let primordials = BasePrimordials::get(ctx)?;
+    let mut seen = HashSet::new();
+    let mut current = obj.clone();
+    // Node displays inherited class fields and accessors with showHidden.
+    // Resolve descriptors on their owner, but invoke getters on the instance.
+    for level in 0..=3 {
+        let keys: Vec<Value> = primordials.function_own_keys.call((current.clone(),))?;
+        for key in keys {
+            if !seen.insert(key.clone()) {
+                continue;
             }
-        }
-        for sym in keys {
-            if let Some(sym_ref) = sym.as_symbol() {
-                let sym_label = format_symbol_label(sym_ref);
-                let enumerable = get_desc
-                    .call::<_, Object>((obj.clone(), sym.clone()))
-                    .ok()
-                    .and_then(|d| d.get::<_, bool>(PredefinedAtom::Enumerable).ok())
-                    .unwrap_or(true);
+            let Some(desc) = options
+                .get_own_property_desc_fn
+                .call::<_, Option<Object>>((current.clone(), key.clone()))?
+            else {
+                continue;
+            };
+            let enumerable: bool = desc.get(PredefinedAtom::Enumerable)?;
+            if !enumerable && !options.show_hidden {
+                continue;
+            }
+            let (name, label) = if let Some(symbol) = key.as_symbol() {
+                let name = format_symbol_label(symbol);
                 let label = if enumerable {
-                    sym_label.clone()
+                    name.clone()
                 } else {
-                    format!("[{sym_label}]")
+                    format!("[{name}]")
                 };
-                let entry = inspect_property_entry(
-                    ctx,
-                    obj,
-                    sym.clone(),
-                    None,
-                    Some(sym_ref.as_atom()),
-                    options,
-                );
-                entries.push((sym_label, label, entry));
+                (name, label)
+            } else {
+                let name = get_lossy_string(key)?;
+                let label = if !enumerable {
+                    format!("[{name}]")
+                } else {
+                    name.clone()
+                };
+                (name, label)
+            };
+            if level != 0 && (name == "constructor" || desc.get::<_, Value>("value")?.is_function())
+            {
+                continue;
             }
+            entries.push((name, label, property_entry(ctx, obj, &desc, options)?));
         }
-    } else {
-        for key in obj.keys::<String>().flatten() {
-            let key_js: Value = key.as_str().into_js(ctx)?;
-            let entry = inspect_property_entry(ctx, obj, key_js, Some(key.as_str()), None, options);
-            entries.push((key.clone(), key, entry));
+        if !options.show_hidden || obj.is_function() {
+            break;
         }
-        for sym in keys {
-            if let Some(sym_ref) = sym.as_symbol() {
-                let enumerable = get_desc
-                    .call::<_, Object>((obj.clone(), sym.clone()))
-                    .ok()
-                    .and_then(|d| d.get::<_, bool>(PredefinedAtom::Enumerable).ok())
-                    .unwrap_or(false);
-                if enumerable {
-                    let sym_label = format_symbol_label(sym_ref);
-                    let entry = inspect_property_entry(
-                        ctx,
-                        obj,
-                        sym.clone(),
-                        None,
-                        Some(sym_ref.as_atom()),
-                        options,
-                    );
-                    entries.push((sym_label.clone(), sym_label, entry));
-                }
-            }
+        let Some(next) = current.get_prototype() else {
+            break;
+        };
+        if next == primordials.prototype_object || unsafe { qjs::JS_IsProxy(next.as_raw()) } {
+            break;
         }
+        current = next;
     }
 
     if let Some(mode) = &options.sorted {
@@ -1409,7 +1543,7 @@ fn format_entry_kind<'js>(
     out: &mut String,
     entry: EntryKind<'js>,
     options: &FormatOptions<'js>,
-    visited: &mut HashSet<usize>,
+    visited: &mut Traversal<'js>,
     depth: usize,
 ) -> Result<()> {
     match entry {
@@ -1433,6 +1567,13 @@ fn format_entry_kind<'js>(
                 }
                 out.push('[');
                 out.push_str(tag);
+                if val.is_object() {
+                    out.push_str("] ");
+                    if options.color {
+                        Color::reset(out);
+                    }
+                    return format_raw_inner(out, val, options, visited, depth);
+                }
                 out.push_str(": ");
                 if options.color {
                     Color::reset(out);
@@ -1491,7 +1632,7 @@ fn emit_container_items(
     } else {
         open.len() + 1 + items_width + items.len().saturating_sub(1) * 2 + 1 + close.len()
     };
-    let has_multi_item_newline = items.len() > 1 && items.iter().any(|s| s.contains('\n'));
+    let has_multi_item_newline = items.iter().any(|s| s.contains('\n'));
     let exceeds_break = options
         .break_length
         .is_some_and(|bl| single_line_width + depth * 2 > bl);
@@ -1533,21 +1674,10 @@ fn format_proxy<'js>(
     value: Value<'js>,
     target: Value<'js>,
     options: &FormatOptions<'js>,
-    visited: &mut HashSet<usize>,
+    visited: &mut Traversal<'js>,
     depth: usize,
     color_enabled: bool,
 ) -> Result<()> {
-    let hash = hash::default_hash(&value);
-    if visited.contains(&hash) {
-        if color_enabled {
-            Color::CYAN.push(result);
-        }
-        result.push_str(CIRCULAR);
-        if color_enabled {
-            Color::reset(result);
-        }
-        return Ok(());
-    }
     if options.max_depth.is_some_and(|max| (depth as i64) > max) {
         if color_enabled {
             Color::CYAN.push(result);
@@ -1558,7 +1688,6 @@ fn format_proxy<'js>(
         }
         return Ok(());
     }
-    visited.insert(hash);
     let ctx = value.ctx().clone();
     let raw = value.as_raw();
     let handler = unsafe {
@@ -1578,8 +1707,14 @@ fn format_proxy<'js>(
         depth,
         false,
     );
-    visited.remove(&hash);
     Ok(())
+}
+
+fn push_holes(items: &mut Vec<String>, count: usize) {
+    items.push(format!(
+        "<{count} empty item{}>",
+        if count == 1 { "" } else { "s" }
+    ));
 }
 
 fn push_more_items(result: &mut String, remaining: usize) {
@@ -1597,7 +1732,7 @@ fn write_object<'js>(
     result: &mut String,
     obj: &Object<'js>,
     options: &FormatOptions<'js>,
-    visited: &mut HashSet<usize>,
+    visited: &mut Traversal<'js>,
     depth: usize,
     color_enabled: bool,
     is_array: bool,
@@ -1605,15 +1740,7 @@ fn write_object<'js>(
     let open = if is_array { "[" } else { "{" };
     let close = if is_array { "]" } else { "}" };
 
-    if !is_array
-        && (options.show_hidden
-            || options.sorted.is_some()
-            || options.getters.is_some()
-            || obj
-                .own_keys::<rquickjs::Atom>(Filter::new().symbol().enum_only())
-                .len()
-                > 0)
-    {
+    if !is_array {
         let entries = collect_object_entries(obj.ctx(), obj, options)?;
         let mut rendered = Vec::with_capacity(entries.len());
         for (_sort_key, label, entry) in entries {
@@ -1640,19 +1767,35 @@ fn write_object<'js>(
 
     // Normal inspection only includes own enumerable keys. An empty
     // instance must not trigger getters on a foreign realm's prototype.
-    let keys = obj.keys();
+    let keys = obj.keys::<String>();
     let mut rendered: Vec<String> = Vec::new();
-    let length = keys.len();
+    let length = if is_array {
+        obj.get::<_, usize>("length").unwrap_or_else(|_| keys.len())
+    } else {
+        keys.len()
+    };
+    let mut next_index = 0usize;
     if is_array && options.max_array_length == Some(0) && length > 0 {
         let mut more = String::new();
         push_more_items(&mut more, length);
         rendered.push(more);
     } else {
-        for (i, key) in keys.flatten().enumerate() {
+        for key in keys.flatten() {
+            let array_index = is_array
+                .then(|| key.parse::<usize>().ok())
+                .flatten()
+                .filter(|n| *n < length && n.to_string() == key);
+            if is_array {
+                let end = array_index.unwrap_or(length);
+                if end > next_index {
+                    push_holes(&mut rendered, end - next_index);
+                }
+                next_index = end.saturating_add(1);
+            }
             let value: Value = obj.get::<&String, _>(&key)?;
             let numeric_key = key.parse::<f64>().is_ok();
             let mut item = String::new();
-            if !is_array {
+            if array_index.is_none() {
                 let _ = format_raw_string_inner(
                     &mut item,
                     key,
@@ -1671,15 +1814,19 @@ fn write_object<'js>(
             rendered.push(item);
             if is_array {
                 if let Some(limit) = options.max_array_length {
-                    if i + 1 >= limit && i + 1 < length {
+                    if rendered.len() >= limit && next_index < length {
                         let mut more = String::new();
-                        push_more_items(&mut more, length - (i + 1));
+                        push_more_items(&mut more, length - next_index);
+                        next_index = length;
                         rendered.push(more);
                         break;
                     }
                 }
             }
         }
+    }
+    if is_array && next_index < length && options.max_array_length != Some(0) {
+        push_holes(&mut rendered, length - next_index);
     }
     if is_array && options.show_hidden {
         let mut len_item = String::from("[length]: ");

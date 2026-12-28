@@ -92,6 +92,7 @@ impl DateZone {
         let result = Object::new(ctx)?;
         result.set("offset", offset.offset().seconds())?;
         result.set("abbreviation", offset.abbreviation())?;
+        result.set("daylight", offset.dst().is_dst())?;
         Ok(result)
     }
 }

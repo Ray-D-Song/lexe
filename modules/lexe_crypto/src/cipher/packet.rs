@@ -28,7 +28,6 @@ impl Packet {
         nonce: &[u8],
         tag_len: Option<usize>,
     ) -> Result<Self, String> {
-        let tag_len = tag_len.ok_or("authTagLength required for CCM or OCB")?;
         match mode {
             CipherMode::Ccm if !(7..=13).contains(&nonce.len()) => {
                 return Err("Invalid initialization vector".into())
@@ -36,8 +35,19 @@ impl Packet {
             CipherMode::Ocb if !(6..=15).contains(&nonce.len()) => {
                 return Err("Invalid initialization vector".into())
             },
+            _ => (),
+        }
+        let tag_len = tag_len.ok_or_else(|| {
+            let mode = if mode == CipherMode::Ccm {
+                "ccm"
+            } else {
+                "ocb"
+            };
+            format!("authTagLength required for aes-{}-{mode}", key.len() * 8)
+        })?;
+        match mode {
             CipherMode::Ccm if matches!(tag_len, 4 | 6 | 8 | 10 | 12 | 14 | 16) => (),
-            CipherMode::Ocb if tag_len == 16 => (),
+            CipherMode::Ocb if matches!(tag_len, 8 | 12 | 16) => (),
             _ => return Err(format!("Invalid authentication tag length: {tag_len}")),
         }
         Ok(Self {
@@ -114,6 +124,18 @@ impl Packet {
                 }
             };
         }
+        // OCB binds the selected tag size to the nonce processing.
+        // Let the provider instantiate and authenticate the selected format.
+        macro_rules! ocb {
+            ($aes:ty,$n:ty) => {
+                match self.tag_len {
+                    8 => self.apply::<Ocb3<$aes, $n, U8>>(decrypt),
+                    12 => self.apply::<Ocb3<$aes, $n, U12>>(decrypt),
+                    16 => self.apply::<Ocb3<$aes, $n, U16>>(decrypt),
+                    _ => Err(AUTH.into()),
+                }
+            };
+        }
         macro_rules! dispatch {
             ($aes:ty) => {
                 match (self.mode, self.nonce.len()) {
@@ -124,16 +146,16 @@ impl Packet {
                     (CipherMode::Ccm, 11) => ccm!($aes, U11),
                     (CipherMode::Ccm, 12) => ccm!($aes, U12),
                     (CipherMode::Ccm, 13) => ccm!($aes, U13),
-                    (CipherMode::Ocb, 6) => self.apply::<Ocb3<$aes, U6>>(decrypt),
-                    (CipherMode::Ocb, 7) => self.apply::<Ocb3<$aes, U7>>(decrypt),
-                    (CipherMode::Ocb, 8) => self.apply::<Ocb3<$aes, U8>>(decrypt),
-                    (CipherMode::Ocb, 9) => self.apply::<Ocb3<$aes, U9>>(decrypt),
-                    (CipherMode::Ocb, 10) => self.apply::<Ocb3<$aes, U10>>(decrypt),
-                    (CipherMode::Ocb, 11) => self.apply::<Ocb3<$aes, U11>>(decrypt),
-                    (CipherMode::Ocb, 12) => self.apply::<Ocb3<$aes, U12>>(decrypt),
-                    (CipherMode::Ocb, 13) => self.apply::<Ocb3<$aes, U13>>(decrypt),
-                    (CipherMode::Ocb, 14) => self.apply::<Ocb3<$aes, U14>>(decrypt),
-                    (CipherMode::Ocb, 15) => self.apply::<Ocb3<$aes, U15>>(decrypt),
+                    (CipherMode::Ocb, 6) => ocb!($aes, U6),
+                    (CipherMode::Ocb, 7) => ocb!($aes, U7),
+                    (CipherMode::Ocb, 8) => ocb!($aes, U8),
+                    (CipherMode::Ocb, 9) => ocb!($aes, U9),
+                    (CipherMode::Ocb, 10) => ocb!($aes, U10),
+                    (CipherMode::Ocb, 11) => ocb!($aes, U11),
+                    (CipherMode::Ocb, 12) => ocb!($aes, U12),
+                    (CipherMode::Ocb, 13) => ocb!($aes, U13),
+                    (CipherMode::Ocb, 14) => ocb!($aes, U14),
+                    (CipherMode::Ocb, 15) => ocb!($aes, U15),
                     _ => Err(AUTH.into()),
                 }
             };

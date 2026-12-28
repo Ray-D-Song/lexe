@@ -1,4 +1,4 @@
-(function (makeRead, makeWrite, validatePath, isHandle, builtinRead, streamRead) {
+(function (fs, makeRead, makeWrite, validatePath, isHandle, builtinRead, streamRead) {
   "use strict";
   const { Readable, Writable } = require("node:stream");
   const { Buffer } = require("node:buffer");
@@ -214,14 +214,20 @@
       },
     });
   }
-  return {
-    ReadStream,
-    WriteStream,
-    createReadStream: function createReadStream(path, options) {
-      return new ReadStream(path, options);
-    },
-    createWriteStream: function createWriteStream(path, options) {
-      return new WriteStream(path, options);
-    },
+  // Library patches to the modern constructor must affect the factory
+  // without changing the independent legacy FileReadStream alias.
+  const constructors = { ReadStream, WriteStream, FileReadStream: ReadStream, FileWriteStream: WriteStream };
+  for (const name of Object.keys(constructors)) {
+    Object.defineProperty(fs, name, {
+      enumerable: true, configurable: true,
+      get() { return constructors[name]; },
+      set(value) { constructors[name] = value; },
+    });
+  }
+  fs.createReadStream = function createReadStream(path, options) {
+    return new constructors.ReadStream(path, options);
+  };
+  fs.createWriteStream = function createWriteStream(path, options) {
+    return new constructors.WriteStream(path, options);
   };
 });

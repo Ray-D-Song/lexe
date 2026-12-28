@@ -3,11 +3,11 @@
 (function (net, validators) {
   "use strict";
   const { coded, invalidType } = validators;
-  if (typeof globalThis.__lexeAttachTty === "function") {
-    globalThis.__lexeAttachTty(net.Socket);
-    delete globalThis.__lexeAttachTty;
-  }
-  const { Server: NativeServer, isIP, isIPv4, isIPv6 } = net;
+  const { Server: NativeServer, isIP, isIPv4, isIPv6, BlockList, SocketAddress } = net;
+  Object.defineProperties(net, {
+    BlockList: { configurable: true, enumerable: true, get: () => BlockList },
+    SocketAddress: { configurable: true, enumerable: true, get: () => SocketAddress },
+  });
   net.isIP = (value) => isIP(String(value));
   net.isIPv4 = (value) => isIPv4(String(value));
   net.isIPv6 = (value) => isIPv6(String(value));

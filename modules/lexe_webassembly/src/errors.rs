@@ -31,6 +31,7 @@ pub fn install<'js>(ctx: &Ctx<'js>, namespace: &Object<'js>) -> Result<ErrorCons
         Object.defineProperty(WasmError, "name", { value: name, configurable: true });
         Object.setPrototypeOf(WasmError.prototype, Error.prototype);
         Object.defineProperty(WasmError.prototype, "name", { value: name, writable: true, configurable: true });
+        Object.defineProperty(WasmError.prototype, "message", { value: "", writable: true, configurable: true });
         Object.defineProperty(WasmError, "prototype", { writable: false });
         return WasmError;
     })(Error, Reflect.construct)"#)?;

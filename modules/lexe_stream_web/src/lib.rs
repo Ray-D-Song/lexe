@@ -153,6 +153,12 @@ impl From<StreamWebModule> for ModuleInfo<StreamWebModule> {
     }
 }
 
+fn stream_disturbed<'js>(
+    stream: rquickjs::prelude::This<Class<'js, ReadableStream<'js>>>,
+) -> Result<bool> {
+    Ok(stream.try_borrow()?.disturbed)
+}
+
 pub fn init(ctx: &Ctx) -> Result<()> {
     let globals = &ctx.globals();
 
@@ -191,6 +197,15 @@ pub fn init(ctx: &Ctx) -> Result<()> {
         let ctor: Object = globals.get(name)?;
         constructors.set(name, ctor.clone())?;
         let proto: Object = ctor.get(PredefinedAtom::Prototype)?;
+        lexe_utils::class::enumerable_members(&proto)?;
+        if name == "ReadableStream" {
+            ctor.prop("from", lexe_utils::class::Enumerable)?;
+            let disturbed = rquickjs::Symbol::new_global(ctx.clone(), "nodejs.stream.disturbed")?;
+            proto.prop(
+                disturbed,
+                rquickjs::object::Accessor::new_get(stream_disturbed).configurable(),
+            )?;
+        }
         if !proto.contains_key(PredefinedAtom::SymbolToStringTag)? {
             proto.prop(
                 PredefinedAtom::SymbolToStringTag,

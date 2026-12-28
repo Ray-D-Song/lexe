@@ -70,6 +70,7 @@ pub fn needs_value(flag: &str) -> bool {
             | "--stack-size"
             | "--secure-heap"
             | "--secure-heap-min"
+            | "--heapsnapshot-near-heap-limit"
             | "--title"
             | "--conditions"
             | "-C"
@@ -77,17 +78,23 @@ pub fn needs_value(flag: &str) -> bool {
             | "--experimental-loader"
             | "--tls-cipher-list"
             | "--experimental-sea-config"
+            | "--use-largepages"
             | "--max-old-space-size"
             | "--max-semi-space-size"
             | "--v8-pool-size"
             | "--perf-basic-prof-path"
             | "--prof-sampling-interval"
             | "--random-seed"
+            | "--build-snapshot-config"
             | "--snapshot-blob"
             | "--trace-event-categories"
             | "--trace-event-file-pattern"
             | "--watch-path"
             | "--test-concurrency"
+            | "--test-name-pattern"
+            | "--test-skip-pattern"
+            | "--test-global-setup"
+            | "--test-shard"
             | "--test-timeout"
             | "--test-isolation"
             | "--experimental-test-isolation"
@@ -672,6 +679,11 @@ pub fn build_config_obj<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     variables.set("host_arch", ARCH)?;
     variables.set("target_arch", ARCH)?;
     variables.set("node_shared", false)?;
+    // Node uses this build flag to detect built-in TypeScript support,
+    // independent of the current invocation's process.features.typescript.
+    // Lexe provides both modes in lexe_modules, without bundling Amaro.
+    variables.set("node_use_amaro", true)?;
+    variables.set("node_use_node_snapshot", cfg!(not(target_family = "wasm")))?;
     variables.set("node_builtin_shareable_builtins", Array::new(ctx.clone())?)?;
     let intl = ctx.globals().contains_key("Intl")?;
     variables.set("v8_enable_i18n_support", u8::from(intl))?;
@@ -732,7 +744,7 @@ pub fn allowed_env_flags() -> &'static [String] {
     })
 }
 
-pub fn build_allowed_env_flags<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
+pub fn build_allowed_env_flags<'js>(ctx: Ctx<'js>) -> Result<Value<'js>> {
     let factory: Function = ctx.eval(include_str!("env_flags.js"))?;
     factory.call((include_str!("node_options.txt"),))
 }

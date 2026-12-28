@@ -51,13 +51,13 @@ impl<'js> WasmInstance<'js> {
         instantiate_module(&ctx, &realm, &module_ref, imports.0)
     }
 
-    #[qjs(get)]
+    #[qjs(get, configurable, enumerable)]
     pub fn exports(&self) -> Object<'js> {
         self.exports.clone()
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
+    #[qjs(prop, configurable, rename = PredefinedAtom::SymbolToStringTag)]
+    pub fn to_string_tag() -> &'static str {
         "WebAssembly.Instance"
     }
 }
@@ -82,6 +82,8 @@ pub fn instantiate_module<'js>(
     let mut added_wasi_hosts: HashSet<u64> = HashSet::new();
     let mut imported_func_aliases: HashMap<u32, FuncKey> = HashMap::new();
     let mut imported_func_idx: u32 = 0;
+    let mut tags = HashMap::new();
+    let mut imported_tag_idx = 0;
 
     if let Some(imports_obj) = imports.as_ref() {
         let mut by_key_namespaces: HashMap<String, Option<u64>> = HashMap::new();
@@ -106,6 +108,10 @@ pub fn instantiate_module<'js>(
             };
 
             let value: Value = namespace.get(field_name)?;
+            if import.kind == ExternKind::Tag {
+                tags.insert(imported_tag_idx, value.clone());
+                imported_tag_idx += 1;
+            }
 
             if import.kind == ExternKind::Function {
                 if let Some(wid) = wasi_id {
@@ -160,7 +166,8 @@ pub fn instantiate_module<'js>(
     }
     sync_res?;
 
-    let exports_obj = build_exports_object(ctx, &host, module, &instance, &imported_func_aliases)?;
+    let exports_obj =
+        build_exports_object(ctx, &host, module, &instance, &imported_func_aliases, tags)?;
     Ok(WasmInstance {
         realm_id: host.realm_id,
         handle: instance,
@@ -178,6 +185,18 @@ fn define_import_on_linker<'js>(
     field_name: &str,
 ) -> Result<Option<FuncKey>> {
     match import.kind {
+        ExternKind::Tag => {
+            let resolve: rquickjs::Function =
+                crate::realm::realm_data(ctx)?.get("resolveWasmTag")?;
+            let parameters = tag_parameters(ctx, import.func_sig.as_ref())?;
+            if !resolve.call::<_, bool>((parameters, value.clone()))? {
+                return Err(host.throw_link_error(
+                    ctx,
+                    format!("import '{module_name}.{field_name}' requires a matching tag"),
+                ));
+            }
+            Ok(None)
+        },
         ExternKind::Function => {
             let sig = import
                 .func_sig
@@ -364,12 +383,18 @@ fn define_import_on_linker<'js>(
     }
 }
 
+fn tag_parameters(ctx: &Ctx<'_>, sig: Option<&FuncSigMeta>) -> Result<Vec<&'static str>> {
+    let sig = sig.ok_or_else(|| rquickjs::Exception::throw_type(ctx, "missing tag signature"))?;
+    Ok(sig.params.iter().map(|ty| ty.descriptor()).collect())
+}
+
 fn build_exports_object<'js>(
     ctx: &Ctx<'js>,
     host: &HostState,
     module: &WasmModule,
     instance: &Rc<wasmz::Instance>,
     imported_func_aliases: &HashMap<u32, FuncKey>,
+    mut tags: HashMap<u32, Value<'js>>,
 ) -> Result<Object<'js>> {
     let exports = Object::new(ctx.clone())?;
     exports.set_prototype(None)?;
@@ -377,6 +402,18 @@ fn build_exports_object<'js>(
     for export in &module.metadata.exports {
         let name = export.name.as_str();
         let value: Value = match export.kind {
+            ExternKind::Tag => {
+                if let Some(tag) = tags.get(&export.index) {
+                    tag.clone()
+                } else {
+                    let resolve: rquickjs::Function =
+                        crate::realm::realm_data(ctx)?.get("resolveWasmTag")?;
+                    let parameters = tag_parameters(ctx, export.func_sig.as_ref())?;
+                    let tag: Value = resolve.call((parameters,))?;
+                    tags.insert(export.index, tag.clone());
+                    tag
+                }
+            },
             ExternKind::Function => {
                 let sig = export
                     .func_sig

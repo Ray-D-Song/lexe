@@ -2,7 +2,7 @@
 
 This scanner compares Lexe with the pinned Node executable. The curated [CI manifest](../node-upstream/manifest.json) stays read-only during discovery and audit. CI updates still require the separate explicit `--update-manifest` command.
 
-The [stability gate](stability/README.md) and the [five safety boundaries](safety/README.md) define the fixed Node 24 scope. The [P1 inventory](p1/README.md) tracks 3,184 failures from the [safety audit](safety/RESULTS.md). See the [P1 results](p1/RESULTS.md) and [earlier stability run](stability/RESULTS.md). The [0.1.18 baseline](BASELINE.md) retains the original reproductions.
+The [stability gate](stability/README.md) and the [five safety boundaries](safety/README.md) define the fixed Node 24 scope. The [P1 inventory](p1/README.md) tracks 3,184 failures from the [safety audit](safety/RESULTS.md). The [P2 inventory](p2/README.md) groups the 327 remaining P2 observations from the [P1 results](p1/RESULTS.md). See the [earlier stability run](stability/RESULTS.md). The [0.1.18 baseline](BASELINE.md) retains the original reproductions.
 
 ## Run the regression suite
 
@@ -72,7 +72,7 @@ Use Node v24.3.0, Docker and a Linux Lexe executable for Docker's native archite
 
 ```sh
 git submodule update --init --depth 1 refs/node
-node --test compat/audit/audit.test.mjs
+node --test compat/audit/audit.test.mjs compat/audit/p{1,2}/check.test.mjs
 compat/audit/full.sh /path/to/lexe-linux-arm64-gnu refs/node target/audit-018
 ```
 
@@ -118,7 +118,7 @@ node compat/audit/report.mjs --full --out target/audit-reviewed target/audit-all
   --retry target/retry.jsonl --previous target/previous.jsonl
 ```
 
-For upstream cases `--direct` bypasses the compatibility harness. Keep direct runs separate. The default harness starts the test with `Module.runMain` and disables flag respawning. It sets test-only feature markers for TLS and TypeScript so upstream tests can run with Lexe's implementations. Tests that launch another copy of themselves can pass the TLS marker to their children. If Node reports a test plan, the harness collects Lexe's in-process counters. A silent ordinary script can establish process success only. An unsupported switch is recorded separately even when the best-effort invocation without that switch exits cleanly.
+For upstream cases `--direct` bypasses the compatibility harness. Keep direct runs separate. The default harness starts the test with `Module.runMain` and disables flag respawning. It enables the TypeScript feature marker when Lexe provides type stripping. For tests that gate execution on crypto support, including tests that load the shared TLS connection fixture, the harness supplies an OpenSSL version marker if Lexe has TLS. A self-launch or worker can inherit that marker. Other tests see Lexe’s own dependency versions. The marker lets the test run and does not identify the TLS provider. If Node reports a test plan, the harness collects Lexe's in-process counters. A silent ordinary script can establish process success only. An unsupported switch is recorded separately even when the best-effort invocation without that switch exits cleanly.
 
 For Test262, `--direct` selects positive strict and sloppy scripts only. It installs helpers by indirect global eval and requires a disposable CommonJS file without `node:vm`. Compare the first failing assertion with the VM run. Top-level bindings, `this`, imports and helper visibility can differ, so keep this diagnostic separate from the frozen run. It cannot be combined with `--checkout-cwd`.
 

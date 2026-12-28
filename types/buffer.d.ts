@@ -632,6 +632,12 @@ declare module "buffer" {
      * @param [offset=0] Number of bytes to skip before starting to read. Must satisfy `0 <= offset <= buf.length - 1`.
      */
     readUInt8(offset?: number): number;
+    readUIntBE(offset: number, byteLength: number): number;
+    readUIntLE(offset: number, byteLength: number): number;
+    readUintBE(offset: number, byteLength: number): number;
+    readUintLE(offset: number, byteLength: number): number;
+    readIntBE(offset: number, byteLength: number): number;
+    readIntLE(offset: number, byteLength: number): number;
     /**
      * @alias Buffer.readUInt8
      */
@@ -877,6 +883,12 @@ declare module "buffer" {
      * @return `offset` plus the number of bytes written.
      */
     writeUInt8(value: number, offset?: number): number;
+    writeUIntBE(value: number, offset: number, byteLength: number): number;
+    writeUIntLE(value: number, offset: number, byteLength: number): number;
+    writeUintBE(value: number, offset: number, byteLength: number): number;
+    writeUintLE(value: number, offset: number, byteLength: number): number;
+    writeIntBE(value: number, offset: number, byteLength: number): number;
+    writeIntLE(value: number, offset: number, byteLength: number): number;
     /**
      * @alias Buffer.writeUInt8
      */

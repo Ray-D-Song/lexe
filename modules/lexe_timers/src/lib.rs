@@ -654,26 +654,34 @@ const TIMERS_PROMISES_FACTORY_JS: &str = r#"(function () {
     }
   }
 
+  const kScheduler = Symbol("kScheduler");
+  function checkReceiver(receiver) {
+    if (!receiver?.[kScheduler])
+      throw Object.assign(new TypeError("Value of this must be of type Scheduler"), { code: "ERR_INVALID_THIS" });
+  }
   class Scheduler {
     constructor() {
       throw Object.assign(new TypeError("Illegal constructor"), { code: "ERR_ILLEGAL_CONSTRUCTOR" });
     }
 
     wait(delay, options) {
+      checkReceiver(this);
       return setTimeout(delay, undefined, options);
     }
 
     yield() {
+      checkReceiver(this);
       return setImmediate();
     }
   }
   const scheduler = Object.create(Scheduler.prototype);
+  scheduler[kScheduler] = true;
 
   // Extensible CJS export object so Next can assign patched setImmediate.
   return {
     setTimeout,
-    setInterval,
     setImmediate,
+    setInterval,
     scheduler,
   };
 })"#;
@@ -700,7 +708,6 @@ impl ModuleDef for TimersModule {
         declare.declare("clearInterval")?;
         declare.declare("setImmediate")?;
         declare.declare("clearImmediate")?;
-        declare.declare("queueMicrotask")?;
         declare.declare("promises")?;
         declare.declare("default")?;
         Ok(())
@@ -708,23 +715,27 @@ impl ModuleDef for TimersModule {
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
         let globals = ctx.globals();
-        let promises = get_or_create_timers_promises(ctx)?;
-
         export_default(ctx, exports, |default| {
             let functions = [
                 "setTimeout",
                 "clearTimeout",
-                "setInterval",
-                "clearInterval",
                 "setImmediate",
                 "clearImmediate",
-                "queueMicrotask",
+                "setInterval",
+                "clearInterval",
             ];
             for func_name in functions {
                 let function: Function = globals.get(func_name)?;
                 default.set(func_name, function)?;
             }
-            default.set("promises", promises)?;
+            default.prop(
+                "promises",
+                rquickjs::object::Accessor::new_get(|ctx: Ctx<'js>| {
+                    get_or_create_timers_promises(&ctx)
+                })
+                .enumerable()
+                .configurable(),
+            )?;
             Ok(())
         })?;
 

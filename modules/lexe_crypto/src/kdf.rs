@@ -105,7 +105,7 @@ pub fn pbkdf2<'js>(
         parse_pbkdf2_args(&ctx, password, salt, iterations, keylen, digest)?;
     let request = lexe_async_hooks::NativeRequest::new(&ctx, "PBKDF2REQUEST")?;
     ctx.clone().spawn_exit(async move {
-        let res = tokio::task::spawn_blocking(move || {
+        let res = lexe_utils::trace_events::spawn_blocking("crypto", move || {
             if out_len == 0 {
                 Ok(Vec::new())
             } else {
@@ -227,7 +227,7 @@ pub fn scrypt<'js>(
     let args = parse_scrypt_args(&ctx, password, salt, keylen, options)?;
     let request = lexe_async_hooks::NativeRequest::new(&ctx, "SCRYPTREQUEST")?;
     ctx.clone().spawn_exit(async move {
-        let res = tokio::task::spawn_blocking(move || run_scrypt(&args))
+        let res = lexe_utils::trace_events::spawn_blocking("crypto", move || run_scrypt(&args))
             .await
             .map_err(|e| format!("scrypt task panicked: {e}"))
             .and_then(|r| r);

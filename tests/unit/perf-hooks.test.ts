@@ -25,6 +25,31 @@ it("performance.timeOrigin and now are still there", () => {
 
 // --- entries -------------------------------------------------------------
 
+it("clones mark details, resolves the latest mark and sorts by start time", () => {
+  performance.clearMarks();
+  performance.clearMeasures();
+  const detail = { id: 1 };
+  const first = performance.mark("same", { startTime: 20, detail });
+  detail.id = 2;
+  performance.mark("same", { startTime: 5 });
+  const span = performance.measure("latest", { start: "same", duration: 3 });
+  expect(first.detail.id).toBe(1);
+  expect(span.startTime).toBe(5);
+  expect(performance.getEntriesByType("mark").map((m) => m.startTime)).toEqual([5, 20]);
+  performance.clearMarks();
+  performance.clearMeasures();
+});
+
+it("shares histogram samples across clones without copying sampler controls", () => {
+  const original = createHistogram();
+  const copy = structuredClone(original);
+  copy.record(7);
+  expect(original.max).toBe(7);
+  const monitor = monitorEventLoopDelay();
+  expect(structuredClone(monitor).enable).toBeUndefined();
+  monitor.disable();
+});
+
 it("mark records a PerformanceMark", () => {
   performance.clearMarks();
   const mark = performance.mark("a-mark");
@@ -234,6 +259,7 @@ it("PerformanceObserver rejects a non-function callback", () => {
 
 it("observe requires entryTypes or type", () => {
   const observer = new PerformanceObserver(() => {});
+  // @ts-expect-error Exercise the runtime error for a missing observation type.
   expect(() => observer.observe({})).toThrow();
   observer.disconnect();
 });
@@ -420,5 +446,7 @@ it("constants exposes the GC flags Node defines", () => {
   expect(constants.NODE_PERFORMANCE_GC_INCREMENTAL).toBe(8);
   expect(constants.NODE_PERFORMANCE_GC_WEAKCB).toBe(16);
   expect(constants.NODE_PERFORMANCE_GC_FLAGS_NO).toBe(0);
-  expect(Object.keys(constants).length).toBeGreaterThanOrEqual(12);
+  expect(Object.keys(constants)).toHaveLength(11);
+  expect(Object.keys(constants).every((k) => k.startsWith("NODE_PERFORMANCE_GC_"))).toBe(true);
+  expect(Object.isFrozen(constants)).toBe(true);
 });

@@ -7,10 +7,7 @@ use lexe_utils::object::ObjectExt;
 #[rquickjs::class]
 #[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
 pub struct CloseEvent {
-    event_type: String,
-    bubbles: bool,
-    cancelable: bool,
-    composed: bool,
+    pub(super) event: super::Event,
     was_clean: bool,
     code: u16,
     reason: String,
@@ -20,9 +17,7 @@ pub struct CloseEvent {
 impl CloseEvent {
     #[qjs(constructor)]
     pub fn new(ctx: Ctx<'_>, event_type: Coerced<String>, options: Opt<Value<'_>>) -> Result<Self> {
-        let mut bubbles = false;
-        let mut cancelable = false;
-        let mut composed = false;
+        let mut event = super::Event::from_type(event_type.0);
         let mut was_clean = false;
         let mut code = 0_u16;
         let mut reason = String::new();
@@ -35,15 +30,7 @@ impl CloseEvent {
                         "Failed to construct 'CloseEvent': parameter 2 is not of type 'Object'.",
                     ));
                 }
-                if let Some(opt) = options.get_optional("bubbles")? {
-                    bubbles = opt;
-                }
-                if let Some(opt) = options.get_optional("cancelable")? {
-                    cancelable = opt;
-                }
-                if let Some(opt) = options.get_optional("composed")? {
-                    composed = opt;
-                }
+                event.read_options(&options)?;
                 if let Some(opt) = options.get_optional("wasClean")? {
                     was_clean = opt;
                 }
@@ -57,53 +44,30 @@ impl CloseEvent {
         }
 
         Ok(Self {
-            event_type: event_type.0,
-            bubbles,
-            cancelable,
-            composed,
+            event,
             was_clean,
             code,
             reason,
         })
     }
 
-    #[qjs(get)]
-    pub fn bubbles(&self) -> bool {
-        self.bubbles
-    }
-
-    #[qjs(get)]
-    pub fn cancelable(&self) -> bool {
-        self.cancelable
-    }
-
-    #[qjs(get)]
-    pub fn composed(&self) -> bool {
-        self.composed
-    }
-
-    #[qjs(get, rename = "type")]
-    pub fn event_type(&self) -> String {
-        self.event_type.clone()
-    }
-
-    #[qjs(get, rename = "wasClean")]
+    #[qjs(get, enumerable, configurable, rename = "wasClean")]
     pub fn was_clean(&self) -> bool {
         self.was_clean
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn code(&self) -> u16 {
         self.code
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn reason(&self) -> String {
         self.reason.clone()
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
+    #[qjs(prop, configurable, rename = PredefinedAtom::SymbolToStringTag)]
+    pub fn to_string_tag() -> &'static str {
         stringify!(CloseEvent)
     }
 }

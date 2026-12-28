@@ -689,6 +689,13 @@ pub fn attach_ipc_to_child<'js>(
 
     let ctx2 = ctx.clone();
     let inst = instance.clone();
+    // Node adds IPC methods only to children with a channel.
+    instance.set("send", rquickjs::prelude::Func::from(child_send))?;
+    instance.set(
+        "disconnect",
+        rquickjs::prelude::Func::from(child_disconnect),
+    )?;
+    instance.set("connected", true)?;
     ctx.spawn_exit_simple(async move {
         let result = read_packets(read_half, serialization, |pkt| {
             emit_ipc_message(inst.clone(), &ctx2, pkt)
@@ -703,6 +710,7 @@ pub fn attach_ipc_to_child<'js>(
             prev
         };
         inst.set("channel", Null)?;
+        inst.set("connected", false)?;
         if was_connected {
             let _ = ChildProcess::emit_str(inst, &ctx2, "disconnect", vec![], false);
         }
@@ -762,6 +770,7 @@ pub fn child_disconnect<'js>(
         ));
     }
     this.set("channel", Null)?;
+    this.set("connected", false)?;
     if was_connected {
         ChildProcess::emit_str(this.0, &ctx, "disconnect", vec![], false)?;
     }

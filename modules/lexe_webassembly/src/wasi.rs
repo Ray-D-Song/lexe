@@ -7,11 +7,10 @@ use std::rc::Rc;
 
 use lexe_utils::module::{export_default, ModuleInfo};
 use rquickjs::{
-    atom::PredefinedAtom,
     class::Trace,
     module::{Declarations, Exports, ModuleDef},
     object::Property,
-    prelude::Opt,
+    prelude::{Opt, This},
     Array, Class, Coerced, Ctx, Exception, FromJs, JsLifetime, Object, Result, Value,
 };
 
@@ -81,18 +80,11 @@ pub struct WasiState {
     pub started: bool,
 }
 
-#[derive(JsLifetime)]
+#[derive(JsLifetime, Trace)]
 #[rquickjs::class(rename = "WASI")]
-pub struct WasiClass<'js> {
+pub struct WasiClass {
     realm_id: u64,
     wasi_id: u64,
-    wasi_import: Object<'js>,
-}
-
-impl<'js> Trace<'js> for WasiClass<'js> {
-    fn trace<'a>(&self, tracer: rquickjs::class::Tracer<'a, 'js>) {
-        tracer.mark(self.wasi_import.as_value());
-    }
 }
 
 fn parse_string_array<'js>(ctx: &Ctx<'js>, val: Value<'js>, label: &str) -> Result<Vec<String>> {
@@ -163,9 +155,9 @@ fn build_wasi_import_object<'js>(
 }
 
 #[rquickjs::methods]
-impl<'js> WasiClass<'js> {
+impl<'js> WasiClass {
     #[qjs(constructor)]
-    pub fn new(ctx: Ctx<'js>, options: Opt<Value<'js>>) -> Result<Self> {
+    pub fn new(ctx: Ctx<'js>, options: Opt<Value<'js>>) -> Result<Class<'js, Self>> {
         let realm = crate::realm::realm(&ctx)?;
         let Some(opts_val) = options.0.filter(|v| !v.is_undefined()) else {
             return Err(Exception::throw_type(
@@ -272,22 +264,24 @@ impl<'js> WasiClass<'js> {
         });
         let wasi_import = build_wasi_import_object(&ctx, &realm.state, wasi_id)?;
 
-        Ok(Self {
-            realm_id: realm.state.realm_id,
-            wasi_id,
-            wasi_import,
-        })
-    }
-
-    #[qjs(get, rename = "wasiImport")]
-    pub fn wasi_import(&self) -> Object<'js> {
-        self.wasi_import.clone()
+        let instance = Class::instance(
+            ctx,
+            Self {
+                realm_id: realm.state.realm_id,
+                wasi_id,
+            },
+        )?;
+        instance.set("wasiImport", wasi_import)?;
+        Ok(instance)
     }
 
     #[qjs(rename = "getImportObject")]
-    pub fn get_import_object(&self, ctx: Ctx<'js>) -> Result<Object<'js>> {
+    pub fn get_import_object(ctx: Ctx<'js>, this: This<Object<'js>>) -> Result<Object<'js>> {
         let out = Object::new(ctx)?;
-        out.set("wasi_snapshot_preview1", self.wasi_import.clone())?;
+        out.set(
+            "wasi_snapshot_preview1",
+            this.0.get::<_, Value>("wasiImport")?,
+        )?;
         Ok(out)
     }
 
@@ -414,11 +408,6 @@ impl<'js> WasiClass<'js> {
                 Err(crate::errors::throw_wasmz_error(&ctx, &host, err))
             },
         }
-    }
-
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
-        "WASI"
     }
 }
 

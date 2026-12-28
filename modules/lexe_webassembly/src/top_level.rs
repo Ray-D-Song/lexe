@@ -65,14 +65,6 @@ fn instantiate_sync<'js>(
     result.into_js(&ctx)
 }
 
-/// Hidden (NUL-prefixed, non-enumerable, non-configurable) property keys used
-/// to hand the two native sync primitives above to [`GLUE_JS`] without ever
-/// exposing them as a public, JS-reachable part of the `WebAssembly`
-/// namespace's own surface (mirrors the `WasmRealmHolder` hidden-property
-/// trick in `crate::realm`).
-const COMPILE_SYNC_KEY: &str = "\0lexe:wasm_compile_sync";
-const INSTANTIATE_SYNC_KEY: &str = "\0lexe:wasm_instantiate_sync";
-
 /// Defines `compile`/`instantiate`/`compileStreaming`/`instantiateStreaming`
 /// on `WebAssembly` purely in terms of `Promise`/`.then()` and the two hidden
 /// native sync primitives above.
@@ -87,14 +79,11 @@ const INSTANTIATE_SYNC_KEY: &str = "\0lexe:wasm_instantiate_sync";
 ///   `Content-Type` MIME essence is `application/wasm`, then delegate to
 ///   `response.arrayBuffer()` followed by `compile`/`instantiate`.
 ///
-/// All four are installed as non-enumerable, writable, configurable data
+/// All four are installed as enumerable, writable, configurable data
 /// properties (`Object.defineProperty`), matching Node's own descriptors for
 /// these methods.
-const GLUE_JS: &str = r#"(function () {
+const GLUE_JS: &str = r#"(function (WebAssembly, compileSync, instantiateSync) {
     "use strict";
-    var WebAssembly = globalThis.WebAssembly;
-    var compileSync = WebAssembly["\0lexe:wasm_compile_sync"];
-    var instantiateSync = WebAssembly["\0lexe:wasm_instantiate_sync"];
     var hasNativeResponseBrand = globalThis["\0lexe:has_native_response_brand"];
 
     function compile(source) {
@@ -175,7 +164,7 @@ const GLUE_JS: &str = r#"(function () {
         Object.defineProperty(WebAssembly, name, {
             value: fn,
             writable: true,
-            enumerable: false,
+            enumerable: true,
             configurable: true,
         });
     }
@@ -184,7 +173,7 @@ const GLUE_JS: &str = r#"(function () {
     defineMethod("instantiate", instantiate);
     defineMethod("compileStreaming", compileStreaming);
     defineMethod("instantiateStreaming", instantiateStreaming);
-})();
+});
 "#;
 
 /// `WebAssembly.validate`: genuinely synchronous per spec (unlike the other
@@ -197,26 +186,21 @@ fn validate<'js>(ctx: Ctx<'js>, source: Value<'js>) -> Result<bool> {
 /// Installs `validate` (native, synchronous) plus `compile`/`instantiate`/
 /// `compileStreaming`/`instantiateStreaming` (via [`GLUE_JS`]) onto
 /// `namespace`.
-///
-/// Must be called only after `namespace` has already been published as
-/// `globalThis.WebAssembly` (see `crate::init`), since [`GLUE_JS`] resolves
-/// the namespace object by reading that global rather than receiving it as a
-/// parameter.
 pub fn install<'js>(ctx: &Ctx<'js>, namespace: &Object<'js>) -> Result<()> {
     namespace.prop(
         "validate",
         Property::from(Func::from(validate))
+            .enumerable()
             .writable()
             .configurable(),
     )?;
 
-    namespace.prop(COMPILE_SYNC_KEY, Property::from(Func::from(compile_sync)))?;
-    namespace.prop(
-        INSTANTIATE_SYNC_KEY,
-        Property::from(Func::from(instantiate_sync)),
-    )?;
-
-    ctx.eval::<(), _>(GLUE_JS)?;
+    let install: rquickjs::Function = ctx.eval(GLUE_JS)?;
+    install.call::<_, ()>((
+        namespace.clone(),
+        Func::from(compile_sync),
+        Func::from(instantiate_sync),
+    ))?;
     Ok(())
 }
 

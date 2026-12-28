@@ -154,12 +154,12 @@ impl Blob {
         Ok(Self { data, mime_type })
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn size(&self) -> usize {
         self.data.len
     }
 
-    #[qjs(get, rename = "type")]
+    #[qjs(get, enumerable, configurable, rename = "type")]
     pub fn mime_type(&self) -> String {
         self.mime_type.clone()
     }
@@ -245,8 +245,8 @@ impl Blob {
         Ok(Blob { mime_type, data })
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
+    #[qjs(prop, configurable, rename = PredefinedAtom::SymbolToStringTag)]
+    pub fn to_string_tag() -> &'static str {
         stringify!(Blob)
     }
 }

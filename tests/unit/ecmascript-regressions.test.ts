@@ -100,6 +100,102 @@ describe("ECMAScript runtime boundaries", () => {
     expect(Object.hasOwn(inherited, "NaN")).toBe(false);
   });
 
+  it("distinguishes iterator step failures from a rejected mapping", () => {
+    const events: string[] = [];
+    const source = {
+      get [Symbol.iterator]() {
+        events.push("iterator");
+        return () => ({
+          next() { throw new Error("step"); },
+          return() { events.push("close"); return { done: true }; }
+        });
+      }
+    };
+    expect(() => Array.from(source)).toThrow(/step/);
+    expect(events).toEqual(["iterator"]);
+    const iterator = (Iterator as any).from({
+      next() { return { value: 1, done: false }; },
+      return() { events.push("close"); return { done: true }; }
+    });
+    const helper = iterator.map(() => { throw new Error("map"); });
+    expect(() => helper.next()).toThrow(/map/);
+    expect(helper.next().done).toBe(true);
+    expect(events).toEqual(["iterator", "close"]);
+  });
+
+  it("validates all property descriptors before applying any of them", () => {
+    const target = {};
+    const descriptors = { first: { value: 1 }, second: { get: 1 } };
+    expect(() => Object.defineProperties(target, descriptors as any)).toThrow(TypeError);
+    expect(Object.hasOwn(target, "first")).toBe(false);
+    const items = new Proxy([1], { defineProperty: Reflect.defineProperty });
+    expect(items.pop()).toBe(1);
+    expect(items.length).toBe(0);
+  });
+
+  it("snapshots typed array input before callbacks or overlapping writes", () => {
+    const values = new Int32Array([4, 2, 3, 1]);
+    values.sort((a, b) => { values.fill(0); return a - b; });
+    expect([...values]).toEqual([1, 2, 3, 4]);
+
+    const words = new Uint16Array(4);
+    const bytes = new Uint8Array(words.buffer, 0, 4);
+    bytes.set([1, 2, 3, 4]);
+    words.set(bytes);
+    expect([...words]).toEqual([1, 2, 3, 4]);
+    expect(() => words.set(new BigInt64Array(0) as any)).toThrow(TypeError);
+  });
+
+  it("keeps variable-size views extensible while respecting fixed shared views", () => {
+    const buffer = new (ArrayBuffer as any)(4, { maxByteLength: 16 });
+    const shared = new (SharedArrayBuffer as any)(4, { maxByteLength: 16 });
+    expect(Reflect.preventExtensions(new Uint8Array(buffer, 0, 2))).toBe(false);
+    expect(Reflect.preventExtensions(new Uint8Array(shared))).toBe(false);
+    expect(Reflect.preventExtensions(new Uint8Array(shared, 0, 2))).toBe(true);
+  });
+
+  it("preserves binding and grammar boundaries in generated functions", () => {
+    expect(Function("π", "return [π, typeof anonymous]")(2)).toEqual([2, "undefined"]);
+    expect(() => Function("/*", "*/) {")).toThrow(SyntaxError);
+    expect(() => Function("return ({ [1,2]: 3 })")).toThrow(SyntaxError);
+    expect(() => Function("return new obj?.Constructor()")).toThrow(SyntaxError);
+    expect(() => Function("class C { [Object.freeze({}).x = 1]() {} }")()).toThrow(TypeError);
+    const Constructor = class extends Function {};
+    expect(new Constructor("return 42").bind(null) instanceof Constructor).toBe(true);
+  });
+
+  it("keeps sloppy caller inspection local to an active, non-strict call", () => {
+    const run = Function(`
+      function read(a, b) {
+        const args = read.arguments;
+        return [read.caller, args.length, args[0], args.callee === read];
+      }
+      function outer() { return eval("read(4)"); }
+      function strict() { "use strict"; return read(5)[0]; }
+      const [caller, ...args] = outer();
+      return [caller === outer, ...args, strict(), read.arguments, read.caller];
+    `);
+    expect(run()).toEqual([true, 1, 4, true, null, null, null]);
+    expect(() => Function('"use strict";').caller).toThrow(TypeError);
+  });
+
+  it("copies the hoisted block closure without crossing lexical declarations", () => {
+    const run = Function(`
+      let first;
+      { function h() { return 1; } first = h; function h() { return 2; } }
+      { { function h() { return 3; } } let h; }
+      return [first === h, h(), eval("try { 5; throw 1 } catch {} finally { 7 }")];
+    `);
+    expect(run()).toEqual([true, 2, undefined]);
+  });
+
+  it("uses the source URL in stack frames without evaluating comment-like strings", () => {
+    const stack = Function('return Error().stack;\n//# sourceURL=generated.js')();
+    expect(stack).toContain("generated.js");
+    const literal = Function('const s = "//# sourceURL=literal.js"; return Error().stack;')();
+    expect(literal.includes("literal.js")).toBe(false);
+  });
+
   it("uses the child realm's own Intl intrinsics", () => {
     expect(runInNewContext(`
       const format = new Intl.NumberFormat("de-DE").format;

@@ -4,7 +4,10 @@ use std::{
     io,
     net::Shutdown,
     pin::Pin,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock,
+    },
     task::{Context, Poll},
 };
 
@@ -82,7 +85,6 @@ pub struct TlsSocket<'js> {
     pub(crate) remote_address: Option<String>,
     pub(crate) remote_family: Option<String>,
     pub(crate) remote_port: Option<u16>,
-    pub(crate) auto_select_family_attempted_addresses: Vec<String>,
     ready_state: ReadyState,
     #[allow(dead_code)]
     allow_half_open: bool,
@@ -100,6 +102,11 @@ pub struct TlsSocket<'js> {
     peer_certs: Vec<CertObject>,
     pub(crate) local_cert_der: Option<Vec<u8>>,
     pub(crate) session_reused: bool,
+    // Client tickets are consumed exactly once, before the handshake.
+    // secure_connecting stays true while the provider is already running.
+    pub(crate) accepting_session: bool,
+    pub(crate) pending_session: Option<Vec<u8>>,
+    pub(crate) trace_records: Arc<AtomicBool>,
     received_ticket: bool,
     pub(crate) sessions: Option<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
     pub(crate) session_slot: Arc<Mutex<Option<Vec<u8>>>>,
@@ -240,6 +247,7 @@ impl<'js> TlsSocket<'js> {
         source: Value<'js>,
         options: Object<'js>,
     ) -> Result<()> {
+        this.borrow_mut().accepting_session = false;
         let server = match options.get::<_, Option<Class<crate::server::Server>>>("_tlsConfig")? {
             Some(config) => config.borrow().clone(),
             None => crate::server::Server::new(ctx.clone(), options)?,
@@ -437,11 +445,6 @@ impl<'js> TlsSocket<'js> {
     #[qjs(get, enumerable)]
     pub fn local_port(&self) -> Option<u16> {
         self.local_port
-    }
-
-    #[qjs(get, enumerable)]
-    pub fn auto_select_family_attempted_addresses(&self) -> Vec<String> {
-        self.auto_select_family_attempted_addresses.clone()
     }
 
     #[qjs(get, enumerable)]
@@ -666,6 +669,21 @@ impl<'js> TlsSocket<'js> {
         }
     }
 
+    pub fn enable_trace(&self) {
+        self.trace_records.store(true, Ordering::Relaxed);
+    }
+
+    pub fn set_session(&mut self, ctx: Ctx<'js>, session: Value<'js>) -> Result<()> {
+        if self.accepting_session && !self.destroyed {
+            self.pending_session = Some(
+                lexe_utils::bytes::ObjectBytes::from(&ctx, &session)?
+                    .as_bytes(&ctx)?
+                    .to_vec(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn is_session_reused(this: This<Class<'js, Self>>) -> bool {
         this.borrow().session_reused
     }
@@ -755,7 +773,6 @@ impl<'js> TlsSocket<'js> {
                 remote_address: None,
                 remote_family: None,
                 remote_port: None,
-                auto_select_family_attempted_addresses: Vec::new(),
                 readable_stream_inner,
                 writable_stream_inner,
                 allow_half_open,
@@ -776,6 +793,9 @@ impl<'js> TlsSocket<'js> {
                 received_ticket: false,
                 sessions: None,
                 session_slot: Arc::new(Mutex::new(None)),
+                accepting_session: true,
+                pending_session: None,
+                trace_records: Arc::default(),
                 check_server_identity_cb: None,
                 tcp_options: TcpSocketOptions::default(),
                 tcp_control: None,

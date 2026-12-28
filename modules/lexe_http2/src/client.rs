@@ -145,12 +145,6 @@ impl<'js> Emitter<'js> for ClientHttp2Session<'js> {
 }
 
 impl<'js> ClientHttp2Session<'js> {
-    pub fn define_module(ctx: &Ctx<'js>, default: &Object<'js>) -> Result<()> {
-        Class::<Self>::define(default)?;
-        Self::add_event_emitter_prototype(ctx)?;
-        Ok(())
-    }
-
     fn new_pending(
         ctx: Ctx<'js>,
         encrypted: bool,
@@ -1032,8 +1026,8 @@ where
         if let Some(window) = control.target_change() {
             conn.set_target_window_size(window);
         }
-        control.submit(|window| conn.set_initial_window_size(window));
-        if closing && !releasing && !control.has_update() {
+        control.submit(|window| conn.queue_initial_window_size(window));
+        if closing && !releasing && !control.settings_queued() {
             // No new requests are allowed. Drop the tail of the sender
             // chain, leaving already submitted streams to finish normally.
             let mut state = session.borrow_mut();

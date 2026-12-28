@@ -1,4 +1,5 @@
 import assert from "node:assert";
+import { EventEmitter } from "node:events";
 
 // `throws` / `rejects` matcher semantics, measured on Node 24.21. The five
 // matcher shapes behave differently and the object form is a subset match.
@@ -173,4 +174,16 @@ describe("assert strict/loose equality helpers", () => {
     expect(passes(() => assert.notEqual(1, 2))).toBe(true);
     expect(passes(() => assert.notStrictEqual(1, "1" as any))).toBe(true);
   });
+});
+
+it("formats assertion stacks once and does not read an eval caller's source", () => {
+  assert.throws(() => assert.doesNotThrow(boom, Error, "line1\nline2"), (error: Error) => {
+    expect(error.stack!.split("line1").length).toBe(2);
+    expect(error.stack!.includes("at doesNotThrow ")).toBe(false);
+    return true;
+  });
+  const events = new EventEmitter();
+  events.on("data", assert);
+  assert.throws(() => events.emit("data", false), { message: "false == true" });
+  assert.throws(() => new Function("assert", "assert(false)")(assert), { message: "false == true" });
 });

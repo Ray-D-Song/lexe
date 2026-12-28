@@ -14,7 +14,7 @@ import { decode, compare, pair } from "./compare.mjs";
 import { execute, pool } from "./process.mjs";
 import { digest, loadResults, parseRun, selection, origin, mergeAttempt, tally } from "./results.mjs";
 import { metadata, cases as languageCases, run as runLanguage } from "./test262.mjs";
-import { headers, statuses, result, counts, inventory, privateDependency, relaunchesWithCrypto, runUpstream } from "./upstream.mjs";
+import { headers, statuses, result, counts, inventory, privateDependency, usesCryptoGate, relaunchesWithCrypto, runUpstream } from "./upstream.mjs";
 
 const ok = { code: 0, signal: null, stdout: "", stderr: "" };
 const cli = promisify(execFile);
@@ -92,11 +92,23 @@ test("Node control failures and missing flags cannot be counted as Lexe passes",
   }
 });
 
+test("the TLS capability override is restricted to tests with crypto gates", () => {
+  assert(usesCryptoGate("if (!common.hasCrypto) common.skip('no TLS')"));
+  assert(usesCryptoGate("const { hasOpenSSL3 } = require('../common/crypto')"));
+  assert(usesCryptoGate("if (!process.versions.openssl) process.exit(0)"));
+  assert(usesCryptoGate("require('../common/wpt')"));
+  assert(usesCryptoGate("require(fixtures.path('tls-connect'))"));
+  assert(!usesCryptoGate("require(fixtures.path('tls-connect-other'))"));
+  assert(!usesCryptoGate("assert.equal(info.versions.openssl, process.versions.openssl)"));
+  assert(!usesCryptoGate("console.log(process.versions)"));
+});
+
 test("self-fork and worker entry points propagate the test-only TLS marker", () => {
   for (const entry of ["__filename", "import.meta.filename", "process.argv[1]"]) {
     assert(relaunchesWithCrypto(`if (common.hasCrypto) require("child_process").fork(${entry})`));
   }
   assert(relaunchesWithCrypto('if (common.hasCrypto) cluster.fork()'));
+  assert(relaunchesWithCrypto('if (common.hasCrypto) child_process.fork(path.join(__dirname, "test-other.js"))'));
   assert(!relaunchesWithCrypto('require("child_process").fork(__filename)'));
   assert(!relaunchesWithCrypto('if (common.hasCrypto) require("child_process").fork(process.argv[2])'));
 });

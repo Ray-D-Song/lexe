@@ -450,6 +450,45 @@ for (const timeZone of [
   }
 }
 write("zones", zones);
+
+// CLDR maps IANA identifiers to metazones over time. Keep the transitions
+// separate from localized names so every locale shares the same history.
+const zonePeriods = supplemental("metaZones").metaZones.metazoneInfo.timezone;
+const byZone = (tree, name) => name.split("/").reduce((o, key) => o?.[key], tree);
+const instant = (value) => value && Date.parse(value.replace(" ", "T") + "Z");
+const namesByZone = {};
+const periodData = {};
+for (const aliases of Object.values(tzTypes)) {
+  for (const id of aliases._alias?.split(" ") ?? []) {
+    const canonical = zones[id.toLowerCase()];
+    if (canonical && byZone(zonePeriods, id)) namesByZone[canonical] ??= id;
+  }
+}
+for (const id of new Set(Object.values(zones))) {
+  const periods = byZone(zonePeriods, id) ?? byZone(zonePeriods, namesByZone[id] ?? "");
+  if (!Array.isArray(periods)) continue;
+  periodData[id] = periods.map(({ usesMetazone: value }) => [
+    value._mzone, instant(value._from), instant(value._to),
+  ]);
+}
+write("zonePeriods", periodData);
+write(
+  "zoneNames",
+  compact(formatLocales, (locale) => {
+    const names = read("cldr-dates-full", "main", locale, "timeZoneNames.json")
+      .main[locale].dates.timeZoneNames;
+    const entries = {};
+    for (const [name, item] of Object.entries(names.metazone)) {
+      entries[name] = [item.long, item.short];
+    }
+    for (const id of new Set(Object.values(zones))) {
+      const zone = byZone(names.zone, id === "UTC" ? "Etc/UTC" : id)
+        ?? byZone(names.zone, namesByZone[id] ?? "");
+      if (zone?.long || zone?.short) entries[id] = [zone.long, zone.short];
+    }
+    return entries;
+  })
+);
 write(
   "dates",
   compact(formatLocales, (locale) => {

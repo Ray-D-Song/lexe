@@ -4,6 +4,22 @@ import { platform } from "node:os";
 const IS_WINDOWS = platform() === "win32";
 
 describe("FILEAPI: Blob and File", () => {
+  it("inherits Blob getters and methods on File with either native receiver", () => {
+    const file = new File(["abc"], "a", { type: "text/plain" });
+    const blob = new Blob(["de"]);
+    for (const key of ["size", "type"] as const) {
+      expect(Object.hasOwn(File.prototype, key)).toBe(false);
+      const { get, enumerable, configurable } = Object.getOwnPropertyDescriptor(Blob.prototype, key)!;
+      expect([enumerable, configurable, get!.name]).toEqual([true, true, "get " + key]);
+      expect(get!.call(file)).toBe(key === "size" ? 3 : "text/plain");
+      expect(get!.call(blob)).toBe(key === "size" ? 2 : "");
+      expect(() => get!.call({})).toThrow();
+    }
+    expect(Object.keys(Blob.prototype)).toContain("slice");
+    expect(Object.hasOwn(Buffer.prototype, "meta")).toBe(false);
+    expect(Blob.prototype[Symbol.toStringTag]).toBe("Blob");
+  });
+
   it("validates Blob constructor parts and options", () => {
     expect(() => new (Blob as any)(123)).toThrow(TypeError);
     expect(() => new (Blob as any)(null)).toThrow(TypeError);

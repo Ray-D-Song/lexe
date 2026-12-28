@@ -564,6 +564,7 @@ pub fn open_sync<'js>(
     flags: Opt<Value<'js>>,
     mode: Opt<Value<'js>>,
 ) -> Result<i32> {
+    let _event = crate::trace::sync("fs.sync.open");
     let path = crate::realpath::file_path(&ctx, path)?;
     let (options, _crt) = crate::open::build_std_open_options(&ctx, &path, flags, mode)?;
 
@@ -640,6 +641,16 @@ fn stdio_closed(ctx: &Ctx<'_>, fd: i32) -> bool {
 
 /// `fs.closeSync(fd)`.
 pub fn close_sync(ctx: Ctx<'_>, fd: Value<'_>) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.close");
+    close_fd(ctx, fd)
+}
+
+pub(crate) fn close_callback(ctx: Ctx<'_>, fd: Value<'_>) -> Result<()> {
+    let _event = crate::trace::request("close");
+    close_fd(ctx, fd)
+}
+
+fn close_fd(ctx: Ctx<'_>, fd: Value<'_>) -> Result<()> {
     let fd = crate::validate::fd(&ctx, &fd)?;
     let removed = FDS
         .lock()
@@ -677,6 +688,7 @@ pub fn write_sync<'js>(
     arg3: Opt<Value<'js>>,
     position: Opt<Value<'js>>,
 ) -> Result<i64> {
+    let _event = crate::trace::sync("fs.sync.write");
     let fd = crate::validate::fd(&ctx, &fd)?;
     let data = data.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
     let (bytes, pos) = prepare_fd_write(&ctx, &data, arg2.0, arg3.0, position.0)?;
@@ -835,6 +847,7 @@ pub fn read_sync<'js>(
     buffer: Value<'js>,
     args: rquickjs::function::Rest<Value<'js>>,
 ) -> Result<i64> {
+    let _event = crate::trace::sync("fs.sync.read");
     let fd = crate::validate::fd(&ctx, &fd)?;
     let mut request = prepare_read(&ctx, ReadApi::Sync, Some(&buffer), &args.0)?;
     if request.length == 0 {
@@ -904,6 +917,7 @@ pub fn fstat_sync<'js>(
     fd: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let _event = crate::trace::sync("fs.sync.fstat");
     let fd = crate::validate::fd(&ctx, &fd)?;
     let opts = parse_stat_options(options.0);
     let metadata = with_fd(&ctx, fd, "fstat", |entry| entry.file.metadata())?;
@@ -912,6 +926,7 @@ pub fn fstat_sync<'js>(
 
 /// `fs.fchmodSync(fd, mode)`.
 pub fn fchmod_sync(ctx: Ctx<'_>, fd: Value<'_>, mode: Value<'_>) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.fchmod");
     let fd = crate::validate::fd(&ctx, &fd)?;
     let mode = crate::validate::mode(&ctx, &mode)?;
     fchmod(&ctx, fd, mode)
@@ -941,6 +956,7 @@ pub fn fchown_sync<'js>(
     uid: Opt<Value<'js>>,
     gid: Opt<Value<'js>>,
 ) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.fchown");
     let uid = uid.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
     let gid = gid.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
     let (uid, gid) = crate::validate::owner(&ctx, &uid, &gid)?;
@@ -971,18 +987,21 @@ pub(crate) fn fchown(ctx: Ctx<'_>, fd: i32, uid: u32, gid: u32) -> Result<()> {
 
 /// `fs.fdatasyncSync(fd)`.
 pub fn fdatasync_sync(ctx: Ctx<'_>, fd: Value<'_>) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.fdatasync");
     let fd = crate::validate::fd(&ctx, &fd)?;
     with_fd(&ctx, fd, "fdatasync", |entry| entry.file.sync_data())
 }
 
 /// `fs.fsyncSync(fd)`.
 pub fn fsync_sync(ctx: Ctx<'_>, fd: Value<'_>) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.fsync");
     let fd = crate::validate::fd(&ctx, &fd)?;
     with_fd(&ctx, fd, "fsync", |entry| entry.file.sync_all())
 }
 
 /// `fs.ftruncateSync(fd[, len])`.
 pub fn ftruncate_sync<'js>(ctx: Ctx<'js>, fd: Value<'js>, len: Opt<Value<'js>>) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.ftruncate");
     let fd = crate::validate::fd(&ctx, &fd)?;
     let target_len = crate::validate::length(&ctx, len.0.as_ref())?;
     with_fd(&ctx, fd, "ftruncate", |entry| {
@@ -997,6 +1016,7 @@ pub fn futimes_sync<'js>(
     atime: Value<'js>,
     mtime: Value<'js>,
 ) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.futimes");
     let fd = crate::validate::fd(&ctx, &fd)?;
     let atime_secs = utimes_value_to_secs(&ctx, atime)?;
     let mtime_secs = utimes_value_to_secs(&ctx, mtime)?;
@@ -1012,6 +1032,7 @@ pub fn readv_sync<'js>(
     buffers: Opt<Value<'js>>,
     position: Opt<Value<'js>>,
 ) -> Result<usize> {
+    let _event = crate::trace::sync("fs.sync.readv");
     let fd = crate::validate::fd(&ctx, &fd)?;
     let buffers = buffers
         .0
@@ -1094,6 +1115,7 @@ pub fn writev_sync<'js>(
     buffers: Opt<Value<'js>>,
     position: Opt<Value<'js>>,
 ) -> Result<usize> {
+    let _event = crate::trace::sync("fs.sync.writev");
     let fd = crate::validate::fd(&ctx, &fd)?;
     let buffers = buffers
         .0

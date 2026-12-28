@@ -114,6 +114,7 @@
   for (const fn of [setTimeout, setImmediate]) {
     Object.defineProperty(fn, Symbol.for("nodejs.util.promisify.custom"), {
       configurable: true,
+      enumerable: true,
       get() {
         return getPromises()[fn.name];
       },

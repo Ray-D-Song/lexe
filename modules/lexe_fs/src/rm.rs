@@ -8,6 +8,7 @@ use tokio::fs;
 
 /// `fs.promises.unlink(path)`.
 pub async fn unlink<'js>(ctx: Ctx<'js>, path: Value<'js>) -> Result<()> {
+    let _event = crate::trace::request("unlink");
     let path = crate::realpath::file_path(&ctx, path)?;
     crate::realpath::authorize(&ctx, &path, true)?;
     fs::remove_file(&path)
@@ -18,6 +19,7 @@ pub async fn unlink<'js>(ctx: Ctx<'js>, path: Value<'js>) -> Result<()> {
 
 /// `fs.unlinkSync(path)`.
 pub fn unlink_sync<'js>(ctx: Ctx<'js>, path: Value<'js>) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.unlink");
     let path = crate::realpath::file_path(&ctx, path)?;
     crate::realpath::authorize(&ctx, &path, true)?;
     std::fs::remove_file(&path)
@@ -169,6 +171,7 @@ impl Removal {
     }
 
     async fn execute(self, ctx: Ctx<'_>) -> Result<()> {
+        let _event = crate::trace::request(if self.dir_only { "rmdir" } else { "rm" });
         let (op, result) = tokio::task::spawn_blocking(move || {
             let result = self.run();
             (self, result)
@@ -184,6 +187,7 @@ pub fn remove_sync<'js, const DIR: bool>(
     path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<()> {
+    let _event = crate::trace::sync(if DIR { "fs.sync.rmdir" } else { "fs.sync.rm" });
     let op = Removal::prepare(&ctx, path, options, DIR)?;
     op.result(&ctx, op.run())
 }

@@ -498,6 +498,8 @@ JS_EXTERN void JS_SetWorkerMemoryLimit(JSRuntime *rt, size_t limit, size_t inter
 JS_EXTERN void JS_SetNearHeapLimitCallback(JSRuntime *rt, uint32_t count, void (*cb)(JSContext *));
 JS_EXTERN bool JS_WorkerHeapExhausted(JSRuntime *rt);
 JS_EXTERN size_t JS_GetLastGCMallocSize(JSRuntime *rt);
+JS_EXTERN size_t JS_GetCurrentMallocSize(JSRuntime *rt);
+JS_EXTERN JSValue JS_QueryInstances(JSContext *ctx, JSValueConst proto, bool summary);
 JS_EXTERN void JS_SetDumpFlags(JSRuntime *rt, uint64_t flags);
 JS_EXTERN uint64_t JS_GetDumpFlags(JSRuntime *rt);
 JS_EXTERN size_t JS_GetGCThreshold(JSRuntime *rt);
@@ -512,6 +514,7 @@ JS_EXTERN void JS_UpdateStackTop(JSRuntime *rt);
 JS_EXTERN JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque);
 JS_EXTERN void JS_FreeRuntime(JSRuntime *rt);
 typedef int JSTimeZoneOffset(JSContext *ctx, int64_t millis, bool local);
+JS_EXTERN void JS_SetLocalDateFormatter(JSContext *ctx, JSValueConst fn);
 JS_EXTERN void JS_SetTimeZoneOffsetHandler(JSRuntime *rt, JSTimeZoneOffset *fn);
 JS_EXTERN void JS_SetDefaultAtomHashSeed(uint32_t seed);
 JS_EXTERN uint32_t JS_GetAtomHashSeed(JSRuntime *rt);
@@ -841,6 +844,32 @@ JS_EXTERN JSValue JS_GetException(JSContext *ctx);
 JS_EXTERN bool JS_HasException(JSContext *ctx);
 JS_EXTERN bool JS_IsError(JSValueConst val);
 JS_EXTERN JSValue JS_GetSavedErrorStack(JSValueConst val);
+JS_EXTERN JSValue JS_NewRegExpScope(JSContext *ctx);
+JS_EXTERN bool JS_IsOneByteString(JSValueConst v);
+JS_EXTERN bool JS_NativesSyntaxEnabled(JSRuntime *rt);
+JS_EXTERN void JS_AllowNativesSyntax(JSRuntime *rt, bool enabled);
+JS_EXTERN JSValue JS_WithSnapshotCodec(JSContext *ctx, JSValueConst entry,
+                                       bool restore, JSValueConst callback);
+JS_EXTERN bool JS_SetLoadingBuiltin(JSContext *ctx, bool builtin);
+/* Lexe function coverage. The hook never reenters the engine. */
+typedef enum JSCoverageEvent {
+    JS_COV_SCRIPT, JS_COV_FUNCTION, JS_COV_CALL, JS_COV_FREE, JS_COV_DROP, JS_COV_FLUSH
+} JSCoverageEvent;
+typedef void JSCoverageHook(void *opaque, JSCoverageEvent event, const void *key,
+                            const char *name, size_t offset, size_t length);
+JS_EXTERN void JS_SetCoverageHook(JSRuntime *rt, JSCoverageHook *hook, void *opaque);
+JS_EXTERN void *JS_GetCoverageOpaque(JSRuntime *rt);
+JS_EXTERN void JS_SetTraceLocations(JSContext *ctx, bool trace);
+JS_EXTERN JSValue JS_NewSharedArrayObject(JSContext *ctx, uint64_t id, uint32_t len, JSValueConst owner, JSValueConst access);
+JS_EXTERN JSValue JS_FindSharedArrayObject(JSContext *ctx, uint64_t id);
+JS_EXTERN JSValue JS_SharedArrayOwner(JSContext *ctx, JSValueConst obj);
+JS_EXTERN void JS_SetAsmWarningHandler(JSContext *ctx, JSValueConst handler);
+JS_EXTERN int JS_MarkHostDataProperty(JSContext *ctx, JSValueConst obj, const char *name);
+JS_EXTERN void JS_SetDefaultPrepareStackTrace(JSContext *ctx, JSValueConst fn);
+JS_EXTERN void JS_SetTraceUncaught(JSContext *ctx, bool trace);
+JS_EXTERN JSValue JS_TakeThrowTrace(JSContext *ctx);
+JS_EXTERN JSValue JS_GetDetachedConstructorName(JSValueConst obj);
+JS_EXTERN JSValue JS_GetTypedArrayExtraKeys(JSContext *ctx, JSValueConst obj, bool hidden);
 JS_EXTERN bool JS_IsUncatchableError(JSValueConst val);
 JS_EXTERN void JS_SetUncatchableError(JSContext *ctx, JSValueConst val);
 JS_EXTERN void JS_ClearUncatchableError(JSContext *ctx, JSValueConst val);
@@ -1177,6 +1206,8 @@ JS_EXTERN void JS_SetGCHook(JSRuntime *rt, JSGCHook *gc_hook, void *opaque);
 /* binding is undefined outside vm, null for a missing loader, true for
    the main loader, or an opaque GC-managed object for a custom callback. */
 JS_EXTERN void JS_BindDynamicImport(JSValueConst func, JSValueConst binding);
+JS_EXTERN JSValue JS_CompilePrefixedScript(JSContext *ctx, const char *input, size_t len,
+                                           const char *filename, size_t prefix);
 JS_EXTERN JSValue JS_CompileFunctionWrapper(JSContext *ctx, const char *input, size_t len,
                                             const char *filename, size_t start,
                                             size_t params_end, size_t body_end);

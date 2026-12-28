@@ -98,19 +98,16 @@ pub fn parse_zlib_options<'js>(
 }
 
 fn zlib_converter<'js>(
-    ctx: Ctx<'js>,
-    bytes: ObjectBytes<'js>,
+    ctx: &Ctx<'js>,
     options: Opt<Value<'js>>,
-    mode: ZlibMode,
-) -> Result<Value<'js>> {
-    let output = super::OutputOptions::parse(&ctx, &options)?;
+    command: ZlibMode,
+) -> Result<impl FnOnce(&[u8], usize) -> super::Conversion + Send + 'static> {
     let is_encode = matches!(
-        mode,
+        command,
         ZlibMode::Deflate | ZlibMode::DeflateRaw | ZlibMode::Gzip
     );
-    let opts = parse_zlib_options(&ctx, options, is_encode)?;
-    let src = bytes.as_bytes(&ctx)?;
-    output.finish(&ctx, convert(mode, opts, src, output.limit))
+    let opts = parse_zlib_options(ctx, options, is_encode)?;
+    Ok(move |src: &[u8], limit: usize| convert(command, opts, src, limit))
 }
 
 pub(crate) fn crc32<'js>(

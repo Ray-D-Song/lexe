@@ -4,19 +4,11 @@ Node.js `tls` / `node:tls` compatibility module and shared TLS configuration for
 
 ## Node module (`tls`)
 
-Partial support for the Node TLS core API:
+- `connect()` and `TLSSocket` support TLS 1.2 and 1.3. Pass a connected `net.Socket` as `socket` for STARTTLS. When `write()` returns `false`, wait for `drain` before resuming.
+- `createSecureContext()` returns a `SecureContext`. Its `context` property holds the credential handle. Applications can reuse the wrapper with `connect({ secureContext })`, `server.addContext()`, `server.setSecureContext()` and `SNICallback`.
+- `createServer()` supports asynchronous SNI selection, ALPN callbacks, client certificates and session resumption. The default `tls-ring` build supports PFX, CRLs and OCSP stapling. Alternative builds use `tls-aws-lc`, `tls-graviola` or `tls-openssl`.
 
-- **Client:** `connect()`, `TLSSocket`, `createSecureContext()`, `checkServerIdentity()`
-- **Server:** `createServer()`, `Server` (`listen`, `close`, `addContext`, `setSecureContext`)
-- **STARTTLS:** `connect({ socket: netSocket, ... })` upgrades an existing TCP `net.Socket` (mysql2 transport path). `net.Socket.setNoDelay` / `setKeepAlive` are implemented on the plain TCP socket; control-handle transfer to `TLSSocket` is not required for the default non-SSL mysql fixture.
-- **TLS versions:** TLS 1.2 and 1.3 only
-- **Backends:** `tls-ring` (default), `tls-aws-lc`, `tls-graviola`, `tls-openssl`
-
-### Not supported (throws `ERR_TLS_OPTION_NOT_SUPPORTED`)
-
-PFX, custom `ciphers` / `sigalgs`, `dhparam`, CRL, PSK, OCSP, session/ticket resume, async `SNICallback`, `ALPNCallback`, soft mTLS (`requestCert` + `rejectUnauthorized: false`), encrypted private keys on rustls backends (OpenSSL only), and related advanced APIs.
-
-`TLSSocket.write()` always returns `true`; backpressure / `drain` signaling is not implemented yet.
+See [TLS behavior and backend limits](../../docs/compatibility.md#nodetls) for trust checks, cipher configuration and unsupported options.
 
 ### Internal HTTP/Fetch API
 

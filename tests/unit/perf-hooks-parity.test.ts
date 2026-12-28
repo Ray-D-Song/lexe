@@ -46,6 +46,13 @@ describe("node:perf_hooks parity", () => {
   it("provides live performance.nodeTiming and performance.toJSON()", () => {
     const nt: any = performance.nodeTiming;
     expect(nt instanceof PerformanceEntry).toBe(true);
+    const copy = { ...nt };
+    expect(copy.name).toBe("node");
+    expect(copy.entryType).toBe("node");
+    expect(copy.startTime).toBe(0);
+    expect(copy.duration).toBeLessThanOrEqual(nt.duration);
+    expect(copy.uvMetricsInfo.loopCount).toBe(nt.uvMetricsInfo.loopCount);
+    expect(Reflect.set(nt, "name", "changed")).toBe(false);
     expect(nt.name).toBe("node");
     expect(nt.entryType).toBe("node");
     expect(nt.startTime).toBe(0);

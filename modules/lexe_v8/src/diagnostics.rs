@@ -4,7 +4,7 @@ use lexe_utils::module::{export_default, ModuleInfo};
 use rquickjs::{
     module::{Declarations, Exports, ModuleDef},
     prelude::Func,
-    Ctx, Function, Object, Result,
+    Ctx, Object, Result,
 };
 
 pub fn capabilities(ctx: Ctx<'_>) -> Result<Object<'_>> {
@@ -85,15 +85,7 @@ impl ModuleDef for DiagnosticsModule {
             default.set("capabilities", Func::from(capabilities))?;
             default.set("collectGarbage", Func::from(collect_garbage))?;
             default.set("getMemoryStats", Func::from(memory_stats))?;
-            default.set("writeHeapSnapshot", Func::from(heap::write_heap_snapshot))?;
-            default.set(
-                "getHeapSnapshot",
-                ctx.eval::<Function, _>(heap::SNAPSHOT_STREAM_FACTORY)?
-                    .call::<_, Function>((Function::new(
-                        ctx.clone(),
-                        heap::write_heap_snapshot,
-                    )?,))?,
-            )?;
+            heap::install(ctx, default)?;
             default.set("startHeapSampling", Func::from(sampling::start))?;
             default.set("getHeapSamplingProfile", Func::from(sampling::get))?;
             default.set("stopHeapSampling", Func::from(sampling::stop))?;

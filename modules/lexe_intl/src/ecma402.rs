@@ -56,13 +56,19 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, native: Object<'js>) -> Result<()> {
         include_str!("ecma402/duration.js"),
         include_str!("ecma402/dates.js"),
         "define(globalThis, 'Intl', { value: intl, writable: true, configurable: true });",
-        "\n})",
+        "\nreturn formatLocalDate;\n})",
     ))?;
-    install.call((
+    let formatter: Function = install.call((
         native,
         Func::from(data),
         Func::from(language_id),
         Func::from(change_case),
         Func::from(super::calendar::convert),
-    ))
+    ))?;
+    // Retain the private formatter in the owning realm. It is called
+    // only for valid dates, after the engine has rendered the GMT offset.
+    unsafe {
+        rquickjs::qjs::JS_SetLocalDateFormatter(ctx.as_raw().as_ptr(), formatter.as_raw());
+    }
+    Ok(())
 }

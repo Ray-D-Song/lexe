@@ -8,12 +8,16 @@ use der::{Decode, Encode};
 use lexe_buffer::Buffer;
 use lexe_utils::result::ResultExt;
 use rquickjs::{
-    atom::PredefinedAtom,
-    class::Trace,
-    function::{Constructor, Opt},
-    Class, Ctx, Exception, JsLifetime, Object, Result, Value,
+    class::Trace, function::Constructor, Class, Ctx, Exception, JsLifetime, Object, Result, Value,
 };
-use x509_cert::{ext::pkix::BasicConstraints, time::Time, Certificate};
+use x509_cert::{
+    ext::pkix::{
+        name::GeneralName, AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage,
+        SubjectAltName, SubjectKeyIdentifier,
+    },
+    time::Time,
+    Certificate,
+};
 
 use crate::{
     classic::{verify_material_bytes, DsaEncoding},
@@ -85,21 +89,73 @@ fn time_to_js_date<'js>(ctx: &Ctx<'js>, time: &Time) -> Result<Value<'js>> {
     date_ctor.construct((ms,))
 }
 
-fn match_hostname(pattern: &str, host: &str, allow_wildcards: bool) -> bool {
-    let p = pattern.to_ascii_lowercase();
-    let h = host.to_ascii_lowercase();
-    if p == h {
-        return true;
+// These flags implement the explicit X509Certificate.checkHost query.
+// TLS chain and server identity verification remain with the TLS provider.
+struct HostCheck {
+    host: String,
+    wildcards: bool,
+    partial: bool,
+    multi_label: bool,
+    single_label_subdomains: bool,
+}
+
+impl HostCheck {
+    fn matches(&self, pattern: &str) -> bool {
+        let host = self.host.as_str();
+        if host.is_empty() || pattern.contains('\0') {
+            return false;
+        }
+        if pattern.eq_ignore_ascii_case(host) {
+            return true;
+        }
+        let pattern = pattern.to_ascii_lowercase();
+        // A reference beginning with a dot requests a subdomain match,
+        // even when wildcard expansion in the certificate is disabled.
+        if host.starts_with('.') && host.len() > 1 {
+            return pattern.strip_suffix(host).is_some_and(|prefix| {
+                !prefix.is_empty() && !(self.single_label_subdomains && prefix.contains('.'))
+            });
+        }
+        if !self.wildcards || !pattern.is_ascii() || !host.is_ascii() {
+            return false;
+        }
+        let Some((label, domain)) = pattern.split_once('.') else {
+            return false;
+        };
+        // One star, at an edge of the leftmost label, with at least two
+        // literal labels after it. Never expand a partial IDNA A-label.
+        let Some((prefix, suffix)) = label.split_once('*') else {
+            return false;
+        };
+        let full = label == "*";
+        if (!prefix.is_empty() && !suffix.is_empty())
+            || (!full && (!self.partial || label.starts_with("xn--") || host.starts_with("xn--")))
+            || !domain.contains('.')
+            || domain
+                .split('.')
+                .any(|part| part.is_empty() || part.starts_with('-') || part.ends_with('-'))
+            || pattern.starts_with('-')
+            || label.ends_with('-')
+            || !prefix
+                .bytes()
+                .chain(suffix.bytes())
+                .chain(domain.bytes())
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
+        {
+            return false;
+        }
+        let Some(value) = host
+            .strip_suffix(&pattern[label.len()..])
+            .and_then(|s| s.strip_prefix(prefix))
+            .and_then(|s| s.strip_suffix(suffix))
+        else {
+            return false;
+        };
+        (!full || !value.is_empty())
+            && value.bytes().all(|c| {
+                c.is_ascii_alphanumeric() || c == b'-' || (c == b'.' && full && self.multi_label)
+            })
     }
-    if !allow_wildcards || !p.starts_with("*.") {
-        return false;
-    }
-    let suffix = &p[1..]; // ".example.com"
-    if !h.ends_with(suffix) {
-        return false;
-    }
-    let prefix = &h[..h.len() - suffix.len()];
-    !prefix.is_empty() && !prefix.contains('.')
 }
 
 #[rquickjs::methods]
@@ -137,27 +193,22 @@ impl X509Certificate {
         })
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
-        "X509Certificate"
-    }
-
-    #[qjs(get)]
+    #[qjs(get, configurable)]
     pub fn raw(&self) -> Buffer {
         Buffer(self.raw_der.clone())
     }
 
-    #[qjs(get)]
+    #[qjs(get, configurable)]
     pub fn subject(&self) -> String {
         self.names.subject.clone()
     }
 
-    #[qjs(get)]
+    #[qjs(get, configurable)]
     pub fn issuer(&self) -> String {
         self.names.issuer.clone()
     }
 
-    #[qjs(get, rename = "serialNumber")]
+    #[qjs(get, configurable, rename = "serialNumber")]
     pub fn serial_number(&self) -> String {
         let bytes = self.cert.tbs_certificate().serial_number().as_bytes();
         let trimmed = match bytes.iter().position(|&b| b != 0) {
@@ -172,48 +223,48 @@ impl X509Certificate {
         out
     }
 
-    #[qjs(get, rename = "validFrom")]
+    #[qjs(get, configurable, rename = "validFrom")]
     pub fn valid_from(&self) -> String {
         format_openssl_time(&self.cert.tbs_certificate().validity().not_before)
     }
 
-    #[qjs(get, rename = "validTo")]
+    #[qjs(get, configurable, rename = "validTo")]
     pub fn valid_to(&self) -> String {
         format_openssl_time(&self.cert.tbs_certificate().validity().not_after)
     }
 
-    #[qjs(get, rename = "validFromDate")]
+    #[qjs(get, configurable, rename = "validFromDate")]
     pub fn valid_from_date<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         time_to_js_date(&ctx, &self.cert.tbs_certificate().validity().not_before)
     }
 
-    #[qjs(get, rename = "validToDate")]
+    #[qjs(get, configurable, rename = "validToDate")]
     pub fn valid_to_date<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         time_to_js_date(&ctx, &self.cert.tbs_certificate().validity().not_after)
     }
 
-    #[qjs(get)]
+    #[qjs(get, configurable)]
     pub fn fingerprint(&self) -> String {
         let mut h = CRYPTO_PROVIDER.digest(HashAlgorithm::Sha1);
         h.update(&self.raw_der);
         format_colon_hex(&h.finalize())
     }
 
-    #[qjs(get)]
+    #[qjs(get, configurable)]
     pub fn fingerprint256(&self) -> String {
         let mut h = CRYPTO_PROVIDER.digest(HashAlgorithm::Sha256);
         h.update(&self.raw_der);
         format_colon_hex(&h.finalize())
     }
 
-    #[qjs(get)]
+    #[qjs(get, configurable)]
     pub fn fingerprint512(&self) -> String {
         let mut h = CRYPTO_PROVIDER.digest(HashAlgorithm::Sha512);
         h.update(&self.raw_der);
         format_colon_hex(&h.finalize())
     }
 
-    #[qjs(get, rename = "publicKey")]
+    #[qjs(get, configurable, rename = "publicKey")]
     pub fn public_key<'js>(&self, ctx: Ctx<'js>) -> Result<Class<'js, KeyObject>> {
         let spki_der = self
             .cert
@@ -224,10 +275,10 @@ impl X509Certificate {
                 Exception::throw_message(&ctx, &format!("Invalid SPKI in certificate: {e}"))
             })?;
         let mat = parse_public_key_from_spki_der(&spki_der).or_throw(&ctx)?;
-        Class::instance(ctx, KeyObject::from_material(mat))
+        KeyObject::from_material(mat).into_instance(ctx)
     }
 
-    #[qjs(get)]
+    #[qjs(get, configurable)]
     pub fn ca(&self) -> bool {
         matches!(
             self.cert
@@ -237,14 +288,157 @@ impl X509Certificate {
         )
     }
 
-    #[qjs(get, rename = "subjectAltName")]
+    #[qjs(get, configurable, rename = "subjectAltName")]
     pub fn subject_alt_name(&self) -> Option<String> {
         self.names.alt.clone()
     }
 
-    #[qjs(get, rename = "infoAccess")]
+    #[qjs(get, configurable, rename = "infoAccess")]
     pub fn info_access(&self) -> Option<String> {
         self.names.info_access.clone()
+    }
+
+    #[qjs(get, configurable, rename = "keyUsage")]
+    pub fn key_usage<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
+        use rquickjs::IntoJs;
+        match self
+            .cert
+            .tbs_certificate()
+            .get_extension::<ExtendedKeyUsage>()
+        {
+            Ok(Some((_, usage))) => usage
+                .0
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .into_js(&ctx),
+            _ => Ok(Value::new_undefined(ctx)),
+        }
+    }
+
+    #[qjs(rename = "checkIP")]
+    pub fn check_ip<'js>(&self, ctx: Ctx<'js>, ip: String) -> Result<Value<'js>> {
+        use rquickjs::IntoJs;
+        let address = ip.parse::<std::net::IpAddr>().map_err(|_| {
+            lexe_utils::error::with_code(
+                &ctx,
+                Exception::throw_type(&ctx, "Invalid IP address"),
+                "ERR_INVALID_ARG_VALUE",
+            )
+        })?;
+        if let Ok(Some((_, names))) = self
+            .cert
+            .tbs_certificate()
+            .get_extension::<SubjectAltName>()
+        {
+            if names.0.contains(&GeneralName::from(address)) {
+                return ip.into_js(&ctx);
+            }
+        }
+        Ok(Value::new_undefined(ctx))
+    }
+
+    #[qjs(rename = "checkEmail")]
+    pub fn check_email<'js>(
+        &self,
+        ctx: Ctx<'js>,
+        email: String,
+        subject: String,
+    ) -> Result<Value<'js>> {
+        use rquickjs::IntoJs;
+        let matches = |candidate: &str| match (email.rsplit_once('@'), candidate.rsplit_once('@')) {
+            (Some((local, domain)), Some((left, right))) => {
+                local == left && domain.eq_ignore_ascii_case(right)
+            },
+            _ => candidate == email,
+        };
+        let tbs = self.cert.tbs_certificate();
+        let mut has_email = false;
+        if let Ok(Some((_, names))) = tbs.get_extension::<SubjectAltName>() {
+            for name in &names.0 {
+                if let GeneralName::Rfc822Name(value) = name {
+                    has_email = true;
+                    if matches(value.as_str()) {
+                        return email.into_js(&ctx);
+                    }
+                }
+            }
+        }
+        if subject == "always" || (!has_email && subject != "never") {
+            if let Ok(Some(value)) = tbs.subject().email_address() {
+                if matches(value.as_str()) {
+                    return email.into_js(&ctx);
+                }
+            }
+        }
+        Ok(Value::new_undefined(ctx))
+    }
+
+    // This is an issuer identification check. Signature verification is
+    // a separate public operation, as is validation of a trust chain.
+    #[qjs(rename = "checkIssued")]
+    pub fn check_issued<'js>(&self, other: Class<'js, X509Certificate>) -> bool {
+        let item = self.cert.tbs_certificate();
+        let other = other.borrow();
+        let issuer = other.cert.tbs_certificate();
+        if item.issuer() != issuer.subject() {
+            return false;
+        }
+        match issuer.get_extension::<KeyUsage>() {
+            Err(_) => return false,
+            Ok(Some((_, usage))) if !usage.key_cert_sign() => return false,
+            _ => {},
+        }
+        let authority = match item.get_extension::<AuthorityKeyIdentifier>() {
+            Ok(Some((_, id))) => id,
+            Ok(None) => return true,
+            Err(_) => return false,
+        };
+        if let Some(id) = authority.key_identifier {
+            match issuer.get_extension::<SubjectKeyIdentifier>() {
+                Err(_) => return false,
+                Ok(Some((_, subject))) if subject.0 != id => return false,
+                _ => {},
+            }
+        }
+        if authority
+            .authority_cert_serial_number
+            .as_ref()
+            .is_some_and(|id| id != issuer.serial_number())
+        {
+            return false;
+        }
+        if let Some(names) = authority.authority_cert_issuer {
+            if let Some(name) = names.iter().find_map(|n| match n {
+                GeneralName::DirectoryName(name) => Some(name),
+                _ => None,
+            }) {
+                if name != issuer.issuer() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[qjs(rename = "checkPrivateKey")]
+    pub fn check_private_key<'js>(
+        &self,
+        ctx: Ctx<'js>,
+        key: Class<'js, KeyObject>,
+    ) -> Result<bool> {
+        let key = key.borrow();
+        if key.key_type() != "private" {
+            return Err(lexe_utils::error::with_code(
+                &ctx,
+                Exception::throw_type(&ctx, "Expected a private key"),
+                "ERR_INVALID_ARG_VALUE",
+            ));
+        }
+        let public = KeyObject::from_material(key.derive_public_material().or_throw(&ctx)?);
+        let cert = self.public_key(ctx.clone())?;
+        let equal = cert.borrow().same_material(&ctx, &public)?;
+        Ok(equal)
     }
 
     #[qjs(rename = "toLegacyObject")]
@@ -259,34 +453,35 @@ impl X509Certificate {
         &self,
         ctx: Ctx<'js>,
         name: String,
-        options: Opt<Value<'js>>,
+        options: Object<'js>,
     ) -> Result<Value<'js>> {
-        let mut allow_wildcards = true;
-        let mut use_subject_cn = self.names.dns.is_empty();
-        if let Some(opt_val) = options.0 {
-            if let Some(obj) = opt_val.as_object() {
-                if let Ok(Some(w)) = obj.get::<_, Option<bool>>("wildcards") {
-                    allow_wildcards = w;
-                }
-                if let Ok(Some(s)) = obj.get::<_, Option<String>>("subject") {
-                    use_subject_cn = match s.as_str() {
-                        "never" => false,
-                        "always" => true,
-                        _ => use_subject_cn,
-                    };
-                }
-            }
-        }
-
+        let check = HostCheck {
+            host: name.to_ascii_lowercase(),
+            wildcards: options.get::<_, Option<bool>>("wildcards")?.unwrap_or(true),
+            partial: options
+                .get::<_, Option<bool>>("partialWildcards")?
+                .unwrap_or(true),
+            multi_label: options
+                .get::<_, Option<bool>>("multiLabelWildcards")?
+                .unwrap_or(false),
+            single_label_subdomains: options
+                .get::<_, Option<bool>>("singleLabelSubdomains")?
+                .unwrap_or(false),
+        };
+        let use_subject_cn = match options.get::<_, String>("subject")?.as_str() {
+            "never" => false,
+            "always" => true,
+            _ => self.names.dns.is_empty(),
+        };
         for dns in &self.names.dns {
-            if match_hostname(dns, &name, allow_wildcards) {
+            if check.matches(dns) {
                 return Ok(rquickjs::String::from_str(ctx, dns)?.into_value());
             }
         }
         if use_subject_cn {
             if let Ok(Some(cn)) = self.cert.tbs_certificate().subject().common_name() {
                 let cn_str = cn.value();
-                if match_hostname(&cn_str, &name, allow_wildcards) {
+                if check.matches(&cn_str) {
                     return Ok(rquickjs::String::from_str(ctx, &cn_str)?.into_value());
                 }
             }
@@ -350,3 +545,36 @@ impl X509Certificate {
 
 #[allow(dead_code)]
 fn _check_obj(_: Object<'_>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::HostCheck;
+
+    #[test]
+    fn only_expand_valid_leftmost_wildcards() {
+        let mut check = HostCheck {
+            host: "api.example.com".into(),
+            wildcards: true,
+            partial: true,
+            multi_label: false,
+            single_label_subdomains: false,
+        };
+        assert!(check.matches("AP*.example.com"));
+        assert!(check.matches("*pi.example.com"));
+        for invalid in [
+            "a*i.example.com",
+            "**.example.com",
+            "*.com",
+            "api.*.com",
+            "*.example.com\0",
+        ] {
+            assert!(!check.matches(invalid));
+        }
+        check.partial = false;
+        assert!(!check.matches("ap*.example.com"));
+        assert!(check.matches("*.example.com"));
+        check.partial = true;
+        check.host = "xn--abc.example.com".into();
+        assert!(!check.matches("xn--*.example.com"));
+    }
+}

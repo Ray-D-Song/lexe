@@ -489,7 +489,14 @@ describe("zlib constructor, output and finalization contracts", () => {
 
   it("validates one-shot and stream arguments before processing any input", () => {
     expect(zlib.Deflate() instanceof zlib.Deflate).toBe(true);
-    expect(Object.isFrozen(zlib.constants)).toBe(true);
+    expect(Object.isExtensible(zlib.constants)).toBe(true);
+    expect(Reflect.set(zlib.constants, "Z_SYNC_FLUSH", 0)).toBe(false);
+    expect(Object.getOwnPropertyDescriptor(zlib, "Z_SYNC_FLUSH")).toEqual({
+      value: zlib.constants.Z_SYNC_FLUSH, writable: false, enumerable: false, configurable: false,
+    });
+    expect(Object.keys(zlib)).not.toContain("Z_SYNC_FLUSH");
+    expect(zlib.Deflate.prototype.flush).toBe(zlib.Gzip.prototype.flush);
+    expect(Object.hasOwn(zlib.BrotliCompress.prototype, "close")).toBe(false);
     for (const invoke of [
       () => zlib.gzip("text"),
       () => zlib.crc32(null),

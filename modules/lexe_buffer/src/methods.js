@@ -710,7 +710,7 @@
     validateNumber(size, "size", 0, kMaxLength);
     const result = new FastBuffer(size);
     if (fill !== undefined && fill !== 0 && size > 0) {
-      _fill(result, fill, 0, result.length, typeof encoding === "string" ? encoding : undefined);
+      _fill(result, fill, 0, result.length, encoding);
     }
     return result;
   };
@@ -1759,9 +1759,8 @@
     Object.defineProperty(fn, "name", { value: "" });
   }
 
+  const inspecting = new WeakSet();
   function inspectBuffer(recurseTimes, ctx) {
-    void recurseTimes;
-    void ctx;
     let max = globalThis.__lexeInspectMaxBytes;
     if (typeof max !== "number" || Number.isNaN(max)) max = 50;
     else if (!Number.isFinite(max)) max = this.length;
@@ -1772,7 +1771,26 @@
     if (remaining > 0) {
       str += ` ... ${remaining} more byte${remaining > 1 ? "s" : ""}`;
     }
-    const tag = this && this.constructor && this.constructor.name ? this.constructor.name : "Buffer";
+    if (ctx && !inspecting.has(this)) {
+      const keys = natives.extraKeys(this, !!ctx.showHidden);
+      if (keys.length) {
+        inspecting.add(this);
+        try {
+          const props = Object.create(null);
+          for (const key of keys) props[key] = this[key];
+          const formatted = inspect(props, { ...ctx, breakLength: Infinity, compact: true });
+          const body = formatted.slice(formatted.indexOf("{") + 1, -1).trim();
+          if (body) str += (this.length ? ", " : "") + body;
+        } finally {
+          inspecting.delete(this);
+        }
+      }
+    }
+    let tag = "Buffer";
+    try {
+      const ctor = this.constructor;
+      if (typeof ctor === "function" && Object.hasOwn(ctor, "name")) tag = ctor.name;
+    } catch {}
     return `<${tag} ${str}>`;
   }
   Object.defineProperty(inspectBuffer, "name", { value: "inspect" });

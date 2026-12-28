@@ -141,7 +141,9 @@ fn main() {
         "quickjs-opcode.h",
         "quickjs-c-atomics.h",
         "quickjs.h",
+        "lexe-shared-array.h",
         "lexe-heap.h",
+        "lexe-snapshot.h",
     ];
 
     let source_files = ["libregexp.c", "libunicode.c", "quickjs.c", "dtoa.c"];
@@ -168,21 +170,21 @@ fn main() {
                 .flag("-fsanitize=address")
                 .flag("-fno-sanitize-recover=all")
                 .flag("-fno-omit-frame-pointer");
-        }
+        },
         Ok("memory") => {
             builder
                 .flag("-fsanitize=memory")
                 .flag("-fno-sanitize-recover=all")
                 .flag("-fno-omit-frame-pointer");
-        }
+        },
         Ok("thread") => {
             builder
                 .flag("-fsanitize=thread")
                 .flag("-fno-sanitize-recover=all")
                 .flag("-fno-omit-frame-pointer");
-        }
+        },
         Ok(x) => println!("cargo:warning=Unsupported sanitize_option: '{x}'"),
-        _ => {}
+        _ => {},
     }
 
     let mut bindgen_cflags = vec![];

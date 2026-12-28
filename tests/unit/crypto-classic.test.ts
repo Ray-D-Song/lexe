@@ -235,11 +235,13 @@ describe("crypto classic & KeyObject & X509", () => {
     const key = Buffer.alloc(16, 7);
     const nonce = Buffer.alloc(12, 1);
     const aad = Buffer.from("header");
-    const opts: defaultCrypto.CipherCCMOptions = { authTagLength: 16 };
     for (const [mode, ciphertext, tag] of [
       ["aes-128-ccm", "dfaf5812c1981287dde867a13eb0c642", "e000989e071b4d964990ccff646c3875"],
       ["aes-128-ocb", "178509a067b2e65bb9f6acbbf04dd362", "0edf574688f60d505ee8c6e24973425e"],
+      ["aes-128-ocb", "2144b538b4f3b466db867ba81b492795", "7b14902cc9dfe19e09d6d895"],
+      ["aes-128-ocb", "bdba58c7588e61d9aae3515e03ca3d75", "51cf091a76865f0d"],
     ] as const) {
+      const opts: defaultCrypto.CipherCCMOptions = { authTagLength: tag.length === 16 ? 8 : tag.length === 24 ? 12 : 16 };
       const cipher = createCipheriv(mode, key, nonce, opts) as defaultCrypto.CipherCCM | defaultCrypto.CipherOCB;
       cipher.setAAD(aad, { plaintextLength: msg.length });
       const data = Buffer.concat([cipher.update(msg), cipher.final()]);
@@ -252,6 +254,17 @@ describe("crypto classic & KeyObject & X509", () => {
       decipher.setAAD(aad, { plaintextLength: msg.length });
       assert.throws(() => { decipher.update(data); decipher.final(); });
     }
+  });
+
+  it("validates IV, tag and declared message size before processing CCM input", () => {
+    const key = Buffer.alloc(16);
+    const iv = Buffer.alloc(13);
+    assert.throws(() => createCipheriv("aes-128-ccm", key, Buffer.alloc(0)), { code: "ERR_CRYPTO_INVALID_IV" });
+    assert.throws(() => createCipheriv("aes-128-ccm", key, iv), { code: "ERR_CRYPTO_INVALID_AUTH_TAG" });
+    const c = createCipheriv("aes-128-ccm", key, iv, { authTagLength: 16 });
+    assert.throws(() => c.setAAD(iv, { plaintextLength: -1 }), { code: "ERR_INVALID_ARG_VALUE" });
+    assert.throws(() => c.setAAD(iv, { plaintextLength: 65536 }), { code: "ERR_CRYPTO_INVALID_MESSAGELEN" });
+    assert.throws(() => c.getAuthTag(), { code: "ERR_CRYPTO_INVALID_STATE" });
   });
 
   it("retains cipher output encoding state between chunks", () => {
@@ -349,6 +362,9 @@ describe("crypto classic & KeyObject & X509", () => {
     // SecretKey
     const sec = createSecretKey(Buffer.from("0123456789abcdef"));
     expect(sec).toBeInstanceOf(KeyObject);
+    expect(sec.constructor.name).toBe("SecretKeyObject");
+    expect("asymmetricKeyType" in sec).toBe(false);
+    expect("export" in KeyObject.prototype).toBe(false);
     expect(sec.type).toBe("secret");
     expect(sec.symmetricKeySize).toBe(16);
     expect(sec.asymmetricKeyType).toBeUndefined();
@@ -402,6 +418,10 @@ describe("crypto classic & KeyObject & X509", () => {
     expect(e1.getPublicKey(null, "hybrid").length).toBe(65);
     expect(e1.computeSecret(p2).equals(e2.computeSecret(p1))).toBe(true);
 
+    assert.throws(() => e1.setPublicKey(Buffer.from([7, 1])), { code: "ERR_CRYPTO_OPERATION_FAILED" });
+    e1.setPublicKey(p1);
+    assert.deepEqual(e1.getPublicKey(), p1);
+
     // Ed25519
     const edPriv = createPrivateKey({
       key: Buffer.from(ED_PRIV_PKCS8_HEX, "hex"),
@@ -444,14 +464,35 @@ describe("crypto classic & KeyObject & X509", () => {
     );
     expect(cert.ca).toBe(false);
     expect(cert.subjectAltName).toBe("DNS:example.com, DNS:*.example.com, IP Address:127.0.0.1");
+    expect(cert.checkIP("127.0.0.1")).toBe("127.0.0.1");
+    expect(cert.checkIP("::1")).toBeUndefined();
+    expect(cert.checkEmail("name@example.com")).toBeUndefined();
+    expect(cert.issuerCertificate).toBeUndefined();
+    assert.throws(() => cert.checkIP("[::1]"), { code: "ERR_INVALID_ARG_VALUE" });
+    assert.throws(() => cert.checkEmail("x\0y"), { code: "ERR_INVALID_ARG_VALUE" });
+    assert.throws(() => cert.checkHost("example.com", { wildcards: 1 as any }), { code: "ERR_INVALID_ARG_TYPE" });
+    assert.throws(() => cert.checkPrivateKey(cert.publicKey), { code: "ERR_INVALID_ARG_VALUE" });
     expect(cert.checkHost("example.com")).toBe("example.com");
     expect(cert.checkHost("api.example.com")).toBe("*.example.com");
     expect(cert.checkHost("a.b.example.com")).toBeUndefined();
+    expect(cert.checkHost("a.b.example.com", { multiLabelWildcards: true })).toBe("*.example.com");
+    expect(cert.checkHost("api.example.com", { wildcards: false })).toBeUndefined();
+    expect(cert.checkHost(".com", { singleLabelSubdomains: true })).toBe("example.com");
+    expect(cert.checkHost("EXAMPLE.COM", { get unrelated() { throw Error(); } } as any)).toBe("example.com");
     expect(cert.checkHost("other.org")).toBeUndefined();
     expect(cert.publicKey.asymmetricKeyType).toBe("rsa");
+    expect(cert.publicKey.constructor.name).toBe("PublicKeyObject");
+    expect("symmetricKeySize" in cert.publicKey).toBe(false);
     expect(cert.verify(cert.publicKey)).toBe(true);
     expect(cert.verify(createPublicKey(RSA_PUB_PEM))).toBe(false);
     expect(cert.serialNumber).toBe("C13E127A8E702067");
+  });
+
+  it("keeps factories independent from constructors and rejects unavailable engines", () => {
+    expect(defaultCrypto.createECDH).not.toBe(defaultCrypto.ECDH);
+    expect(defaultCrypto.createDiffieHellman).not.toBe(DiffieHellman);
+    assert.throws(() => defaultCrypto.setEngine(0 as any), { code: "ERR_INVALID_ARG_TYPE" });
+    assert.throws(() => defaultCrypto.setEngine("external"), { code: "ERR_CRYPTO_CUSTOM_ENGINE_NOT_SUPPORTED" });
   });
 
   it("exposes getHashes, getCiphers, and getCurves matching supported algorithms", () => {
@@ -573,7 +614,10 @@ describe("crypto classic & KeyObject & X509", () => {
       worker.postMessage(keys);
     });
     assert.equal(roundTrip.length, keys.length);
-    roundTrip.forEach((key, i) => assert(key instanceof KeyObject && key.equals(keys[i])));
+    roundTrip.forEach((key, i) => {
+      assert(key instanceof KeyObject && key.equals(keys[i]));
+      assert.strictEqual(Object.getPrototypeOf(key), Object.getPrototypeOf(keys[i]));
+    });
     assert.throws(() => sign("sha384", data, roundTrip[1]));
   });
 
@@ -695,7 +739,12 @@ describe("crypto classic & KeyObject & X509", () => {
 
     const custom = createDiffieHellman(256);
     expect(custom).toBeInstanceOf(DiffieHellman);
-    expect(custom.verifyError).toBe(0);
+    for (const key of [custom, dh1]) {
+      expect(Object.getOwnPropertyDescriptor(key, "verifyError")).toEqual({
+        value: 0, writable: false, enumerable: true, configurable: false,
+      });
+      expect(Object.prototype.toString.call(key)).toBe("[object Object]");
+    }
     expect(custom.generateKeys("hex").length).toBeGreaterThan(0);
 
     const pBuf = generatePrimeSync(128, { safe: true });
@@ -725,6 +774,13 @@ describe("crypto classic & KeyObject & X509", () => {
     d.setAuthTag(tag);
     const pt = Buffer.concat([d.update(ct), d.final()]);
     expect(pt.toString()).toBe("streamed chacha");
+    expect(tag.length).toBe(16);
+    const damaged = Buffer.from(tag);
+    damaged[damaged.length - 1] ^= 1;
+    const invalid = createDecipheriv("chacha20-poly1305", key, iv);
+    invalid.setAAD(aad);
+    invalid.setAuthTag(damaged);
+    assert.throws(() => { invalid.update(ct); invalid.final(); });
 
     expect(getCipherInfo("chacha20-poly1305")?.nid).toBe(1018);
     expect(getCipherInfo(901)?.name).toBe("id-aes256-gcm");

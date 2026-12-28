@@ -119,6 +119,11 @@ pub(crate) fn client_error_code(error: &str) -> Option<&'static str> {
             "ERR_SSL_TLSV13_ALERT_CERTIFICATE_REQUIRED",
         ),
         (
+            // rustls sends this alert when a server cannot resolve a certificate.
+            "received fatal alert: accessdenied",
+            "ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE",
+        ),
+        (
             "handshakefailure",
             "ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE",
         ),
@@ -149,6 +154,10 @@ pub(crate) fn client_error_code(error: &str) -> Option<&'static str> {
 pub(crate) fn server_error_code(error: &str) -> Option<&'static str> {
     let lower = error.to_ascii_lowercase();
     for (text, code) in [
+        (
+            "no server certificate chain resolved",
+            "ERR_SSL_NO_SUITABLE_SIGNATURE_ALGORITHM",
+        ),
         (
             "peer sent no certificates",
             "ERR_SSL_PEER_DID_NOT_RETURN_A_CERTIFICATE",

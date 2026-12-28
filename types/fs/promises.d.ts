@@ -6,7 +6,13 @@ declare module "fs/promises" {
   import { Buffer, BufferEncoding } from "buffer";
   import {
     constants as fsConstants,
-    Dirent,
+    Dir,
+    DirectoryName,
+    DirectoryParent,
+    DirectoryPath,
+    OpenDirOptions,
+    ReadDirEntry,
+    ReadDirOptions,
     MakeDirectoryOptions,
     Mode,
     PathLike,
@@ -15,6 +21,7 @@ declare module "fs/promises" {
     RealpathPathLike,
     RmDirOptions,
     RmOptions,
+    BigIntStats,
     Stats,
   } from "fs";
 
@@ -50,7 +57,9 @@ declare module "fs/promises" {
     position?: number | null;
   }
 
-  class FileHandle {
+  interface FileHandle {
+    createReadStream(options?: Omit<import("fs").CreateReadStreamOptions, "fd" | "fs">): import("fs").ReadStream;
+    createWriteStream(options?: Omit<import("fs").CreateWriteStreamOptions, "fd" | "fs">): import("fs").WriteStream;
     /**
      * The numeric file descriptor managed by the {FileHandle} object.
      */
@@ -144,7 +153,9 @@ declare module "fs/promises" {
      * Get {FileHandle} status.
      * @return Fulfills with the {fs.Stats} object.
      */
-    stat(): Promise<Stats>;
+    stat(options: { bigint: true }): Promise<BigIntStats>;
+    stat(options?: { bigint?: false }): Promise<Stats>;
+    stat(options: { bigint?: boolean }): Promise<Stats | BigIntStats>;
 
     /**
      * Truncates the file.
@@ -374,33 +385,22 @@ declare module "fs/promises" {
    * ```
    * @return Fulfills with an array of the names of the files in the directory excluding `'.'` and `'..'`.
    */
-  function readdir(
-    path: PathLike,
-    options?: {
-      withFileTypes?: false | undefined;
-      recursive?: boolean | undefined;
-    }
-  ): Promise<string[]>;
-
-  /**
-   * Asynchronous readdir(2) - read a directory.
-   * @param path A path to a file. If a URL is provided, it must use the `file:` protocol.
-   * @param options If called with `withFileTypes: true` the result data will be an array of Dirent.
-   */
-  function readdir(
-    path: PathLike,
-    options: {
-      withFileTypes: true;
-      recursive?: boolean | undefined;
-    }
-  ): Promise<Dirent[]>;
+  function readdir<P extends DirectoryPath, const O extends ReadDirOptions | undefined = undefined>(
+    path: P, options?: O
+  ): Promise<ReadDirEntry<P, O>[]>;
+  function opendir<P extends DirectoryPath, const O extends OpenDirOptions | undefined = undefined>(
+    path: P, options?: O
+  ): Promise<Dir<DirectoryName<O>, DirectoryParent<P>>>;
 
   /**
    * Asynchronous stat - Get file status.
    * @param path A path to a file.
    * @return Fulfills with the {fs.Stats} object for the given `path`.
    */
-  function stat(path: PathLike): Promise<Stats>;
+  function stat(path: PathLike, options: { bigint: true }): Promise<BigIntStats>;
+  function stat(path: PathLike, options?: { bigint?: false }): Promise<Stats>;
+  function stat(path: PathLike, options: { bigint?: boolean }): Promise<Stats | BigIntStats>;
+  const lstat: typeof stat;
 
   /**
    * Creates a symbolic link.
@@ -578,4 +578,10 @@ declare module "fs/promises" {
       | RealpathBufferOptions
       | null
   ): Promise<string | Buffer>;
+}
+
+declare module "node:fs/promises" {
+  export * from "fs/promises";
+  import * as promises from "fs/promises";
+  export default promises;
 }

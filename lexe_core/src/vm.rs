@@ -278,6 +278,11 @@ impl Vm {
             {
                 options.strict = crate::modules::process::has_exec_flag("--use-strict");
             }
+            let _event = lexe_utils::trace_events::script(
+                "V8.Execute",
+                if stdin { "[stdin]" } else { "[eval]" },
+                source.len(),
+            );
             ctx.eval_with_options(source, options)
         }
         self.run_with(|ctx| {
@@ -553,8 +558,21 @@ fn rejection_tracker_cache<'js>(ctx: &Ctx<'js>) -> Result<RejectionTrackerCache<
     let in_context = Func::from(crate::modules::async_hooks::in_rejection_context);
     #[cfg(not(feature = "async-hooks"))]
     let in_context = ctx.eval::<Function, _>("((promise, emit) => emit())")?;
-    let obj: rquickjs::Object =
-        factory.call((Func::from(queue_rejection_check), unsettled, in_context))?;
+    let obj: rquickjs::Object = factory.call((
+        Func::from(queue_rejection_check),
+        unsettled,
+        in_context,
+        Func::from(|unhandled: u64, late: u64| {
+            use lexe_utils::trace_events::{emit, json};
+            emit(
+                "node,node.promises,node.promises.rejections",
+                "rejections",
+                'C',
+                None,
+                || json!({"unhandled":unhandled,"handledAfter":late}),
+            );
+        }),
+    ))?;
     let cache = RejectionTrackerCache {
         track: obj.get("track")?,
         multiple: obj.get("multiple")?,

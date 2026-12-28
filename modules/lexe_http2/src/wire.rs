@@ -39,7 +39,7 @@ const END_STREAM: u8 = 1;
 pub struct Link {
     pub ready: Notify,
     pub events: RefCell<VecDeque<(&'static str, Vec<u8>)>>,
-    pub settings: RefCell<Option<Vec<u8>>>,
+    pub settings: RefCell<VecDeque<Vec<u8>>>,
     pub frames: RefCell<BytesMut>,
     pub frame_count: Cell<usize>,
     pub goaway: RefCell<Option<Vec<u8>>>,
@@ -539,7 +539,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for SessionIo<T> {
         }
         // Only stage a header while adding settings h2 cannot encode. Never
         // rewrite ACKs or split a HEADERS/CONTINUATION sequence with a PING.
-        if io.link.settings.borrow().is_some() {
+        if !io.link.settings.borrow().is_empty() {
             if tx.remaining != 0 {
                 n = n.min(tx.remaining);
             } else {
@@ -551,7 +551,12 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for SessionIo<T> {
                         io.staging_header = false;
                         let mut header = tx.header;
                         if tx.kind() == SETTINGS && tx.flags() & ACK == 0 {
-                            let payload = io.link.settings.borrow_mut().take().unwrap();
+                            let payload = io.link.settings.borrow_mut().pop_front().unwrap();
+                            if io.link.settings.borrow().is_empty() {
+                                // Wake a close waiting for the final SETTINGS to
+                                // enter the output buffer. poll_shutdown flushes it.
+                                io.link.ready.notify_one();
+                            }
                             header[..3].copy_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
                             io.pending.extend_from_slice(&header);
                             io.pending.extend_from_slice(&payload);
@@ -684,7 +689,9 @@ mod tests {
         let (sender, mut peer) = tokio::io::duplex(3);
         let link = Link::new(true);
         let mut io = SessionIo::new(sender, link.clone(), true);
-        link.settings.replace(Some(vec![0, 55, 0, 0, 0, 12]));
+        link.settings
+            .borrow_mut()
+            .push_back(vec![0, 55, 0, 0, 0, 12]);
         let mut output = Vec::new();
         let (_, result) = tokio::join!(
             async {

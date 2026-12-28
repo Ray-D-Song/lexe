@@ -11,7 +11,7 @@ export const SCHED_NONE = 1;
 export const SCHED_RR = 2;
 
 const envPolicy = process.env.NODE_CLUSTER_SCHED_POLICY;
-export let schedulingPolicy =
+export const schedulingPolicy =
   envPolicy === "none" || (envPolicy !== "rr" && process.platform === "win32") ? SCHED_NONE : SCHED_RR;
 
 const workerId = Object.hasOwn(process.env, "NODE_UNIQUE_ID") ? process.env.NODE_UNIQUE_ID : undefined;
@@ -28,6 +28,7 @@ export const workers: Record<number, ClusterWorker> = {};
 export const settings: Record<string, any> = {};
 let ids = 0;
 let initialized = false;
+let activePolicy = schedulingPolicy;
 const disconnectResolvers: Array<() => void> = [];
 
 function control(target: any, act: string, data: Record<string, unknown> = {}, handle?: any) {
@@ -100,6 +101,9 @@ export function Worker(options?: any): ClusterWorker {
   return new ClusterWorker(options);
 }
 Worker.prototype = ClusterWorker.prototype;
+for (const method of ["destroy", "disconnect", "isConnected", "isDead", "kill", "send"]) {
+  Object.defineProperty(Worker.prototype, method, { enumerable: true });
+}
 Object.defineProperty(Worker.prototype, "constructor", { value: Worker, configurable: true, writable: true });
 
 export function setupPrimary(options?: Record<string, any>) {
@@ -113,6 +117,7 @@ export function setupPrimary(options?: Record<string, any>) {
     ...options,
   };
   Object.assign(settings, next);
+  if (!initialized) activePolicy = cluster.schedulingPolicy;
   initialized = true;
   process.nextTick(() => cluster.emit("setup", next));
 }
@@ -202,7 +207,7 @@ function queryServer(w: ClusterWorker, msg: any) {
     return;
   }
   const udp = options.type === "udp4" || options.type === "udp6";
-  const roundRobin = !udp && schedulingPolicy === SCHED_RR;
+  const roundRobin = !udp && activePolicy === SCHED_RR;
   const server: any = udp ? dgram.createSocket(options) : net.createServer({ pauseOnConnect: roundRobin });
   const binding: Binding = { server, clients: new Map([[w.id, seq]]), ready: false };
   if (msg.tlsSessions) binding.sessions = require("node:tls").Server[tlsSessions]?.();
@@ -432,7 +437,7 @@ function installBinding(proto: any, udp = false) {
       const backlog = typeof args[1] === "number" ? args[1] : args[2];
       if (backlog !== undefined) opts.backlog = backlog;
     } else {
-      Object.assign(opts, this.clusterOptions());
+      Object.assign(opts, this[Symbol.for("lexe.cluster.options")]());
       opts.type = this.type;
       opts.address ??= opts.type === "udp6" ? "::" : "0.0.0.0";
     }
@@ -510,7 +515,7 @@ function installBinding(proto: any, udp = false) {
   };
 }
 
-export let worker: ClusterWorker | undefined;
+let worker: ClusterWorker | undefined;
 if (isWorker) {
   worker = new ClusterWorker({ id: workerId, process, state: "online" });
   cluster._getServer = getServer;
@@ -557,27 +562,17 @@ if (isWorker) {
   control(process, "online");
 }
 
-Object.assign(cluster, {
-  isWorker,
-  isMaster,
-  isPrimary,
-  Worker,
+Object.assign(cluster, { isWorker, isMaster, isPrimary, Worker });
+if (worker) cluster.worker = worker;
+else Object.assign(cluster, {
   workers,
   settings,
   SCHED_NONE,
   SCHED_RR,
+  schedulingPolicy,
   setupPrimary,
   setupMaster,
   fork,
   disconnect,
-});
-if (worker) cluster.worker = worker;
-Object.defineProperty(cluster, "schedulingPolicy", {
-  enumerable: true,
-  configurable: true,
-  get: () => schedulingPolicy,
-  set(value: number) {
-    schedulingPolicy = value;
-  },
 });
 export default cluster;

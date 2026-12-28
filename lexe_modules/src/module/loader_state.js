@@ -14,7 +14,25 @@
       );
     },
   });
-  Module.wrap = (script) => Module.wrapper[0] + script + Module.wrapper[1];
+  let wrapper;
+  let wrap = (script) => wrapper[0] + script + wrapper[1];
+  Object.defineProperties(Module, {
+    wrap: {
+      get() { return wrap; },
+      set(value) { wrap = value; },
+    },
+    wrapper: {
+      get() { return wrapper; },
+      set(value) { wrapper = value; },
+    },
+  });
+  const parents = new WeakMap();
+  const getParent = parents.get.bind(parents);
+  const setParent = parents.set.bind(parents);
+  Object.defineProperty(Module.prototype, "parent", {
+    get() { return getParent(this); },
+    set(value) { setParent(this, value); },
+  });
 
   // During a cycle the initially exported object is shared by identity.
   // Temporarily intercept only reads that would fall through its prototype.

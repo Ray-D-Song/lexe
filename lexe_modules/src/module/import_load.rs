@@ -242,6 +242,26 @@ pub fn load_source_via_import<'js>(
     #[cfg(feature = "process")]
     if from_require {
         check_require_esm(&ctx, &record, filename, &source)?;
+        if let Some(mode) = lexe_process::exec_option("--trace-require-module") {
+            if let Some(from) = importer(&record) {
+                let dependency = std::path::Path::new(&from)
+                    .components()
+                    .any(|part| part.as_os_str() == "node_modules");
+                if mode == "all" || !dependency {
+                    let process: Object = ctx.globals().get("process")?;
+                    let emit: rquickjs::Function = process.get("emitWarning")?;
+                    let warning = format!(
+                        "CommonJS module {from} is loading ES Module {filename} using require().\n\
+                         Support for loading ES Module in require() is an experimental feature and might change at any time"
+                    );
+                    emit.call::<_, ()>((
+                        rquickjs::prelude::This(process),
+                        warning,
+                        "ExperimentalWarning",
+                    ))?;
+                }
+            }
+        }
     }
     let cached = if from_require {
         crate::package::loader::get_live_cached_module(&ctx, filename, filename)
@@ -268,7 +288,7 @@ pub fn load_source_via_import<'js>(
             format!("{url}#lexe-compile-{}", cache.next_inline)
         };
         let module = if from_require {
-            super::compile_cache::declare_user_esm(&ctx, &name, declared_source.as_bytes())?
+            super::compile_cache::declare_esm_with_cache(&ctx, &name, declared_source.as_bytes())?
         } else {
             Module::declare(ctx.clone(), name, declared_source)?
         };

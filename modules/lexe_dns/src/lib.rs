@@ -270,6 +270,12 @@ const DNS_JS_FACTORY: &str = r#"(function (
     };
   }
 
+  for (const { prototype } of [CallbackResolver, PromisesResolver]) {
+    for (const key of Object.getOwnPropertyNames(prototype)) {
+      if (key !== "constructor") Object.defineProperty(prototype, key, { enumerable: true });
+    }
+  }
+
   // Name constructors nicely for diagnostics without leaking to globalThis
   Object.defineProperty(PromisesResolver, "name", { value: "Resolver" });
   Object.defineProperty(CallbackResolver, "name", { value: "Resolver" });
@@ -431,7 +437,10 @@ impl ModuleDef for DnsModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-        let (promises, callbacks) = shared_dns_objects(ctx)?;
+        fn promises(ctx: Ctx<'_>) -> Result<Object<'_>> {
+            Ok(shared_dns_objects(&ctx)?.0)
+        }
+        let (_, callbacks) = shared_dns_objects(ctx)?;
 
         export_default(ctx, exports, |default| {
             for (k, v) in DNS_ERROR_CONSTANTS {
@@ -476,7 +485,12 @@ impl ModuleDef for DnsModule {
                 default.set(key, callbacks.get::<_, Value>(key)?)?;
             }
 
-            default.set("promises", promises)?;
+            default.prop(
+                "promises",
+                rquickjs::object::Accessor::new_get(promises)
+                    .enumerable()
+                    .configurable(),
+            )?;
             Ok(())
         })?;
 

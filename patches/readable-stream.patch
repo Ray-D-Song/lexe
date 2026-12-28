@@ -81,17 +81,10 @@
 +      dest.destroy(error)
      }
    }
-@@ -813,10 +833,16 @@
+@@ -813,10 +833,10 @@
  // Ensure readable listeners eventually get something.
  Readable.prototype.on = function (ev, fn) {
--  const res = Stream.prototype.on.call(this, ev, fn)
-+  return afterAdd.call(this, ev, Stream.prototype.on.call(this, ev, fn))
-+}
-+// Lexe's native once registers directly instead of dispatching to .on().
-+Readable.prototype.once = function (ev, fn) {
-+  return afterAdd.call(this, ev, Stream.prototype.once.call(this, ev, fn))
-+}
-+function afterAdd(ev, res) {
+   const res = Stream.prototype.on.call(this, ev, fn)
    const state = this._readableState
    if (ev === 'data') {
      // Update readableListening so that resume() may be a no-op
@@ -205,3 +198,11 @@
 +    [kPipelineSources]: inputs,
      end: false
    }) // If end is true we already will have a listener to end dst.
+--- lib/internal/streams/utils.js
++++ lib/internal/streams/utils.js
+@@ -128,4 +128,5 @@
+ function isReadableFinished(stream, strict) {
+   if (!isReadableNodeStream(stream)) return null
++  if (stream.readableEnded === true && stream._readableState == null) return true
+   const rState = stream._readableState
+   if (rState !== null && rState !== undefined && rState.errored) return false

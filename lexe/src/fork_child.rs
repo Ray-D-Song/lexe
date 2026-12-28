@@ -44,7 +44,9 @@ pub async fn install(vm: &Vm) -> Result<ChildIpc, Box<dyn std::error::Error + Se
             let ipc = install_child_process_ipc(&ctx, stream)?;
             // Bootstrap the worker before the entry point can inspect its
             // environment, attach listeners, or create a listening socket.
-            if env::var_os("NODE_UNIQUE_ID").is_some() {
+            if env::var_os("NODE_UNIQUE_ID").is_some_and(|id| !id.is_empty()) {
+                ctx.store_userdata(lexe_core::modules::embedded::resolver::ClusterWorker)
+                    .map_err(|_| rquickjs::Error::Unknown)?;
                 ctx.eval::<(), _>("require('node:cluster')")?;
             }
             Ok::<_, rquickjs::Error>(ipc)

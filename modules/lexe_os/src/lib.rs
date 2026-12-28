@@ -138,11 +138,22 @@ const INSTALL: &str = r#"(function (os, fallback) {
       ? path.slice(0, -1) : path;
   };
   Object.defineProperty(os, "EOL", { writable: false });
+  Object.defineProperty(os, "devNull", { writable: false });
+  for (const name of ["homedir", "hostname", "uptime"]) {
+    const call = os[name];
+    if (call) call.withoutStackTrace = function checkError() {
+      try { return call(); }
+      catch (error) {
+        if (error instanceof Error) Error.captureStackTrace(error, checkError);
+        throw error;
+      }
+    };
+  }
   for (const name of ["arch", "availableParallelism", "endianness", "freemem", "homedir",
       "hostname", "machine", "platform", "release", "tmpdir", "totalmem", "type", "uptime", "version"]) {
     if (typeof os[name] === "function") {
       const method = os[name];
-      Object.defineProperty(method, Symbol.toPrimitive, { value: () => method(), configurable: true });
+      method[Symbol.toPrimitive] = () => method();
     }
   }
 })"#;
@@ -201,7 +212,10 @@ impl ModuleDef for OsModule {
                 "availableParallelism",
                 Func::from(get_available_parallelism),
             )?;
-            default.set("constants", constants::create_os_constants(ctx)?)?;
+            default.prop(
+                "constants",
+                rquickjs::object::Property::from(constants::create_os_constants(ctx)?).enumerable(),
+            )?;
             default.set("devNull", DEV_NULL)?;
             default.set("endianness", Func::from(get_endianness))?;
             default.set("EOL", EOL)?;

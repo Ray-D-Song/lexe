@@ -85,7 +85,7 @@ pub(crate) fn build_tls_socket_object<'js>(
     let opts = rquickjs::Object::new(ctx.clone())?;
     opts.set("allowHalfOpen", allow_half_open)?;
     if let Some(source) = client_options {
-        for key in ["highWaterMark", "onread"] {
+        for key in ["highWaterMark", "onread", "enableTrace", "servername"] {
             opts.set(key, source.get::<_, Value>(key)?)?;
         }
     } else {
@@ -232,6 +232,7 @@ pub fn connect<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
             .first()
             .and_then(|pem| crate::pem::pem_block_to_der(pem).ok());
         borrow.secure_connecting = true;
+        borrow.accepting_session = true;
         borrow.pending = true;
     }
 
@@ -359,6 +360,8 @@ pub fn connect<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
             }
             drop(connecting);
 
+            let mut io = io;
+            io.trace_records = Some(tls_socket2.borrow().trace_records.clone());
             let tls12 = context.max_version == crate::TlsVersion::V1_2;
             let connect_opts = ConnectOptions {
                 context,
@@ -368,7 +371,13 @@ pub fn connect<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
                 reject_unauthorized,
                 timeout,
                 verify_record: verify_record.clone(),
-                session: resume_session.clone(),
+                // A connect listener can still supply a ticket before the
+                // handshake starts. The provider checks peer and policy.
+                session: {
+                    let mut socket = tls_socket2.borrow_mut();
+                    socket.accepting_session = false;
+                    socket.pending_session.take().or(resume_session)
+                },
                 session_slot: Some(session_slot.clone()),
                 session_notify: Some(session_tx.clone()),
             };
@@ -379,7 +388,6 @@ pub fn connect<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
                 #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc", feature = "tls-graviola"))]
                 let negotiated = {
                     use std::task::Poll;
-                    let mut io = io;
                     let status = connect_opts
                         .context
                         .request_ocsp

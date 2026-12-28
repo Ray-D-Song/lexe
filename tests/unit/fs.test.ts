@@ -1,3 +1,5 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import defaultImport from "node:fs";
 import legacyImport from "fs";
 
@@ -7,6 +9,23 @@ const IS_WINDOWS = os.platform() === "win32";
 
 it("node:fs should be the same as fs", () => {
   expect(defaultImport).toStrictEqual(legacyImport);
+});
+
+it("loads fs/promises first without taking constructors from the application global", () => {
+  const out = execFileSync(process.execPath, ["-e", `
+    globalThis.FSWatcher = class AppWatcher {};
+    const promises = require("node:fs/promises");
+    const watcher = promises.watch(".", { persistent: false });
+    const pending = watcher.next();
+    watcher.return();
+    pending.then(({done}) => {
+      const fs = require("node:fs");
+      if (done && fs.FSWatcher.name === "FSWatcher" && globalThis.FSWatcher.name === "AppWatcher") {
+        console.log("closed");
+      }
+    });
+  `], { encoding: "utf8", timeout: 5000 });
+  expect(out.trim()).toBe("closed");
 });
 
 it("exposes only enumerable fs properties as named ESM exports", async () => {
@@ -140,6 +159,7 @@ describe("watch", () => {
   it("should expose watch from node:fs and fs", () => {
     expect(defaultImport.watch).toBe(legacyImport.watch);
     expect(defaultImport.FSWatcher).toBe(legacyImport.FSWatcher);
+    expect(Object.hasOwn(globalThis, "FSWatcher")).toBe(false);
   });
 });
 
@@ -192,6 +212,82 @@ describe("readdir", () => {
 });
 
 describe("readdirSync", () => {
+  it("requires string paths only when a recursive read joins a Buffer name", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "lexe-readdir-"));
+    const opts = { encoding: "buffer", recursive: true, withFileTypes: true } as const;
+    const error = { name: "TypeError", code: "ERR_INVALID_ARG_TYPE" };
+    try {
+      expect(readdirSync(dir, opts)).toEqual([]);
+      writeFileSync(path.join(dir, "f"), "");
+      const [entry] = await promises.readdir(dir, opts);
+      expect(Buffer.isBuffer(entry.name)).toBe(true);
+      assert.throws(() => readdirSync(dir, opts), error);
+      await assert.rejects(promises.readdir(dir, { ...opts, withFileTypes: false }), error);
+      mkdirSync(path.join(dir, "d"));
+      await assert.rejects(promises.readdir(dir, opts), error);
+      await assert.rejects(promises.readdir(path.join(dir, "missing"), opts), { code: "ENOENT" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("retains the path view on directory entries and handles, independently of name encoding", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "lexe-parent-"));
+    const options = { encoding: "buffer", withFileTypes: true } as const;
+    try {
+      writeFileSync(path.join(dir, "file"), "");
+      const view = Buffer.from("!" + dir).subarray(1);
+      const plain = new Uint8Array(view);
+      expect(readdirSync(view, { withFileTypes: true })[0].parentPath).toBe(view);
+      const [entry] = await promises.readdir(plain, options);
+      expect(entry.parentPath).toBe(plain);
+      expect(Buffer.isBuffer(entry.name)).toBe(true);
+      await new Promise<void>((resolve, reject) => defaultImport.readdir(view, options, (error, entries) => {
+        if (error) return reject(error);
+        if (entries[0].parentPath !== view) return reject(new Error("path identity lost in callback"));
+        resolve();
+      }));
+      const handle = defaultImport.opendirSync(view, options);
+      try {
+        expect(handle.path).toBe(view);
+        expect(handle.readSync()?.parentPath).toBe(view);
+      } finally { handle.closeSync(); }
+      const nested = path.join(dir, "sub");
+      mkdirSync(nested);
+      const err = { code: "ERR_INVALID_ARG_TYPE" };
+      assert.throws(() => readdirSync(plain, { recursive: true }), err);
+      await assert.rejects(promises.readdir(view, { recursive: true, withFileTypes: true }), err);
+      const handleAsync = await promises.opendir(plain, { recursive: true });
+      try {
+        expect(handleAsync.path).toBe(plain);
+        await assert.rejects(async () => { while (await handleAsync.read()) {} }, err);
+      } finally { await handleAsync.close(); }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("lists each directory as one batch before visiting queued subdirectories", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "lexe-tree-"));
+    try {
+      for (const name of ["a", "b"]) {
+        mkdirSync(path.join(dir, name));
+        writeFileSync(path.join(dir, name, "leaf"), "");
+      }
+      const a = path.join("a", "leaf");
+      const b = path.join("b", "leaf");
+      const options = { recursive: true };
+      expect(readdirSync(dir, options)).toEqual(["a", "b", a, b]);
+      const callback = await new Promise<string[]>((resolve, reject) =>
+        defaultImport.readdir(dir, options, (err, names) => err ? reject(err) : resolve(names))
+      );
+      expect(callback).toEqual(["a", "b", a, b]);
+      expect(await promises.readdir(dir, options)).toEqual(["a", "b", b, a]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps dot-root names relative and separates nested Dirent parents", () => {
     const names = readdirSync(".", { encoding: "buffer" });
     expect(names.some((name) => name.toString() === ".cargo")).toBe(true);
@@ -1486,6 +1582,11 @@ describe("fs class exports", () => {
       writeFileSync(path.join(dir, "sample"), "data");
       const [entry] = fs.readdirSync(dir, { withFileTypes: true });
       expect(typeof fs.Dirent).toBe("function");
+      expect({} instanceof fs.Dirent).toBe(false);
+      expect(entry.constructor).toBe(fs.Dirent);
+      const manual = new fs.Dirent("folder", fs.constants.UV_DIRENT_DIR, dir);
+      expect([manual.name, manual.parentPath, manual.isDirectory(), manual.isFile()])
+        .toEqual(["folder", dir, true, false]);
       expect(entry).toBeInstanceOf(fs.Dirent);
       expect(entry.name).toBe("sample");
       expect(entry.isFile()).toBe(true);

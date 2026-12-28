@@ -14,6 +14,7 @@ declare module "module" {
     parent: Module | null;
     children: Module[];
     require(id: string): any;
+    load(filename: string): void;
     _compile(content: string, filename: string): void;
   }
   interface Module extends NodeJS.Module {}
@@ -110,18 +111,19 @@ declare module "module" {
      * @param base The URL or absolute path to resolve against. Defaults to `data:`.
      */
     function findPackageJSON(specifier: string | URL, base?: string | URL): string | undefined;
+    type StripTypeScriptTypesOptions =
+      | { mode?: "strip"; sourceMap?: false; sourceUrl?: string }
+      | { mode: "transform"; sourceMap?: boolean; sourceUrl?: string };
+    function stripTypeScriptTypes(code: string, options?: StripTypeScriptTypesOptions): string;
     interface EnableCompileCacheResult {
       status: number;
       message?: string;
       directory?: string;
     }
-    /**
-     * Lexe has no on-disk compile cache: this validates its argument and
-     * reports `constants.compileCacheStatus.FAILED`.
-     */
+    /** Enable the on-disk QuickJS bytecode cache for CommonJS and ES modules. */
     function enableCompileCache(cacheDir?: string): EnableCompileCacheResult;
     function flushCompileCache(keepDeserializedCache?: boolean): void;
-    /** Always `undefined`: the compile cache is never enabled. */
+    /** The active cache directory, or `undefined` when caching is disabled. */
     function getCompileCacheDir(): string | undefined;
     const constants: {
       readonly compileCacheStatus: {
@@ -352,6 +354,7 @@ declare module "module" {
         require(id: string): any;
       }
       interface Require {
+        (id: string): any;
         /**
          * Shared module cache view; deleting a key forces the next `require()` to reload.
          */
@@ -361,8 +364,6 @@ declare module "module" {
          * Mutations are visible to all `require` functions, including `createRequire()`.
          */
         extensions: RequireExtensions;
-        /**
-         */
         resolve: RequireResolve;
       }
       interface RequireExtensions {

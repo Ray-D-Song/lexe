@@ -20,10 +20,7 @@ declare global {
 
   /** A signal object that allows you to communicate with a DOM request (such as a Fetch) and abort it if required via an AbortController object. */
   class AbortSignal extends EventTarget {
-    /**
-     * Creates a new `AbortSignal` object instance.
-     */
-    constructor();
+    private constructor();
 
     /**
      * Returns true if this AbortSignal's AbortController has signaled to abort, and false otherwise.

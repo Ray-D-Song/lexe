@@ -8,6 +8,8 @@ declare module "tls" {
   import { Socket, type SocketReadyState } from "net";
 
   interface TlsOptions {
+    secureOptions?: number | undefined;
+    secureProtocol?: string | undefined;
     ca?: string | Buffer | Array<string | Buffer> | undefined;
     cert?: string | Buffer | Array<string | Buffer> | undefined;
     key?: string | Buffer | undefined;
@@ -22,6 +24,14 @@ declare module "tls" {
     requestCert?: boolean | undefined;
     checkServerIdentity?: ((hostname: string, cert: object) => Error | undefined) | undefined;
     secureContext?: SecureContext | undefined;
+    SNICallback?(
+      servername: string,
+      callback: (err: Error | null, context?: SecureContext) => void
+    ): void;
+    ALPNCallback?(hello: { servername: string; protocols: string[] }): string | undefined;
+    ticketKeys?: Buffer;
+    enableTrace?: boolean;
+    session?: Buffer | string;
     timeout?: number | undefined;
     socket?: Socket | undefined;
   }
@@ -32,9 +42,40 @@ declare module "tls" {
     socket?: Socket | undefined;
   }
 
-  class SecureContext {}
+  interface SecureContext {
+    context: {
+      setOptions(options: number): void;
+      addCACert(cert: string | Buffer): void;
+    };
+  }
+
+  interface SecureContextConstructor {
+    (
+      secureProtocol?: string,
+      secureOptions?: number,
+      minVersion?: TlsOptions["minVersion"],
+      maxVersion?: TlsOptions["maxVersion"]
+    ): SecureContext;
+    new (
+      secureProtocol?: string,
+      secureOptions?: number,
+      minVersion?: TlsOptions["minVersion"],
+      maxVersion?: TlsOptions["maxVersion"]
+    ): SecureContext;
+    new (options: TlsOptions): SecureContext;
+    readonly prototype: SecureContext;
+  }
+
+  const SecureContext: SecureContextConstructor;
+
+  interface TLSSocketOptions extends TlsOptions {
+    isServer?: boolean;
+    server?: Server;
+  }
 
   class TLSSocket extends Socket {
+    constructor(socket?: Socket, options?: TLSSocketOptions);
+    setKeyCert(context: SecureContext | TlsOptions): void;
     readonly encrypted: true;
     readonly secureConnecting: boolean;
     readonly authorized: boolean;
@@ -49,18 +90,24 @@ declare module "tls" {
     readonly remoteAddress?: string;
     readonly remotePort?: number;
 
-    write(
-      chunk: string | Buffer,
-      callback?: (err?: Error) => void,
-    ): boolean;
-    end(callback?: () => void): this;
-    end(chunk?: string | Buffer, callback?: () => void): this;
     destroy(error?: Error): this;
     read(size?: number): Buffer | null;
     getPeerCertificate(detailed?: boolean): object;
+    getPeerX509Certificate(): import("crypto").X509Certificate | undefined;
+    getX509Certificate(): import("crypto").X509Certificate | undefined;
+    enableTrace(): void;
+    disableRenegotiation(): void;
+    getSession(): Buffer | undefined;
+    setSession(session: string | QuickJS.ArrayBufferView): void;
     getCertificate(): object | null;
     getCipher(): { name: string; standardName: string; version: string } | null;
     getProtocol(): string | null;
+    exportKeyingMaterial(length: number, label: string, context?: Buffer): Buffer;
+    getFinished(): Buffer | undefined;
+    getPeerFinished(): Buffer | undefined;
+    getSharedSigalgs(): string[];
+    setMaxSendFragment(size: number): boolean;
+    setServername(servername: string): this;
     isSessionReused(): boolean;
 
     on(event: "connect", listener: () => void): this;
@@ -85,8 +132,10 @@ declare module "tls" {
     close(callback?: () => void): this;
     address(): { port: number; family: string; address: string } | string | null;
     getConnections(callback: (err: Error | null, count: number) => void): void;
-    setSecureContext(context: SecureContext): void;
-    addContext(hostname: string, context: SecureContext): void;
+    getTicketKeys(): Buffer;
+    setTicketKeys(keys: Buffer): void;
+    setSecureContext(context: SecureContext | TlsOptions): void;
+    addContext(hostname: string, context: SecureContext | TlsOptions): void;
 
     on(event: "secureConnection", listener: (socket: TLSSocket) => void): this;
     on(event: "tlsClientError", listener: (err: Error, tlsSocket: TLSSocket) => void): this;
@@ -128,6 +177,9 @@ declare module "tls" {
   ): Error | undefined;
 
   function getCiphers(): string[];
+  type CAType = "default" | "system" | "bundled" | "extra";
+  function getCACertificates(type?: CAType): readonly string[];
+  const rootCertificates: readonly string[];
 
   function convertALPNProtocols(
     protocols: string[] | Buffer,
@@ -143,6 +195,9 @@ declare module "tls" {
 
   export {
     TLSSocket,
+    TLSSocketOptions,
+    TlsOptions,
+    ConnectionOptions,
     Server,
     SecureContext,
     connect,
@@ -150,6 +205,8 @@ declare module "tls" {
     createSecureContext,
     checkServerIdentity,
     getCiphers,
+    getCACertificates,
+    rootCertificates,
     convertALPNProtocols,
     CLIENT_RENEG_LIMIT,
     CLIENT_RENEG_WINDOW,
@@ -168,6 +225,8 @@ declare module "tls" {
     createSecureContext: typeof createSecureContext;
     checkServerIdentity: typeof checkServerIdentity;
     getCiphers: typeof getCiphers;
+    getCACertificates: typeof getCACertificates;
+    readonly rootCertificates: typeof rootCertificates;
     convertALPNProtocols: typeof convertALPNProtocols;
     CLIENT_RENEG_LIMIT: typeof CLIENT_RENEG_LIMIT;
     CLIENT_RENEG_WINDOW: typeof CLIENT_RENEG_WINDOW;

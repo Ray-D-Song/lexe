@@ -9,6 +9,46 @@ use super::{object::ObjectExt, result::OptionExt};
 
 pub static CUSTOM_INSPECT_SYMBOL_DESCRIPTION: &str = "nodejs.util.inspect.custom";
 
+/// Change only [[Enumerable]], without invoking getters or replacing native methods.
+pub struct Enumerable;
+
+impl<'js> rquickjs::object::AsProperty<'js, ()> for Enumerable {
+    fn config(
+        self,
+        ctx: &Ctx<'js>,
+    ) -> Result<(
+        rquickjs::object::PropertyFlags,
+        Value<'js>,
+        Value<'js>,
+        Value<'js>,
+    )> {
+        use rquickjs::qjs::{JS_PROP_ENUMERABLE, JS_PROP_HAS_ENUMERABLE};
+        let empty = Value::new_undefined(ctx.clone());
+        Ok((
+            (JS_PROP_HAS_ENUMERABLE | JS_PROP_ENUMERABLE) as _,
+            empty.clone(),
+            empty.clone(),
+            empty,
+        ))
+    }
+}
+
+/// Web IDL exposes operations and attributes as enumerable string members.
+/// Keep the constructor and symbol hooks non-enumerable.
+pub fn enumerable_members(proto: &Object) -> Result<()> {
+    enumerable_members_except(proto, &[])
+}
+
+pub fn enumerable_members_except(proto: &Object, exclude: &[&str]) -> Result<()> {
+    for key in proto.own_keys::<String>(rquickjs::object::Filter::new().string()) {
+        let key = key?;
+        if key != "constructor" && !exclude.contains(&key.as_str()) {
+            proto.prop(key, Enumerable)?;
+        }
+    }
+    Ok(())
+}
+
 pub trait IteratorDef<'js>
 where
     Self: 'js + JsClass<'js> + Sized,

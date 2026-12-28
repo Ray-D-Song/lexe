@@ -34,10 +34,28 @@ describe("node:repl parity", () => {
     expect(Recoverable).toBe(cjs.Recoverable);
     expect(repl.builtinModules).toBe(cjs._builtinLibs);
     expect(repl.builtinModules).toContain("repl");
+    const previous = cjs.builtinModules;
+    try {
+      cjs.builtinModules = ["os"];
+      expect(cjs._builtinLibs).toEqual(["os"]);
+    } finally {
+      cjs._builtinLibs = previous;
+    }
     expect(Module.builtinModules).toContain("repl");
 
     expect(writer(123)).toBe("123");
     expect(writer.options.depth).toBe(2);
+    const options = require("node:util").inspect.defaultOptions;
+    const original = options.colors;
+    const input = new PassThrough();
+    const colored = start({ input, output: new PassThrough(), useColors: true });
+    try {
+      expect(colored.writer.options.colors).toBe(true);
+      expect(options.colors).toBe(original);
+    } finally {
+      colored.close();
+      writer.options.colors = original;
+    }
     const rec = new (Recoverable as any)(new SyntaxError("eof"));
     expect(rec instanceof Error).toBe(true);
     expect(rec instanceof SyntaxError).toBe(true);
@@ -185,6 +203,8 @@ it("completes optional chains, keeps incomplete function parameters local and de
   const complete = (line: string) => new Promise((resolve, reject) => server.complete(line,
     (error: Error | null, value: unknown) => error ? reject(error) : resolve(value)));
   try {
+    expect(await complete("require('node:timers/")).toEqual([["node:timers/promises"], "node:timers/"]);
+    expect(await complete('import("node:fs/')).toEqual([["node:fs/promises"], "node:fs/"]);
     expect(await complete("const log = console?.lo")).toEqual([["console?.log"], "console?.lo"]);
     input.write("function demo(\narg) {\nvar nested = {key: 1};\n}\n");
     expect(await complete("nested.k")).toEqual([[], "nested.k"]);
@@ -227,3 +247,41 @@ if (!["win32", "aix", "sunos"].includes(process.platform)) {
     expect(child.status).toBe(42);
   });
 }
+
+it("keeps session captures across host matches and resets recoverable input", () => {
+  const child = spawnSync(process.execPath, ["-e", `
+    const assert = require("node:assert/strict");
+    const { PassThrough } = require("node:stream");
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let text = "";
+    output.on("data", chunk => { text += chunk; });
+    const r = require("node:repl").start({ input, output, useGlobal: true, terminal: false, prompt: "" });
+    /(host)/.test("host");
+    r.write('/(cat)(dog)/.test("catdog")\\n');
+    assert.equal(RegExp.$1, "host");
+    /(another)/.test("another");
+    r.write("RegExp.$2\\n");
+    assert.equal(RegExp.$1, "another");
+    r.write("function unfinished() {\\n.break\\n");
+    r.write("eval('function bad() {')\\n1 + 2\\n");
+    assert.match(text, /^true\\n'dog'\\n\\| Uncaught SyntaxError: [^\\n]+\\n3\\n$/);
+    r.close();
+  `], { encoding: "utf8", timeout: 5000 });
+  expect(child.stderr).toBe("");
+  expect(child.status).toBe(0);
+});
+
+it("only switches off implicit result assignment in the active context", () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let text = "";
+  output.on("data", chunk => { text += chunk; });
+  const r = start({ input, output, terminal: false, prompt: "", replMode: REPL_MODE_STRICT });
+  try {
+    input.write("let x = 4\n_ = x\n5\n_\n.clear\n7\n_\n");
+    expect(text).toBe("undefined\nExpression assignment to _ now disabled.\n4\n5\n4\nClearing context...\n7\n7\n");
+  } finally {
+    r.close();
+  }
+});

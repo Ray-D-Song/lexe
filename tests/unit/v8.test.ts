@@ -96,7 +96,9 @@ it("counts a shared backing store once across cloned wrappers", () => {
 
 it("reports retained, newly allocated and code bytes without counting a second C++ heap", () => {
   const spaces = getHeapSpaceStatistics();
-  expect(spaces.map(s => s.space_name)).toEqual(["new_space", "old_space", "code_space"]);
+  expect(spaces.slice(0, 3).map(s => s.space_name)).toEqual(["new_space", "old_space", "code_space"]);
+  expect(new Set(spaces.map(s => s.space_name)).size).toBe(13);
+  for (const unused of spaces.slice(3)) expect(unused.space_size).toBe(0);
   for (const space of spaces) {
     assertSafeNumber(space.space_size, "space_size");
     assertSafeNumber(space.space_used_size, "space_used_size");
@@ -118,7 +120,7 @@ it("getHeapCodeStatistics returns four safe fields", () => {
   assertSafeNumber(code.cpu_profiler_metadata_size, "cpu_profiler_metadata_size");
 });
 
-it("setFlagsFromString is a no-op for strings and TypeError otherwise", () => {
+it("setFlagsFromString ignores unknown switches and validates the argument", () => {
   expect(setFlagsFromString("--example")).toBeUndefined();
   expect(() => setFlagsFromString(42 as unknown as string)).toThrow(TypeError);
   expect(() => (setFlagsFromString as Function)()).toThrow(TypeError);
@@ -268,4 +270,124 @@ it("round-trips Buffer views and aliases without calling a user-supplied constru
   expect(view.byteOffset).toBe(copy.byteOffset);
   expect(view.length).toBe(2);
   expect(copy.equals(source)).toBe(true);
+});
+
+it("keeps diagnostic syntax opt-in and reports real collections and object counts", () => {
+  const { spawnSync } = require("node:child_process");
+  const child = spawnSync(process.execPath, ["--expose-gc", "--no-warnings", "-e", `
+    const v8 = require("v8");
+    const assert = require("assert");
+    const tag = v8.cachedDataVersionTag();
+    v8.setFlagsFromString("--allow-natives-syntax");
+    assert.notStrictEqual(tag, v8.cachedDataVersionTag());
+    assert(eval("%IsSmi(2)") && !eval("%IsSmi(2.5)"));
+    v8.setFlagsFromString("--noallow-natives-syntax");
+    assert.equal(v8.cachedDataVersionTag(), tag);
+    assert.throws(() => eval("%IsSmi(2)"), SyntaxError);
+    class Box {
+      [require("util").inspect.custom]() { throw Error("must not be invoked"); }
+    }
+    class Derived extends Box {}
+    const box = new Derived();
+    assert.strictEqual(v8.queryObjects(Box), 2);
+    assert.strictEqual(v8.queryObjects(Derived, { format: "summary" }).length, 1);
+    const a = new v8.GCProfiler(), b = new v8.GCProfiler();
+    a.start(); b.start();
+    global.gc();
+    const first = a.stop();
+    assert(first.statistics.length > 0);
+    assert.strictEqual(a.stop(), undefined);
+    global.gc();
+    const second = b.stop();
+    assert(second.statistics.length > first.statistics.length);
+    assert(second.statistics.every(e => e.cost >= 0 && e.beforeGC.heapStatistics.usedHeapSize > 0));
+    assert(box instanceof Box);
+  `], { encoding: "utf8", timeout: 5000 });
+  if (child.status !== 0) throw new Error(child.stderr + child.stdout);
+});
+
+it("validates heap snapshot requests before opening a temporary output", () => {
+  const assert = require("node:assert/strict");
+  const { getHeapSnapshot, writeHeapSnapshot } = require("node:v8");
+  for (const value of [null, true, 1, [], {}]) {
+    assert.throws(() => writeHeapSnapshot(value), { code: "ERR_INVALID_ARG_TYPE", name: "TypeError" });
+  }
+  for (const value of [null, [], { exposeInternals: 1 }, { exposeNumericValues: "false" }]) {
+    assert.throws(() => getHeapSnapshot(value), { code: "ERR_INVALID_ARG_TYPE" });
+    assert.throws(() => writeHeapSnapshot(".", value), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  for (const value of [".", Buffer.from("."), require("node:url").pathToFileURL(process.cwd())]) {
+    assert.throws(() => writeHeapSnapshot(value), { code: "EISDIR", syscall: "open" });
+  }
+});
+
+it("dispatches consecutive diagnostic signals to both the built-in and user listeners", () => {
+  if (process.platform === "win32") return;
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const temp = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "lexe-sig-"));
+  try {
+    const child = require("node:child_process").spawnSync(process.execPath, [
+      "--heapsnapshot-signal=SIGUSR2", "--diagnostic-dir", temp, "-e", `
+        process.on("SIGUSR2", () => process.stdout.write("S"));
+        process.kill(process.pid, "SIGUSR2");
+        process.kill(process.pid, "SIGUSR2");
+      `,
+    ], { encoding: "utf8", timeout: 12000 });
+    if (child.status !== 0) throw new Error(child.stderr + child.stdout);
+    expect(child.stdout).toBe("SS");
+    const files = fs.readdirSync(temp);
+    expect(files.length).toBe(2);
+    for (const file of files) {
+      const graph = JSON.parse(fs.readFileSync(path.join(temp, file), "utf8"));
+      expect(graph.snapshot.node_count).toBeGreaterThan(0);
+    }
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+it("writes function coverage with UTF-16 offsets and resets intervals independently of exit", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const { spawnSync } = require("node:child_process");
+  const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "lexe-coverage-"));
+  const file = path.join(fs.realpathSync(dir), "coverage sample.cjs");
+  const source = `const v8 = require("node:v8"), prefix = "汉😸";
+    function counted() {}
+    function unused() {}
+    async function delayed() { await null; await null; }
+    function* items() { yield 1; yield 2; }
+    counted(); counted(); [...items()];
+    delayed().then(() => {
+      v8.takeCoverage();
+      counted();
+      if (process.argv[2] === "stop") v8.stopCoverage();
+    });`;
+  try {
+    fs.writeFileSync(file, source);
+    for (const mode of ["exit", "stop"]) {
+      const output = path.join(dir, mode);
+      const child = spawnSync(process.execPath, [file, mode], {
+        env: { ...process.env, NODE_V8_COVERAGE: output },
+        encoding: "utf8",
+      });
+      expect(child.status).toBe(0);
+      const files = fs.readdirSync(output).sort();
+      expect(files.length).toBe(mode === "exit" ? 2 : 1);
+      const ranges = files.map((name: string) => {
+        const report = JSON.parse(fs.readFileSync(path.join(output, name), "utf8"));
+        const script = report.result.find((row: any) => row.url === require("node:url").pathToFileURL(file).href);
+        return Object.fromEntries(script.functions.map((f: any) => [f.functionName, f.ranges[0]]));
+      });
+      expect(ranges[0].counted.count).toBe(2);
+      expect(ranges[0].counted.startOffset).toBe(source.indexOf("function counted"));
+      expect(ranges[0].unused.count).toBe(0);
+      expect(ranges[0].items.count).toBe(1);
+      expect(ranges[0].delayed.count).toBe(1);
+      if (mode === "exit") expect(ranges[1].counted.count).toBe(1);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

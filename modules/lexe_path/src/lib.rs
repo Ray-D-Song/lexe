@@ -624,8 +624,8 @@ fn build_flavor<'js>(ctx: &Ctx<'js>, flavor: Flavor) -> Result<Object<'js>> {
             },
         ),
     )?;
-    obj.prop("delimiter", if flavor == Flavor::Win32 { ";" } else { ":" })?;
-    obj.prop("sep", flavor.sep())?;
+    obj.set("delimiter", if flavor == Flavor::Win32 { ";" } else { ":" })?;
+    obj.set("sep", flavor.sep())?;
     Ok(obj)
 }
 

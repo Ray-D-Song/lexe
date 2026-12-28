@@ -1,7 +1,9 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::{Arc, Mutex};
+use lexe_utils::clone_wire::{register_native_codec, NativeCloneCodec};
+use std::any::Any;
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use lexe_utils::perf::{self, HdrHistogram};
@@ -94,8 +96,63 @@ fn pairs_to_array<'js>(
     Ok(arr)
 }
 
+// Message ports and structuredClone share the sample storage, never the
+// source runtime's sampler or any JS reference. A delay monitor is cloned
+// as a read-only histogram.
+struct SharedHistogram(Arc<Mutex<HdrHistogram>>, bool);
+
+pub(super) fn register_clone_codec() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        register_native_codec(NativeCloneCodec {
+            name: "Histogram",
+            transfer_only: false,
+            try_extract: |_, value, _| {
+                let Ok(view) = Class::<NativeHistogram>::from_value(value) else {
+                    return Ok(None);
+                };
+                let h = view.try_borrow()?;
+                Ok(Some(Arc::new(SharedHistogram(
+                    h.inner.clone(),
+                    h.resolution_ms == 0,
+                ))))
+            },
+            try_rebuild: rebuild_histogram,
+        })
+    });
+}
+
+fn rebuild_histogram<'js>(
+    ctx: &Ctx<'js>,
+    handle: &Arc<dyn Any + Send + Sync>,
+) -> Result<Option<Value<'js>>> {
+    let Some(SharedHistogram(inner, writable)) = handle.downcast_ref() else {
+        return Ok(None);
+    };
+    let hist = NativeHistogram {
+        inner: inner.clone(),
+        resolution_ms: u64::from(!writable),
+        sampler_guard: Arc::new(EldSamplerGuard {
+            rt_key: 0,
+            sampler_id: Mutex::new(None),
+        }),
+    };
+    super::observer::install_globals(ctx)?;
+    let key = rquickjs::Symbol::new_global(ctx.clone(), "lexe.perfInternal")?;
+    let api: rquickjs::Object = ctx.globals().get(key)?;
+    let wrap: rquickjs::Function = api.get("wrapHistogram")?;
+    wrap.call((into_class_value(ctx, hist)?, *writable))
+        .map(Some)
+}
+
 #[rquickjs::methods(rename_all = "camelCase")]
 impl NativeHistogram {
+    // Keep a native identity on the public object without exposing the
+    // sampler controls on its JS prototype.
+    pub fn view<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
+        into_class_value(&ctx, self.clone())
+    }
+
     pub fn record<'js>(&self, ctx: Ctx<'js>, value: Value<'js>) -> Result<()> {
         let sample = if let Some(bi) = value.as_big_int() {
             let n = bi.clone().to_i64()?;
@@ -137,9 +194,14 @@ impl NativeHistogram {
                 "Cannot add a histogram to itself",
             ));
         }
-        let other_guard = other_inner.lock().unwrap();
-        let mut self_guard = self.inner.lock().unwrap();
-        self_guard.add(&other_guard);
+        // Workers may add the same two shared histograms in opposite orders.
+        let (mut dst, src) = if Arc::as_ptr(&self.inner) < Arc::as_ptr(&other_inner) {
+            (self.inner.lock().unwrap(), other_inner.lock().unwrap())
+        } else {
+            let src = other_inner.lock().unwrap();
+            (self.inner.lock().unwrap(), src)
+        };
+        dst.add(&src);
         Ok(())
     }
 

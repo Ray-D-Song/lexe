@@ -14,6 +14,9 @@ pub struct Options {
     pub check: bool,
     pub print: bool,
     pub test: bool,
+    pub test_in_process: bool,
+    #[cfg(not(target_family = "wasm"))]
+    pub snapshot: Option<crate::snapshot::Plan>,
     pub input_type: Option<String>,
     pub entry_url: bool,
     pub stack: Option<usize>,
@@ -58,6 +61,17 @@ pub struct NodeCliFlags {
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn initialize_isolate(ctx: &rquickjs::Ctx<'_>, thread: u64) -> rquickjs::Result<()> {
+    if lexe_process::has_exec_flag("--harmony-struct") {
+        lexe_utils::shared_array::install(ctx)?;
+    }
+    if lexe_process::has_exec_flag("--allow-natives-syntax") {
+        unsafe {
+            rquickjs::qjs::JS_AllowNativesSyntax(
+                rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()),
+                true,
+            );
+        }
+    }
     // Reproducible JS computations must not affect cryptographic randomness.
     let seed = lexe_process::exec_option("--random-seed")
         .and_then(|s| s.parse::<i64>().ok())
@@ -66,7 +80,57 @@ pub(crate) fn initialize_isolate(ctx: &rquickjs::Ctx<'_>, thread: u64) -> rquick
     if let Some(seed) = seed {
         unsafe { rquickjs::qjs::JS_SetMathRandomSeed(ctx.as_raw().as_ptr(), seed as u64) };
     }
+    if lexe_process::has_exec_flag("--trace-env")
+        || lexe_process::has_exec_flag("--trace-env-js-stack")
+        || lexe_process::has_exec_flag("--trace-env-native-stack")
+    {
+        // Some startup configuration is consumed before there is a JS
+        // context. Include the effective environment in the trace, keeping
+        // the native reads distinct from subsequent application access.
+        let mut options = rquickjs::context::EvalOptions::default();
+        options.filename = Some("node:internal/process/pre_execution".into());
+        ctx.eval_with_options::<(), _>(include_str!("trace_env.js"), options)?;
+    }
+    if thread == 0 {
+        lexe_process::trace_events::initialize(ctx)?;
+    }
     crate::profiler::initialize(ctx, thread)
+}
+
+// Request transparent huge pages for the executable's code mapping. Do not
+// remap running code or change page permissions if the OS declines the hint.
+#[cfg(target_os = "linux")]
+fn advise_large_pages() -> std::io::Result<()> {
+    let address = advise_large_pages as *const () as usize;
+    for line in std::fs::read_to_string("/proc/self/maps")?.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let Some((lo, hi)) = fields.next().and_then(|r| r.split_once('-')) else {
+            continue;
+        };
+        if fields.next() != Some("r-xp") {
+            continue;
+        }
+        let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+        else {
+            continue;
+        };
+        if (lo..hi).contains(&address) {
+            // SAFETY: these are the page-aligned bounds of this function's
+            // live private executable mapping as supplied by the kernel.
+            let rc = unsafe { libc::madvise(lo as *mut _, hi - lo, libc::MADV_HUGEPAGE) };
+            return if rc == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            };
+        }
+    }
+    Err(std::io::ErrorKind::NotFound.into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_large_pages() -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 fn usage_error(message: impl std::fmt::Display) -> ! {
@@ -150,6 +214,21 @@ pub fn parse(raw: Vec<String>) -> NodeCliFlags {
         cli.read(&flags, true);
     }
     cli.read(args, false);
+    #[cfg(not(target_family = "wasm"))]
+    if cli.options.test && cli.watch.enabled {
+        // The test runner owns a long-lived global setup and a set of
+        // replaceable test processes, unlike a single-script watch.
+        cli.watch.enabled = false;
+        cli.exec_argv.insert(0, "--watch".into());
+    }
+    if cli.options.test
+        && (cli.options.check
+            || cli.options.interactive
+            || cli.options.print
+            || cli.argv.get(1).is_some_and(|a| eval(a)))
+    {
+        usage_error("--test cannot be used with --eval, --print, --check, or --interactive");
+    }
     if cli.options.secure_heap.is_some() || cli.options.secure_heap_min.is_some() {
         let total = cli.options.secure_heap.unwrap_or_default();
         let min = cli.options.secure_heap_min.unwrap_or(2);
@@ -338,9 +417,14 @@ impl NodeCliFlags {
                 "--use-bundled-ca"|"--no-use-bundled-ca"=>opts.bundled_ca=flag=="--use-bundled-ca",
                 "--use-openssl-ca"|"--no-use-openssl-ca"=>opts.openssl_ca=flag=="--use-openssl-ca",
                 "--use-system-ca"|"--no-use-system-ca"|"--trace-sync-io"|"--no-trace-sync-io"|
+                "--trace-tls"|"--no-trace-tls"|
+                "--trace-uncaught"|"--no-trace-uncaught"|
                 "--disallow-code-generation-from-strings"|"--no-disallow-code-generation-from-strings"=>{},
                 "--stack-trace-limit" => {
                     value.parse::<i32>().unwrap_or_else(|_|usage_error(format!("invalid value for {flag}")));
+                },
+                "--heapsnapshot-near-heap-limit"=>{
+                    value.parse::<u32>().unwrap_or_else(|_|usage_error(format!("invalid value for {flag}")));
                 },
                 "--secure-heap"|"--secure-heap-min"=>{
                     let size = value.parse().unwrap_or_else(|_|usage_error(format!("invalid value for {flag}")));
@@ -360,10 +444,12 @@ impl NodeCliFlags {
                 "--perf-basic-prof-path"|"--perf-basic-prof"|"--perf-basic-prof-only-functions"|
                 "--perf-prof"|"--perf-prof-unwinding-info"|"--no-extra-info-on-fatal-exception"|
                 "--extra-info-on-fatal-exception"|"--track-heap-objects"|"--no-track-heap-objects"|
+                "--trace-env"|"--trace-env-js-stack"|"--trace-env-native-stack"|
+                "--no-trace-env"|"--no-trace-env-js-stack"|"--no-trace-env-native-stack"|
                 "--trace-events-enabled"|"--trace-event-categories"|"--trace-event-file-pattern"=>{},
                 #[cfg(not(target_family="wasm"))]
                 "--prof"|"--no-prof"|"--prof-process"|"--prof-sampling-interval"|
-                "--predictable"|"--node-snapshot"|"--no-node-snapshot"|"--build-snapshot"|"--snapshot-blob"=>{},
+                "--harmony-struct"|"--predictable"|"--node-snapshot"|"--no-node-snapshot"|"--build-snapshot"|"--build-snapshot-config"|"--snapshot-blob"=>{},
                 #[cfg(not(target_family="wasm"))]
                 "--random-seed"=>{value.parse::<i64>().unwrap_or_else(|_|usage_error("invalid --random-seed"));},
                 #[cfg(not(target_family="wasm"))]
@@ -375,6 +461,11 @@ impl NodeCliFlags {
                     let n=value.parse::<usize>().ok().and_then(|v|v.checked_mul(1024)).filter(|v|*v>=64*1024)
                         .unwrap_or_else(||usage_error("invalid value for --stack-size"));
                     opts.stack=Some(n);
+                },
+                "--trace-require-module"=>{
+                    if !matches!(value,"all"|"no-node-modules") {
+                        usage_error("invalid value for --trace-require-module")
+                    }
                 },
                 "--unhandled-rejections"=>{
                     if !matches!(value,"strict"|"throw"|"warn"|"none"|"warn-with-error-code"){
@@ -409,8 +500,19 @@ impl NodeCliFlags {
                     exit(12)
                 }
                 "--experimental-transform-types"|"--no-experimental-transform-types"=>self.source_maps_enabled=flag=="--experimental-transform-types",
+                "--allow-natives-syntax" => {},
+                "--use-largepages" => match value {
+                    "off" => {},
+                    "silent" | "on" => {
+                        if let Err(error) = advise_large_pages() {
+                            if value == "on" { eprintln!("Warning: could not enable large pages: {error}"); }
+                        }
+                    },
+                    _ => usage_error("invalid value for --use-largepages"),
+                },
                 "--test" => opts.test = true,
                 "--test-isolation" | "--experimental-test-isolation" => {
+                    opts.test_in_process = value == "none";
                     if !matches!(value, "none" | "process") {
                         usage_error(format!("invalid value for {flag}"));
                     }
@@ -428,6 +530,7 @@ impl NodeCliFlags {
                 // ALS uses async IDs and the hook stack even without AsyncContextFrame.
                 "--test-force-exit"|"--experimental-test-module-mocks"|"--no-experimental-test-module-mocks"=>{},
                 // node:test reads these from execArgv when a plan is registered.
+                "--test-only"|"--test-name-pattern"|"--test-skip-pattern"|"--test-shard"|"--test-global-setup"|
                 "--test-reporter"|"--test-reporter-destination"|"--test-update-snapshots"=>{},
                 "--no-async-context-frame"|"--abort-on-uncaught-exception"|"--no-deprecation"|"--trace-deprecation"|"--throw-deprecation"=>{},
                 _ if flag.strip_prefix("--no-").is_some_and(|positive|needs_value(&format!("--{positive}")))=>{

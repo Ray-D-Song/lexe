@@ -46,7 +46,7 @@
     return session;
   }
 
-  connect[Symbol.for("nodejs.util.promisify.custom")] = (authority, options) =>
+  const connectPromise = (authority, options) =>
     new Promise((resolve, reject) => {
       const session = connect(authority, options, () => {
         session.removeListener("error", reject);
@@ -54,5 +54,7 @@
       });
       session.once("error", reject);
     });
+  Object.defineProperty(connectPromise, "name", { value: "connect" });
+  connect[Symbol.for("nodejs.util.promisify.custom")] = connectPromise;
   http2.connect = connect;
 });

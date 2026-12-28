@@ -243,6 +243,7 @@ pub async fn open<'js>(
     flags: Opt<Value<'js>>,
     mode: Opt<Value<'js>>,
 ) -> Result<FileHandle> {
+    let _event = crate::trace::request("open");
     prepare_open(&ctx, path, flags, mode)?.execute(ctx).await
 }
 
@@ -257,6 +258,7 @@ pub fn open_callback<'js>(
     // Callback open transfers ownership of a raw fd to the caller. A JS
     // FileHandle kept in this isolate would close it on GC even on opt-out.
     rquickjs::Promise::wrap_future(&ctx, async move {
+        let _event = crate::trace::request("open");
         let file = open
             .options
             .open(&open.path)

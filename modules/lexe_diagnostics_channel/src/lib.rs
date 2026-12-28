@@ -459,6 +459,11 @@ const FACTORY_JS: &str = r#"(function (setImportTrace) {
     tracingChannel,
     publish,
   };
+  // Only the private runtime state exposes the subscriptions. The public
+  // module API and weak registry must stay independent of snapshot lifetime.
+  Object.defineProperty(state, "snapshotSubscriptions", {
+    value: () => Array.from(activeChannels, ([name, channel]) => [name, channel._subscribers.slice()]),
+  });
   return state;
 })"#;
 

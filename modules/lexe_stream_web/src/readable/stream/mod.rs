@@ -226,16 +226,10 @@ impl<'js> ReadableStream<'js> {
     }
 
     // readonly attribute boolean locked;
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn locked(&self) -> bool {
         // Return ! IsReadableStreamLocked(this).
         self.is_readable_stream_locked()
-    }
-
-    // Internal property for checking if stream has been read from
-    #[qjs(get)]
-    fn disturbed(&self) -> bool {
-        self.disturbed
     }
 
     // Promise<undefined> cancel(optional any reason);

@@ -88,22 +88,22 @@ impl<'js> CryptoKey<'js> {
         ))
     }
 
-    #[qjs(get, rename = "type")]
+    #[qjs(get, enumerable, configurable, rename = "type")]
     pub fn get_type(&self) -> &str {
         self.kind.as_str()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn extractable(&self) -> bool {
         self.extractable
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
+    #[qjs(prop, configurable, rename = PredefinedAtom::SymbolToStringTag)]
+    pub fn to_string_tag() -> &'static str {
         stringify!(CryptoKey)
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn algorithm(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         if let Some(value) = self.algorithm_value.get() {
             return Ok(value.clone());
@@ -115,7 +115,7 @@ impl<'js> CryptoKey<'js> {
         Ok(self.algorithm_value.get_or_init(|| value).clone())
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn usages(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         if let Some(value) = self.usages_value.get() {
             return Ok(value.clone());

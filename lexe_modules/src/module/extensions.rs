@@ -385,10 +385,26 @@ fn read_js_source<'js>(ctx: Ctx<'js>, filename: String) -> Result<String> {
     Ok(source)
 }
 
+fn parse_json_module<'js>(ctx: &Ctx<'js>, path: &str, source: &str) -> Result<Value<'js>> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    json_parse(ctx, source).map_err(|err| {
+        if !err.is_exception() {
+            return err;
+        }
+        let thrown = ctx.catch();
+        if let Some(obj) = thrown.as_object() {
+            if let Ok(message) = obj.get::<_, String>("message") {
+                let _ = obj.set("message", format!("{path}: {message}"));
+            }
+        }
+        ctx.throw(thrown)
+    })
+}
+
 fn default_json_handler<'js>(ctx: Ctx<'js>, module: Object<'js>, filename: String) -> Result<()> {
     lexe_utils::permissions::ensure_fs_read(&ctx, &filename)?;
     let json = fs::read_to_string(&filename)?;
-    let parsed = json_parse(&ctx, json.strip_prefix('\u{feff}').unwrap_or(&json))?;
+    let parsed = parse_json_module(&ctx, &filename, &json)?;
     module.set("exports", parsed)?;
     Ok(())
 }
@@ -559,10 +575,11 @@ pub fn load_via_extensions<'js>(
     super::file_loaded(&import_name);
     let load = || -> Result<()> {
         let Some((format, source)) = replacement else {
-            return call_extension_handler(&ctx, &record, &import_name);
+            let load: Function = record.get("load")?;
+            return load.call((This(record.clone()), import_name.as_ref()));
         };
         match format.as_deref() {
-            Some("json") => record.set("exports", json_parse(&ctx, source)?),
+            Some("json") => record.set("exports", parse_json_module(&ctx, &import_name, &source)?),
             Some("module" | "module-typescript") => {
                 let source = if format.as_deref() == Some("module-typescript") {
                     strip_file(&ctx, &import_name, &source)?

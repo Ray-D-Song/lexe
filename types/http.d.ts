@@ -14,7 +14,46 @@ declare module "http" {
     keepAliveTimeout?: number;
   }
 
+  export interface RequestOptions {
+    protocol?: string;
+    host?: string;
+    hostname?: string;
+    port?: number | string;
+    method?: string;
+    path?: string;
+    headers?: Record<string, string | string[] | number | undefined>;
+    socketPath?: string;
+    signal?: AbortSignal;
+    timeout?: number;
+  }
+  type RequestInput = string | URL | RequestOptions;
+  type ResponseListener = (response: IncomingMessage) => void;
+
+  export class ClientRequest extends EventEmitter {
+    constructor(input: RequestInput, listener?: ResponseListener);
+    constructor(input: string | URL, options: RequestOptions, listener?: ResponseListener);
+    readonly destroyed: boolean;
+    readonly headersSent: boolean;
+    method: string;
+    path: string;
+    setHeader(name: string, value: string | string[] | number): this;
+    getHeader(name: string): string | string[] | number | undefined;
+    removeHeader(name: string): void;
+    write(chunk: string | Uint8Array, callback?: (err?: Error | null) => void): boolean;
+    end(chunk?: string | Uint8Array, callback?: () => void): this;
+    end(callback: () => void): this;
+    setTimeout(ms: number, callback?: () => void): this;
+    abort(): void;
+    destroy(error?: Error): this;
+  }
+  export function request(input: RequestInput, listener?: ResponseListener): ClientRequest;
+  export function request(input: string | URL, options: RequestOptions, listener?: ResponseListener): ClientRequest;
+  export function get(input: RequestInput, listener?: ResponseListener): ClientRequest;
+  export function get(input: string | URL, options: RequestOptions, listener?: ResponseListener): ClientRequest;
+
   export class IncomingMessage extends EventEmitter {
+    statusCode?: number;
+    statusMessage?: string;
     method: string;
     url: string;
     httpVersion: "1.1";
@@ -77,4 +116,8 @@ declare module "http" {
   export function validateHeaderValue(name: string, value: string): void;
 }
 
-declare module "node:http" { export * from "http"; }
+declare module "node:http" {
+  export * from "http";
+  import * as http from "http";
+  export default http;
+}

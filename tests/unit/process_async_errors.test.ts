@@ -11,6 +11,12 @@ function run(source: string, code = 0, args: string[] = []) {
   return child;
 }
 
+it("inspects thrown objects without calling toString or printing primitive hints", () => {
+  const source = "throw { toString() { throw this; } };";
+  const { stderr } = run(source, 1);
+  assert.equal(stderr, `[eval]:1\n${source}\n^\n\n{ toString: [Function: toString] }\n\nNode.js ${process.version}\n`);
+});
+
 it("preserves a throwing microtask's single hook pair and reports errors thrown at exit", () => {
   const child = run(`
     const hooks = require("node:async_hooks");
@@ -105,15 +111,17 @@ it("delivers tick arguments and warnings after array prototype methods have chan
   const child = run(`
     const iterator = Array.prototype[Symbol.iterator];
     const includes = Array.prototype.includes;
+    const pop = Array.prototype.pop;
     let warned = false;
     process.once("warning", () => { warned = true; });
     process.emitWarning("tick");
     process.nextTick((a, b) => {
       Array.prototype[Symbol.iterator] = iterator;
       Array.prototype.includes = includes;
+      Array.prototype.pop = pop;
       console.log(a + b, warned);
     }, 2, 3);
-    Array.prototype[Symbol.iterator] = Array.prototype.includes = undefined;
+    Array.prototype[Symbol.iterator] = Array.prototype.includes = Array.prototype.pop = undefined;
   `);
   assert.equal(child.stdout.trim(), "5 true");
 });

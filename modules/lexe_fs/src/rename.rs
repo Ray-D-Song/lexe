@@ -23,6 +23,7 @@ fn paths<'js>(ctx: &Ctx<'js>, old: Value<'js>, new: Value<'js>) -> Result<(PathB
 }
 
 async fn run(ctx: Ctx<'_>, (from, to): (PathBuf, PathBuf)) -> Result<()> {
+    let _event = crate::trace::request("rename");
     tokio::fs::rename(&from, &to).await.or_throw_msg(
         &ctx,
         &rename_error(&from.to_string_lossy(), &to.to_string_lossy()),
@@ -44,6 +45,7 @@ pub fn rename_callback<'js>(
 }
 
 pub fn rename_sync<'js>(ctx: Ctx<'js>, old: Value<'js>, new: Value<'js>) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.rename");
     let (from, to) = paths(&ctx, old, new)?;
     std::fs::rename(&from, &to).or_throw_msg(
         &ctx,

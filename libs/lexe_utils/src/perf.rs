@@ -107,6 +107,9 @@ struct PerfRuntimeState {
 
     observer_mask: AtomicU32,
     gc_start_ns: AtomicU64,
+    profiling_gc: AtomicBool,
+    before_gc: AtomicUsize,
+    gc_profiles: Mutex<Vec<std::sync::Weak<Mutex<Vec<Collection>>>>>,
     has_pending_gc: AtomicBool,
     pending_gc: Mutex<Vec<GcEvent>>,
 
@@ -132,6 +135,9 @@ impl PerfRuntimeState {
             events_waiting: AtomicU64::new(0),
             observer_mask: AtomicU32::new(0),
             gc_start_ns: AtomicU64::new(0),
+            profiling_gc: AtomicBool::new(false),
+            before_gc: AtomicUsize::new(0),
+            gc_profiles: Mutex::new(Vec::new()),
             has_pending_gc: AtomicBool::new(false),
             pending_gc: Mutex::new(Vec::new()),
             eld_active_count: AtomicUsize::new(0),
@@ -205,20 +211,21 @@ pub fn mark_loop_start_once(rt: RtKey) {
     let state = state_for(rt);
     if state.loop_start_ns.load(Ordering::Acquire) == UNSET_TIMESTAMP {
         let now = time::monotonic_elapsed_nanos();
-        let _ = state.loop_start_ns.compare_exchange(
-            UNSET_TIMESTAMP,
-            now,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        if state
+            .loop_start_ns
+            .compare_exchange(UNSET_TIMESTAMP, now, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            crate::trace_events::milestone("loopStart", now as f64 / 1e6);
+        }
     }
 }
 
 pub fn mark_loop_exit(rt: RtKey) {
     let state = state_for(rt);
-    state
-        .loop_exit_ns
-        .store(time::monotonic_elapsed_nanos(), Ordering::Release);
+    let now = time::monotonic_elapsed_nanos();
+    state.loop_exit_ns.store(now, Ordering::Release);
+    crate::trace_events::milestone("loopExit", now as f64 / 1e6);
 }
 
 /// RAII guard attributing synchronous JS/callback execution to `active`.
@@ -307,8 +314,18 @@ fn active_ns(state: &PerfRuntimeState) -> u64 {
 
 pub fn event_loop_utilization_ms(rt: RtKey) -> (f64, f64) {
     let state = state_for(rt);
-    let idle_ns = state.cumulative_idle_ns.load(Ordering::Acquire);
-    (idle_ns as f64 / 1e6, active_ns(&state) as f64 / 1e6)
+    let start = state.loop_start_ns.load(Ordering::Acquire);
+    if start == UNSET_TIMESTAMP {
+        return (0.0, 0.0);
+    }
+    // The initial script runs before the loop starts. Overhead between
+    // turns is active time, even when no JS callback is on the stack.
+    let elapsed = time::monotonic_elapsed_nanos().saturating_sub(start);
+    let idle = state
+        .cumulative_idle_ns
+        .load(Ordering::Acquire)
+        .min(elapsed);
+    (idle as f64 / 1e6, (elapsed - idle) as f64 / 1e6)
 }
 
 pub fn node_timing_snapshot(rt: RtKey) -> NodeTimingSnapshot {
@@ -338,6 +355,26 @@ pub fn has_observers(rt: RtKey, kind: PerfEntryKind) -> bool {
     (state.observer_mask.load(Ordering::Acquire) & (kind as u32)) != 0
 }
 
+pub struct Collection {
+    pub before: usize,
+    pub after: usize,
+    pub elapsed_ns: u64,
+}
+
+pub type CollectionProfile = Arc<Mutex<Vec<Collection>>>;
+
+/// The recorder owns its samples. Dropping a JS profiler always detaches it,
+/// including when an isolate exits without an explicit stop().
+pub fn start_gc_profile(ctx: &Ctx<'_>) -> CollectionProfile {
+    let state = state_for(rt_key_for_ctx(ctx));
+    let samples = Arc::new(Mutex::new(Vec::new()));
+    let mut profiles = state.gc_profiles.lock().unwrap();
+    profiles.retain(|p| p.strong_count() > 0);
+    profiles.push(Arc::downgrade(&samples));
+    state.profiling_gc.store(true, Ordering::Release);
+    samples
+}
+
 unsafe extern "C" fn gc_hook_trampoline(
     rt: *mut qjs::JSRuntime,
     phase: core::ffi::c_int,
@@ -346,12 +383,19 @@ unsafe extern "C" fn gc_hook_trampoline(
 ) {
     let rt_key = rt as RtKey;
     let state = state_for(rt_key);
-    if (state.observer_mask.load(Ordering::Acquire) & (PerfEntryKind::Gc as u32)) == 0 {
+    let observing = state.observer_mask.load(Ordering::Acquire) & (PerfEntryKind::Gc as u32) != 0;
+    let profiling = state.profiling_gc.load(Ordering::Acquire);
+    if !observing && !profiling {
         return;
     }
 
     let now_ns = time::monotonic_elapsed_nanos();
     if phase == 0 {
+        if profiling {
+            state
+                .before_gc
+                .store(qjs::JS_GetCurrentMallocSize(rt) as usize, Ordering::Relaxed);
+        }
         state.gc_start_ns.store(now_ns, Ordering::Release);
         return;
     }
@@ -359,6 +403,33 @@ unsafe extern "C" fn gc_hook_trampoline(
     let start_ns = state.gc_start_ns.swap(0, Ordering::AcqRel);
     let effective_start = if start_ns == 0 { now_ns } else { start_ns };
     let duration_ns = now_ns.saturating_sub(effective_start);
+    if profiling {
+        // O(1) allocator counters only. Do not re-enter JS or walk the heap
+        // from inside its own cycle collector.
+        let before = state.before_gc.load(Ordering::Relaxed);
+        let after = qjs::JS_GetCurrentMallocSize(rt) as usize;
+        if let Ok(mut profiles) = state.gc_profiles.lock() {
+            profiles.retain(|p| {
+                let Some(samples) = p.upgrade() else {
+                    return false;
+                };
+                if let Ok(mut events) = samples.lock() {
+                    events.push(Collection {
+                        before,
+                        after,
+                        elapsed_ns: duration_ns,
+                    });
+                }
+                true
+            });
+            state
+                .profiling_gc
+                .store(!profiles.is_empty(), Ordering::Release);
+        }
+    }
+    if !observing {
+        return;
+    }
 
     if let Ok(mut pending) = state.pending_gc.lock() {
         // Bound buffer size under heavy GC storms without observer polling.

@@ -12,10 +12,17 @@ function result(type: string) {
   return type === "test:pass" || type === "test:fail";
 }
 
+function failureText(data: Event["data"]) {
+  const error = data.details.error;
+  return "✖ " + data.name + "\n" + (error?.stack ?? error?.message ?? "") + "\n";
+}
+
 export async function* dot(source: Source) {
   let column = 0;
+  const failures: string[] = [];
   for await (const { type, data } of source) {
     if (!result(type) || data.details.type === "suite") continue;
+    if (type === "test:fail" && !data.todo) failures.push(failureText(data));
     yield data.skip ? "-" : data.todo ? "X" : type === "test:pass" ? "." : "X";
     if (++column === 80) {
       yield "\n";
@@ -23,6 +30,7 @@ export async function* dot(source: Source) {
     }
   }
   if (column) yield "\n";
+  if (failures.length) yield "Failed tests:\n" + failures.join("\n");
 }
 
 export async function* tap(source: Source) {
@@ -39,7 +47,15 @@ export async function* tap(source: Source) {
       yield `${prefix}${type === "test:fail" ? "not " : ""}ok ${data.testNumber} - ${name}${directive}\n`;
       const details = data.details;
       const lines = ["---", "duration_ms: " + details.duration_ms];
-      if (details.error) lines.push("error: " + JSON.stringify(details.error.message));
+      if (details.error) {
+        const quote = (value: string) => "'" + value.replaceAll("'", "''").replaceAll("\n", "\\n") + "'";
+        lines.push("error: " + quote(details.error.message), "code: " + quote(details.error.code));
+        const frames = details.error.stack?.split("\n").filter((line: string) => /^\s+at /.test(line));
+        if (frames?.length) {
+          lines.push("stack: |-");
+          for (const frame of frames) lines.push("  " + frame.trim().slice(3));
+        }
+      }
       lines.push("...");
       yield lines.map((line) => prefix + "  " + line + "\n").join("");
     } else if (type === "test:plan") yield prefix + "1.." + data.count + "\n";
@@ -53,42 +69,44 @@ export async function* tap(source: Source) {
   }
 }
 
-function specLine({ type, data }: Event) {
-  if (type === "test:stdout" || type === "test:stderr") return data.message;
-  if (type === "test:diagnostic" && !data.summary) return indent(data) + "ℹ " + data.message + "\n";
-  if (type === "test:summary") {
-    const c = data.counts;
-    return [
-      "tests " + c.tests,
-      "suites " + c.suites,
-      "pass " + c.passed,
-      "fail " + c.failed,
-      "cancelled " + c.cancelled,
-      "skipped " + c.skipped,
-      "todo " + c.todo,
-      "duration_ms " + data.duration_ms,
-    ]
-      .map((line) => "ℹ " + line + "\n")
-      .join("");
-  }
-  if (result(type)) {
-    const icon = data.skip || data.todo ? "﹣" : type === "test:pass" ? "✔" : "✖";
-    const error = data.details.error;
-    return (
-      indent(data) +
-      icon +
-      " " +
-      data.name +
-      " (" +
-      data.details.duration_ms +
-      "ms)\n" +
-      (error ? (error.stack ?? error.message) + "\n" : "")
-    );
-  }
+function specFormatter() {
+  const failures: string[] = [];
+  let pending: Event["data"] | undefined;
+  return ({ type, data }: Event) => {
+    if (type === "test:stdout" || type === "test:stderr") return data.message;
+    if (type === "test:diagnostic" && !data.summary) return indent(data) + "ℹ " + data.message + "\n";
+    if (type === "test:summary" && !data.file) {
+      const c = data.counts;
+      const totals = [
+        "tests " + c.tests,
+        "suites " + c.suites,
+        "pass " + c.passed,
+        "fail " + c.failed,
+        "cancelled " + c.cancelled,
+        "skipped " + c.skipped,
+        "todo " + c.todo,
+        "duration_ms " + data.duration_ms,
+      ]
+        .map((line) => "ℹ " + line + "\n")
+        .join("");
+      return totals + (failures.length ? "\n✖ failing tests:\n\n" + failures.join("\n") : "");
+    }
+    if (type === "test:start") {
+      const parent = pending;
+      pending = data;
+      if (parent && data.nesting > parent.nesting) return indent(parent) + "▶ " + parent.name + "\n";
+    } else if (result(type)) {
+      pending = undefined;
+      const icon = data.skip || data.todo ? "﹣" : type === "test:pass" ? "✔" : "✖";
+      if (icon === "✖" && data.details.error?.failureType !== "subtestsFailed") failures.push(failureText(data));
+      return indent(data) + icon + " " + data.name + " (" + data.details.duration_ms + "ms)\n";
+    }
+  };
 }
 
 // compose() accepts either a transform instance or an iterable transform.
 export function spec(source?: Source) {
+  const specLine = specFormatter();
   if (source)
     return (async function* () {
       for await (const event of source) {
@@ -123,15 +141,37 @@ export async function* junit(source: Source) {
   yield "</testsuite>\n</testsuites>\n";
 }
 
-export async function* lcov(source: Source) {
-  for await (const { type, data } of source) {
-    if (type !== "test:coverage") continue;
-    for (const file of data.summary.files) {
-      yield "TN:\nSF:" + file.path + "\n";
-      for (const line of file.lines) yield `DA:${line.line},${line.count}\n`;
-      yield `LF:${file.totalLineCount}\nLH:${file.coveredLineCount}\nend_of_record\n`;
-    }
+function coverageRecord({ type, data }: Event) {
+  if (type !== "test:coverage") return "";
+  const lines: string[] = [];
+  for (const file of data.summary.files) {
+    lines.push("TN:", "SF:" + file.path);
+    for (const line of file.lines) lines.push(`DA:${line.line},${line.count}`);
+    lines.push(`LF:${file.totalLineCount}`, `LH:${file.coveredLineCount}`, "end_of_record");
   }
+  return lines.length ? lines.join("\n") + "\n" : "";
 }
 
-export default { dot, tap, spec, junit, lcov };
+export function lcov(source?: Source) {
+  if (source)
+    return (async function* () {
+      for await (const event of source) {
+        const record = coverageRecord(event);
+        if (record) yield record;
+      }
+    })();
+  return new Transform({
+    writableObjectMode: true,
+    transform(event: Event, _encoding, callback) {
+      callback(null, coverageRecord(event));
+    },
+  });
+}
+
+export default Object.defineProperties({}, {
+  dot: { configurable: true, enumerable: true, get: () => dot },
+  tap: { configurable: true, enumerable: true, get: () => tap },
+  junit: { configurable: true, enumerable: true, get: () => junit },
+  spec: { configurable: true, enumerable: true, value: spec },
+  lcov: { configurable: true, enumerable: true, value: lcov },
+});

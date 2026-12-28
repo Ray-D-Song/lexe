@@ -46,8 +46,9 @@
         // The socket emits its own `close`; Duplex must not add one.
         emitClose: false,
         autoDestroy: true,
-        // Decode once, before queuing a pending connect or counting bytes.
-        decodeStrings: true,
+        // Writable queues strings in their original encoding. Convert at the
+        // transport boundary, including writes batched while corked.
+        decodeStrings: false,
       };
       if (typeof opts.highWaterMark === "number") {
         superOpts.highWaterMark = opts.highWaterMark;
@@ -84,9 +85,9 @@
       this._bindAbortSignal(opts.signal);
 
       this.connecting = false;
-      this.pending = !opts.handle && opts.fd === undefined;
+      this._pending = !opts.handle && opts.fd === undefined;
       this.allowHalfOpen = opts.allowHalfOpen === true;
-      this.bytesRead = 0;
+      this._bytesRead = 0;
       this._bytesFlushed = 0;
       const onread = opts.onread;
       if (
@@ -128,17 +129,35 @@
       }
       if (opts.handle && opts.readable !== false) this._handle.readStart?.();
       this.on("end", () => {
-        if (!this.allowHalfOpen) this._peerEnded = true;
+        if (!this.allowHalfOpen) this._onReadableStreamEnd();
       });
     }
 
+    function writeAfterFIN(chunk, encoding, callback) {
+      if (!this.writableEnded) return Duplex.prototype.write.call(this, chunk, encoding, callback);
+      const cb = typeof encoding === "function" ? encoding : callback;
+      const err = coded(Error, "EPIPE", "This socket has been ended by the other party");
+      if (typeof cb === "function") process.nextTick(cb, err);
+      this.destroy(err);
+      return false;
+    }
+
+    function bytes(chunk, encoding) {
+      if (typeof chunk !== "string") return chunk;
+      if (encoding === "buffer")
+        throw coded(TypeError, "ERR_INVALID_ARG_TYPE", "Second argument must be a buffer");
+      return Buffer.from(chunk, encoding);
+    }
+
     class SocketMethods extends Duplex {
-      emit(event, ...args) {
+      // Only native events represent a transport state transition. An
+      // application may emit its own events with the same names.
+      _onSocketEvent(event, ...args) {
         if (event === "close") {
           const hadError = args[0];
           this._removeAbortListener?.();
           this._closeEmitted = true;
-          this.pending = true;
+          this._pending = true;
           this.connecting = false;
           this._clearTimeout();
           if (hadError && !this.destroyed) {
@@ -151,7 +170,7 @@
         } else if (event === "connect") {
           this._hadSocketError = false;
           this.connecting = false;
-          this.pending = false;
+          this._pending = false;
           if (this.isPaused() && !this.listenerCount("readable") && this._handle?.pauseReading) {
             this._handle.pauseReading();
             this._handle.unref();
@@ -165,21 +184,21 @@
           if (event === "lookup" && state.lookup) {
             const request = state.lookup;
             state.lookup = null;
-            return complete(request, super.emit, this, event, ...args);
+            return complete(request, this.emit, this, event, ...args);
           }
           if (event === "connect" && state.connect) {
             const request = state.connect;
             state.connect = null;
-            return complete(request, super.emit, this, event, ...args);
+            return complete(request, this.emit, this, event, ...args);
           }
           if (event === "close") {
             resources.delete(this);
             state.lookup?.emitDestroy();
             state.connect?.emitDestroy();
-            return complete(state.socket, super.emit, this, event, ...args);
+            return complete(state.socket, this.emit, this, event, ...args);
           }
         }
-        return super.emit(event, ...args);
+        return this.emit(event, ...args);
       }
       get [Symbol.for("lexe.net.asyncId")]() {
         return resources.get(this)?.socket?.asyncId();
@@ -193,7 +212,7 @@
         if (seq !== undefined) this.server?.[Symbol.for("lexe.ipc.track")]?.(peer, seq);
         this._handle?.releaseForTransfer?.();
         this._handle = null;
-        this.pending = true;
+        this._pending = true;
         this.readable = this.writable = false;
       }
 
@@ -229,7 +248,9 @@
         }
       }
 
-      push(chunk, encoding) {
+      // Count native reads once. User calls to Readable.push() can add
+      // buffered data but never constitute network traffic.
+      _onSocketData(chunk, encoding) {
         const socket = resources.get(this)?.socket;
         if (socket) return socket.runInAsyncScope(this._pushData, this, chunk, encoding);
         return this._pushData(chunk, encoding);
@@ -237,9 +258,7 @@
 
       _pushData(chunk, encoding) {
         if (chunk !== null && chunk !== undefined && chunk.length > 0) {
-          if (this.secureConnecting === undefined) {
-            this.bytesRead += chunk.length;
-          }
+          this._bytesRead += chunk.length;
           this._resetTimeout();
           if (this._readCallback && this._readView) {
             const view = this._readView;
@@ -249,7 +268,7 @@
             return !this.isPaused();
           }
         }
-        return super.push(chunk, encoding);
+        return this.push(chunk, encoding);
       }
 
       // --- Duplex read hooks ------------------------------------------------
@@ -257,6 +276,29 @@
       // tells the handle "the consumer drained, carry on". Returning from a
       // paused loop happens through `resumeReading`, which wakes the native
       // reader without pulling bytes through a second buffer.
+
+      // onread delivers directly into a caller-owned buffer, bypassing
+      // Readable's queue. A subsequent read must wake a parked transport
+      // even if the stream is still marked as reading.
+      read(size) {
+        if (this._readCallback && !this.connecting && !this.destroyed) this._handle?.resumeReading?.();
+        return super.read(size);
+      }
+
+      pause() {
+        if (this._readCallback && !this.connecting && !this.destroyed) this._handle?.pauseReading?.();
+        return super.pause();
+      }
+
+      resume() {
+        if (this._readCallback && !this.connecting && !this.destroyed) this._handle?.resumeReading?.();
+        return super.resume();
+      }
+
+      end(data, encoding, callback) {
+        super.end(data, encoding, callback);
+        return this;
+      }
 
       _read(size) {
         const handle = this._handle;
@@ -267,26 +309,26 @@
         if (typeof handle.resumeReading === "function") handle.resumeReading();
       }
 
-      write(chunk, encoding, callback) {
-        if (encoding === "buffer" && typeof chunk === "string")
-          throw coded(TypeError, "ERR_INVALID_ARG_TYPE", "Second argument must be a buffer");
-        if (chunk !== null && typeof chunk !== "string" && !ArrayBuffer.isView(chunk))
-          throw invalidType("chunk", "of type string or an instance of Buffer, TypedArray, or DataView", chunk);
-        if (this._peerEnded && this.writableEnded) {
-          const cb = typeof encoding === "function" ? encoding : callback;
-          const err = coded(Error, "EPIPE", "This socket has been ended by the other party");
-          if (typeof cb === "function") process.nextTick(cb, err);
-          if (!this.destroyed) this.destroy(err);
-          return false;
-        }
-        return super.write(chunk, encoding, callback);
+      _onReadableStreamEnd() {
+        this.write = writeAfterFIN;
       }
 
       _writev(entries, callback) {
-        this._write(Buffer.concat(entries.map((entry) => entry.chunk)), "buffer", callback);
+        const chunks = entries.map(({ chunk, encoding }) => bytes(chunk, encoding));
+        this._write(Buffer.concat(chunks), "buffer", callback);
       }
 
       _write(chunk, encoding, callback) {
+        const data = bytes(chunk, encoding);
+        this._writingBytes = data.length;
+        this._writeBytes(data, (err) => {
+          this._writingBytes = 0;
+          if (!err) this._bytesFlushed += data.length;
+          callback(err);
+        });
+      }
+
+      _writeBytes(chunk, callback) {
         if (this._stdioFd !== undefined) {
           try {
             const { writeSync } = require("node:fs");
@@ -296,7 +338,6 @@
               if (!sent) throw coded(Error, "EIO", "write EIO");
               offset += sent;
             }
-            this._bytesFlushed += offset;
           } catch (error) {
             callback(error);
             return;
@@ -319,7 +360,7 @@
           return;
         }
         if (!handle.transportAttached) {
-          this._pendingWrite = { chunk, encoding, callback };
+          this._pendingWrite = { chunk, callback };
           return;
         }
         const bytes = chunk.length;
@@ -327,7 +368,6 @@
         if (this._readableState.ended && !this._unref) handle.ref?.();
         this._resetTimeout();
         const onWriteDone = (err) => {
-          if (!err) this._bytesFlushed += bytes;
           this._resetTimeout();
           callback(err);
           if (this._readableState.ended && !this.writableLength && !this.writableEnded) handle.unref?.();
@@ -363,11 +403,11 @@
           if (this._pendingWrite) this.once("connect", this._onWritesReady);
           return;
         }
-        this.pending = false;
+        this._pending = false;
         const pending = this._pendingWrite;
         if (!pending) return;
         this._pendingWrite = null;
-        this._write(pending.chunk, pending.encoding, pending.callback);
+        this._writeBytes(pending.chunk, pending.callback);
       }
 
       _final(callback) {
@@ -417,7 +457,7 @@
         if (!this._closeEmitted) {
           this._closeEmitted = true;
           const failed = !!err || !!this._hadSocketError;
-          const close = () => this.emit("close", failed);
+          const close = () => this._onSocketEvent("close", failed);
           if (this._tlsTransferred) process.nextTick(() => setImmediate(close));
           else process.nextTick(close);
         }
@@ -434,7 +474,9 @@
 
       _onEof() {
         if (this._readableState?.ended) return;
-        this.push(null);
+        // EOF is a native read completion too. Deliver it inside the same
+        // TCPWRAP, PIPEWRAP or TLSWRAP scope as the preceding payloads.
+        this._onSocketData(null);
         // Flush an empty stream without forcing a paused consumer into
         // flowing mode. Buffered bytes belong to the next read or resume.
         if (!this.readableLength) this.read(0);
@@ -454,7 +496,7 @@
         const close = () => {
           if (this._closeEmitted || this._handle !== handle) return;
           this._closeEmitted = true;
-          this.emit("close", !!hadError);
+          this._onSocketEvent("close", !!hadError);
         };
         // The transport may already be gone while push(null) and _final
         // still have end/finish queued. An explicit destroy can preempt
@@ -510,6 +552,11 @@
       }
 
       connect(...args) {
+        if (this.write === writeAfterFIN) delete this.write;
+        return this._connect(...args);
+      }
+
+      _connect(...args) {
         const [input, cb] = args[0]?.[normalizedArgsSymbol] ? args[0] : normalizeArgs(args);
         const opts = { ...input };
         if (opts.path == null) {
@@ -563,10 +610,10 @@
           this._undestroy();
           this._handle = this._makeHandle({ allowHalfOpen: this.allowHalfOpen });
           this._handle.setOwner(this);
-          this._closeEmitted = this._peerEnded = false;
+          this._closeEmitted = false;
           this._noDelay = this._keepAlive = false;
-          this.bytesRead = this._bytesFlushed = 0;
-          this.pending = true;
+          this._bytesRead = this._bytesFlushed = 0;
+          this._pending = true;
         }
         if (!this._removeAbortListener) this._bindAbortSignal(opts.signal);
         if (opts.signal?.aborted) return this;
@@ -696,24 +743,28 @@
         return this;
       }
 
-      destroy(error) {
-        // Route through `Duplex.destroy` so `destroyed` flips and `_destroy`
-        // tears the handle down; calling `_destroy` directly skipped both.
-        return super.destroy(error);
+      get pending() {
+        // Lexe allocates the native handle before a transport is attached.
+        return !this._handle || this.connecting || this._pending;
       }
-
+      get bytesRead() {
+        return this._bytesRead || 0;
+      }
       get bytesWritten() {
-        // Writable includes the in-flight chunk, queued writes and corked data.
-        return this._bytesFlushed === undefined ? undefined : this._bytesFlushed + this.writableLength;
+        if (this._bytesFlushed === undefined) return undefined;
+        let total = this._bytesFlushed + (this._writingBytes || 0);
+        for (const { chunk, encoding } of this.writableBuffer) {
+          total += typeof chunk === "string" ? Buffer.byteLength(chunk, encoding) : chunk.length;
+        }
+        return total;
       }
       get bufferSize() {
+        // A native buffer exists from connect/adoption until teardown.
+        // TLS creates its transport in the constructor.
+        if (this.destroyed || this._closeEmitted || (this._pending && !this.connecting && !this.encrypted)) {
+          return undefined;
+        }
         return this.writableLength;
-      }
-      get blockList() {
-        return this._handle?.blockList;
-      }
-      set blockList(list) {
-        this._handle.blockList = list;
       }
       get readyState() {
         if (this.connecting) return "opening";
@@ -738,18 +789,24 @@
       get remoteFamily() {
         return this._handle ? this._handle.remoteFamily : undefined;
       }
-      get autoSelectFamilyAttemptedAddresses() {
-        const attempts = this._handle?.autoSelectFamilyAttemptedAddresses;
-        return attempts?.length ? attempts : undefined;
-      }
-      get destroyed() {
-        return !!this._readableState?.destroyed && !!this._writableState?.destroyed;
-      }
     }
 
     Object.setPrototypeOf(Socket, Duplex);
     Socket.prototype = SocketMethods.prototype;
     Object.defineProperty(Socket.prototype, "constructor", { value: Socket, writable: true, configurable: true });
+    for (const key of [
+      "address", "connect", "destroySoon", "end", "pause", "read", "ref", "resetAndDestroy",
+      "resume", "setKeepAlive", "setNoDelay", "setTimeout", "unref",
+    ]) Object.defineProperty(Socket.prototype, key, { enumerable: true });
+    for (const key of [
+      "bytesRead", "bytesWritten", "localAddress", "localFamily", "localPort", "remoteAddress",
+      "remoteFamily", "remotePort", "readyState", "bufferSize",
+    ]) {
+      Object.defineProperty(Socket.prototype, key, {
+        configurable: false,
+        enumerable: key !== "bufferSize" && key !== "readyState",
+      });
+    }
     return Socket;
   }
 

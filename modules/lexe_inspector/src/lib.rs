@@ -1,138 +1,107 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-//! In-process memory profiling plus discovery of an opt-in CLI endpoint.
-//! Session remains local and supports a subset of the HeapProfiler domain.
+//! Process-local sessions plus the optional loopback transport installed by
+//! the CLI. Embedders can use the profiling API without a TCP listener.
 
-use lexe_utils::module::{export_default, ModuleInfo};
+use lexe_utils::module::{export_object, ModuleInfo};
 use rquickjs::{
     module::{Declarations, Exports, ModuleDef},
     prelude::Func,
-    Ctx, Function, IntoJs, Result, Value,
+    Ctx, Exception, Function, Object, Result,
 };
 
-#[derive(rquickjs::JsLifetime)]
-struct Endpoint(String);
-
-pub fn set_url(ctx: &Ctx<'_>, endpoint: String) {
-    let _ = ctx.store_userdata(Endpoint(endpoint));
+/// Runtime-provided transport. No JS references or strong VM handles may
+/// be kept here, including while waiting for a client to attach.
+pub trait Transport {
+    fn url(&self) -> Option<String>;
+    fn open(&self, ctx: &Ctx<'_>, port: u16) -> std::result::Result<(), String>;
+    fn close(&self);
+    fn wait_for_debugger(&self, ctx: &Ctx<'_>) -> bool;
+    fn publish(&self, runtime: bool, event: String);
 }
 
-fn url<'js>(ctx: Ctx<'js>) -> Result<Value<'js>> {
+struct Endpoint(Box<dyn Transport>);
+
+// Implementations are 'static and do not contain lifetime-bound JS values.
+unsafe impl<'js> rquickjs::JsLifetime<'js> for Endpoint {
+    type Changed<'to> = Self;
+}
+
+pub fn install(ctx: &Ctx<'_>, transport: impl Transport + 'static) -> Result<()> {
+    ctx.store_userdata(Endpoint(Box::new(transport)))
+        .map_err(|_| Exception::throw_message(ctx, "Cannot install inspector transport"))?;
+    Ok(())
+}
+
+fn url(ctx: Ctx<'_>) -> Option<String> {
     ctx.userdata::<Endpoint>()
-        .map(|s| s.0.clone())
-        .into_js(&ctx)
+        .and_then(|endpoint| endpoint.0.url())
 }
 
-const SESSION_JS: &str = r#"(function () {
-  let Base = class {};
-  try {
-    const events = require("node:events");
-    if (events && typeof events.EventEmitter === "function") {
-      Base = events.EventEmitter;
-    }
-  } catch {}
-  class Session extends Base {
-    #connected = false;
-    #sampling = false;
+fn open(ctx: Ctx<'_>, port: u16) -> Result<()> {
+    let Some(endpoint) = ctx.userdata::<Endpoint>() else {
+        return Err(lexe_utils::error::with_code(
+            &ctx,
+            Exception::throw_message(&ctx, "No inspector transport available"),
+            "ERR_INSPECTOR_NOT_AVAILABLE",
+        ));
+    };
+    endpoint
+        .0
+        .open(&ctx, port)
+        .map_err(|message| Exception::throw_message(&ctx, &message))
+}
 
-    connect() {
-      this.#connected = true;
+fn close(ctx: Ctx<'_>) {
+    if let Some(endpoint) = ctx.userdata::<Endpoint>() {
+        endpoint.0.close();
     }
+}
 
-    connectToMainThread() {
-      const error = new Error("Cross-thread Inspector sessions are not available");
-      error.code = "ERR_INSPECTOR_NOT_AVAILABLE";
-      throw error;
-    }
+fn wait_for_debugger(ctx: Ctx<'_>) -> bool {
+    ctx.userdata::<Endpoint>()
+        .is_some_and(|endpoint| endpoint.0.wait_for_debugger(&ctx))
+}
 
-    disconnect() {
-      if (this.#sampling) {
-        try { require("lexe:diagnostics").stopHeapSampling(); } catch {}
-        this.#sampling = false;
-      }
-      this.#connected = false;
+fn publish(ctx: Ctx<'_>, runtime: bool, event: String) {
+    if let Some(endpoint) = ctx.userdata::<Endpoint>() {
+        endpoint.0.publish(runtime, event);
     }
+}
 
-    post(method, params, callback) {
-      if (typeof params === "function") { callback = params; params = undefined; }
-      const run = async () => {
-        if (!this.#connected) {
-          const error = new Error("Session is not connected");
-          error.code = "ERR_INSPECTOR_NOT_CONNECTED";
-          throw error;
-        }
-        const supported = ["HeapProfiler.enable", "HeapProfiler.disable", "HeapProfiler.collectGarbage", "HeapProfiler.startSampling", "HeapProfiler.getSamplingProfile", "HeapProfiler.stopSampling", "HeapProfiler.takeHeapSnapshot"];
-        if (!supported.includes(method)) {
-          const error = new Error(`Inspector protocol is not available in Lexe (method: ${method})`);
-          error.code = "ERR_INSPECTOR_NOT_AVAILABLE";
-          throw error;
-        }
-        const diagnostics = require("lexe:diagnostics");
-        switch (method) {
-          case "HeapProfiler.enable": return {};
-          case "HeapProfiler.disable":
-            if (this.#sampling) { diagnostics.stopHeapSampling(); this.#sampling = false; }
-            return {};
-          case "HeapProfiler.collectGarbage": diagnostics.collectGarbage(); return {};
-          case "HeapProfiler.startSampling": diagnostics.startHeapSampling(params); this.#sampling = true; return {};
-          case "HeapProfiler.getSamplingProfile":
-            if (!this.#sampling) throw new Error("This session has no active heap sampling");
-            return { profile: diagnostics.getHeapSamplingProfile() };
-          case "HeapProfiler.stopSampling": {
-            if (!this.#sampling) throw new Error("This session has no active heap sampling");
-            const profile = diagnostics.stopHeapSampling(); this.#sampling = false;
-            return { profile };
-          }
-          case "HeapProfiler.takeHeapSnapshot": {
-            const stream = diagnostics.getHeapSnapshot();
-            stream.setEncoding("utf8");
-            await new Promise((resolve, reject) => {
-              stream.on("data", chunk => {
-                const message = { method: "HeapProfiler.addHeapSnapshotChunk", params: { chunk: chunk.toString("utf8") } };
-                this.emit("HeapProfiler.addHeapSnapshotChunk", message);
-                this.emit("inspectorNotification", message);
-              });
-              stream.once("end", resolve);
-              stream.once("error", reject);
-            });
-            return {};
-          }
-          default: {
-            const error = new Error(`Inspector protocol is not available in Lexe (method: ${method})`);
-            error.code = "ERR_INSPECTOR_NOT_AVAILABLE";
-            throw error;
-          }
-        }
-      };
-      const result = run();
-      if (typeof callback === "function") {
-        result.then(value => callback(null, value), error => callback(error));
-        return;
-      }
-      return result;
+fn declare_inspector(declare: &Declarations) -> Result<()> {
+    for key in [
+        "open",
+        "close",
+        "url",
+        "waitForDebugger",
+        "console",
+        "Session",
+        "Network",
+        "default",
+    ] {
+        declare.declare(key)?;
     }
-  }
-  return Session;
-})()"#;
+    Ok(())
+}
 
 pub struct InspectorModule;
 
 impl ModuleDef for InspectorModule {
     fn declare(declare: &Declarations) -> Result<()> {
-        declare.declare("url")?;
-        declare.declare("Session")?;
-        declare.declare("default")?;
-        Ok(())
+        declare_inspector(declare)
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-        let session_ctor: Function<'js> = ctx.eval(SESSION_JS)?;
-        export_default(ctx, exports, |default| {
-            default.set("url", Func::from(url))?;
-            default.set("Session", session_ctor)?;
-            Ok(())
-        })?;
-        Ok(())
+        let factory: Function = ctx.eval(include_str!("session.js"))?;
+        let module: Object = factory.call((
+            Func::from(open),
+            Func::from(close),
+            Func::from(url),
+            Func::from(wait_for_debugger),
+            Func::from(publish),
+        ))?;
+        export_object(exports, module)
     }
 }
 
@@ -159,29 +128,20 @@ const PROMISES_JS: &str = r#"(function () {
       return super.post(method, params);
     }
   }
-  return { Session, url: inspector.url };
+  Object.defineProperty(Session.prototype, "post", { enumerable: true });
+  return { ...inspector, Session };
 })()"#;
 
 pub struct InspectorPromisesModule;
 
 impl ModuleDef for InspectorPromisesModule {
     fn declare(declare: &Declarations) -> Result<()> {
-        declare.declare("url")?;
-        declare.declare("Session")?;
-        declare.declare("default")?;
-        Ok(())
+        declare_inspector(declare)
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-        let exports_obj: rquickjs::Object<'js> = ctx.eval(PROMISES_JS)?;
-        let url_fn: Value<'js> = exports_obj.get("url")?;
-        let session_ctor: Function<'js> = exports_obj.get("Session")?;
-        export_default(ctx, exports, |default| {
-            default.set("url", url_fn)?;
-            default.set("Session", session_ctor)?;
-            Ok(())
-        })?;
-        Ok(())
+        let module: Object = ctx.eval(PROMISES_JS)?;
+        export_object(exports, module)
     }
 }
 

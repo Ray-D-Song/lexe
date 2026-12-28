@@ -1549,6 +1549,14 @@
   }
 
   const { exec } = URLPattern.prototype;
+  for (const name of Object.getOwnPropertyNames(URLPattern.prototype)) {
+    if (name === "constructor") continue;
+    const prop = Object.getOwnPropertyDescriptor(URLPattern.prototype, name);
+    Object.defineProperty(URLPattern.prototype, name, {
+      enumerable: true,
+      configurable: !prop.get,
+    });
+  }
   const constructor = new Proxy(URLPattern, {
     apply() {
       throw makeCodedError("ERR_CONSTRUCT_CALL_REQUIRED", "Cannot call constructor without `new`");

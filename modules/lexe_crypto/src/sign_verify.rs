@@ -5,8 +5,7 @@
 
 use lexe_utils::result::ResultExt;
 use rquickjs::{
-    atom::PredefinedAtom, class::Trace, function::Opt, prelude::This, Class, Ctx, Exception,
-    JsLifetime, Result, Value,
+    class::Trace, function::Opt, prelude::This, Class, Ctx, Exception, JsLifetime, Result, Value,
 };
 
 use crate::{
@@ -44,11 +43,6 @@ impl Sign {
     #[qjs(constructor)]
     pub fn constructor(ctx: Ctx<'_>, algorithm: Value<'_>) -> Result<Self> {
         Self::new(ctx, algorithm)
-    }
-
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
-        "Sign"
     }
 
     pub fn update<'js>(
@@ -122,11 +116,6 @@ impl Verify {
     #[qjs(constructor)]
     pub fn constructor(ctx: Ctx<'_>, algorithm: Value<'_>) -> Result<Self> {
         Self::new(ctx, algorithm)
-    }
-
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
-        "Verify"
     }
 
     pub fn update<'js>(

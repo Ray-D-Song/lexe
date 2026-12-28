@@ -1,6 +1,6 @@
 
 declare module "tty" {
-  import { EventEmitter } from "events";
+  import { Socket } from "net";
 
   /**
    * The `tty.isatty()` method returns `true` if the given `fd` is associated with
@@ -11,7 +11,7 @@ declare module "tty" {
    */
   function isatty(fd: number): boolean;
 
-  class ReadStream extends EventEmitter {
+  class ReadStream extends Socket {
     constructor(fd: number, options?: object);
     isRaw: boolean;
     isTTY: boolean;
@@ -23,23 +23,19 @@ declare module "tty" {
     unref(): this;
   }
 
-  class WriteStream extends EventEmitter {
+  class WriteStream extends Socket {
     constructor(fd: number);
     isTTY: boolean;
     fd: number;
     columns: number;
     rows: number;
-    write(
-      chunk: string | Uint8Array,
-      encodingOrCb?: string | ((err?: Error | null) => void),
-      cb?: (err?: Error | null) => void
-    ): boolean;
     getWindowSize(): [number, number];
     cursorTo(x: number, y?: number, callback?: () => void): boolean;
     moveCursor(dx: number, dy: number, callback?: () => void): boolean;
     clearLine(dir?: -1 | 0 | 1, callback?: () => void): boolean;
     clearScreenDown(callback?: () => void): boolean;
-    hasColors(count?: number): boolean;
+    hasColors(env?: object): boolean;
+    hasColors(count: number, env?: object): boolean;
     getColorDepth(env?: object): number;
     ref(): this;
     unref(): this;

@@ -65,7 +65,7 @@ pub fn apply_constants<'js>(constants_obj: &Object<'js>, default: &Object<'js>) 
     }
     for &(name, value) in ZSTD_CONSTANTS {
         constants_obj.set(name, value)?;
-        default.set(name, value)?;
+        default.prop(name, rquickjs::object::Property::from(value))?;
     }
     Ok(())
 }

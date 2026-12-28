@@ -1,8 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use rquickjs::{
-    atom::PredefinedAtom, object::Property, Array, Ctx, Function, Object, Result, Value,
-};
+use rquickjs::{Ctx, Function, Result};
 
 fn get_user_agent() -> &'static str {
     concat!("lexe ", env!("CARGO_PKG_VERSION"))
@@ -61,30 +59,14 @@ fn get_language() -> String {
 }
 
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
-    let globals = ctx.globals();
-
-    let navigator = Object::new(ctx.clone())?;
-    let language = get_language();
     let concurrency = std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(1);
-
-    let languages = Array::new(ctx.clone())?;
-    languages.set(0, language.as_str())?;
-    let freeze: Function = ctx.eval("Object.freeze")?;
-    let frozen_languages: Value = freeze.call((languages,))?;
-
-    navigator.set("userAgent", get_user_agent())?;
-    navigator.set("hardwareConcurrency", concurrency)?;
-    navigator.set("language", language)?;
-    navigator.set("languages", frozen_languages)?;
-    navigator.set("platform", get_platform())?;
-    navigator.prop(
-        PredefinedAtom::SymbolToStringTag,
-        Property::from("Navigator").configurable(),
-    )?;
-
-    globals.set("navigator", navigator)?;
-
-    Ok(())
+    let init: Function = ctx.eval(include_str!("navigator.js"))?;
+    init.call((
+        get_user_agent(),
+        concurrency,
+        get_language(),
+        get_platform(),
+    ))
 }

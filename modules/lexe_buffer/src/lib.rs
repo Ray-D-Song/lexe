@@ -7,6 +7,7 @@ use lexe_utils::{
 use rquickjs::{
     function::Constructor,
     module::{Declarations, Exports, ModuleDef},
+    object::Property,
     prelude::Func,
     Class, Ctx, Function, IntoJs, Object, Result, Value,
 };
@@ -76,8 +77,11 @@ impl ModuleDef for BufferModule {
         let buf: Constructor = globals.get(stringify!(Buffer))?;
 
         let constants = Object::new(ctx.clone())?;
-        constants.set("MAX_LENGTH", MAX_LENGTH)?;
-        constants.set("MAX_STRING_LENGTH", MAX_STRING_LENGTH)?;
+        constants.prop("MAX_LENGTH", Property::from(MAX_LENGTH).enumerable())?;
+        constants.prop(
+            "MAX_STRING_LENGTH",
+            Property::from(MAX_STRING_LENGTH).enumerable(),
+        )?;
 
         let atob: Function = ctx.globals().get("atob")?;
         let btoa: Function = ctx.globals().get("btoa")?;
@@ -86,7 +90,7 @@ impl ModuleDef for BufferModule {
             default.set(stringify!(Buffer), buf)?;
             default.set("atob", atob.into_js(ctx)?)?;
             default.set("btoa", btoa.into_js(ctx)?)?;
-            default.set("constants", constants)?;
+            default.prop("constants", Property::from(constants).enumerable())?;
             install_extras(ctx, default)?;
             Ok(())
         })?;
@@ -190,14 +194,22 @@ pub fn init<'js>(ctx: &Ctx<'js>) -> Result<()> {
                 const method = { [prop](...args) {
                   return Reflect.apply(isFile(this) ? fileMethod : blobMethod, this, args);
                 } }[prop];
-                Object.defineProperty(blob, prop, { value: method, configurable: true, writable: true });
+                Object.defineProperty(blob, prop, { value: method, enumerable: true, configurable: true, writable: true });
+                delete proto[prop];
+              }
+              for (const prop of ["size", "type"]) {
+                const fileGet = Object.getOwnPropertyDescriptor(proto, prop).get;
+                const blobGet = Object.getOwnPropertyDescriptor(blob, prop).get;
+                const get = Object.getOwnPropertyDescriptor({
+                  get [prop]() { return Reflect.apply(isFile(this) ? fileGet : blobGet, this, []); }
+                }, prop).get;
+                Object.defineProperty(blob, prop, { get, enumerable: true, configurable: true });
                 delete proto[prop];
               }
               for (const prop of ["lastModified", "name"]) {
                 const getter = Object.getOwnPropertyDescriptor(proto, prop).get;
                 Object.defineProperty(getter, "name", { value: "get " + prop, configurable: true });
               }
-              Object.defineProperty(proto, Symbol.toStringTag, { value: "File", configurable: true });
               Object.defineProperty(proto, Symbol.for("nodejs.util.inspect.custom"), {
                 configurable: true, writable: true,
                 value(depth, options, inspect) {

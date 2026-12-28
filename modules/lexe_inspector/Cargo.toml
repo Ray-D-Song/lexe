@@ -1,6 +1,6 @@
 [package]
 name = "lexe_inspector"
-description = "lexe Module inspector (startup probe only)"
+description = "Lexe inspector sessions and runtime transport"
 version = "0.1.20"
 edition = "2021"
 license = "Apache-2.0"

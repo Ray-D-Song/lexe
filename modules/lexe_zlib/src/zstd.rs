@@ -16,30 +16,26 @@ enum ZstdCommand {
 }
 
 fn zstd_converter<'js>(
-    ctx: Ctx<'js>,
-    bytes: ObjectBytes<'js>,
+    _ctx: &Ctx<'js>,
     options: Opt<Value<'js>>,
     command: ZstdCommand,
-) -> Result<Value<'js>> {
-    let output = super::OutputOptions::parse(&ctx, &options)?;
-
-    let mut level = lexe_compression::zstd::DEFAULT_COMPRESSION_LEVEL;
-    if let Some(options) = options.0 {
-        if let Some(opt) = options.get_optional("level")? {
-            level = opt;
-        }
-    }
-
-    let src = bytes.as_bytes(&ctx)?;
-    let result = match command {
-        ZstdCommand::Compress => {
-            read_limited(lexe_compression::zstd::encoder(src, level)?, output.limit)
-        },
-        ZstdCommand::Decompress => {
-            read_limited(lexe_compression::zstd::decoder(src)?, output.limit)
-        },
-    };
-    output.finish(&ctx, result.map(|bytes| (bytes, src.len() as u64)))
+) -> Result<impl FnOnce(&[u8], usize) -> super::Conversion + Send + 'static> {
+    let level = options
+        .0
+        .as_ref()
+        .map(|opts| opts.get_optional("level"))
+        .transpose()?
+        .flatten()
+        .unwrap_or(lexe_compression::zstd::DEFAULT_COMPRESSION_LEVEL);
+    Ok(move |src: &[u8], limit: usize| {
+        let result = match command {
+            ZstdCommand::Compress => {
+                read_limited(lexe_compression::zstd::encoder(src, level)?, limit)
+            },
+            ZstdCommand::Decompress => read_limited(lexe_compression::zstd::decoder(src)?, limit),
+        };
+        result.map(|bytes| (bytes, src.len() as u64))
+    })
 }
 
 define_cb_function!(zstd_comp, zstd_converter, ZstdCommand::Compress);

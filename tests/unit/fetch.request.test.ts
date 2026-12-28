@@ -5,6 +5,17 @@ describe("Request class", () => {
     expect(request.url).toEqual(url);
   });
 
+  it("publishes Web IDL methods and never treats a script request as a navigation", () => {
+    const request = new Request("https://example.com/");
+    expect(request.isHistoryNavigation).toBe(false);
+    expect(request.clone().isReloadNavigation).toBe(false);
+    for (const [ctor, prop] of [[Request, "body"], [Response, "json"], [Headers, "set"], [FormData, "has"]] as const) {
+      expect(Object.keys(ctor.prototype)).toContain(prop);
+      expect(Object.getOwnPropertyDescriptor(ctor.prototype, Symbol.toStringTag)?.value).toBe(ctor.name);
+    }
+    expect(Object.keys(Response)).toContain("redirect");
+  });
+
   it("should set the method to GET by default", () => {
     const request = new Request("https://example.com");
     expect(request.method).toEqual("GET");
@@ -23,6 +34,17 @@ describe("Request class", () => {
   it("should set the bodyUsed to false by default", () => {
     const request = new Request("https://example.com");
     expect(request.bodyUsed).toBeFalsy();
+  });
+
+  it("publishes Web IDL methods and never treats a script request as a navigation", () => {
+    const request = new Request("https://example.com/");
+    expect(request.isHistoryNavigation).toBe(false);
+    expect(request.clone().isReloadNavigation).toBe(false);
+    for (const [ctor, prop] of [[Request, "body"], [Response, "json"], [Headers, "set"], [FormData, "has"]] as const) {
+      expect(Object.keys(ctor.prototype)).toContain(prop);
+      expect(Object.getOwnPropertyDescriptor(ctor.prototype, Symbol.toStringTag)?.value).toBe(ctor.name);
+    }
+    expect(Object.keys(Response)).toContain("redirect");
   });
 
   it("should set the method to the provided value", () => {

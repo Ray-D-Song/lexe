@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-(function (target, Http2StreamCtor, validators, fields) {
+(function (target, streamPrototype, validators, fields) {
   "use strict";
   const { coded, invalidType, earlyHints } = validators;
   const headerToken = /^[!#$%&'*+\-.^_`|~a-zA-Z0-9]+$/;
@@ -59,8 +59,7 @@
     } catch {}
   }
 
-  const EventEmitterProto =
-    Http2StreamCtor && Http2StreamCtor.prototype ? Object.getPrototypeOf(Http2StreamCtor.prototype) : null;
+  const EventEmitterProto = Object.getPrototypeOf(streamPrototype);
 
   function buildRawHeaders(headers) {
     const raw = [];
@@ -682,6 +681,11 @@
     if (links) this._stream.additionalHeaders({ ...hints, link: links.join(", "), ":status": 103 });
   };
 
+  for (const prototype of [Http2ServerRequest.prototype, Http2ServerResponse.prototype]) {
+    for (const name of Object.keys(prototype)) {
+      Object.defineProperty(prototype, name, { enumerable: false });
+    }
+  }
   target.Http2ServerRequest = Http2ServerRequest;
   target.Http2ServerResponse = Http2ServerResponse;
 

@@ -490,6 +490,13 @@ where
         Ok(())
     }
 
+    /// Queue a SETTINGS update even while earlier frames await acknowledgement.
+    /// Callers using this API must bound the number of outstanding updates.
+    pub fn queue_initial_window_size(&mut self, size: u32) {
+        assert!(size <= proto::MAX_WINDOW_SIZE);
+        self.connection.queue_initial_window_size(size);
+    }
+
     /// Enables the [extended CONNECT protocol].
     ///
     /// [extended CONNECT protocol]: https://datatracker.ietf.org/doc/html/rfc8441#section-4

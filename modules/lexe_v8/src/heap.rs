@@ -1,5 +1,5 @@
 //! QuickJS heap graph export. All pointers stay on the owning runtime thread.
-use rquickjs::{function::Opt, qjs, Ctx, Exception, Result};
+use rquickjs::{function::Opt, qjs, Ctx, Function, Object, Result};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -276,7 +276,11 @@ pub fn write_heap_snapshot(ctx: Ctx<'_>, filename: Opt<String>) -> Result<String
     ));
     lexe_utils::permissions::ensure_fs_write(&ctx, &filename.to_string_lossy())?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &temporary.to_string_lossy())?;
+    let mut syscall = "open";
     let result = (|| -> io::Result<String> {
+        if filename.is_dir() {
+            return Err(io::ErrorKind::IsADirectory.into());
+        }
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -285,12 +289,14 @@ pub fn write_heap_snapshot(ctx: Ctx<'_>, filename: Opt<String>) -> Result<String
             options.mode(0o600);
         }
         let file = options.open(&temporary)?;
+        syscall = "write";
         let result = (|| {
             let (graph, ids) = capture(&ctx)?;
             let mut writer = BufWriter::new(file);
             emit(&graph, &ids, &mut writer)?;
             writer.flush()?;
             drop(writer);
+            syscall = "rename";
             fs::rename(&temporary, &filename)?;
             Ok(filename.to_string_lossy().into_owned())
         })();
@@ -299,7 +305,9 @@ pub fn write_heap_snapshot(ctx: Ctx<'_>, filename: Opt<String>) -> Result<String
         }
         result
     })();
-    result.map_err(|e| Exception::throw_message(&ctx, &format!("heap snapshot: {e}")))
+    result.map_err(|e| {
+        lexe_utils::fs_error::throw_fs_error(&ctx, e, syscall, &filename.to_string_lossy())
+    })
 }
 
 /// Invoked synchronously by the owning interpreter with no pending exception.
@@ -320,18 +328,18 @@ pub fn set_near_limit(ctx: Ctx<'_>, limit: u32) {
     }
 }
 
-pub const SNAPSHOT_STREAM_FACTORY: &str = r#"(write) => function getHeapSnapshot() {
-  const fs = require('node:fs');
-  const os = require('node:os');
-  const path = require('node:path');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexe-heap-'));
-  let filename;
-  try { filename = write(path.join(dir, 'heap.heapsnapshot')); }
-  catch (error) { fs.rmSync(dir, { recursive: true, force: true }); throw error; }
-  const stream = fs.createReadStream(filename);
-  stream.once('close', () => fs.rmSync(dir, { recursive: true, force: true }));
-  return stream;
-}"#;
+pub fn install<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result<()> {
+    let heap = ctx
+        .eval::<Function, _>(include_str!("heap.js"))?
+        .call::<_, Object>((
+            Function::new(ctx.clone(), write_heap_snapshot)?,
+            lexe_utils::error::validators(ctx)?,
+        ))?;
+    for name in ["writeHeapSnapshot", "getHeapSnapshot"] {
+        default.set(name, heap.get::<_, Function>(name)?)?;
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

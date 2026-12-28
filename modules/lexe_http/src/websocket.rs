@@ -22,7 +22,9 @@ use rquickjs::{
 use tokio::sync::mpsc;
 
 use lexe_context::CtxExtension;
-use lexe_events::{Emitter, EventEmitter, EventList};
+use lexe_events::{
+    event::Event, CloseEvent, Emitter, ErrorEvent, EventEmitter, EventList, MessageEvent,
+};
 
 /// `WebSocket.readyState`, matching Node and the browser.
 pub const CONNECTING: i32 = 0;
@@ -51,6 +53,7 @@ impl Outgoing {
 pub struct WebSocket<'js> {
     emitter: EventEmitter<'js>,
     url: String,
+    origin: String,
     state: i32,
     binary_type: String,
     protocol: String,
@@ -79,11 +82,16 @@ impl<'js> Emitter<'js> for WebSocket<'js> {
 
 /// A `message` event payload. Node passes a `MessageEvent` whose `data` is a
 /// string for text frames, or the `binaryType` representation otherwise.
-fn message_event<'js>(ctx: &Ctx<'js>, data: Value<'js>) -> Result<Object<'js>> {
+fn message_event<'js>(ctx: &Ctx<'js>, origin: &str, data: Value<'js>) -> Result<Object<'js>> {
     let event = Object::new(ctx.clone())?;
-    event.set("type", "message")?;
+    event.set("origin", origin)?;
     event.set("data", data)?;
-    Ok(event)
+    let event = MessageEvent::new(
+        ctx.clone(),
+        rquickjs::Coerced("message".into()),
+        Opt(Some(event.into_value())),
+    )?;
+    Ok(Class::instance(ctx.clone(), event)?.into_inner())
 }
 
 fn close_event<'js>(
@@ -93,21 +101,29 @@ fn close_event<'js>(
     was_clean: bool,
 ) -> Result<Object<'js>> {
     let event = Object::new(ctx.clone())?;
-    event.set("type", "close")?;
     event.set("code", code)?;
     event.set("reason", reason)?;
     event.set("wasClean", was_clean)?;
-    Ok(event)
+    let event = CloseEvent::new(
+        ctx.clone(),
+        rquickjs::Coerced("close".into()),
+        Opt(Some(event.into_value())),
+    )?;
+    Ok(Class::instance(ctx.clone(), event)?.into_inner())
 }
 
 fn error_event<'js>(ctx: &Ctx<'js>, message: &str) -> Result<Object<'js>> {
     let event = Object::new(ctx.clone())?;
-    event.set("type", "error")?;
     // Node's error event carries the failure as `error`; a plain `message`
     // keeps it inspectable either way.
     event.set("message", message)?;
     event.set("error", Exception::from_message(ctx.clone(), message)?)?;
-    Ok(event)
+    let event = ErrorEvent::new(
+        ctx.clone(),
+        rquickjs::Coerced("error".into()),
+        Opt(Some(event.into_value())),
+    )?;
+    Ok(Class::instance(ctx.clone(), event)?.into_inner())
 }
 
 impl<'js> WebSocket<'js> {
@@ -269,7 +285,13 @@ impl<'js> WebSocket<'js> {
 
         if this.borrow().state == CONNECTING {
             this.borrow_mut().set_state(OPEN);
-            Self::emit_str(this.clone(), &ctx, "open", vec![], false)?;
+            let open = Event::new(rquickjs::Coerced("open".into()), Opt(None))?;
+            let event = Class::instance(ctx.clone(), open)?;
+            Self::evt_dispatch_event(
+                This(this.clone().into_inner()),
+                ctx.clone(),
+                event.into_value(),
+            )?;
         }
 
         Self::pump(this, ctx, socket, outgoing).await
@@ -295,11 +317,19 @@ impl<'js> WebSocket<'js> {
                 clean,
             }) => {
                 let event = close_event(ctx, code, &reason, clean)?;
-                Self::emit_str(this.clone(), ctx, "close", vec![event.into_value()], false)?;
+                Self::evt_dispatch_event(
+                    This(this.clone().into_inner()),
+                    ctx.clone(),
+                    event.into_value(),
+                )?;
             },
             Ok(Ended::TransportEnded) => {
                 let event = close_event(ctx, 1006, "", false)?;
-                Self::emit_str(this.clone(), ctx, "close", vec![event.into_value()], false)?;
+                Self::evt_dispatch_event(
+                    This(this.clone().into_inner()),
+                    ctx.clone(),
+                    event.into_value(),
+                )?;
             },
             Err(err) => {
                 // `rquickjs::Error`'s Display hides the text of a thrown
@@ -307,9 +337,17 @@ impl<'js> WebSocket<'js> {
                 // JS error's own message when there is one.
                 let message = error_text(ctx, err);
                 let event = error_event(ctx, &message)?;
-                Self::emit_str(this.clone(), ctx, "error", vec![event.into_value()], false)?;
+                Self::evt_dispatch_event(
+                    This(this.clone().into_inner()),
+                    ctx.clone(),
+                    event.into_value(),
+                )?;
                 let event = close_event(ctx, 1006, "", false)?;
-                Self::emit_str(this.clone(), ctx, "close", vec![event.into_value()], false)?;
+                Self::evt_dispatch_event(
+                    This(this.clone().into_inner()),
+                    ctx.clone(),
+                    event.into_value(),
+                )?;
             },
         }
         Ok(())
@@ -406,14 +444,8 @@ impl<'js> WebSocket<'js> {
                             } else {
                                 Self::binary_payload(&this, &ctx, bytes)?
                             };
-                            let event = message_event(&ctx, data)?;
-                            Self::emit_str(
-                                this.clone(),
-                                &ctx,
-                                "message",
-                                vec![event.into_value()],
-                                false,
-                            )?;
+                            let event = message_event(&ctx, &this.try_borrow()?.origin, data)?;
+                            Self::evt_dispatch_event(This(this.clone().into_inner()), ctx.clone(), event.into_value())?;
                         },
                         OpCode::Ping | OpCode::Pong => {
                             // Both are handled inside the frame layer.
@@ -512,6 +544,9 @@ impl<'js> WebSocket<'js> {
             ctx.clone(),
             Self {
                 emitter: EventEmitter::new(),
+                origin: url::Url::parse(&url)
+                    .map(|url| url.origin().ascii_serialization())
+                    .unwrap_or_default(),
                 url,
                 state: CONNECTING,
                 binary_type: "blob".to_string(),
@@ -536,17 +571,17 @@ impl<'js> WebSocket<'js> {
         Ok(instance)
     }
 
-    #[qjs(get, enumerable)]
+    #[qjs(get, enumerable, configurable)]
     pub fn url(&self) -> String {
         self.url.clone()
     }
 
-    #[qjs(get, rename = "readyState", enumerable)]
+    #[qjs(get, rename = "readyState", enumerable, configurable)]
     pub fn ready_state(&self) -> i32 {
         self.state
     }
 
-    #[qjs(get, rename = "binaryType", enumerable)]
+    #[qjs(get, rename = "binaryType", enumerable, configurable)]
     pub fn binary_type(&self) -> String {
         self.binary_type.clone()
     }
@@ -561,17 +596,17 @@ impl<'js> WebSocket<'js> {
         }
     }
 
-    #[qjs(get, enumerable)]
+    #[qjs(get, enumerable, configurable)]
     pub fn protocol(&self) -> String {
         self.protocol.clone()
     }
 
-    #[qjs(get, rename = "bufferedAmount", enumerable)]
+    #[qjs(get, rename = "bufferedAmount", enumerable, configurable)]
     pub fn buffered_amount(&self) -> usize {
         self.buffered_amount
     }
 
-    #[qjs(get, enumerable)]
+    #[qjs(get, enumerable, configurable)]
     pub fn extensions(&self) -> &'static str {
         ""
     }

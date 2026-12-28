@@ -2,6 +2,7 @@ import defaultImport from "node:child_process";
 import legacyImport from "child_process";
 
 import { openSync, closeSync, readFileSync, rmSync } from "node:fs";
+import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { join } from "node:path";
 import { platform, tmpdir } from "node:os";
@@ -399,6 +400,13 @@ describe("spawnSync, execSync, and execFileSync", () => {
 describe("spawn options, properties, stdio, and unref", () => {
   it("exposes spawnfile, spawnargs, spawn event, exitCode, signalCode, and killed", async () => {
     const child = spawn("echo", ["props"]);
+    expect(child).toBeInstanceOf(EventEmitter);
+    expect(child.on).toBe(EventEmitter.prototype.on);
+    expect(Object.hasOwn(child, "spawnfile")).toBe(true);
+    expect(Object.hasOwn(child, "connected")).toBe(true);
+    expect(child.spawnargs).toBe(child.spawnargs);
+    expect(typeof child.send).toBe("undefined");
+    expect(typeof child.disconnect).toBe("undefined");
     expect(child.spawnfile).toBe("echo");
     expect(child.spawnargs).toEqual(["echo", "props"]);
     expect(child.exitCode).toBeNull();
@@ -648,6 +656,8 @@ describe("spawn options, properties, stdio, and unref", () => {
       collected += chunk;
     }
     expect(collected.trim()).toBe("iter-line");
+    // Late subscribers must see the completed native pipe, even after close.
+    await require("node:stream/promises").finished(c2.stdout);
   });
 });
 

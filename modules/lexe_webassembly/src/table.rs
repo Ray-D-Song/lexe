@@ -136,7 +136,7 @@ impl WasmTable {
         })
     }
 
-    #[qjs(get)]
+    #[qjs(get, configurable, enumerable)]
     pub fn length(&self, ctx: Ctx<'_>) -> Result<u32> {
         let _realm = require_same_realm(&ctx, self.realm_id)?;
         Ok(self.handle.len())
@@ -231,8 +231,8 @@ impl WasmTable {
         prev.ok_or_else(|| host.throw_range_error(&ctx, "failed to grow WebAssembly.Table"))
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
+    #[qjs(prop, configurable, rename = PredefinedAtom::SymbolToStringTag)]
+    pub fn to_string_tag() -> &'static str {
         "WebAssembly.Table"
     }
 }

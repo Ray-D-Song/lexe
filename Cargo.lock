@@ -2160,9 +2160,9 @@ dependencies = [
  "libsui",
  "notify",
  "rquickjs",
+ "serde_json",
  "sha2 0.11.0",
  "shlex",
- "serde_json",
  "simd-json",
  "tokio",
  "tracing",
@@ -2679,7 +2679,6 @@ dependencies = [
  "itoa",
  "lexe_context",
  "lexe_encoding",
- "lexe_json",
  "lexe_numbers",
  "lexe_utils",
  "rquickjs",
@@ -2863,6 +2862,7 @@ dependencies = [
  "libc",
  "once_cell",
  "rquickjs",
+ "serde_json",
  "tokio",
 ]
 
@@ -3007,6 +3007,7 @@ dependencies = [
  "lexe_encoding",
  "lexe_events",
  "lexe_net",
+ "lexe_process",
  "lexe_stream",
  "lexe_test",
  "lexe_test_net",
@@ -3083,8 +3084,10 @@ dependencies = [
  "lexe_test",
  "libc",
  "rquickjs",
+ "serde_json",
  "tokio",
  "tracing",
+ "url",
  "windows-sys 0.61.2",
 ]
 
@@ -3093,6 +3096,7 @@ name = "lexe_v8"
 version = "0.1.20"
 dependencies = [
  "lexe_hooking",
+ "lexe_logging",
  "lexe_test",
  "lexe_utils",
  "rquickjs",

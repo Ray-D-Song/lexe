@@ -169,7 +169,7 @@ mod tests {
         let items: Vec<i32> = list.iter().cloned().collect();
         assert_eq!(items, vec![1, 2, 3]);
         assert_eq!(list.items, vec![Some(1), Some(2), Some(3)]);
-        assert_eq!(list.slots, vec![]);
+        assert!(list.slots.is_empty());
     }
 
     #[test]
@@ -216,7 +216,7 @@ mod tests {
         assert_eq!(list.get(1), Some(&2));
         assert_eq!(list.get(2), None);
         assert_eq!(list.items, vec![Some(1), Some(2)]);
-        assert_eq!(list.slots, vec![]);
+        assert!(list.slots.is_empty());
     }
 
     #[test]
@@ -231,7 +231,7 @@ mod tests {
 
         assert_eq!(list.get(0), Some(&10));
         assert_eq!(list.items, vec![Some(10), Some(2)]);
-        assert_eq!(list.slots, vec![]);
+        assert!(list.slots.is_empty());
     }
 
     #[test]
@@ -262,7 +262,7 @@ mod tests {
         let items: Vec<i32> = list.iter().cloned().collect();
         assert_eq!(items, vec![2, 4, 6]);
         assert_eq!(list.items, vec![Some(2), Some(4), Some(6)]);
-        assert_eq!(list.slots, vec![]);
+        assert!(list.slots.is_empty());
     }
 
     #[test]
@@ -327,7 +327,7 @@ mod tests {
         list.optimize();
 
         assert_eq!(list.items, vec![Some(1), Some(3)]);
-        assert_eq!(list.slots, vec![]);
+        assert!(list.slots.is_empty());
         assert_eq!(list.last_slot_idx, 0);
         assert_eq!(list.slot_size, 0);
 

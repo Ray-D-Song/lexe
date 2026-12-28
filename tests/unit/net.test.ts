@@ -1,9 +1,37 @@
+import { createHook, executionAsyncId } from "node:async_hooks";
 import fs from "node:fs";
 import defaultImport from "node:net";
 import { getEventListeners } from "node:events";
 import legacyImport from "net";
 import os from "node:os";
 import path from "node:path";
+
+it("reports pending and bytesRead as live read-only socket properties", () => {
+  const socket = new defaultImport.Socket();
+  try {
+    expect(socket.pending).toBe(true);
+    expect(Reflect.set(socket, "pending", false)).toBe(false);
+    expect(Reflect.set(socket, "bytesRead", 42)).toBe(false);
+    expect("blockList" in socket).toBe(false);
+    expect("autoSelectFamilyAttemptedAddresses" in socket).toBe(false);
+    const { Duplex } = require("node:stream");
+    expect(socket.emit).toBe(Duplex.prototype.emit);
+    expect(socket.push).toBe(Duplex.prototype.push);
+    expect(socket.write).toBe(Duplex.prototype.write);
+    socket.emit("connect");
+    expect(socket.pending).toBe(true);
+    socket.push(Buffer.from("queued"));
+    expect(socket.bytesRead).toBe(0);
+    expect(Reflect.set(socket, "destroyed", true)).toBe(true);
+    expect(socket.destroyed).toBe(true);
+    Reflect.set(socket, "destroyed", false);
+    expect(socket.destroyed).toBe(false);
+    expect(socket.pause()).toBe(socket);
+    expect(socket.resume()).toBe(socket);
+  } finally {
+    socket.destroy();
+  }
+});
 
 it("keeps a reconnected socket open when the old transport finishes closing", async () => {
   const remote: number[] = [];
@@ -39,6 +67,35 @@ it("keeps a reconnected socket open when the old transport finishes closing", as
 
 it("node:net should be the same as net", () => {
   expect(defaultImport).toStrictEqual(legacyImport);
+});
+
+it("delivers both payload and EOF in the client TCPWRAP scope", async () => {
+  const server = defaultImport.createServer(peer => peer.end("x"));
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const wraps = new Set<number>();
+  const reads: number[] = [];
+  const hook = createHook({
+    init(id, type) { if (type === "TCPWRAP") wraps.add(id); },
+  }).enable();
+  const client = new defaultImport.Socket();
+  try {
+    const push = client.push;
+    client.push = function (chunk, encoding) {
+      reads.push(executionAsyncId());
+      return push.call(this, chunk, encoding);
+    };
+    await new Promise<void>((resolve, reject) => {
+      client.on("error", reject).once("close", () => resolve());
+      client.connect((server.address() as defaultImport.AddressInfo).port, "127.0.0.1");
+      client.resume();
+    });
+    expect(wraps.has(reads[0])).toBe(true);
+    expect(reads).toEqual([reads[0], reads[0]]);
+  } finally {
+    hook.disable();
+    client.destroy();
+    server.close();
+  }
 });
 
 it("counts corked bytes and respects paused onread views through EOF", async () => {
@@ -368,6 +425,8 @@ describe("net Happy-Eyeballs and Server options", () => {
     });
     expect(payload).toBe("ok");
     expect(Array.isArray(sock.autoSelectFamilyAttemptedAddresses)).toBe(true);
+    expect(Object.hasOwn(sock, "autoSelectFamilyAttemptedAddresses")).toBe(true);
+    expect(sock.autoSelectFamilyAttemptedAddresses).toBe(sock.autoSelectFamilyAttemptedAddresses);
     expect(sock.autoSelectFamilyAttemptedAddresses.length).toBeGreaterThanOrEqual(1);
     expect(sock.autoSelectFamilyAttemptedAddresses.some((a) => a.includes(`127.0.0.1:${port}`))).toBe(
       true

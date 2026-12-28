@@ -290,7 +290,7 @@ mod tests {
                 BasePrimordials::init(&ctx).unwrap();
                 let output = process_input(&ctx, "throw new Error('err')", false).await;
 
-                assert_eq!(output, "Error: err\n  at <eval> (eval_script:1:7)");
+                assert_eq!(output, "Error: err\n    at <eval> (eval_script:1:7)");
 
                 let output = process_input(&ctx, "Promise.reject(1)", false).await;
 
@@ -304,7 +304,7 @@ mod tests {
 
                 assert_eq!(
                     output,
-                    "ReferenceError: a is not defined\n  at <eval> (eval_script:1:1)"
+                    "ReferenceError: a is not defined\n    at <eval> (eval_script:1:1)"
                 );
             })
         })

@@ -91,6 +91,8 @@ pub struct Request<'js> {
 
 impl<'js> Trace<'js> for Request<'js> {
     fn trace<'a>(&self, tracer: rquickjs::class::Tracer<'a, 'js>) {
+        self.signal.trace(tracer);
+        self.agent.trace(tracer);
         if let Some(headers) = &self.headers {
             headers.trace(tracer);
         }
@@ -195,27 +197,27 @@ impl<'js> Request<'js> {
         Ok(request)
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn url(&self) -> String {
         self.url.clone()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn method(&self) -> String {
         self.method.clone()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn headers(&self) -> Option<Class<'js, Headers>> {
         self.headers.clone()
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
+    #[qjs(prop, configurable, rename = PredefinedAtom::SymbolToStringTag)]
+    pub fn to_string_tag() -> &'static str {
         stringify!(Request)
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn body(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         // Return cached stream if available
         if let Some(stream) = self.body_stream.read().unwrap().as_ref() {
@@ -246,17 +248,17 @@ impl<'js> Request<'js> {
         }
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn keepalive(&self) -> bool {
         self.keepalive
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn signal(&self) -> Option<Class<'js, AbortSignal<'js>>> {
         self.signal.clone()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn body_used(&self) -> bool {
         if crate::body_helpers::is_body_stream_disturbed(&self.body_stream) {
             return true;
@@ -269,49 +271,60 @@ impl<'js> Request<'js> {
         }
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn mode(&self) -> &str {
         self.mode.as_str()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn cache(&self) -> &'static str {
         "no-store"
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn redirect(&self) -> String {
         self.redirect.clone()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn credentials(&self) -> &str {
         &self.policy.credentials
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn referrer(&self) -> &str {
         &self.policy.referrer
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn referrer_policy(&self) -> &str {
         &self.policy.referrer_policy
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn destination(&self) -> &'static str {
         ""
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn integrity(&self) -> String {
         self.integrity.clone()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn duplex(&self) -> &'static str {
         "half"
+    }
+
+    // Requests created by script never represent history or reload navigations.
+    #[qjs(get, enumerable, configurable)]
+    fn is_history_navigation(&self) -> bool {
+        false
+    }
+
+    #[qjs(get, enumerable, configurable)]
+    fn is_reload_navigation(&self) -> bool {
+        false
     }
 
     #[qjs(get)]

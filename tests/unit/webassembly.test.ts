@@ -36,7 +36,7 @@ describe("WebAssembly namespace", () => {
   });
 
   it("does not expose out-of-scope APIs", () => {
-    for (const key of ["Function", "Tag", "Exception", "Suspending", "promising"]) {
+    for (const key of ["Function", "Suspending", "promising"]) {
       expect((WebAssembly as Record<string, unknown>)[key]).toBeUndefined();
     }
   });
@@ -44,6 +44,67 @@ describe("WebAssembly namespace", () => {
   it("does not add WebAssembly to Module.builtinModules or make it requirable", async () => {
     const nodeModule = await import("node:module");
     expect(nodeModule.default.isBuiltin("WebAssembly" as never)).toBeFalsy();
+  });
+});
+
+describe("WebAssembly tags and exceptions", () => {
+  const { Tag, JSTag, Exception } = WebAssembly as any;
+
+  it("keeps tag parameters and exception arguments out of inherited array setters", () => {
+    const prior = Object.getOwnPropertyDescriptor(Array.prototype, "0");
+    let intercepted = false;
+    let value: unknown;
+    try {
+      Object.defineProperty(Array.prototype, "0", {
+        configurable: true, set() { intercepted = true; },
+      });
+      const tag = new Tag({ parameters: ["i32"] });
+      value = new Exception(tag, [7]).getArg(tag, 0);
+    } finally {
+      if (prior) Object.defineProperty(Array.prototype, "0", prior);
+      else delete Array.prototype[0];
+    }
+    expect(intercepted).toBe(false);
+    expect(value).toBe(7);
+  });
+
+  it("converts typed payloads and compares by tag identity", () => {
+    const types = { parameters: ["i32", "i64", "f32", "externref"] };
+    const tag = new Tag(types);
+    const other = new Tag(types);
+    const ref = {};
+    const error = new Exception(tag, [2 ** 32 + 1, 5n, 1.1, ref]);
+    expect(error.is(tag)).toBe(true);
+    expect(error.is(other)).toBe(false);
+    expect(error.getArg(tag, 0)).toBe(1);
+    expect(error.getArg(tag, 1)).toBe(5n);
+    expect(error.getArg(tag, 2)).toBe(Math.fround(1.1));
+    expect(error.getArg(tag, 3)).toBe(ref);
+    expect(() => error.getArg(other, 0)).toThrow(TypeError);
+    expect(() => error.getArg(tag, 4)).toThrow(RangeError);
+    expect(() => new Exception(JSTag, [ref])).toThrow(TypeError);
+    expect(() => new Exception(tag, [])).toThrow(TypeError);
+    expect(() => new Tag({ parameters: ["invalid"] })).toThrow(TypeError);
+    expect(error.stack).toBeUndefined();
+    expect(typeof new Exception(new Tag({ parameters: [] }), [], { traceStack: true }).stack).toBe("string");
+  });
+
+  it("preserves tag signatures and re-export identity across modules", () => {
+    const moduleWith = (section: number[]) => new WebAssembly.Module(Uint8Array.from([
+      0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 1, 127, 0, ...section,
+      7, 9, 2, 1, 116, 4, 0, 1, 117, 4, 0,
+    ]));
+    const local = moduleWith([13, 3, 1, 0, 0]);
+    const first = new WebAssembly.Instance(local).exports;
+    expect(first.t).toBeInstanceOf(Tag);
+    expect(first.t).toBe(first.u);
+    expect(new WebAssembly.Instance(local).exports.t).not.toBe(first.t);
+    const imported = moduleWith([2, 8, 1, 1, 109, 1, 116, 4, 0, 0]);
+    expect(WebAssembly.Module.imports(imported)[0].kind).toBe("tag");
+    expect(WebAssembly.Module.exports(imported)[0].kind).toBe("tag");
+    expect(new WebAssembly.Instance(imported, { m: { t: first.t } }).exports.t).toBe(first.t);
+    const different = new Tag({ parameters: ["f32"] });
+    expect(() => new WebAssembly.Instance(imported, { m: { t: different } })).toThrow(WebAssembly.LinkError);
   });
 });
 

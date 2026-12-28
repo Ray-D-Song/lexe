@@ -1,8 +1,7 @@
-use rquickjs::{Ctx, Function, Object, Result};
+use rquickjs::{object::Property, Ctx, Object, Result};
 
 fn new_null_proto_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-    let create: Function<'js> = ctx.eval("(function () { return Object.create(null); })")?;
-    create.call(())
+    Object::new_proto(ctx.clone(), None)
 }
 
 fn build_null_proto_object<'js>(
@@ -10,7 +9,7 @@ fn build_null_proto_object<'js>(
     visit: impl FnOnce(&mut dyn FnMut(&'static str, i32) -> Result<()>) -> Result<()>,
 ) -> Result<Object<'js>> {
     let obj = new_null_proto_object(ctx)?;
-    visit(&mut |name, val| obj.set(name, val))?;
+    visit(&mut |name, val| obj.prop(name, Property::from(val).enumerable()))?;
     Ok(obj)
 }
 
@@ -26,7 +25,7 @@ pub fn visit_flat_os_constants(mut f: impl FnMut(&'static str, i32) -> Result<()
 /// and `UV_UDP_REUSEADDR`).
 pub fn create_os_constants<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let constants = new_null_proto_object(ctx)?;
-    constants.set("UV_UDP_REUSEADDR", 4i32)?;
+    constants.prop("UV_UDP_REUSEADDR", Property::from(4i32).enumerable())?;
     constants.set("dlopen", create_dlopen_constants(ctx)?)?;
     constants.set("errno", create_errno_constants(ctx)?)?;
     constants.set("signals", create_signal_constants(ctx)?)?;

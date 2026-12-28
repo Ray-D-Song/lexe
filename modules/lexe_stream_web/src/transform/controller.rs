@@ -52,7 +52,7 @@ impl<'js> TransformStreamDefaultController<'js> {
         Err(Exception::throw_type(&ctx, "Illegal constructor"))
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn desired_size(&self) -> Option<f64> {
         let stream = self.stream.borrow();
         let readable_class = stream.readable.as_ref()?;

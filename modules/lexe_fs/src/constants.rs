@@ -1,4 +1,4 @@
-use rquickjs::{Ctx, Function, Object, Result};
+use rquickjs::{object::Property, Ctx, Object, Result};
 
 use crate::{CONSTANT_F_OK, CONSTANT_R_OK, CONSTANT_W_OK, CONSTANT_X_OK};
 
@@ -9,14 +9,14 @@ const UV_FS_COPYFILE_EXCL: i32 = 1;
 const UV_FS_COPYFILE_FICLONE: i32 = 2;
 const UV_FS_COPYFILE_FICLONE_FORCE: i32 = 4;
 
-const UV_DIRENT_UNKNOWN: i32 = 0;
-const UV_DIRENT_FILE: i32 = 1;
-const UV_DIRENT_DIR: i32 = 2;
-const UV_DIRENT_LINK: i32 = 3;
-const UV_DIRENT_FIFO: i32 = 4;
-const UV_DIRENT_SOCKET: i32 = 5;
-const UV_DIRENT_CHAR: i32 = 6;
-const UV_DIRENT_BLOCK: i32 = 7;
+pub(super) const UV_DIRENT_UNKNOWN: i32 = 0;
+pub(super) const UV_DIRENT_FILE: i32 = 1;
+pub(super) const UV_DIRENT_DIR: i32 = 2;
+pub(super) const UV_DIRENT_LINK: i32 = 3;
+pub(super) const UV_DIRENT_FIFO: i32 = 4;
+pub(super) const UV_DIRENT_SOCKET: i32 = 5;
+pub(super) const UV_DIRENT_CHAR: i32 = 6;
+pub(super) const UV_DIRENT_BLOCK: i32 = 7;
 
 #[cfg(windows)]
 const UV_FS_O_FILEMAP: i32 = 0x2000_0000;
@@ -147,8 +147,7 @@ fn visit_platform_fs_constants(f: &mut impl FnMut(&'static str, i32) -> Result<(
 ///
 /// Single source of truth for `fs.constants`, `fs.promises.constants`, and `node:constants`.
 pub fn create_constants<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-    let create: Function<'js> = ctx.eval("(function () { return Object.create(null); })")?;
-    let constants: Object<'js> = create.call(())?;
-    visit_fs_constants(|name, val| constants.set(name, val))?;
+    let constants = Object::new_proto(ctx.clone(), None)?;
+    visit_fs_constants(|name, val| constants.prop(name, Property::from(val).enumerable()))?;
     Ok(constants)
 }

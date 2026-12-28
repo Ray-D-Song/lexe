@@ -20,6 +20,7 @@ pub enum ExternKind {
     Table,
     Memory,
     Global,
+    Tag,
 }
 
 impl ExternKind {
@@ -29,6 +30,7 @@ impl ExternKind {
             ExternKind::Table => "table",
             ExternKind::Memory => "memory",
             ExternKind::Global => "global",
+            ExternKind::Tag => "tag",
         }
     }
 }
@@ -47,6 +49,18 @@ pub enum ModuleValType {
 }
 
 impl ModuleValType {
+    pub fn descriptor(self) -> &'static str {
+        match self {
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+            Self::V128 => "v128",
+            Self::FuncRef => "anyfunc",
+            Self::ExternRef => "externref",
+        }
+    }
+
     pub fn to_wasmz_kind(self) -> Option<wasmz::ValKind> {
         match self {
             Self::I32 => Some(wasmz::ValKind::I32),
@@ -92,6 +106,7 @@ pub struct ModuleMetadata {
     pub custom_sections: Vec<(String, Vec<u8>)>,
     pub imported_func_count: u32,
     func_sigs: Vec<FuncSigMeta>,
+    tag_sigs: Vec<FuncSigMeta>,
     table_elems: Vec<ModuleValType>,
     global_types: Vec<(ModuleValType, bool)>,
 }
@@ -401,8 +416,14 @@ fn extract_module_metadata(bytes: &[u8]) -> std::result::Result<ModuleMetadata, 
                         },
                         0x04 => {
                             sec.read_byte()?; // attribute
-                            sec.skip_leb()?; // type idx
-                            ExternKind::Function
+                            let index = sec.read_u32()? as usize;
+                            let sig = type_sigs
+                                .get(&index)
+                                .ok_or("missing tag signature")?
+                                .clone();
+                            metadata.tag_sigs.push(sig.clone());
+                            func_sig = Some(sig);
+                            ExternKind::Tag
                         },
                         other => return Err(format!("unknown import kind: 0x{other:02x}")),
                     };
@@ -442,6 +463,19 @@ fn extract_module_metadata(bytes: &[u8]) -> std::result::Result<ModuleMetadata, 
                     metadata.table_elems.push(elem);
                 }
             },
+            13 => {
+                // Tag indexes are independent from the function index space.
+                for _ in 0..sec.read_u32()? {
+                    sec.read_byte()?; // attribute
+                    let index = sec.read_u32()? as usize;
+                    metadata.tag_sigs.push(
+                        type_sigs
+                            .get(&index)
+                            .ok_or("missing tag signature")?
+                            .clone(),
+                    );
+                }
+            },
             6 => {
                 // GlobalSection
                 let count = sec.read_u32()?;
@@ -479,7 +513,12 @@ fn extract_module_metadata(bytes: &[u8]) -> std::result::Result<ModuleMetadata, 
                             None,
                             metadata.global_types.get(index as usize).copied(),
                         ),
-                        0x04 => (ExternKind::Function, None, None, None),
+                        0x04 => (
+                            ExternKind::Tag,
+                            metadata.tag_sigs.get(index as usize).cloned(),
+                            None,
+                            None,
+                        ),
                         other => return Err(format!("unknown export kind: 0x{other:02x}")),
                     };
                     metadata.exports.push(ExportDescriptor {
@@ -585,8 +624,8 @@ impl WasmModule {
         compile_module(&ctx, &host, &source)
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
+    #[qjs(prop, configurable, rename = PredefinedAtom::SymbolToStringTag)]
+    pub fn to_string_tag() -> &'static str {
         "WebAssembly.Module"
     }
 

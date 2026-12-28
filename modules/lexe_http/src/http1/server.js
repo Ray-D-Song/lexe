@@ -82,6 +82,7 @@ const sessions = Symbol("connections");
 const interval = Symbol("connectionsCheckingInterval");
 const closing = Symbol("closing");
 function initServer(server, options, listener, secure) {
+  logHttp("creating server");
   const opts = options || {};
   parserOptions(opts);
   validateBoolean(opts.requireHostHeader, "requireHostHeader");
@@ -254,7 +255,7 @@ function incoming(state, req, keepAlive) {
     socket._paused = true;
     socket.pause();
   }
-  res._startedAt = perfStart();
+  beginRequest(res, true);
   if (serverResponseCreated.hasSubscribers) serverResponseCreated.publish({ request: req, response: res });
   const modern = req.httpVersionMajor === 1 && req.httpVersionMinor === 1;
   if (modern && server.requireHostHeader && req.headers.host == null) {

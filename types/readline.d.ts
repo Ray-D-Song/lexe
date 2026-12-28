@@ -4,7 +4,6 @@
  */
 declare module "readline" {
   import { EventEmitter } from "events";
-  import * as promises from "readline/promises";
 
   interface Key {
     sequence?: string | undefined;
@@ -120,16 +119,17 @@ declare module "readline" {
     InterfaceOptions,
     ReadLineOptions,
   };
-  export default {
-    Interface,
-    createInterface,
-    clearLine,
-    clearScreenDown,
-    cursorTo,
-    moveCursor,
-    emitKeypressEvents,
-    promises,
+  const readline: {
+    Interface: typeof Interface;
+    createInterface: typeof createInterface;
+    clearLine: typeof clearLine;
+    clearScreenDown: typeof clearScreenDown;
+    cursorTo: typeof cursorTo;
+    moveCursor: typeof moveCursor;
+    emitKeypressEvents: typeof emitKeypressEvents;
+    promises: typeof promises;
   };
+  export default readline;
 }
 
 declare module "node:readline" {

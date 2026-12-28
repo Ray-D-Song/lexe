@@ -6,6 +6,30 @@ use std::{
     time::Instant,
 };
 
+use lexe_utils::trace_events::{self as events, json};
+
+const TRACE_GROUP: &str = "node,node.console";
+
+fn trace_count(label: &str, count: u64) {
+    if events::enabled(TRACE_GROUP) {
+        events::emit(
+            TRACE_GROUP,
+            &format!("count::{label}"),
+            'C',
+            None,
+            || json!({"data":count}),
+        );
+    }
+}
+
+fn trace_time(label: &str, phase: char, id: Option<u64>) {
+    if id.is_some() && events::enabled(TRACE_GROUP) {
+        events::emit(TRACE_GROUP, &format!("time::{label}"), phase, id, || {
+            json!({})
+        });
+    }
+}
+
 use lexe_logging::{format_inspect, format_values_with_options, FormatOptions, NEWLINE};
 use lexe_utils::{
     module::ModuleInfo,
@@ -29,6 +53,7 @@ enum ColorMode {
 
 #[rquickjs::class]
 pub struct Console<'js> {
+    writer: Function<'js>,
     stdout: Option<Object<'js>>,
     stderr: Option<Object<'js>>,
     inspect_options: Option<Object<'js>>,
@@ -36,13 +61,14 @@ pub struct Console<'js> {
     color_mode: ColorMode,
     group_indentation: usize,
     counts: HashMap<String, u64>,
-    timers: HashMap<String, Instant>,
+    timers: HashMap<String, (Instant, Option<u64>)>,
     /// Nesting depth from `console.group`.
     indent: usize,
 }
 
 impl<'js> Trace<'js> for Console<'js> {
     fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
+        self.writer.trace(tracer);
         if let Some(stdout) = &self.stdout {
             stdout.trace(tracer);
         }
@@ -60,8 +86,9 @@ unsafe impl<'js> JsLifetime<'js> for Console<'js> {
 }
 
 impl<'js> Console<'js> {
-    fn new_native() -> Self {
+    fn new_native(writer: Function<'js>) -> Self {
         Self {
+            writer,
             stdout: None,
             stderr: None,
             inspect_options: None,
@@ -249,7 +276,10 @@ impl<'js> Console<'js> {
                     "Console expects a writable stream instance",
                 )
             })?;
-            match write_fn.call::<_, Value>((This(stream.clone()), text)) {
+            match self
+                .writer
+                .call::<_, Value>((stream, write_fn, text, self.ignore_errors))
+            {
                 Ok(_) => Ok(()),
                 Err(err) => {
                     if self.ignore_errors && err.is_exception() {
@@ -414,7 +444,7 @@ impl<'js> Console<'js> {
 #[rquickjs::methods(rename_all = "camelCase")]
 impl<'js> Console<'js> {
     #[qjs(constructor)]
-    pub fn new(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Self> {
+    pub fn new(ctx: Ctx<'js>, writer: Function<'js>, args: Rest<Value<'js>>) -> Result<Self> {
         let mut it = args.0.into_iter();
         let Some(first) = it.next() else {
             return Err(Self::throw_coded(
@@ -545,6 +575,7 @@ impl<'js> Console<'js> {
         };
 
         Ok(Self {
+            writer,
             stdout: Some(stdout_obj),
             stderr: Some(stderr_obj),
             inspect_options,
@@ -666,6 +697,7 @@ impl<'js> Console<'js> {
             .entry(label.clone())
             .and_modify(|c| *c += 1)
             .or_insert(1);
+        trace_count(&label, count);
         self.write_line(&ctx, false, &format!("{label}: {count}"))
     }
 
@@ -673,6 +705,8 @@ impl<'js> Console<'js> {
         let label = Self::label_string(&ctx, label)?;
         if self.counts.remove(&label).is_none() {
             Self::emit_warning(&ctx, format!("Count for '{label}' does not exist"))?;
+        } else {
+            trace_count(&label, 0);
         }
         Ok(())
     }
@@ -685,7 +719,9 @@ impl<'js> Console<'js> {
                 format!("Label '{label}' already exists for console.time()"),
             )?;
         } else {
-            self.timers.insert(label, Instant::now());
+            let id = events::enabled(TRACE_GROUP).then(events::next_id);
+            trace_time(&label, 'b', id);
+            self.timers.insert(label, (Instant::now(), id));
         }
         Ok(())
     }
@@ -697,7 +733,8 @@ impl<'js> Console<'js> {
         args: Rest<Value<'js>>,
     ) -> Result<()> {
         let label = Self::label_string(&ctx, label)?;
-        if let Some(start) = self.timers.get(&label) {
+        if let Some((start, id)) = self.timers.get(&label) {
+            trace_time(&label, 'n', *id);
             let elapsed = start.elapsed().as_millis();
             let prefix = format!("{label}: {elapsed}ms");
             if args.0.is_empty() {
@@ -717,7 +754,8 @@ impl<'js> Console<'js> {
 
     pub fn time_end(&mut self, ctx: Ctx<'js>, label: Opt<Value<'js>>) -> Result<()> {
         let label = Self::label_string(&ctx, label)?;
-        if let Some(start) = self.timers.remove(&label) {
+        if let Some((start, id)) = self.timers.remove(&label) {
+            trace_time(&label, 'e', id);
             let elapsed = start.elapsed().as_millis();
             self.write_line(&ctx, false, &format!("{label}: {elapsed}ms"))?;
         } else {
@@ -1001,31 +1039,59 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     let holder = Object::new(ctx.clone())?;
     Class::<Console>::define(&holder)?;
     let constructor: Function = holder.get("Console")?;
-    let impl_instance = Class::instance(ctx.clone(), Console::new_native())?;
+    // A Writable can report a failed write first via its callback, then
+    // via an error event. Protect only writes made with ignoreErrors, without
+    // changing how a subsequent, unrelated write is handled.
+    let writer: Function = ctx.eval(r#"(() => {
+      const apply = Reflect.apply;
+      const noop = () => {};
+      const callbacks = new WeakMap();
+      return (stream, write, text, ignore) => {
+        if (!ignore || typeof stream.listenerCount !== "function" ||
+            typeof stream.once !== "function" || typeof stream.removeListener !== "function")
+          return apply(write, stream, [text]);
+        let callback = callbacks.get(stream);
+        if (!callback) {
+          callback = err => {
+            if (err != null && !stream._writableState?.errorEmitted && !stream.listenerCount("error"))
+              stream.once("error", noop);
+          };
+          callbacks.set(stream, callback);
+        }
+        const guard = !stream.listenerCount("error");
+        if (guard) stream.once("error", noop);
+        try {
+          return apply(write, stream, [text, callback]);
+        } finally {
+          if (guard) stream.removeListener("error", noop);
+        }
+      };
+    })()"#)?;
+    let impl_instance = Class::instance(ctx.clone(), Console::new_native(writer.clone()))?;
 
     let install: Function = ctx.eval(
-        r#"(function (ConsoleCtor, implObj) {
+        r#"(function (ConsoleCtor, implObj, writer) {
   const ConsoleProto = ConsoleCtor.prototype;
   const methodNames = [
-    "assert",
-    "clear",
-    "count",
-    "countReset",
-    "debug",
-    "dir",
-    "dirxml",
-    "error",
-    "group",
-    "groupCollapsed",
-    "groupEnd",
-    "info",
     "log",
-    "table",
+    "info",
+    "debug",
+    "warn",
+    "error",
+    "dir",
     "time",
     "timeEnd",
     "timeLog",
     "trace",
-    "warn",
+    "assert",
+    "clear",
+    "count",
+    "countReset",
+    "group",
+    "groupEnd",
+    "table",
+    "dirxml",
+    "groupCollapsed",
   ];
   const noopNames = ["profile", "profileEnd", "timeStamp"];
 
@@ -1049,6 +1115,8 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
 
   const apply = Reflect.apply;
   for (const name of methodNames) {
+    Object.defineProperty(ConsoleProto, name, { enumerable: true });
+    Object.defineProperty(ConsoleProto[name], "name", { value: name, configurable: true });
     const channel = ["log", "info", "debug", "warn", "error"].includes(name)
       ? "console." + name : null;
     const fn = (...args) => {
@@ -1070,6 +1138,13 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     globalConsole[name] = fn;
   }
 
+  Object.defineProperty(globalConsole, "Console", {
+    value: Console,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+
   for (const name of noopNames) {
     const fn = () => {};
     Object.defineProperty(fn, "name", {
@@ -1085,7 +1160,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     const opts = options && typeof options === "object" ? options : {};
     const stdout = opts.stdout !== undefined ? opts.stdout : globalThis.process?.stdout;
     const stderr = opts.stderr !== undefined ? opts.stderr : stdout;
-    return new ConsoleCtor({ ...opts, stdout, stderr });
+    return new ConsoleCtor(writer, { ...opts, stdout, stderr });
   };
 
   globalConsole.createTask = function createTask(name) {
@@ -1108,37 +1183,37 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
 
   Object.defineProperties(globalConsole, {
     _stdout: {
-      enumerable: true,
+      enumerable: false,
       configurable: true,
       get() { return implObj._stdout; },
     },
     _stderr: {
-      enumerable: true,
+      enumerable: false,
       configurable: true,
       get() { return implObj._stderr; },
     },
     _ignoreErrors: {
       value: true,
       writable: true,
-      enumerable: true,
+      enumerable: false,
       configurable: true,
     },
     _times: {
       value: sharedTimes,
       writable: true,
-      enumerable: true,
+      enumerable: false,
       configurable: true,
     },
     _stdoutErrorHandler: {
       value: defaultErrorHandler,
       writable: true,
-      enumerable: true,
+      enumerable: false,
       configurable: true,
     },
     _stderrErrorHandler: {
       value: defaultErrorHandler,
       writable: true,
-      enumerable: true,
+      enumerable: false,
       configurable: true,
     },
   });
@@ -1146,25 +1221,21 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   // Console is callable with or without new. Bind after selecting the
   // subclass prototype so destructured methods and overrides both work.
   function Console(...args) {
-    const receiver = new ConsoleCtor(...args);
+    const receiver = new ConsoleCtor(writer, ...args);
     if (new.target && new.target !== Console)
       Object.setPrototypeOf(receiver, new.target.prototype);
     for (const name of methodNames) {
       const method = receiver[name];
-      if (typeof method === "function")
-        Object.defineProperty(receiver, name, { value: method.bind(receiver), enumerable: true, configurable: true, writable: true });
+      if (typeof method === "function") {
+        const bound = method.bind(receiver);
+        Object.defineProperty(bound, "name", { value: name, configurable: true });
+        Object.defineProperty(receiver, name, { value: bound, enumerable: true, configurable: true, writable: true });
+      }
     }
     return receiver;
   }
   Console.prototype = ConsoleProto;
   Object.defineProperty(ConsoleProto, "constructor", { value: Console, writable: true, configurable: true });
-  Object.defineProperty(globalConsole, "Console", {
-    value: Console,
-    writable: true,
-    enumerable: true,
-    configurable: true,
-  });
-
   Object.defineProperty(Console, Symbol.hasInstance, {
     value(instance) {
       return (
@@ -1174,9 +1245,9 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
           this.prototype.isPrototypeOf(instance))
       );
     },
-    writable: true,
+    writable: false,
     enumerable: false,
-    configurable: true,
+    configurable: false,
   });
 
   Object.defineProperty(globalThis, "console", {
@@ -1187,6 +1258,6 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   });
 })"#,
     )?;
-    install.call::<_, ()>((constructor, impl_instance))?;
+    install.call::<_, ()>((constructor, impl_instance, writer))?;
     Ok(())
 }

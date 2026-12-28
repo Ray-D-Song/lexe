@@ -41,6 +41,26 @@ it("exports ReadStream, WriteStream and Dir", () => {
   expect(typeof fs.Dir).toBe("function");
 });
 
+it("uses patched stream constructors and keeps the legacy aliases independent", () => {
+  const mod = require("node:fs");
+  for (const kind of ["ReadStream", "WriteStream"]) {
+    const saved = mod[kind];
+    const legacy = "File" + kind;
+    const create = mod["create" + kind];
+    try {
+      mod[kind] = class Replacement {
+        constructor(public path: string) {}
+      };
+      expect(create("virtual").path).toBe("virtual");
+      expect(mod[legacy]).toBe(saved);
+      mod[legacy] = null;
+      expect(create("other")).toBeInstanceOf(mod[kind]);
+    } finally {
+      mod[kind] = mod[legacy] = saved;
+    }
+  }
+});
+
 it("createReadStream produces a ReadStream", () => {
   const file = path.join(dir, "read.txt");
   fs.writeFileSync(file, "content");
@@ -111,6 +131,15 @@ it("opendir yields entries and is a Dir", async () => {
 
   const dirHandle = await fsp.opendir(target);
   expect(dirHandle instanceof fs.Dir).toBe(true);
+  expect(dirHandle.entries).toBe(dirHandle[Symbol.asyncIterator]);
+  expect(dirHandle.path).toBe(target);
+  expect(Reflect.set(dirHandle, "path", "different")).toBe(false);
+  const partial = fs.opendirSync(target);
+  for await (const entry of partial.entries()) {
+    expect(entry).toBeInstanceOf(fs.Dirent);
+    break;
+  }
+  expect(() => partial.readSync()).toThrow(expect.objectContaining({ code: "ERR_DIR_CLOSED" }));
 
   const names: string[] = [];
   for await (const entry of dirHandle) names.push(entry.name);

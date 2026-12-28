@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::{cell::RefCell, rc::Rc};
 
-use lexe_utils::io::BYTECODE_FILE_EXT;
+use lexe_utils::{
+    io::BYTECODE_FILE_EXT,
+    trace_events::{self as events, json},
+};
 use rquickjs::{Ctx, Object, Result, Value};
 use tracing::trace;
 
@@ -47,13 +50,56 @@ pub(super) fn imported_specifier<'js>(
     Ok(super::resolver::path_or_url_to_file_url(&path))
 }
 
+fn debug_module_timer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("NODE_DEBUG").is_ok_and(|flags| {
+            flags.to_ascii_lowercase().split(',').any(|pattern| {
+                let mut pieces = pattern.trim().split('*');
+                let Some(mut rest) = "module_timer".strip_prefix(pieces.next().unwrap()) else {
+                    return false;
+                };
+                let Some(tail) = pieces.next_back() else {
+                    return rest.is_empty();
+                };
+                let Some(middle) = rest.strip_suffix(tail) else {
+                    return false;
+                };
+                rest = middle;
+                for part in pieces {
+                    let Some((_, after)) = rest.split_once(part) else {
+                        return false;
+                    };
+                    rest = after;
+                }
+                true
+            })
+        })
+    })
+}
+
 pub fn require_from_module<'js>(
     ctx: Ctx<'js>,
     parent: Object<'js>,
     specifier: String,
     link_parent: bool,
 ) -> Result<Value<'js>> {
-    require_impl(ctx, parent, specifier, link_parent, false)
+    const GROUP: &str = "node,node.module_timer";
+    let _event = if events::enabled(GROUP) {
+        events::Span::begin(GROUP, format!("require('{specifier}')"), || json!({}))
+    } else {
+        None
+    };
+    let debug = debug_module_timer().then(|| (std::time::Instant::now(), specifier.clone()));
+    let result = require_impl(ctx, parent, specifier, link_parent, false);
+    if let Some((start, name)) = debug {
+        eprintln!(
+            "MODULE_TIMER {}: [{name}]: {:.3}ms",
+            std::process::id(),
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    result
 }
 
 // process.getBuiltinModule always looks up the real builtin, even if a

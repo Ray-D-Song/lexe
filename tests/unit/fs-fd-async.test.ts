@@ -539,6 +539,16 @@ describe("fs path bytes and flags", () => {
       expect(fs.readdirSync(dir, "hex")).toContain("ff");
       await fs.promises.unlink(raw);
       expect(fs.existsSync(text)).toBe(true);
+      const folder = path.join(dir, "raw-dir");
+      fs.mkdirSync(folder);
+      fs.writeFileSync(path.join(folder, "inside"), "");
+      fs.renameSync(folder, raw);
+      try {
+        const [entry] = await fs.promises.readdir(raw, { withFileTypes: true });
+        expect(entry.name).toBe("inside");
+        expect(entry.parentPath).toBe(raw);
+        expect(fs.readdirSync(raw)).toEqual(["inside"]);
+      } finally { fs.renameSync(raw, folder); }
     } finally { cleanup(); }
   });
 

@@ -882,6 +882,15 @@ it("decodes database and backup file URLs before use and rejects encoded null by
     });
     expect(db.prepare("SELECT sum_x(x, 0) AS n FROM t").get()?.n).toBe(5);
     await backup(db, pathToFileURL(dest));
+    const url = pathToFileURL(dest);
+    url.searchParams.set("mode", "ro");
+    const reader = new DatabaseSync(url);
+    try {
+      expect(reader.prepare("SELECT count(*) AS n FROM t").get()?.n).toBe(2);
+      expect(() => reader.exec("DELETE FROM t")).toThrow(/readonly/);
+    } finally {
+      reader.close();
+    }
     expect(fs.readdirSync(dir).sort()).toEqual(["copy %2.db", "input #1.db"]);
     const nul = new URL(pathToFileURL(file).href + "%00");
     expect(() => new DatabaseSync(nul)).toThrow(/without null bytes/);
@@ -947,4 +956,14 @@ it("opens Web Storage lazily and keeps UTF-16 keys, session data and quota isola
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+it("rejects SQLite extension loading before resolving a library under --permission", async () => {
+  const result = await spawnCapture(process.execPath, ["--permission", "-e", `
+    const db = new (require("node:sqlite").DatabaseSync)(":memory:", {allowExtension: true});
+    try { db.loadExtension("missing"); } catch (error) { console.log(error.code, error.message); }
+    db.close();
+  `]);
+  expect(result.code).toBe(0);
+  expect(result.stdout.trim()).toBe("ERR_LOAD_SQLITE_EXTENSION Cannot load SQLite extensions when the permission model is enabled");
 });

@@ -11,7 +11,7 @@
 declare module "net" {
   import { Buffer } from "buffer";
   import { EventEmitter } from "events";
-  import { DefaultDuplexStream as Duplex } from "stream";
+  import { Duplex } from "stream";
 
   interface AddressInfo {
     address: string;
@@ -21,9 +21,19 @@ declare module "net" {
 
   interface SocketConstructorOpts {
     allowHalfOpen?: boolean | undefined;
+    fd?: number;
+    readable?: boolean;
+    writable?: boolean;
+    highWaterMark?: number;
+    readableHighWaterMark?: number;
+    writableHighWaterMark?: number;
+    signal?: AbortSignal;
   }
   interface TcpSocketConnectOpts {
-    port: number;
+    port: number | string;
+    family?: 0 | 4 | 6;
+    autoSelectFamily?: boolean;
+    autoSelectFamilyAttemptTimeout?: number;
     host?: string | undefined;
   }
   interface IpcSocketConnectOpts {
@@ -151,6 +161,11 @@ declare module "net" {
      * simply might be too slow. Node.js will internally queue up the data written to a
      * socket and send it out over the wire when it is possible.
      */
+    readonly bufferSize: number | undefined;
+    readonly bytesRead: number;
+    readonly bytesWritten: number;
+    readonly writableFinished: boolean;
+    readonly autoSelectFamilyAttemptedAddresses?: string[];
     readonly readable: boolean;
     readonly writable: boolean;
     readonly destroyed: boolean;
@@ -163,7 +178,23 @@ declare module "net" {
      * @param callback Optional callback for when the socket is finished.
      * @return The socket itself.
      */
-    end(chunk?: string | Buffer, callback?: () => void): this;
+    end(callback?: () => void): this;
+    end(chunk?: string | Uint8Array, callback?: () => void): this;
+    end(chunk: string, encoding: string, callback?: () => void): this;
+    write(chunk: string | Uint8Array, callback?: (error?: Error | null) => void): boolean;
+    write(chunk: string, encoding: string, callback?: (error?: Error | null) => void): boolean;
+    cork(): void;
+    uncork(): void;
+    ref(): this;
+    unref(): this;
+    pause(): this;
+    resume(): this;
+    isPaused(): boolean;
+    setEncoding(encoding: string): this;
+    setTimeout(timeout: number, callback?: () => void): this;
+    destroy(error?: Error): this;
+    destroySoon(): void;
+    resetAndDestroy(): this;
 
     /**
      * Enable/disable the use of Nagle's algorithm.
@@ -537,11 +568,16 @@ declare module "net" {
     isIP: typeof isIP;
   }
   const net: NetModule;
-  export { isIP };
+  export {
+    isIP, Socket, Server, createServer, connect, createConnection,
+    AddressInfo, SocketConstructorOpts, SocketConnectOpts, TcpSocketConnectOpts,
+    IpcSocketConnectOpts, SocketReadyState, ListenOptions, ServerOpts, NetConnectOpts,
+  };
   export default net;
 }
 
 declare module "node:net" {
   export * from "net";
-  export { default } from "net";
+  import * as net from "net";
+  export default net;
 }

@@ -82,41 +82,29 @@ impl ModuleDef for HttpModule {
         lexe_events::init(ctx)?;
         export_default(ctx, exports, |default| {
             // The lazy global reads this exact constructor, including its constants.
-            if let Some(proto) = Class::<crate::websocket::WebSocket>::prototype(ctx)? {
-                proto.set("CONNECTING", crate::websocket::CONNECTING)?;
-                proto.set("OPEN", crate::websocket::OPEN)?;
-                proto.set("CLOSING", crate::websocket::CLOSING)?;
-                proto.set("CLOSED", crate::websocket::CLOSED)?;
-            }
-            if let Some(ctor) = Class::<crate::websocket::WebSocket>::create_constructor(ctx)? {
-                crate::websocket::WebSocket::add_event_emitter_prototype(ctx)?;
-                ctor.set("CONNECTING", crate::websocket::CONNECTING)?;
-                ctor.set("OPEN", crate::websocket::OPEN)?;
-                ctor.set("CLOSING", crate::websocket::CLOSING)?;
-                ctor.set("CLOSED", crate::websocket::CLOSED)?;
-                // Node's WebSocket is an EventTarget: handlers are set as
-                // `onopen`/`onmessage`/... properties, not through `on()`.
-                // Route those onto the emitter the class already has.
-                let install: rquickjs::Function = ctx.eval(
-                    r#"(function (WebSocketClass) {
-  for (const name of ["open", "message", "close", "error"]) {
-    const slot = "_on" + name;
-    Object.defineProperty(WebSocketClass.prototype, "on" + name, {
-      configurable: true,
-      enumerable: true,
-      get() { return this[slot] || null; },
-      set(handler) {
-        const previous = this[slot];
-        if (typeof previous === "function") this.removeListener(name, previous);
-        this[slot] = typeof handler === "function" ? handler : null;
-        if (typeof handler === "function") this.on(name, handler);
-      },
-    });
-  }
-  return WebSocketClass;
-})"#,
+            use crate::websocket::{WebSocket, CLOSED, CLOSING, CONNECTING, OPEN};
+            use rquickjs::{atom::PredefinedAtom, object::Property};
+            if let Some(ctor) = Class::<WebSocket>::create_constructor(ctx)? {
+                let proto = WebSocket::inherit_event_target(ctx, &ctor)?;
+                lexe_utils::class::enumerable_members(&proto)?;
+                for (key, value) in [
+                    ("CONNECTING", CONNECTING),
+                    ("OPEN", OPEN),
+                    ("CLOSING", CLOSING),
+                    ("CLOSED", CLOSED),
+                ] {
+                    proto.prop(key, Property::from(value).enumerable())?;
+                    ctor.prop(key, Property::from(value).enumerable())?;
+                }
+                proto.prop(
+                    PredefinedAtom::SymbolToStringTag,
+                    Property::from("WebSocket").configurable(),
                 )?;
-                let ctor: Value = install.call((ctor,))?;
+                lexe_events::install_event_handlers(
+                    ctx,
+                    &proto,
+                    &["open", "message", "close", "error"],
+                )?;
                 default.set("WebSocket", ctor)?;
             }
             default.set("METHODS", HTTP_METHODS.to_vec())?;

@@ -416,6 +416,7 @@ pub async fn stat_fn<'js>(
     path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let _event = crate::trace::request("stat");
     let path = crate::realpath::validated_path(&ctx, path)?;
     let opts = parse_stat_options(options.0);
     match metadata_impl(&path, true).await {
@@ -429,6 +430,7 @@ pub fn stat_fn_sync<'js>(
     path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let _event = crate::trace::sync("fs.sync.stat");
     let path = crate::realpath::validated_path(&ctx, path)?;
     let opts = parse_stat_options(options.0);
     match metadata_impl_sync(&path, true) {
@@ -442,7 +444,9 @@ pub fn stat_fn_sync<'js>(
             {
                 return Ok(Value::new_undefined(ctx));
             }
-            Err(throw_fs_error(&ctx, err, "stat", &path))
+            Err(crate::errors::sync_error(
+                &ctx, err, "stat", &path, "statSync",
+            ))
         },
     }
 }
@@ -452,6 +456,7 @@ pub async fn lstat_fn<'js>(
     path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let _event = crate::trace::request("lstat");
     let path = crate::realpath::validated_path(&ctx, path)?;
     let opts = parse_stat_options(options.0);
     match metadata_impl(&path, false).await {
@@ -465,6 +470,7 @@ pub fn lstat_fn_sync<'js>(
     path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let _event = crate::trace::sync("fs.sync.lstat");
     let path = crate::realpath::validated_path(&ctx, path)?;
     let opts = parse_stat_options(options.0);
     match metadata_impl_sync(&path, false) {
@@ -478,7 +484,13 @@ pub fn lstat_fn_sync<'js>(
             {
                 return Ok(Value::new_undefined(ctx));
             }
-            Err(throw_fs_error(&ctx, err, "lstat", &path))
+            Err(crate::errors::sync_error(
+                &ctx,
+                err,
+                "lstat",
+                &path,
+                "lstatSync",
+            ))
         },
     }
 }
@@ -529,6 +541,7 @@ pub fn stat_callback<'js>(ctx: Ctx<'js>, path: Value<'js>, args: Rest<Value<'js>
 
     let callback = FsCallback::new(&ctx, callback)?;
     ctx.clone().spawn_exit_simple(async move {
+        let _event = crate::trace::request("stat");
         match metadata_impl(&path, true).await {
             Ok(metadata) => {
                 let stats = metadata_to_stats(&ctx, metadata, opts.bigint)?;
@@ -553,6 +566,7 @@ pub fn lstat_callback<'js>(ctx: Ctx<'js>, path: Value<'js>, args: Rest<Value<'js
 
     let callback = FsCallback::new(&ctx, callback)?;
     ctx.clone().spawn_exit_simple(async move {
+        let _event = crate::trace::request("lstat");
         match metadata_impl(&path, false).await {
             Ok(metadata) => {
                 let stats = metadata_to_stats(&ctx, metadata, opts.bigint)?;

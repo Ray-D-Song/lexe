@@ -297,6 +297,8 @@ def( set_class_name, 5, 1, 1, u32) /* emitted in phase 1, removed in phase 2 */
 
 def( dispose_scope, 3, 0, 0, u16) /* emitted in phase 1, removed in phase 2 */
 
+def(copy_block_func, 3, 0, 0, loc) /* Annex B, removed in phase 2 */
+def(  class_put_tmp, 2, 3, 0, u8) /* lowered after variable resolution */
 def(     source_loc, 9, 0, 0, u32x2) /* emitted in phase 1, removed in phase 3 */
 
 DEF(    push_minus1, 1, 0, 1, none_int)
@@ -373,6 +375,7 @@ DEF(        is_null, 1, 1, 1, none)
 DEF(typeof_is_undefined, 1, 1, 1, none)
 DEF( typeof_is_function, 1, 1, 1, none)
 DEF(  import_source, 1, 2, 1, none)
+DEF(      class_put, 2, 3, 0, u8) /* keep earlier bytecode numbers stable */
 
 #undef DEF
 #undef def

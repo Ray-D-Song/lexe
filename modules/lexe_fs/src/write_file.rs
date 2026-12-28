@@ -204,6 +204,7 @@ pub(crate) async fn write_bytes<'js>(
 ) -> Result<()> {
     for chunk in bytes.chunks(512 * 1024) {
         check_abort(ctx, signal)?;
+        let _event = crate::trace::request("write");
         file.write_all(chunk)
             .await
             .map_err(|err| throw_fs_error(ctx, err, "write", path))?;
@@ -321,6 +322,7 @@ async fn execute_write<'js>(
         FileTarget::Fd(fd) => {
             let number = fd.number();
             let pin = flush.then(|| fd.clone());
+            let _event = crate::trace::request("write");
             fd.blocking(&ctx, "write", move |mut file| {
                 file.write_all(&bytes)?;
                 file.flush()
@@ -342,11 +344,13 @@ async fn execute_write<'js>(
     let (options, crt) =
         crate::open::build_std_open_options(&ctx, &path, Opt(Some(flag)), Opt(mode))?;
     let options = tokio::fs::OpenOptions::from(options);
+    let open = crate::trace::request("open");
     let mut file = options
         .open(&path)
         .await
         .map_err(|err| throw_fs_error(&ctx, err, "open", &path.to_string_lossy()))?;
 
+    drop(open);
     write_bytes(
         &ctx,
         &mut file,
@@ -359,6 +363,11 @@ async fn execute_write<'js>(
     if flush && callback {
         let temp = FlushFile::register(&ctx, file.into_std().await, path, crt)?;
         FlushHooks::flush(&ctx, temp.fd()).await?;
+        let _close = crate::trace::request("close");
+        drop(temp);
+    } else {
+        let _close = crate::trace::request("close");
+        drop(file);
     }
     Ok(())
 }
@@ -393,6 +402,7 @@ fn write_file_sync_flagged<'js>(
     let path = match parse_file_target(&ctx, path, "write")? {
         FileTarget::Fd(fd) => {
             let number = fd.number();
+            let _event = crate::trace::sync("fs.sync.write");
             fd.with(&ctx, "write", |entry| {
                 (&entry.file).write_all(&bytes)?;
                 (&entry.file).flush()
@@ -409,16 +419,27 @@ fn write_file_sync_flagged<'js>(
     let mode = mode.map(|m| Value::new_number(ctx.clone(), m.into()));
     let (options, crt) =
         crate::open::build_std_open_options(&ctx, &path, Opt(Some(flag)), Opt(mode))?;
-    let mut file = options
-        .open(&path)
-        .map_err(|err| throw_fs_error(&ctx, err, "open", &path.to_string_lossy()))?;
-    file.write_all(&bytes)
-        .map_err(|err| throw_fs_error(&ctx, err, "write", &path.to_string_lossy()))?;
-    file.flush()
-        .map_err(|err| throw_fs_error(&ctx, err, "write", &path.to_string_lossy()))?;
+    let open = crate::trace::sync("fs.sync.open");
+    let mut file = options.open(&path).map_err(|err| {
+        crate::errors::sync_error(&ctx, err, "open", &path.to_string_lossy(), "writeFileSync")
+    })?;
+    drop(open);
+    let write = crate::trace::sync("fs.sync.write");
+    file.write_all(&bytes).map_err(|err| {
+        crate::errors::sync_error(&ctx, err, "write", &path.to_string_lossy(), "writeFileSync")
+    })?;
+    file.flush().map_err(|err| {
+        crate::errors::sync_error(&ctx, err, "write", &path.to_string_lossy(), "writeFileSync")
+    })?;
+    drop(write);
     if flush {
         let temp = FlushFile::register(&ctx, file, path, crt)?;
         FlushHooks::sync(&ctx, temp.fd())?;
+        let _close = crate::trace::sync("fs.sync.close");
+        drop(temp);
+    } else {
+        let _close = crate::trace::sync("fs.sync.close");
+        drop(file);
     }
 
     Ok(())

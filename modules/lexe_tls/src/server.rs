@@ -146,6 +146,9 @@ fn handshake_error(ctx: &Ctx<'_>, error: &str) -> rquickjs::Error {
     let code = crate::error::server_error_code(error).unwrap_or("ERR_SSL_HANDSHAKE_FAILURE");
     let message = match code {
         "ERR_SSL_WRONG_VERSION_NUMBER" => "SSL routines::wrong version number",
+        "ERR_SSL_NO_SUITABLE_SIGNATURE_ALGORITHM" => {
+            "SSL routines::no suitable signature algorithm"
+        },
         "ECONNRESET" => "socket hang up",
         _ => error,
     };
@@ -246,6 +249,9 @@ impl<'js> Server<'js> {
 
                     if !servername.is_empty() {
                         tls_socket.borrow_mut().servername = Some(servername.clone());
+                        // The SNI callback can fail before a secure event. Its
+                        // owner and tlsClientError must still expose the name.
+                        owner.set("servername", servername.as_str())?;
                     }
                     let mut sni_err: Option<Box<dyn std::error::Error + Send + Sync>> = None;
                     if let Some(sni_cb) = sni_callback.filter(|_| !servername.is_empty()) {
@@ -273,11 +279,13 @@ impl<'js> Server<'js> {
                                     if val.is_null() || val.is_undefined() {
                                         Ok(None)
                                     } else {
-                                        Class::<crate::secure_context::JsSecureContext>::from_value(
-                                            &val,
-                                        )
-                                        .map(|sc| Some(Arc::new(sc.borrow().inner.clone())))
-                                        .map_err(|_| "Invalid SNI context".to_string())
+                                        SecureContext::from_handle(&val)
+                                            .map_err(|e| callback_error(val.ctx(), e))
+                                            .and_then(|context| {
+                                                context.map(|c| Some(Arc::new(c))).ok_or_else(
+                                                    || "Invalid SNI context".to_string(),
+                                                )
+                                            })
                                     }
                                 } else {
                                     Ok(None)
@@ -469,7 +477,8 @@ impl<'js> Server<'js> {
             .borrow()
             .js_owner_ref()
             .ok_or_else(|| Exception::throw_message(&ctx, "Socket closed"))?;
-        let io = crate::transport::attach(&ctx, &target, &source).await?;
+        let mut io = crate::transport::attach(&ctx, &target, &source).await?;
+        io.trace_records = Some(target.borrow().trace_records.clone());
         if target.borrow().destroyed {
             return Ok(());
         }

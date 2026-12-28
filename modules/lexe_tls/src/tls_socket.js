@@ -1,13 +1,13 @@
 (function () {
   "use strict";
 
-  function build(createHandle, NetSocket, { coded, invalidType, validateFunction, outOfRange }) {
+  function build(createHandle, NetSocket, { coded, invalidType, validateFunction, outOfRange }, traceTls) {
     function x509(cert) {
       if (!cert?.raw) return undefined;
       const { X509Certificate } = require("node:crypto");
       const result = new X509Certificate(cert.raw);
       if (cert.issuerCertificate && cert.issuerCertificate !== cert) {
-        Object.defineProperty(result, "issuerCertificate", { value: x509(cert.issuerCertificate) });
+        Object.defineProperty(result, Symbol.for("lexe.x509.issuer"), { value: x509(cert.issuerCertificate) });
       }
       return result;
     }
@@ -22,6 +22,8 @@
         ) {
           throw invalidType("socket", "an instance of Duplex", socket);
         }
+        if (opts.enableTrace != null && typeof opts.enableTrace !== "boolean")
+          throw invalidType("options.enableTrace", "of type boolean", opts.enableTrace);
         if (opts.SNICallback != null) validateFunction(opts.SNICallback, "options.SNICallback");
         // Callers that already own a native handle (`tls.connect` performs the
         // handshake itself) pass `_handleFactory`; otherwise this class creates
@@ -42,12 +44,20 @@
           ? new (require("node:async_hooks").AsyncResource)("TLSWRAP", { requireManualDestroy: true })
           : null;
         if (provider) providers.set(this, provider);
+        this.secureConnecting = true;
+        this.servername = opts.servername || null;
+        this.alpnProtocol = false;
+        this.authorized = false;
+        this.authorizationError = null;
+        this.encrypted = true;
+        this.ssl = this._handle;
+        if (opts.enableTrace ?? traceTls) this.enableTrace();
         this._tlsWrappedSocket = socket || null;
         this._starttlsOptions = supplied ? null : opts;
         this.server = this._server = opts.server;
         if (socket) {
           this.connecting = !!socket.connecting;
-          this.pending = false;
+          this._pending = false;
           if (opts.isServer) {
             if (socket instanceof NetSocket && socket._handle?.transportAttached) socket.pause();
             if (provider) provider.runInAsyncScope(this._handle.starttlsServer, this._handle, socket, opts);
@@ -57,34 +67,12 @@
         this._isServer = !!opts.isServer;
         this._established = false;
         this._controlReleased = false;
-        this._servername = opts.servername || null;
+      }
 
-        // Node installs `writeAfterFIN` when the peer ends a non-half-open
-        // socket; `_onEof` applies it, since the native side now always keeps
-        // the write half open (TLS ends one direction at a time).
-        this.on("end", () => {
-          if (!this.allowHalfOpen) this._onReadableStreamEnd();
-        });
-
-        // Wake the native reader when the consumer drains, same as net.Socket.
-        this.on("resume", () => {
-          const handle = this._handle;
-          if (handle && typeof handle.resumeReading === "function") {
-            handle.resumeReading();
-          }
-        });
-
-        // TLS decrypts inbound records inside the native layer, so the byte
-        // counter has to be fed where plaintext is handed to the readable
-        // side. Wrapping `push` keeps that in JS and leaves the shared read
-        // loop untouched.
-        const push = this.push;
-        this.push = (chunk, encoding) => {
-          if (chunk !== null && chunk !== undefined) {
-            this.bytesRead += chunk.length;
-          }
-          return provider ? provider.runInAsyncScope(push, this, chunk, encoding) : push.call(this, chunk, encoding);
-        };
+      _onSocketData(chunk, encoding) {
+        const provider = providers.get(this);
+        if (provider) return provider.runInAsyncScope(super._onSocketData, this, chunk, encoding);
+        return super._onSocketData(chunk, encoding);
       }
 
       get [Symbol.for("lexe.net.asyncId")]() {
@@ -93,6 +81,14 @@
 
       // secure and secureConnect are notifications from one native handshake.
       [Symbol.for("lexe.tls.handshake")](client) {
+        // The provider has completed verification. Publish the negotiated
+        // values together before either secure event can run user code.
+        const handle = this._handle;
+        this.secureConnecting = false;
+        this.servername = handle.servername || this.servername || false;
+        this.alpnProtocol = handle.alpnProtocol;
+        this.authorized = handle.authorized;
+        this.authorizationError = handle.authorizationError ?? null;
         const notify = () => {
           this.emit("secure");
           if (client) this.emit("secureConnect");
@@ -102,28 +98,30 @@
         else notify();
       }
 
-      emit(event, ...args) {
+      _onSocketEvent(event, ...args) {
         const provider = providers.get(this);
         if (event === "connect" && provider) {
-          return provider.runInAsyncScope(super.emit, this, event, ...args);
+          return provider.runInAsyncScope(super._onSocketEvent, this, event, ...args);
         }
+        if (event === "close") this.ssl = null;
+        if (event === "error" && !this._handle?.secureConnecting) this.secureConnecting = false;
         if (event === "close" && !this.destroyed) {
           this._closeEmitted = true;
           this.destroy();
         }
         if (event === "error" && this._isServer && !this._secureEstablished) {
-          const handled = super.emit("_tlsError", ...args);
+          const handled = super._onSocketEvent("_tlsError", ...args);
           if (handled && !this.listenerCount("error")) return true;
         }
         if (event === "close" && provider) {
           providers.delete(this);
           try {
-            return super.emit(event, ...args);
+            return super._onSocketEvent(event, ...args);
           } finally {
             provider.emitDestroy();
           }
         }
-        return super.emit(event, ...args);
+        return super._onSocketEvent(event, ...args);
       }
 
       // JS transports keep their own read and write queues. Limit each
@@ -210,7 +208,7 @@
 
       // A TLSSocket constructed without a parent can initiate its own
       // connection. Keep the original Duplex and the listeners on it.
-      connect(...args) {
+      _connect(...args) {
         if (!this._starttlsOptions) throw coded(Error, "ERR_SOCKET_ALREADY_BOUND", "Socket is already bound");
         const cb = typeof args.at(-1) === "function" ? args.pop() : null;
         let opts;
@@ -226,32 +224,19 @@
         return require("node:tls").connect(config);
       }
 
-      get ssl() {
-        return this.destroyed || this._closeEmitted ? null : this._handle;
-      }
-
       _destroySSL() {
         this._handle?.destroy();
       }
 
-      get bufferSize() {
-        return this.destroyed || this._closeEmitted ? undefined : this.writableLength;
-      }
-
       setKeyCert(context) {
-        this._replacementContext =
-          context instanceof require("node:tls").SecureContext
-            ? context
-            : require("node:tls").createSecureContext(context);
+        const tls = require("node:tls");
+        const wrapper = context instanceof tls.SecureContext ? context : tls.createSecureContext(context);
+        this._replacementContext = wrapper.context;
       }
 
       _onReadableStreamEnd() {
-        if (!this.allowHalfOpen) {
-          // Node: a non-half-open socket ends its write side when the peer
-          // ends, then turns later writes into EPIPE.
-          this.write = writeAfterFIN;
-          if (!this.writableEnded) this.end();
-        }
+        super._onReadableStreamEnd();
+        if (!this.writableEnded) this.end();
       }
 
       exportKeyingMaterial(length, label, context) {
@@ -288,7 +273,7 @@
         return true;
       }
 
-      _write(chunk, encoding, callback) {
+      _writeBytes(chunk, callback) {
         const size = this._fragmentSize;
         if (this._parent && !(this._parent instanceof NetSocket)) {
           // Complete in the IO callback phase after pending bridge writes
@@ -301,7 +286,7 @@
               if (!this.writableLength) this.unref();
             });
         }
-        if (!size || chunk.length <= size) return super._write(chunk, encoding, callback);
+        if (!size || chunk.length <= size) return super._writeBytes(chunk, callback);
         // A write to the TLS writer creates at least one record. Wait for it
         // to drain before submitting the next fragment, including on close.
         let offset = 0;
@@ -309,12 +294,13 @@
           if (error || offset >= chunk.length) return callback(error);
           const bytes = chunk.subarray(offset, offset + size);
           offset += bytes.length;
-          super._write(bytes, encoding, (err) => process.nextTick(next, err));
+          super._writeBytes(bytes, (err) => process.nextTick(next, err));
         };
         next();
       }
 
       _destroy(error, callback) {
+        this.ssl = null;
         if (this._pendingWrite && !this._secureEstablished) {
           const pending = this._pendingWrite;
           this._pendingWrite = null;
@@ -345,41 +331,6 @@
 
       get _secureEstablishedFlag() {
         return this._secureEstablished;
-      }
-
-      get encrypted() {
-        return true;
-      }
-
-      get secureConnecting() {
-        if (this._secureEstablished) return false;
-        const handle = this._handle;
-        return handle ? handle.secureConnecting : true;
-      }
-
-      get servername() {
-        const handle = this._handle;
-        return handle?.servername || this._servername || (this._secureEstablished ? false : null);
-      }
-
-      get alpnProtocol() {
-        const handle = this._handle;
-        return handle ? handle.alpnProtocol : false;
-      }
-
-      get authorized() {
-        const handle = this._handle;
-        return handle ? handle.authorized : false;
-      }
-
-      get authorizationError() {
-        const handle = this._handle;
-        return handle?.authorizationError ?? null;
-      }
-
-      setSecureEstablished() {
-        this._secureEstablished = true;
-        this._controlReleased = true;
       }
 
       getPeerCertificate(detailed) {
@@ -432,6 +383,21 @@
         return handle.isSessionReused();
       }
 
+      enableTrace() {
+        this._handle?.enableTrace();
+      }
+
+      setSession(session) {
+        if (typeof session === "string") session = Buffer.from(session, "latin1");
+        if (!ArrayBuffer.isView(session))
+          throw invalidType("session", "an instance of Buffer or TypedArray", session);
+        this._handle?.setSession(session);
+      }
+
+      disableRenegotiation() {
+        this._renegotiationDisabled = true;
+      }
+
       getSession() {
         const handle = this._handle;
         if (!handle || typeof handle.getSession !== "function") return undefined;
@@ -451,24 +417,23 @@
         if (this._isServer)
           throw coded(Error, "ERR_TLS_SNI_FROM_SERVER", "Cannot issue SNI from a TLS server-side socket");
         if (this._secureEstablished) return this;
-        this._servername = name;
+        this.servername = name;
+        if (this._starttlsOptions) this._starttlsOptions = { ...this._starttlsOptions, servername: name };
         return this;
       }
 
-      // A TLS socket has no half-open negotiation: renegotiation is a no-op
-      // unless the handle supports it.
       renegotiate(options, cb) {
         if (options === null || typeof options !== "object" || Array.isArray(options)) {
           throw invalidType("options", "of type object", options);
         }
         if (cb !== undefined) validateFunction(cb, "callback");
         const handle = this._handle;
-        if (handle && typeof handle.renegotiate === "function") {
+        if (!this._renegotiationDisabled && typeof handle?.renegotiate === "function") {
           return handle.renegotiate(options, cb);
         }
         if (typeof cb === "function") {
           const err =
-            this.getProtocol() === "TLSv1.3"
+            !this._renegotiationDisabled && this.getProtocol() === "TLSv1.3"
               ? Object.assign(
                   coded(Error, "ERR_SSL_WRONG_SSL_VERSION", "error:0A00010A:SSL routines::wrong ssl version"),
                   { library: "SSL routines", reason: "wrong ssl version" }
@@ -480,23 +445,11 @@
       }
     }
 
-    // Node's `net.Socket` error for a write after the peer's FIN.
-    function writeAfterFIN(chunk, encoding, cb) {
-      if (!this.writableEnded) {
-        return NetSocket.prototype.write.call(this, chunk, encoding, cb);
-      }
-      if (typeof encoding === "function") {
-        cb = encoding;
-        encoding = null;
-      }
-      const er = new Error("This socket has been ended by the other party");
-      er.code = "EPIPE";
-      if (typeof cb === "function") process.nextTick(cb, er);
-      this.destroy(er);
-      return false;
+    for (const key of Object.getOwnPropertyNames(TLSSocket.prototype)) {
+      if (key.startsWith("_") || key === "constructor") continue;
+      const descriptor = Object.getOwnPropertyDescriptor(TLSSocket.prototype, key);
+      if (typeof descriptor.value === "function") Object.defineProperty(TLSSocket.prototype, key, { enumerable: true });
     }
-
-    TLSSocket.prototype._writeAfterFIN = writeAfterFIN;
     // Every TLSSocket — plain `new TLSSocket()` included — must own a TLS
     // backend, not inherit net.Socket's. Subclasses of the net class read this
     // static through `this.constructor`.

@@ -26,13 +26,20 @@ impl ModuleDef for DgramModule {
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
         export_default(ctx, exports, |default| {
             Class::<Socket>::define(default)?;
-            Socket::add_event_emitter_prototype(ctx)?;
+            Socket::inherit_event_emitter(ctx)?;
 
             if let Some(proto) = Class::<Socket>::prototype(ctx)? {
+                lexe_utils::class::enumerable_members(&proto)?;
                 let install: Function = ctx.eval(include_str!("socket.js"))?;
                 install.call::<_, ()>((
                     proto,
                     Func::from(Socket::state),
+                    Func::from(|socket: Class<'js, Socket<'js>>| -> Result<i32> {
+                        Ok(socket.try_borrow()?.fd())
+                    }),
+                    Func::from(|socket: Class<'js, Socket<'js>>, ctx: Ctx<'js>| {
+                        socket.try_borrow()?.cluster_options(ctx)
+                    }),
                     Func::from(Socket::receiving),
                     Func::from(Socket::stop_receiving),
                     lexe_utils::error::validators(ctx)?,

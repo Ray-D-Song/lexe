@@ -4,6 +4,7 @@ use lexe_utils::module::{export_default, ModuleInfo};
 use rquickjs::{
     function::Func,
     module::{Declarations, Exports, ModuleDef},
+    object::Property,
     Ctx, Function, Object, Result, Value,
 };
 
@@ -20,6 +21,9 @@ use self::zlib::{
     gzip_sync, inflate, inflate_raw, inflate_raw_sync, inflate_sync, unzip, unzip_sync,
 };
 use self::zstd::{zstd_comp, zstd_comp_sync, zstd_decomp, zstd_decomp_sync};
+
+// Encoders return the output and the number of input bytes consumed.
+type Conversion = std::io::Result<(Vec<u8>, u64)>;
 
 /// Options shared by the synchronous and callback convenience methods.
 /// Streaming transforms do not materialize a single output Buffer.
@@ -63,11 +67,7 @@ impl OutputOptions {
         Ok(output)
     }
 
-    fn finish<'js>(
-        &self,
-        ctx: &Ctx<'js>,
-        result: std::io::Result<(Vec<u8>, u64)>,
-    ) -> Result<Value<'js>> {
+    fn finish<'js>(&self, ctx: &Ctx<'js>, result: Conversion) -> Result<Value<'js>> {
         use rquickjs::IntoJs;
         let (bytes, consumed) = result.map_err(|err| match err.kind() {
             std::io::ErrorKind::FileTooLarge => zlib::throw_coded(
@@ -100,7 +100,9 @@ macro_rules! define_sync_function {
             value: ObjectBytes<'js>,
             options: Opt<Value<'js>>,
         ) -> Result<Value<'js>> {
-            $converter(ctx.clone(), value, options, $command)
+            let output = $crate::OutputOptions::parse(&ctx, &options)?;
+            let work = $converter(&ctx, options, $command)?;
+            output.finish(&ctx, work(value.as_bytes(&ctx)?, output.limit))
         }
     };
 }
@@ -123,8 +125,18 @@ macro_rules! define_cb_function {
                 None => Opt(None),
             };
 
+            let output = $crate::OutputOptions::parse(&ctx, &options)?;
+            let work = $converter(&ctx, options, $command)?;
+            // Only owned input and primitive options can leave the JS thread.
+            let bytes = value.as_bytes(&ctx)?.to_vec();
+            let limit = output.limit;
+            let task =
+                lexe_utils::trace_events::spawn_blocking("zlib", move || work(&bytes, limit));
             ctx.clone().spawn_exit(async move {
-                match $converter(ctx.clone(), value, options, $command) {
+                let result = task
+                    .await
+                    .unwrap_or_else(|err| Err(std::io::Error::other(err)));
+                match output.finish(&ctx, result) {
                     Ok(obj) => {
                         () = cb.call((Null.into_js(&ctx), obj))?;
                         Ok::<_, Error>(())
@@ -192,7 +204,6 @@ const LEGACY_CONSTANTS: &[&str] = &[
     "Z_FULL_FLUSH",
     "Z_FINISH",
     "Z_BLOCK",
-    "Z_TREES",
     "Z_OK",
     "Z_STREAM_END",
     "Z_NEED_DICT",
@@ -271,12 +282,6 @@ impl ModuleDef for ZlibModule {
         for &name in STREAM_CLASSES {
             declare.declare(name)?;
         }
-        for &name in LEGACY_CONSTANTS {
-            declare.declare(name)?;
-        }
-        for &(name, _) in constants::ZSTD_CONSTANTS {
-            declare.declare(name)?;
-        }
         declare.declare("codes")?;
         declare.declare("constants")?;
 
@@ -336,7 +341,7 @@ impl ModuleDef for ZlibModule {
             ))?;
             for &name in STREAM_FACTORIES {
                 let factory: Function = api.get(name)?;
-                default.set(name, factory)?;
+                default.prop(name, Property::from(factory).enumerable().configurable())?;
             }
             for &name in STREAM_CLASSES {
                 let class: Value = api.get(name)?;
@@ -347,7 +352,7 @@ impl ModuleDef for ZlibModule {
             let constants_obj: Object = constants_fn.call(())?;
             for &name in LEGACY_CONSTANTS {
                 let val: Value = constants_obj.get(name)?;
-                default.set(name, val)?;
+                default.prop(name, Property::from(val))?;
             }
             let codes: Value = ctx.eval(
                 r#"Object.freeze({
@@ -364,8 +369,10 @@ impl ModuleDef for ZlibModule {
                 rquickjs::object::Property::from(codes).enumerable(),
             )?;
             constants::apply_constants(&constants_obj, default)?;
-            let freeze: Function = ctx.eval("Object.freeze")?;
-            freeze.call::<_, ()>((constants_obj.clone(),))?;
+            // Node locks each built-in constant, while the namespace
+            // remains extensible. The legacy aliases are CJS-only.
+            let lock: Function = glue.get("lockConstants")?;
+            lock.call::<_, ()>((constants_obj.clone(),))?;
             default.prop(
                 "constants",
                 rquickjs::object::Property::from(constants_obj).enumerable(),

@@ -21,6 +21,7 @@ const MODE_MASK: u32 = CONSTANT_F_OK | CONSTANT_R_OK | CONSTANT_W_OK | CONSTANT_
 /// process credentials. On other platforms this falls back to metadata-based
 /// existence / permission approximations.
 pub async fn access_impl(path: &str, mode: u32) -> io::Result<()> {
+    let _event = crate::trace::request("access");
     let path = path.to_owned();
     task::spawn_blocking(move || access_impl_sync(&path, mode))
         .await
@@ -76,6 +77,7 @@ pub async fn access<'js>(ctx: Ctx<'js>, path: Value<'js>, mode: Opt<Value<'js>>)
 }
 
 pub fn access_sync<'js>(ctx: Ctx<'js>, path: Value<'js>, mode: Opt<Value<'js>>) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.access");
     let path = crate::realpath::validated_path(&ctx, path)?;
     let mode = parse_mode_value(&ctx, mode.0)?;
     match access_impl_sync(&path, mode) {

@@ -79,6 +79,9 @@ unsafe impl<'js> JsLifetime<'js> for AsyncHookState<'js> {
     type Changed<'to> = AsyncHookState<'to>;
 }
 
+use lexe_utils::trace_events::{self as events, json};
+const ASYNC_GROUP: &str = "node,node.async_hooks";
+
 struct AsyncHookIds<'js> {
     next_async_id: AsyncId,
     id_map: HashMap<usize, (AsyncId, TriggerAsyncId)>,
@@ -88,6 +91,7 @@ struct AsyncHookIds<'js> {
     current_resource: Option<Object<'js>>,
     bootstrap_resource: Option<Object<'js>>,
     fallback_resources: HashMap<AsyncId, Object<'js>>,
+    trace_names: HashMap<AsyncId, String>,
     _marker: PhantomData<&'js ()>,
 }
 
@@ -108,6 +112,7 @@ impl AsyncHookIds<'_> {
             current_resource: None,
             bootstrap_resource: None,
             fallback_resources: HashMap::new(),
+            trace_names: HashMap::new(),
             _marker: PhantomData,
         }
     }
@@ -440,8 +445,20 @@ fn async_resource_emit_init<'js>(
         let track = should_track(&bind_state.borrow());
         track
     };
+    let tracing = events::enabled(ASYNC_GROUP);
+    if tracing {
+        let handle = ctx.userdata::<RefCell<AsyncHookIds>>().or_throw(&ctx)?;
+        let mut ids = handle.borrow_mut();
+        let execution = ids.current_id.0;
+        events::emit(ASYNC_GROUP, &type_name, 'b', Some(async_id), || {
+            json!({
+                "data": {"executionAsyncId":execution,"triggerAsyncId":trigger_async_id}
+            })
+        });
+        ids.trace_names.insert(async_id, type_name.clone());
+    }
     if !tracking {
-        return Ok(false);
+        return Ok(tracing);
     }
 
     if type_name.is_empty() && has_enabled_init_hooks(&ctx)? {
@@ -485,6 +502,23 @@ fn async_resource_emit_init<'js>(
     has_enabled_destroy_hooks(&ctx)
 }
 
+fn trace_callback(ctx: &Ctx<'_>, id: AsyncId, phase: char) {
+    if !events::enabled(ASYNC_GROUP) {
+        return;
+    }
+    if let Some(handle) = ctx.userdata::<RefCell<AsyncHookIds>>() {
+        if let Some(name) = handle.borrow().trace_names.get(&id) {
+            events::emit(
+                ASYNC_GROUP,
+                &format!("{name}_CALLBACK"),
+                phase,
+                Some(id),
+                || json!({}),
+            );
+        }
+    }
+}
+
 fn async_resource_before<'js>(
     ctx: Ctx<'js>,
     async_id: u64,
@@ -492,6 +526,7 @@ fn async_resource_before<'js>(
     resource: Option<Object<'js>>,
 ) -> Result<()> {
     push_async_context(&ctx, (async_id, trigger_async_id), resource)?;
+    trace_callback(&ctx, async_id, 'b');
 
     let (internal_fns, user_fns) = {
         let bind_state = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(&ctx)?;
@@ -512,6 +547,7 @@ fn async_resource_before<'js>(
 }
 
 fn async_resource_after(ctx: Ctx<'_>, async_id: u64) -> Result<()> {
+    trace_callback(&ctx, async_id, 'e');
     let (internal_fns, user_fns) = {
         let bind_state = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(&ctx)?;
         let state = bind_state.borrow();
@@ -1222,7 +1258,14 @@ impl ModuleDef for AsyncHooksModule {
         export_default(ctx, exports, |default| {
             default.set("asyncWrapProviders", wrap_providers)?;
             default.set("AsyncResource", async_resource)?;
-            default.set("AsyncLocalStorage", async_local_storage)?;
+            let define: Function = ctx.eval(
+                r#"(function (mod, storage) {
+              Object.defineProperty(mod, "AsyncLocalStorage", {
+                enumerable: true, configurable: true, get() { return storage; },
+              });
+            })"#,
+            )?;
+            define.call::<_, ()>((default.clone(), async_local_storage))?;
             default.set("createHook", create_hook(ctx)?)?;
             default.set("currentId", Func::from(current_id))?;
             default.set("executionAsyncId", Func::from(execution_async_id))?;
@@ -1360,7 +1403,7 @@ fn promise_event<'js>(
     promise: Value<'js>,
     parent: Value<'js>,
 ) -> Result<()> {
-    let active = lexe_hooking::is_async_tracking_active(ctx);
+    let active = lexe_hooking::is_async_tracking_active(ctx) || events::enabled(ASYNC_GROUP);
     let ptr = |obj: &Object| unsafe { qjs::JS_VALUE_GET_PTR(obj.as_raw()) } as usize;
     let Some(object) = promise.as_object() else {
         return Ok(());
@@ -1560,7 +1603,11 @@ pub(crate) fn remove_id_map_if_matches(
 
 pub(crate) fn dispatch_destroy_hooks(ctx: &Ctx<'_>, async_id: AsyncId) -> Result<()> {
     if let Some(bind_ids) = ctx.userdata::<RefCell<AsyncHookIds>>() {
-        bind_ids.borrow_mut().fallback_resources.remove(&async_id);
+        let mut ids = bind_ids.borrow_mut();
+        ids.fallback_resources.remove(&async_id);
+        if let Some(name) = ids.trace_names.remove(&async_id) {
+            events::emit(ASYNC_GROUP, &name, 'e', Some(async_id), || json!({}));
+        }
     }
     let (internal_fns, user_fns) = {
         let bind_state = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(ctx)?;

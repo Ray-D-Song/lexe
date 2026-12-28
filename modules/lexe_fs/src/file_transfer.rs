@@ -75,7 +75,7 @@ fn ensure_idle<'js>(ctx: &Ctx<'js>, handle: &Class<'js, FileHandle>) -> Result<(
     {
         return Err(throw_data_clone_error(
             ctx,
-            "Cannot transfer a closed or in-use FileHandle",
+            "Cannot transfer FileHandle while in use",
         ));
     }
     Ok(())
@@ -153,6 +153,20 @@ fn rebuild<'js>(ctx: &Ctx<'js>, handle: &Arc<dyn Any + Send + Sync>) -> Result<O
     let Some(file) = handle.downcast_ref::<TransferredFile>() else {
         return Ok(None);
     };
+    // A vm.Context shares runtime userdata with its host but has no fs
+    // bootstrap. Do not construct a host FileHandle in a sandbox, even if
+    // the sandbox exposes a require function. The undelivered wire owns it.
+    if ctx
+        .userdata::<TransferHook>()
+        .is_some_and(|hook| hook.0.ctx().as_raw() != ctx.as_raw())
+    {
+        return Err(crate::fd_sync::throw_with_code(
+            ctx,
+            "ERR_MESSAGE_TARGET_CONTEXT_UNAVAILABLE",
+            "Error",
+            "A message could not be deserialized because the target context is unavailable",
+        ));
+    }
     if !Class::<FileHandle>::prototype(ctx)?
         .is_some_and(|p| p.contains_key("createReadStream").unwrap_or(false))
     {

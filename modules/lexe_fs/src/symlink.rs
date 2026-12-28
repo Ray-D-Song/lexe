@@ -57,6 +57,7 @@ pub async fn symlink<'js>(
     path: Value<'js>,
     type_value: Opt<Value<'js>>,
 ) -> Result<()> {
+    let _event = crate::trace::request("symlink");
     let target = crate::realpath::named_path(&ctx, target, "target")?;
     let path = crate::realpath::validated_path(&ctx, path)?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
@@ -75,6 +76,7 @@ pub fn symlink_sync<'js>(
     path: Value<'js>,
     type_value: Opt<Value<'js>>,
 ) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.symlink");
     let target = crate::realpath::named_path(&ctx, target, "target")?;
     let path = crate::realpath::validated_path(&ctx, path)?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;

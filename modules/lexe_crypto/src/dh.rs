@@ -16,8 +16,8 @@ use lexe_utils::{bytes::ObjectBytes, error::ErrorExtensions, result::ResultExt};
 use num_bigint::BigUint;
 use rand::RngExt;
 use rquickjs::{
-    atom::PredefinedAtom, class::Trace, function::Opt, ArrayBuffer, Class, Ctx, Exception,
-    Function, IntoJs, JsLifetime, Null, Result, Value,
+    class::Trace, function::Opt, ArrayBuffer, Class, Ctx, Exception, Function, IntoJs, JsLifetime,
+    Null, Result, Value,
 };
 
 use crate::{
@@ -290,16 +290,6 @@ impl DiffieHellman {
         )
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
-        "DiffieHellman"
-    }
-
-    #[qjs(get, rename = "verifyError")]
-    pub fn verify_error(&self) -> i32 {
-        self.verify_error
-    }
-
     #[qjs(rename = "generateKeys")]
     pub fn generate_keys<'js>(
         &mut self,
@@ -473,16 +463,6 @@ impl DiffieHellmanGroup {
         build_diffie_hellman_group(&ctx, &group_name)
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
-        "DiffieHellmanGroup"
-    }
-
-    #[qjs(get, rename = "verifyError")]
-    pub fn verify_error(&self) -> i32 {
-        self.inner.verify_error
-    }
-
     #[qjs(rename = "generateKeys")]
     pub fn generate_keys<'js>(
         &mut self,
@@ -568,7 +548,13 @@ pub fn create_diffie_hellman_group<'js>(
     group_name: String,
 ) -> Result<Class<'js, DiffieHellmanGroup>> {
     let group = build_diffie_hellman_group(&ctx, &group_name)?;
-    Class::instance(ctx, group)
+    let verify_error = group.inner.verify_error;
+    let instance = Class::instance(ctx, group)?;
+    instance.prop(
+        "verifyError",
+        rquickjs::object::Property::from(verify_error).enumerable(),
+    )?;
+    Ok(instance)
 }
 
 fn build_diffie_hellman<'js>(
@@ -689,7 +675,13 @@ pub fn create_diffie_hellman<'js>(
         generator_arg,
         generator_encoding_arg,
     )?;
-    Class::instance(ctx, dh)
+    let verify_error = dh.verify_error;
+    let instance = Class::instance(ctx, dh)?;
+    instance.prop(
+        "verifyError",
+        rquickjs::object::Property::from(verify_error).enumerable(),
+    )?;
+    Ok(instance)
 }
 
 pub fn check_prime_sync<'js>(
@@ -760,9 +752,11 @@ pub fn check_prime<'js>(
     };
     let request = lexe_async_hooks::NativeRequest::new(&ctx, "CHECKPRIMEREQUEST")?;
     ctx.clone().spawn_exit(async move {
-        let res = tokio::task::spawn_blocking(move || is_probable_prime(&n, checks))
-            .await
-            .map_err(|e| format!("checkPrime task panicked: {e}"));
+        let res = lexe_utils::trace_events::spawn_blocking("crypto", move || {
+            is_probable_prime(&n, checks)
+        })
+        .await
+        .map_err(|e| format!("checkPrime task panicked: {e}"));
         let _scope = request.enter()?;
         match res {
             Ok(is_prime) => {
@@ -885,7 +879,7 @@ pub fn generate_prime<'js>(
     let as_bigint = opts.as_bigint;
     let request = lexe_async_hooks::NativeRequest::new(&ctx, "RANDOMPRIMEREQUEST")?;
     ctx.clone().spawn_exit(async move {
-        let res = tokio::task::spawn_blocking(move || {
+        let res = lexe_utils::trace_events::spawn_blocking("crypto", move || {
             generate_prime_internal(opts.bits, opts.safe, opts.add.as_ref(), opts.rem.as_ref())
         })
         .await

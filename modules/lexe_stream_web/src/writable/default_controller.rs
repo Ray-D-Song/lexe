@@ -687,7 +687,7 @@ impl<'js> WritableStreamDefaultController<'js> {
     }
 
     // readonly attribute AbortSignal signal;
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn signal(&self) -> Class<'js, AbortSignal<'js>> {
         // Return this.[[abortController]]'s signal.
         self.abort_controller.borrow().signal()

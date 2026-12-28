@@ -57,6 +57,36 @@ const rawHttpExchange = (
   });
 
 describe("node:http top-level & OutgoingMessage parity", () => {
+  it("moves outstanding corks between sockets and preserves independent corks", () => {
+    const message = new http.OutgoingMessage();
+    expect("writableAborted" in message).toBe(false);
+    const socket = () => ({
+      count: 0,
+      cork() { this.count++; },
+      uncork() { this.count--; },
+    });
+    const a = socket(), b = socket();
+    a.cork();
+    message.cork();
+    Object.assign(message, { connection: a });
+    message.cork();
+    expect([a.count, message.writableCorked]).toEqual([3, 2]);
+    Object.assign(message, { socket: b });
+    expect([a.count, b.count]).toEqual([1, 2]);
+    message.uncork();
+    Object.assign(message, { socket: null });
+    expect([b.count, message.writableCorked]).toEqual([0, 1]);
+  });
+
+  it("supports the stackless header validation path", () => {
+    const validate = (http.validateHeaderName as any).withoutStackTrace;
+    validate("valid");
+    let failure: any;
+    try { validate("not valid"); } catch (error) { failure = error; }
+    expect(failure.code).toBe("ERR_INVALID_HTTP_TOKEN");
+    expect(failure.stack.split("\n").length).toBe(1);
+  });
+
   it("rejects writes to destroyed messages asynchronously without sending headers", async () => {
     const request = http.request({ host: "127.0.0.1", port: 1 });
     const errors: string[] = [];

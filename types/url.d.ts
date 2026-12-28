@@ -809,3 +809,7 @@ declare module "url" {
       : typeof _URLSearchParams;
   }
 }
+
+declare module "node:url" {
+  export * from "url";
+}

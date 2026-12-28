@@ -619,7 +619,7 @@ impl<'js> ReadableStreamDefaultController<'js> {
     }
 
     // readonly attribute unrestricted double? desiredSize;
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn desired_size(&self) -> Null<f64> {
         let stream = OwnedBorrow::from_class(self.stream.clone());
         self.readable_stream_default_controller_get_desired_size(&stream)

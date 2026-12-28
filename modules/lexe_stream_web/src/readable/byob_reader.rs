@@ -336,7 +336,7 @@ impl<'js> ReadableStreamBYOBReader<'js> {
         Ok(())
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn closed(&self) -> Promise<'js> {
         self.generic.closed_promise.promise.clone()
     }

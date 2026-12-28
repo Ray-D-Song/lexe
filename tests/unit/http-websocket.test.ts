@@ -15,6 +15,10 @@ it("exposes the WebSocket class and readyState constants", async () => {
   try {
     const out = await withTimeout<string>((settle) => {
       const ws: any = new http.WebSocket(`ws://127.0.0.1:${fixture.port}/`);
+      expect(ws).toBeInstanceOf(EventTarget);
+      expect(ws.addEventListener).toBe(EventTarget.prototype.addEventListener);
+      expect(Reflect.set(http.WebSocket, "OPEN", 7)).toBe(false);
+      expect(Reflect.set(http.WebSocket.prototype, "OPEN", 7)).toBe(false);
       const description = [
         typeof (http as any).WebSocket === "function" ? "class" : "missing",
         ws.CONNECTING,
@@ -42,20 +46,24 @@ it("round-trips text through open/message/close", async () => {
     const out = await withTimeout<string>((settle) => {
       const ws: any = new http.WebSocket(`ws://127.0.0.1:${fixture.port}/`);
       const seen: string[] = [];
+      ws.addEventListener("open", (event: Event) => {
+        if (event instanceof Event && event.currentTarget === ws) seen.push(event.type);
+      }, { once: true });
       ws.onopen = () => {
         seen.push("open:" + ws.readyState);
         ws.send("hello");
         seen.push("queued:" + ws.bufferedAmount + ":" + ws.extensions);
       };
       ws.onmessage = (ev: any) => {
-        seen.push("message:" + ev.data + ":" + ws.bufferedAmount);
+        if (ev instanceof MessageEvent && ev.target === ws && ev.origin === new URL(ws.url).origin)
+          seen.push("message:" + ev.data + ":" + ws.bufferedAmount);
         ws.close(1000, "done");
       };
       ws.onclose = (ev: any) =>
         settle(
           seen
             .concat(
-              "close:" +
+              (ev instanceof CloseEvent && ev.target === ws ? "close:" : "invalid:") +
                 ev.code +
                 ":" +
                 ev.reason +
@@ -69,7 +77,7 @@ it("round-trips text through open/message/close", async () => {
       ws.onerror = (ev: any) => settle("ERROR:" + (ev && ev.message));
     });
     // The peer acknowledges the code but omits our local "done" reason.
-    expect(out).toBe("open:1|queued:5:|message:hello:0|close:1000::true:3");
+    expect(out).toBe("open|open:1|queued:5:|message:hello:0|close:1000::true:3");
   } finally {
     fixture.stop();
   }

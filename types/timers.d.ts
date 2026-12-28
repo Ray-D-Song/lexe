@@ -31,6 +31,7 @@ declare module "timers" {
      * @param args Optional arguments to pass when the `callback` is called.
      * @return for use with {@link clearTimeout}
      */
+    function setTimeout(callback: (value: undefined) => void, ms?: number): Timeout;
     function setTimeout<TArgs extends any[]>(
       callback: (...args: TArgs) => void,
       ms?: number,

@@ -1932,8 +1932,13 @@ pub fn prepare_eval<'a>(
     if (!module && !types) || parses_as(ctx, source, false)? {
         return Ok((original, false));
     }
-    if !types || (module && parses_as(ctx, source, true)?) {
-        return Ok((original, module));
+    if module && parses_as(ctx, source, true)? {
+        return Ok((original, true));
+    }
+    if !types {
+        // An invalid script containing the word "await" is not necessarily
+        // a module. Preserve the parser error instead of rejecting --print.
+        return Ok((original, false));
     }
     let stripped = match strip_file(ctx, filename, source) {
         Ok(code) => code,
@@ -1947,7 +1952,7 @@ pub fn prepare_eval<'a>(
             {
                 // Unsupported TS in ambiguous input reports the original
                 // JavaScript error, just like a failed module parse.
-                return Ok((original, module));
+                return Ok((original, false));
             }
             return Err(ctx.throw(exception));
         },
@@ -1961,7 +1966,7 @@ pub fn prepare_eval<'a>(
             return Ok((Cow::Owned(stripped), true));
         }
     }
-    Ok((original, module))
+    Ok((original, false))
 }
 
 /// Execute TypeScript with the launch policy, independently of requests to
@@ -2004,8 +2009,14 @@ pub fn strip_file(ctx: &Ctx<'_>, filename: &str, source: &str) -> Result<String>
             source_map: maps,
             ..Default::default()
         };
+        use super::compile_cache::TransformMode;
+        let mode = if maps {
+            TransformMode::SourceMap
+        } else {
+            TransformMode::Transform
+        };
         let (code, mapping) =
-            super::compile_cache::transform_cached(filename, source, maps, || {
+            super::compile_cache::transform_cached(filename, source, mode, || {
                 transform(source, &opts)
             })
             .map_err(|e| e.throw_at(ctx, filename, source))?;
@@ -2021,6 +2032,16 @@ pub fn strip_file(ctx: &Ctx<'_>, filename: &str, source: &str) -> Result<String>
         }
         return Ok(code);
     }
+    #[cfg(feature = "process")]
+    {
+        use super::compile_cache::{transform_cached, TransformMode};
+        transform_cached(filename, source, TransformMode::Strip, || {
+            transform(source, &StripOptions::default())
+        })
+        .map(|(code, _)| code)
+        .map_err(|e| e.throw_at(ctx, filename, source))
+    }
+    #[cfg(not(feature = "process"))]
     strip_ts(source, &StripOptions::default()).map_err(|e| e.throw_at(ctx, filename, source))
 }
 

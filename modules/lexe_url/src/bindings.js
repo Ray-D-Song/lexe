@@ -31,6 +31,7 @@
       );
     }
   }
+  for (const name of ["parse", "canParse"]) define(URL, name, { enumerable: true });
   for (const [ctor, params] of [
     [URL, false],
     [URLSearchParams, true],

@@ -267,6 +267,21 @@ describe("worker_threads Worker spawn", () => {
     expect(messages).toEqual([[1, 2]]);
   });
 
+  it("keeps process.title writable and local to the worker", async () => {
+    const { Worker } = await import("node:worker_threads");
+    const parent = process.title;
+    const worker = new Worker(`
+      process.title = "worker title";
+      require("node:worker_threads").parentPort.postMessage(process.title);
+    `, { eval: true });
+    const title = await new Promise((resolve, reject) => {
+      worker.once("message", resolve);
+      worker.once("error", reject);
+    });
+    expect(title).toBe("worker title");
+    expect(process.title).toBe(parent);
+  });
+
   it("keeps user argv separate and awaits preloads for module workers", async () => {
     const { Worker } = await import("node:worker_threads");
     const preload = "data:text/javascript,globalThis.preloaded=await%20Promise.resolve(7)";
@@ -749,6 +764,34 @@ describe("worker_threads Worker spawn", () => {
     expect(err.trim()).toBe("ERR:hello-piped");
   });
 
+  it("reports an unavailable FileHandle realm and continues delivery", async () => {
+    const vm = await import("node:vm");
+    const { open } = await import("node:fs/promises");
+    const { port1, port2 } = new MessageChannel();
+    const receiver = wtDefault.moveMessagePortToContext(port2, vm.createContext()) as any;
+    const file = await open(process.execPath);
+    const results = [];
+    try {
+      const delivered = new Promise<void>((resolve) => {
+        receiver.onmessageerror = ({ data }) => results.push(data.code);
+        receiver.onmessage = ({ data }) => {
+          results.push(data);
+          resolve();
+        };
+      });
+      receiver.start();
+      port1.postMessage({ file }, [file]);
+      expect(file.fd).toBe(-1);
+      port1.postMessage("after");
+      await delivered;
+      expect(results).toEqual(["ERR_MESSAGE_TARGET_CONTEXT_UNAVAILABLE", "after"]);
+    } finally {
+      receiver.close();
+      port1.close();
+      if (file.fd !== -1) await file.close();
+    }
+  });
+
   it("supports moveMessagePortToContext across vm contexts", async () => {
     const { MessageChannel, MessagePort, moveMessagePortToContext } = await import(
       "node:worker_threads"
@@ -931,17 +974,50 @@ it("buffers startup messages and forwards a failed worker entry before exit", as
     const { parentPort } = require("node:worker_threads");
     parentPort.once("message", value => {
       parentPort.postMessage(value);
-      throw Object.assign(new Error("worker failed"), { code: "ENTRY_FAILED" });
+      throw Object.assign(new Error("worker failed"), { name: "StartupError", code: "ENTRY_FAILED" });
     });
   `, { eval: true });
   const events: unknown[] = [];
   worker.on("message", value => events.push(value));
-  worker.on("error", (error: any) => events.push(error.code));
+  worker.on("error", (error: any) => events.push(error.name, error.code));
   const exit = new Promise<number>(resolve => worker.on("exit", resolve));
   worker.postMessage("early");
   expect(await exit).toBe(1);
-  expect(events).toEqual(["early", "ENTRY_FAILED"]);
+  expect(events).toEqual(["early", "StartupError", "ENTRY_FAILED"]);
   await expect(worker.getHeapSnapshot()).rejects.toThrow("Worker instance not running");
+});
+
+it("reports the target isolate heap and rejects requests after worker exit", async () => {
+  const { Worker } = await import("node:worker_threads");
+  const worker = new Worker(`
+    const { parentPort } = require("node:worker_threads");
+    const v8 = require("node:v8");
+    parentPort.on("message", size => {
+      globalThis.retained = new Uint8Array(size);
+      parentPort.postMessage(v8.getHeapStatistics().external_memory);
+    });
+  `, { eval: true });
+  const allocate = (size: number) => new Promise<number>((resolve, reject) => {
+    worker.once("error", reject);
+    worker.once("message", resolve);
+    worker.postMessage(size);
+  });
+  try {
+    expect(Object.hasOwn(worker, "stdin")).toBe(false);
+    expect(Object.keys(MessagePort.prototype)).toContain("postMessage");
+    await allocate(0);
+    const before = await worker.getHeapStatistics();
+    const size = 4 * 1024 * 1024;
+    const external = await allocate(size);
+    const after = await worker.getHeapStatistics();
+    expect(after.external_memory).toBeGreaterThanOrEqual(before.external_memory + size);
+    expect(after.external_memory).toBe(external);
+    expect(typeof after.does_zap_garbage).toBe("boolean");
+    expect(Object.keys(after).sort()).toEqual(Object.keys(require("node:v8").getHeapStatistics()).sort());
+  } finally {
+    await worker.terminate();
+  }
+  await require("node:assert").rejects(worker.getHeapStatistics(), { code: "ERR_WORKER_NOT_RUNNING" });
 });
 
 it("keeps a shared WebAssembly memory alive after its creating worker exits", async () => {
@@ -962,4 +1038,85 @@ it("keeps a shared WebAssembly memory alive after its creating worker exits", as
   expect(new Uint8Array(alias.buffer)[1]).toBe(12);
   new Uint8Array(memory.buffer)[1]++;
   expect(new Uint8Array(alias.buffer)[1]).toBe(13);
+});
+
+it("invalidates cached worker directories when the parent changes cwd", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const worker = `
+    const { parentPort } = require("worker_threads");
+    const cwd = process.cwd;
+    parentPort.once("message", () => parentPort.postMessage([cwd(), process.cwd()]));
+    parentPort.postMessage(cwd());
+  `;
+  const child = spawnSync(process.execPath, ["-e", `
+    const assert = require("node:assert/strict");
+    const { Worker } = require("worker_threads");
+    const original = process.cwd();
+    const w = new Worker(${JSON.stringify(worker)}, { eval: true, execArgv: ["--heapsnapshot-near-heap-limit=1"] });
+    w.once("message", cwd => {
+      assert.equal(cwd, original);
+      process.chdir("..");
+      w.once("message", dirs => {
+        assert.deepEqual(dirs, [process.cwd(), process.cwd()]);
+        console.log("ok");
+      });
+      w.postMessage(null);
+    });
+  `], { encoding: "utf8", timeout: 5000 });
+  if (child.status !== 0) throw new Error(child.stderr + child.stdout);
+  expect(child.stdout.trim()).toBe("ok");
+});
+
+it("shares fixed-length arrays by identity across workers only when opted in", async () => {
+  expect(typeof (globalThis as any).SharedArray).toBe("undefined");
+  const { spawnSync } = await import("node:child_process");
+  const entry = String.raw`
+    "use strict";
+    const assert = require("node:assert/strict");
+    const { Worker } = require("node:worker_threads");
+    const a = new SharedArray(5), b = new SharedArray(2);
+    a[0] = "\ud800🐦\u0000";
+    a[1] = b;
+    b[1] = a;
+    assert(Object.isSealed(a));
+    assert(SharedArray.isSharedArray(a) && !SharedArray.isSharedArray({ length: 5 }));
+    assert.throws(() => a[5] = 1, TypeError);
+    assert.throws(() => a[4] = {}, TypeError);
+    assert.equal(Reflect.deleteProperty(a, "1"), false);
+    assert.equal(Atomics.compareExchange(a, 2, undefined, NaN), undefined);
+    assert(Number.isNaN(Atomics.compareExchange(a, 2, NaN, 2)));
+    assert.equal(Atomics.exchange(a, 2, -0), 2);
+    assert(Object.is(Atomics.compareExchange(a, 2, 0, 13), -0));
+    assert(Object.is(Atomics.load(a, 2), -0));
+    const buf = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.store(buf, 0, 1);
+    assert.equal(Atomics.load(buf, 0), 1);
+
+    const w = new Worker("(" + function () {
+      const { workerData: a, parentPort } = require("node:worker_threads");
+      const assert = require("node:assert/strict");
+      assert.equal(a[0], "\ud800🐦\u0000");
+      assert.equal(a[1][1], a);
+      Atomics.store(a, 3, "nested");
+      a[1][0] = 4;
+      a[4] = new SharedArray(1);
+      a[4][0] = a;
+      parentPort.postMessage([a, a[1], a[4]]);
+    } + ")()", { eval: true, workerData: a });
+
+    w.once("message", ([same, child, nested]) => {
+      assert.equal(a, same);
+      assert.equal(child, b);
+      assert.equal(nested, a[4]);
+      assert.equal(nested[0], a);
+      assert.equal(a[3], "nested");
+      assert.equal(b[0], 4);
+      console.log("roundtrip");
+    });
+  `;
+  const child = spawnSync(process.execPath, ["--harmony-struct", "-e", entry], {
+    encoding: "utf8", timeout: 5000,
+  });
+  if (child.status !== 0) throw new Error(child.stderr + child.stdout);
+  expect(child.stdout.trim()).toBe("roundtrip");
 });

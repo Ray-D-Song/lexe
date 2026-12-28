@@ -711,11 +711,12 @@ pub fn public_decrypt<'js>(
 
 /// Keep `crypto.constants` in sync with `node:constants`.
 pub fn create_constants_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-    let constants = Object::new(ctx.clone())?;
+    use rquickjs::object::Property;
+    let constants = Object::new_proto(ctx.clone(), None)?;
     lexe_utils::crypto_constants::visit_crypto_constants(
-        |name, value| constants.set(name, value),
-        |name, value| constants.set(name, value),
-        |name, value| constants.set(name, value),
+        |name, value| constants.prop(name, Property::from(value).enumerable()),
+        |name, value| constants.prop(name, Property::from(value).enumerable()),
+        |name, value| constants.prop(name, Property::from(value).enumerable()),
     )?;
     // Only crypto.constants exposes the effective command-line override.
     use lexe_utils::crypto_constants::{core_ciphers, selected_ciphers};

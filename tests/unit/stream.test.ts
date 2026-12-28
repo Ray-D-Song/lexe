@@ -4,6 +4,14 @@ import Module from "node:module";
 
 const _require = require;
 
+it("shares the public Stream prototype and finished Promise helper", () => {
+  const Stream = _require("node:stream");
+  expect(Object.getPrototypeOf(Stream)).toBe(_require("node:events").EventEmitter);
+  expect(new Stream.PassThrough()).toBeInstanceOf(Stream);
+  expect(new Stream.Writable()).toBeInstanceOf(Stream);
+  expect(Stream.finished.finished).toBe(Stream.promises.finished);
+});
+
 it("node:stream should be the same as stream", () => {
   expect(defaultImport).toStrictEqual(legacyImport);
 });
@@ -298,6 +306,7 @@ it("disposes an unfinished writable with an abort and preserves independent fail
 
 it("resumes after handing a prefix from once(readable) to a data listener", async () => {
   const input = new defaultImport.PassThrough();
+  expect(Object.hasOwn(defaultImport.Readable.prototype, "once")).toBe(false);
   const output: Buffer[] = [];
   const end = new Promise<void>((resolve, reject) => {
     input.once("error", reject);

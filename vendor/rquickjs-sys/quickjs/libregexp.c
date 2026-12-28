@@ -225,6 +225,13 @@ static int cr_init_char_range(REParseState *s, CharRange *cr, uint32_t c)
         if (cr_add_point(cr, c_pt[i]))
             goto fail;
     }
+    /* In Unicode ignore-case mode these fold to ASCII s and k. Include
+       them before complementing the set, otherwise \W can match both. */
+    if ((c == CHAR_RANGE_w || c == CHAR_RANGE_W) && s->is_unicode && s->ignore_case) {
+        if (cr_add_interval(cr, 0x017f, 0x0180) ||
+            cr_add_interval(cr, 0x212a, 0x212b))
+            goto fail;
+    }
     if (invert) {
         if (cr_invert(cr))
             goto fail;

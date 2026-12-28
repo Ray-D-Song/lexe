@@ -1,7 +1,7 @@
 // One tracker per VM. Run rejection checks after ticks and microtasks and
 // before the next timer. A settlement attempt never invokes user listeners
 // synchronously inside the Promise resolver.
-(function (enqueue, isUnsettledImport, inContext) {
+(function (enqueue, isUnsettledImport, inContext, traceRejections) {
   const arrayFrom = Array.from;
   const pending = new Map();
   const reported = new WeakSet();
@@ -13,6 +13,7 @@
   let evaluating = 0;
   let warnedMultiple = false;
   let rejectionId = 0;
+  let handledAfter = 0;
 
   function fail(error, origin) {
     if (proc?.[fatal]) return proc[fatal](error, origin);
@@ -38,6 +39,7 @@
       reported.add(promise);
       inContext(promise, () => {
         const id = ++rejectionId;
+        traceRejections(id, handledAfter);
         if (mode === "strict") fail(asError(reason), "unhandledRejection");
         let handled;
         try {
@@ -71,7 +73,10 @@
     track(promise, reason, handled) {
       if (handled) {
         pending.delete(promise);
-        if (reported.delete(promise)) enqueue(() => proc?.emit("rejectionHandled", promise));
+        if (reported.delete(promise)) {
+          traceRejections(rejectionId, ++handledAfter);
+          enqueue(() => proc?.emit("rejectionHandled", promise));
+        }
         return;
       }
       // The rejecting callback has returned by the time the checkpoint runs.

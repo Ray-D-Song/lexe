@@ -152,20 +152,6 @@ pub(crate) fn set_exit_code(ctx: &Ctx<'_>, code: Option<i32>) {
     }
 }
 
-pub fn run_finalization_phase<'js>(ctx: &Ctx<'js>, phase: &str) -> Result<()> {
-    let process = super::process_object(ctx)?;
-    let hook_fn: Value = ctx.eval(
-        r#"(function (proc, phase) {
-  const fn = proc[Symbol.for("lexe.runFinalization")];
-  if (typeof fn === "function") fn(phase);
-})"#,
-    )?;
-    if let Some(f) = hook_fn.as_function() {
-        let _ = f.call::<_, ()>((process, phase));
-    }
-    Ok(())
-}
-
 pub fn emit_before_exit<'js>(ctx: &Ctx<'js>) -> Result<()> {
     let process = super::process_object(ctx)?;
     let code = current_exit_code(ctx);
@@ -175,14 +161,12 @@ pub fn emit_before_exit<'js>(ctx: &Ctx<'js>) -> Result<()> {
     args.push_arg("beforeExit")?;
     args.push_arg(code)?;
     let _ = emit.call_arg::<Value>(args)?;
-    run_finalization_phase(ctx, "beforeExit")?;
     Ok(())
 }
 
 pub fn emit_process_exit<'js>(ctx: &Ctx<'js>) -> Result<()> {
     let process = super::process_object(ctx)?;
     let code = current_exit_code(ctx);
-    run_finalization_phase(ctx, "exit")?;
     match emit_exit(ctx, &process, code) {
         Err(err) if err.is_exception() => {
             let error = ctx.catch();

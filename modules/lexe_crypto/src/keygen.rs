@@ -107,7 +107,7 @@ pub fn generate_key<'js>(
     };
     let request = lexe_async_hooks::NativeRequest::new(&ctx, "KEYGENREQUEST")?;
     ctx.clone().spawn_exit(async move {
-        let bytes = tokio::task::spawn_blocking(move || {
+        let bytes = lexe_utils::trace_events::spawn_blocking("crypto", move || {
             let mut bytes = vec![0u8; byte_len];
             rand::rng().fill(bytes.as_mut_slice());
             bytes
@@ -298,6 +298,22 @@ fn parse_keypair_args<'js>(
             let curve_name: String = obj.get("namedCurve").map_err(|_| {
                 Exception::throw_type(ctx, "The \"options.namedCurve\" property is required")
             })?;
+            // Legacy named curves have no supported JWK representation.
+            // Fail the requested export before starting a key generation job.
+            if matches!(
+                curve_name.as_str(),
+                "secp224r1" | "secp224k1" | "prime192v1" | "secp192k1"
+            ) && [&pub_enc, &priv_enc]
+                .iter()
+                .any(|spec| spec.as_ref().and_then(|s| s.format.as_deref()) == Some("jwk"))
+            {
+                return throw_code_error(
+                    ctx,
+                    "Error",
+                    "ERR_CRYPTO_JWK_UNSUPPORTED_CURVE",
+                    &format!("Unsupported JWK EC curve: {curve_name}."),
+                );
+            }
             let curve = parse_ec_curve_name(&curve_name).ok_or_else(|| {
                 Exception::throw_type(ctx, &format!("Invalid EC curve name: {curve_name}"))
             })?;
@@ -406,7 +422,7 @@ fn format_keypair_value<'js>(
 ) -> Result<Value<'js>> {
     let ko = KeyObject::from_material(mat);
     match enc {
-        None => Class::instance(ctx.clone(), ko)?.into_js(ctx),
+        None => ko.into_instance(ctx.clone())?.into_js(ctx),
         Some(spec) => ko.export_with_spec(
             ctx,
             spec.format.as_deref(),
@@ -449,10 +465,12 @@ pub fn generate_key_pair<'js>(
     let (spec, pub_enc, priv_enc) = parse_keypair_args(&ctx, &key_type, options)?;
     let request = lexe_async_hooks::NativeRequest::new(&ctx, "KEYPAIRGENREQUEST")?;
     ctx.clone().spawn_exit(async move {
-        let res = tokio::task::spawn_blocking(move || generate_keypair_materials(&spec))
-            .await
-            .map_err(|e| format!("Key generation panicked: {e}"))
-            .and_then(|r| r);
+        let res = lexe_utils::trace_events::spawn_blocking("crypto", move || {
+            generate_keypair_materials(&spec)
+        })
+        .await
+        .map_err(|e| format!("Key generation panicked: {e}"))
+        .and_then(|r| r);
         let _scope = request.enter()?;
         let pair = res.or_throw(&ctx).and_then(|(pub_mat, priv_mat)| {
             let public = format_keypair_value(&ctx, pub_mat, pub_enc.as_ref())?;

@@ -33,10 +33,7 @@ fn check_port<'js>(ctx: &Ctx<'js>, value: &Value<'js>, name: &str) -> Result<()>
 #[rquickjs::class]
 #[derive(JsLifetime)]
 pub struct MessageEvent<'js> {
-    event_type: String,
-    bubbles: bool,
-    cancelable: bool,
-    composed: bool,
+    pub(super) event: super::Event,
     data: Value<'js>,
     origin: String,
     last_event_id: String,
@@ -66,9 +63,7 @@ impl<'js> MessageEvent<'js> {
         event_type: Coerced<String>,
         options: Opt<Value<'js>>,
     ) -> Result<Self> {
-        let mut bubbles = false;
-        let mut cancelable = false;
-        let mut composed = false;
+        let mut event = super::Event::from_type(event_type.0);
         let mut data = Null.into_value(ctx.clone());
         let mut origin = String::new();
         let mut last_event_id = String::new();
@@ -83,15 +78,7 @@ impl<'js> MessageEvent<'js> {
                         "Failed to construct 'MessageEvent': parameter 2 is not of type 'Object'.",
                     ));
                 }
-                if let Some(opt) = options.get_optional("bubbles")? {
-                    bubbles = opt;
-                }
-                if let Some(opt) = options.get_optional("cancelable")? {
-                    cancelable = opt;
-                }
-                if let Some(opt) = options.get_optional("composed")? {
-                    composed = opt;
-                }
+                event.read_options(&options)?;
                 if let Some(opt) = options.get_optional::<_, Value<'js>>("data")? {
                     data = opt;
                 }
@@ -134,10 +121,7 @@ impl<'js> MessageEvent<'js> {
         }
 
         Ok(Self {
-            event_type: event_type.0,
-            bubbles,
-            cancelable,
-            composed,
+            event,
             data,
             origin,
             last_event_id,
@@ -146,53 +130,33 @@ impl<'js> MessageEvent<'js> {
         })
     }
 
-    #[qjs(get)]
-    pub fn bubbles(&self) -> bool {
-        self.bubbles
-    }
-
-    #[qjs(get)]
-    pub fn cancelable(&self) -> bool {
-        self.cancelable
-    }
-
-    #[qjs(get)]
-    pub fn composed(&self) -> bool {
-        self.composed
-    }
-
-    #[qjs(get, rename = "type")]
-    pub fn event_type(&self) -> String {
-        self.event_type.clone()
-    }
-
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn data(&self) -> Value<'js> {
         self.data.clone()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn origin(&self) -> String {
         self.origin.clone()
     }
 
-    #[qjs(get, rename = "lastEventId")]
+    #[qjs(get, enumerable, configurable, rename = "lastEventId")]
     pub fn last_event_id(&self) -> String {
         self.last_event_id.clone()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn source(&self) -> Value<'js> {
         self.source.clone()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn ports(&self) -> Value<'js> {
         self.ports.clone()
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
+    #[qjs(prop, configurable, rename = PredefinedAtom::SymbolToStringTag)]
+    pub fn to_string_tag() -> &'static str {
         "MessageEvent"
     }
 }

@@ -41,15 +41,17 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
 
     Class::<AbortController>::define(&globals)?;
     Class::<AbortSignal>::define(&globals)?;
-    if let Some(proto) = Class::<AbortSignal>::prototype(ctx)? {
+    if let Some(proto) = Class::<AbortController>::prototype(ctx)? {
+        proto.prop("abort", lexe_utils::class::Enumerable)?;
+    }
+    {
+        let proto = AbortSignal::inherit_event_target(ctx, &globals.get("AbortSignal")?)?;
+        lexe_events::install_event_handlers(ctx, &proto, &["abort"])?;
         proto.prop(
             rquickjs::atom::PredefinedAtom::SymbolToStringTag,
             rquickjs::object::Property::from("AbortSignal").configurable(),
         )?;
     }
-
-    AbortSignal::add_event_emitter_prototype(ctx)?;
-    AbortSignal::add_event_target_prototype(ctx)?;
 
     globals.set(
         "__lexeTransferableAbortController",

@@ -1,7 +1,53 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use rquickjs::{Ctx, Result, Value};
+use crate::{
+    readable::{
+        stream::{ReadableStream, ReadableStreamState},
+        ReadableStreamControllerClass,
+    },
+    writable::{WritableStream, WritableStreamState},
+};
+use rquickjs::{prelude::Func, Class, Ctx, Function, Object, Result, Value};
+
+// Inspect the live stream state without acquiring a reader or writer.
+fn stream_state<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<Option<Object<'js>>> {
+    let fields = Object::new(ctx)?;
+    if let Ok(stream) = Class::<ReadableStream>::from_value(&value) {
+        let stream = stream.try_borrow()?;
+        fields.set("locked", stream.is_readable_stream_locked())?;
+        fields.set(
+            "state",
+            match stream.state {
+                ReadableStreamState::Readable => "readable",
+                ReadableStreamState::Closed => "closed",
+                ReadableStreamState::Errored(_) => "errored",
+            },
+        )?;
+        fields.set(
+            "supportsBYOB",
+            matches!(
+                stream.controller,
+                ReadableStreamControllerClass::ReadableStreamByteController(_)
+            ),
+        )?;
+    } else if let Ok(stream) = Class::<WritableStream>::from_value(&value) {
+        let stream = stream.try_borrow()?;
+        fields.set("locked", stream.is_writable_stream_locked())?;
+        fields.set(
+            "state",
+            match stream.state {
+                WritableStreamState::Writable => "writable",
+                WritableStreamState::Closed => "closed",
+                WritableStreamState::Erroring(_) => "erroring",
+                WritableStreamState::Errored(_) => "errored",
+            },
+        )?;
+    } else {
+        return Ok(None);
+    }
+    Ok(Some(fields))
+}
 
 pub fn define_text_encoding_constructors(ctx: &Ctx<'_>) -> Result<()> {
     lexe_util::define_text_encoding_constructors(ctx)
@@ -15,9 +61,36 @@ pub fn install_encoding_streams(ctx: &Ctx<'_>) -> Result<()> {
         return Ok(());
     }
 
-    let module_value: Value = ctx.eval(
-        r#"(function () {
+    let install: Function = ctx.eval(
+        r#"(function (state) {
+  const custom = Symbol.for("nodejs.util.inspect.custom");
+  function invalid(name) {
+    throw Object.assign(new TypeError("Value of this must be of type " + name), {
+      code: "ERR_INVALID_THIS"
+    });
+  }
+  function format(name, fields, depth, options, inspect) {
+    if (typeof depth === "number" && depth < 0) return "[" + name + "]";
+    return name + " " + (inspect ?? require("node:util").inspect)(fields, {
+      ...options, depth
+    });
+  }
+  for (const ctor of [ReadableStream, WritableStream]) {
+    Object.defineProperty(ctor.prototype, custom, {
+      configurable: true, writable: true,
+      value(depth, options, inspect) {
+        const fields = state(this);
+        if (!fields) invalid(ctor.name);
+        return format(ctor.name, fields, depth, options, inspect);
+      }
+    });
+  }
   class TextEncoderStream {
+    [custom](depth, options, inspect) {
+      if (typeof this !== "object" || !this || !(#transform in this)) invalid("TextEncoderStream");
+      const { encoding, readable, writable } = this;
+      return format("TextEncoderStream", { encoding, readable, writable }, depth, options, inspect);
+    }
     #pendingHighSurrogate = null;
     #handle;
     #transform;
@@ -76,6 +149,11 @@ pub fn install_encoding_streams(ctx: &Ctx<'_>) -> Result<()> {
   }
 
   class TextDecoderStream {
+    [custom](depth, options, inspect) {
+      if (typeof this !== "object" || !this || !(#transform in this)) invalid("TextDecoderStream");
+      const { encoding, fatal, ignoreBOM, readable, writable } = this;
+      return format("TextDecoderStream", { encoding, fatal, ignoreBOM, readable, writable }, depth, options, inspect);
+    }
     #handle;
     #transform;
 
@@ -119,8 +197,9 @@ pub fn install_encoding_streams(ctx: &Ctx<'_>) -> Result<()> {
   }
 
   return { TextEncoderStream, TextDecoderStream };
-})()"#,
+})"#,
     )?;
+    let module_value: Value = install.call((Func::from(stream_state),))?;
     let module = module_value.as_object().expect("encoding streams module");
     let encoder_stream: Value = module.get("TextEncoderStream")?;
     let decoder_stream: Value = module.get("TextDecoderStream")?;

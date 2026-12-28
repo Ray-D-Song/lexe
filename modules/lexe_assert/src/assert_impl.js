@@ -468,7 +468,12 @@
       this.expected = expected;
       this.operator = operator;
       this.generatedMessage = generatedMessage;
-      const frames = String(this.stack).split("\n");
+      // QuickJS records the Error heading during super(), before the
+      // subclass has its name and code. The message can span many lines.
+      const stack = String(this.stack);
+      const heading = this.message ? "Error: " + this.message : "Error";
+      const frames = (stack === heading ? "" : stack.startsWith(heading + "\n")
+        ? stack.slice(heading.length + 1) : stack).split("\n");
       while (frames.length && (frames[0].includes("(node:assert:") || /^\s*at (?:call|apply) \(native\)/.test(frames[0]))) {
         if (operator === "rejects" && frames[0].includes("at rejects ")) break;
         frames.shift();
@@ -477,7 +482,7 @@
         const start = frames.findIndex(frame => frame.includes("at " + stackStartFn.name + " ("));
         if (start >= 0) frames.splice(0, start + 1);
       }
-      this.stack = this.toString() + "\n" + frames.join("\n");
+      this.stack = [this.toString(), ...frames.filter(Boolean)].join("\n");
     }
     [Symbol.for("nodejs.util.inspect.custom")]() {
       return this.stack + " {\n  generatedMessage: " + this.generatedMessage +
@@ -512,7 +517,6 @@
     const fs = require("node:fs");
     const stat = fs.statSync(file);
     if (!stat.isFile() || stat.size > 8 * 1024 * 1024) return;
-    if (line === 1 && !file.endsWith(".mjs")) column -= require("node:module").wrapper[0].length;
     const lines = fs.readFileSync(file, "utf8").split(/\r?\n/, line + 32);
     // On non-literal arguments the bytecode can point into an expression
     // inside the call, even on the next line. Walk back to its opening call.
@@ -568,8 +572,13 @@
       } finally {
         if (limit < 5) Error.stackTraceLimit = limit;
       }
-      const site = stack.split("\n").find(line => !line.includes("(node:assert:") && !line.includes("(native)"));
-      const frame = site?.match(/\(((?:\/|[A-Za-z]:[\\/])[^\n]+):(\d+):(\d+)\)/);
+      // Only the direct caller can supply the assertion's expression.
+      // Builtins and dynamic code (which can inherit their caller's file
+      // name) don't have a file to read. Ignore transparent test wrappers.
+      const caller = String(stack).split("\n").find(line =>
+        /^\s+at /.test(line) && !/\((?:node:assert|test):\d+:\d+\)$/.test(line));
+      const frame = caller && !/^\s+at <eval> /.test(caller) &&
+        /^\s+at (?:.*? \()?((?:\/|[A-Za-z]:[\\/]).+):(\d+):(\d+)\)?$/.exec(caller);
       if (frame) {
         const call = extractCall(frame[1], Number(frame[2]), Number(frame[3]));
         if (call) return "The expression evaluated to a falsy value:\n\n" + call + "\n";

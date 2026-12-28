@@ -4,6 +4,15 @@ declare module "process" {
   global {
     var process: Process;
 
+    namespace NodeJS {
+      interface ErrnoException extends Error {
+        code?: string;
+        errno?: number;
+        path?: string;
+        syscall?: string;
+      }
+    }
+
     namespace QuickJS {
       type Signals =
         | "SIGABRT"
@@ -39,11 +48,48 @@ declare module "process" {
   }
   interface ProcessVersions extends Dict<string> {
     lexe: string;
+    quickjs: string;
+    modules: string;
+    napi?: string;
+    cjs_module_lexer: string;
     /** Node-compat identity for ecosystem semver gates. */
     node: string;
     sqlite: string;
   }
+  interface ProcessConfig {
+    target_defaults: Record<string, unknown>;
+    variables: {
+      host_arch: string;
+      target_arch: string;
+      node_shared: boolean;
+      /** Built-in TypeScript support, independent of the current CLI mode. */
+      node_use_amaro: boolean;
+      node_use_node_snapshot: boolean;
+      node_builtin_shareable_builtins: string[];
+      v8_enable_i18n_support: 0 | 1;
+      icu_ver_major?: string;
+      node_module_version: number;
+    };
+  }
+  interface ProcessFeatures {
+    inspector: boolean;
+    debug: boolean;
+    uv: boolean;
+    ipv6: boolean;
+    openssl_is_boringssl: boolean;
+    tls: boolean;
+    tls_alpn: boolean;
+    tls_sni: boolean;
+    tls_ocsp: boolean;
+    cached_builtins: boolean;
+    require_module: boolean;
+    typescript: false | "strip" | "transform";
+  }
   interface Process extends EventEmitter {
+    readonly execPath: string;
+    nextTick<T extends unknown[]>(callback: (...args: T) => void, ...args: T): void;
+    readonly config: ProcessConfig;
+    readonly features: ProcessFeatures;
     hrtime: HRTime;
     /** Standard input stream (`tty.ReadStream` when fd 0 is a TTY). */
     stdin: import("tty").ReadStream;
@@ -543,12 +589,16 @@ declare module "process" {
    * @deprecated Use {@link pid} instead. Legacy writable PID value (not a live alias).
    */
   export const id: number;
+  export const execPath: string;
+  export const nextTick: Process["nextTick"];
   export const argv0: string;
   export const argv: string[];
   export const platform: Platform;
   export const arch: Architecture;
   export const version: string;
   export const versions: ProcessVersions;
+  export const config: ProcessConfig;
+  export const features: ProcessFeatures;
   export const release: ProcessRelease;
   export const env: ProcessEnv;
   export function exit(code?: number | string | null | undefined): never;

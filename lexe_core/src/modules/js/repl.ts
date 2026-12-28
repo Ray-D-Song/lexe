@@ -1,5 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
+import { createRegExpScope } from "lexe:qjs";
 import fs from "node:fs";
 import { create as createDomain } from "node:domain";
 import path from "node:path";
@@ -10,10 +11,14 @@ import { Interface } from "node:readline";
 import util from "node:util";
 import vm from "node:vm";
 
-export const builtinModules: string[] = Module.builtinModules.filter(
+let builtinModules: string[] = Module.builtinModules.filter(
   (m: string) => !m.startsWith("node:") && !m.startsWith("_")
 );
-export const _builtinLibs = builtinModules;
+const builtins = {
+  configurable: true,
+  get: () => builtinModules,
+  set(value: string[]) { builtinModules = value; },
+};
 
 export const REPL_MODE_SLOPPY = Symbol("repl-sloppy");
 export const REPL_MODE_STRICT = Symbol("repl-strict");
@@ -82,9 +87,9 @@ function isRecoverableError(error: unknown, input = ""): boolean {
     msg.includes("Unexpected end of input") ||
     msg.includes("unexpected end of") ||
     msg.includes("unexpected token in expression: ''") ||
-    /expecting ['"][)}\]]['"]/.test(msg) ||
+    (msg === "expected '}' after template expression" && /`/.test(input)) ||
     (msg === "missing formal parameter" && /[(,]\s*$/.test(input)) ||
-    (msg === "invalid property name" && /[{,]\s*$/.test(input)) ||
+    (msg === "invalid property name" && (/[{,]\s*$/.test(input) || /\bclass\b[^{]*\{[^}]*$/.test(input))) ||
     msg.includes("unterminated") ||
     /Unexpected token\s*$/i.test(msg)
   );
@@ -110,7 +115,7 @@ function tryEvalCode(
   strict: boolean,
   breakOnSigint: boolean
 ): unknown {
-  const prefix = strict ? '"use strict";\n' : "";
+  const prefix = strict ? '"use strict"; void 0;\n' : "";
   const trimmed = code.trim();
   const options = /\bimport\s*\(/.test(code)
     ? {
@@ -118,30 +123,94 @@ function tryEvalCode(
         breakOnSigint,
         importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
       }
-    : { filename, breakOnSigint };
-  const run = (src: string) => (useGlobal ? vm.runInThisContext(src, options) : vm.runInContext(src, context, options));
-
-  if (trimmed.startsWith("{") && !trimmed.startsWith('{"use strict"')) {
+    : { filename, breakOnSigint, displayErrors: false, lineOffset: strict ? -1 : 0 };
+  // Only a compile failure can request another line. A SyntaxError
+  // thrown by eval, JSON.parse or new RegExp is a runtime exception.
+  let script: InstanceType<typeof vm.Script> | undefined;
+  if (trimmed.startsWith("{") && !trimmed.endsWith(";") && !trimmed.startsWith('{"use strict"')) {
     try {
-      return run(`${prefix}(${code})`);
-    } catch (wrappedErr) {
-      if (isRecoverableError(wrappedErr, code)) {
-        throw new (Recoverable as any)(wrappedErr);
-      }
-      if (!(wrappedErr instanceof SyntaxError)) {
-        throw wrappedErr;
+      script = new vm.Script(`${prefix}(${code})`, options);
+    } catch (error: any) {
+      if (error?.name !== "SyntaxError") throw error;
+      // The synthetic closing parenthesis can replace an EOF diagnostic.
+      // Check the open expression before falling back to a block.
+      try {
+        new vm.Script(`${prefix}(${code}`, options);
+      } catch (openError) {
+        if (!trimmed.endsWith("}") && isRecoverableError(openError, code))
+          throw new (Recoverable as any)(openError);
       }
     }
   }
   try {
-    return run(`${prefix}${code}`);
+    if (!script) {
+      try {
+        script = new vm.Script(prefix + code, options);
+      } catch (error: any) {
+        if (error?.name !== "SyntaxError" || !/\bawait\b/.test(code)) throw error;
+        const body = trimmed.startsWith("await ") ? "return " + code : code;
+        script = new vm.Script(`(async () => {${prefix}${body}\n})()`, options);
+      }
+    }
   } catch (error: any) {
-    if (error?.name !== "SyntaxError" || !/\bawait\b/.test(code)) throw error;
-    const body = trimmed.startsWith("await ") ? "return " + code : code;
-    return run(`(async () => {${prefix}${body}\n})()`);
+    if (isRecoverableError(error, code)) throw new (Recoverable as any)(error);
+    if (error?.name === "SyntaxError") syntaxSources.set(error, code);
+    throw error;
   }
+  return useGlobal ? script.runInThisContext(options) : script.runInContext(context, options);
 }
 
+const syntaxSources = new WeakMap<Error, string>();
+function syntaxContext(error: any, source: string) {
+  const loc = /\bREPL\d+:(\d+):(\d+)/.exec(error.stack);
+  const lines = source.trimEnd().split(/\r?\n/);
+  const line = lines[loc ? Number(loc[1]) - 1 : lines.length - 1] ?? lines.at(-1) ?? "";
+  let column = loc ? Math.max(0, Number(loc[2]) - 1) : 0;
+  if (error.message === "function declarations can't appear in single-statement context" && /["']use strict["']/.test(line)) {
+    error.message = "In strict mode code, functions can only be declared at top level or inside a block.";
+  }
+  const statement = /^\s*import\s*(?:(.*?)\s+from\s*)?(["'])([^"']+)\2\s*;?\s*$/.exec(line);
+  if (statement) {
+    const bindings = statement[1];
+    let lhs = "";
+    if (bindings) {
+      if (/^\*\s+as\s+/.test(bindings)) {
+        lhs = "const " + bindings.replace(/^\*\s+as\s+/, "") + " = ";
+      } else {
+        const names: string[] = [];
+        const def = /^([\w$]+)\b/.exec(bindings);
+        if (def) names.push("default: " + def[1]);
+        const group = /\{([^}]*)\}/.exec(bindings);
+        if (group) names.push(...group[1].split(",").map(s => s.trim().replace(/\s+as\s+/, ": ")).filter(Boolean));
+        lhs = "const { " + names.join(", ") + " } = ";
+      }
+    }
+    error.message = "Cannot use import statement inside the Node.js REPL, alternatively use dynamic import: " +
+      lhs + "await import(" + JSON.stringify(statement[3]) + ");";
+  }
+  if (error.message === "expecting ';'") {
+    const missing = /(?:^|\s)(?:let|var|const)\s+[\w$]+\s+([\w$]+)/.exec(line);
+    if (missing) {
+      column = missing.index + missing[0].length - missing[1].length;
+      error.message = "Unexpected identifier '" + missing[1] + "'";
+    }
+  }
+  return line + "\n" + line.slice(0, column).replace(/[^\t]/g, " ") + "^\n\n";
+}
+
+// Keep the inner script frames, but don't expose the REPL's own evaluation
+// and stream dispatch. Pass real CallSites to an application formatter.
+function prepareReplStack(error: Error, frames: any[]): string {
+  const end = frames.findIndex((site) =>
+    /^REPL\d+$/.test(site.getFileName()) && site.getFunctionName() === "<eval>"
+  );
+  const sites = end < 0 ? [] : frames.slice(0, end);
+  const prepare = (Error as any).prepareStackTrace;
+  if (typeof prepare === "function") return prepare(error, sites);
+  return String(error) + sites.map((site) => "\n    at " + site).join("");
+}
+
+let replSequence = 0;
 const DOT_COMMAND_RE = /^\s*\.([^\d\s.][^\s]*)(?:\s+(.*))?$/;
 // Only property paths are candidates for completion. Never evaluate a call
 // or a computed expression supplied as part of a partially entered command.
@@ -169,6 +238,57 @@ function completeFile(input: string): [string[], string] {
     }
   }
   return [files.filter((name) => name.startsWith(base)).sort(), base];
+}
+
+// Completion lists directories only when blocking work is allowed.
+// Never resolve or load a candidate. In particular, tab completion must
+// not execute a package's main module or run a user-defined loader.
+function completeModule(prefix: string, esm: boolean, scan: boolean): [string[], string] {
+  if (prefix === ".") return [["./", "../"], prefix];
+  if (prefix === "..") return [["../"], prefix];
+  const local = /^\.{1,2}[\\/]/.test(prefix) || path.isAbsolute(prefix);
+  const groups: string[][] = [];
+  const seen = new Set<string>();
+  function add(names: Iterable<string>) {
+    const items: string[] = [];
+    for (const name of names) {
+      if (!name.startsWith(prefix) || seen.has(name)) continue;
+      seen.add(name);
+      items.push(name);
+    }
+    if (items.length) groups.push(items.sort());
+  }
+  if (!local) {
+    add(Module.builtinModules.filter((name) => !name.startsWith("_"))
+      .map((name) => name.startsWith("node:") ? name : "node:" + name));
+    add(builtinModules);
+  }
+  if (scan && !prefix.startsWith("node:")) {
+    const base = prefix.slice(0, Math.max(prefix.lastIndexOf("/"), prefix.lastIndexOf("\\")) + 1);
+    const dirs = local ? ["."] : (Module as any)._nodeModulePaths(path.dirname(replPath("repl")));
+    for (const dir of dirs) {
+      const items: string[] = [];
+      try {
+        for (const entry of fs.readdirSync(path.resolve(dir, base), { withFileTypes: true })) {
+          if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+          const name = base + entry.name;
+          if (!name.startsWith(prefix)) continue;
+          if (entry.isDirectory()) {
+            items.push(name + "/");
+            if (!esm || !local) items.push(name);
+          } else if (esm && local) {
+            items.push(name);
+          } else if (/\.(?:js|json|node|mjs|cjs|ts|mts|cts)$/.test(name)) {
+            items.push(name.replace(/\.(?:js|json|node)$/, ""));
+          }
+        }
+      } catch {
+        // Missing/unreadable lookup directories are ordinary.
+      }
+      add(items);
+    }
+  }
+  return [groups.flatMap((items, i) => i ? ["", ...items] : items), prefix];
 }
 
 // Prefer properties closest to the receiver, separating prototype levels
@@ -217,6 +337,7 @@ export function REPLServer(
   replModeArg?: symbol
 ) {
   if (!(this instanceof REPLServer)) {
+    process.emitWarning("Instantiating REPLServer without the 'new' keyword has been deprecated.", "DeprecationWarning", "DEP0185");
     return new (REPLServer as any)(options, outputArg, evalArg, useGlobalArg, ignoreUndefinedArg, replModeArg);
   }
 
@@ -258,6 +379,7 @@ export function REPLServer(
   this.lines.level = [];
   this.commands = Object.create(null);
 
+  this._standalone = standalone;
   this._promptCount = 0;
   this._originalPrompt = initialPrompt;
   this._bufferedCommand = "";
@@ -280,7 +402,7 @@ export function REPLServer(
     input,
     output,
     prompt: initialPrompt,
-    completer: customCompleter,
+    completer: this.completeOnEditorMode(customCompleter),
   });
 
   if (typeof opts.useColors === "boolean") {
@@ -295,11 +417,21 @@ export function REPLServer(
     this.writer = opts.writer;
   } else {
     const boundWriter = (obj: unknown) => {
+      // Only list console operations available to this build of the
+      // interactive shell. The inspector-only compatibility methods are
+      // still accessible on the original object and with showHidden.
+      if (obj === globalThis.console && !process.features.inspector && !boundWriter.options.showHidden) {
+        const descriptors = Object.getOwnPropertyDescriptors(obj);
+        for (const key of ["profile", "profileEnd", "timeStamp", "context", "createTask"]) delete descriptors[key];
+        obj = Object.create(Object.getPrototypeOf(obj), descriptors);
+      }
       const value = util.inspect(obj, boundWriter.options);
+      if (util.types.isNativeError(obj) && !value.includes("\n") && value === String(obj)) return "[" + value + "]";
       // util.inspect's native renderer resets the terminal after each span.
       return this.useColors ? value.replace(/\u001b\[0m$/, "").replace(/\u001b\[0m/g, "\x1b[39m") : value;
     };
-    boundWriter.options = { ...writer.options, colors: this.useColors };
+    writer.options.colors = this.useColors;
+    boundWriter.options = writer.options;
     this.writer = boundWriter;
     if (standalone) {
       Object.defineProperty(util.inspect, "replDefaults", {
@@ -321,6 +453,9 @@ export function REPLServer(
   if (typeof opts.eval === "function") {
     this.eval = opts.eval;
   } else {
+    // A global session shares a realm with the socket host. Preserve its
+    // matches between commands without clobbering the host's RegExp state.
+    const run = this.useGlobal ? createRegExpScope() : (fn: () => unknown) => fn();
     this.eval = (
       cmd: string,
       context: Record<string, any>,
@@ -328,14 +463,14 @@ export function REPLServer(
       cb: (err: unknown, result?: unknown) => void
     ) => {
       try {
-        const res = tryEvalCode(
+        const res = run(() => tryEvalCode(
           cmd,
           context,
           filename,
           this.useGlobal,
           this.replMode === REPL_MODE_STRICT,
           this.breakEvalOnSigint
-        );
+        ));
         if (/\bawait\b/.test(cmd) && util.types.isPromise(res)) {
           Promise.resolve(res).then((value) => cb(null, value), cb);
         } else {
@@ -350,11 +485,7 @@ export function REPLServer(
             return;
           }
         }
-        if (err instanceof Recoverable || isRecoverableError(err, cmd)) {
-          cb(err instanceof Recoverable ? err : new (Recoverable as any)(err));
-        } else {
-          cb(err);
-        }
+        cb(err);
       }
     };
   }
@@ -375,16 +506,38 @@ export function REPLServer(
       return;
     }
     if (error?.code === "MODULE_NOT_FOUND") {
-      const message = error.message.split("\n")[0];
-      const stack = error.requireStack?.slice(0, -1) ?? [];
-      this._writeOutput(
-        `Uncaught Error: ${message}\n  code: 'MODULE_NOT_FOUND',\n  requireStack: ${util.inspect([...stack, "<repl>"])}\n`
-      );
+      const message = error.message.split("\n")[0].replace(/ from '.*'$/, "");
+      const paths = [...(error.requireStack?.slice(0, -1) ?? []), "<repl>"];
+      const trace = Object.getOwnPropertyDescriptor(error, "stack")?.value;
+      const frames = typeof trace === "string"
+        ? trace.split("\n").filter((s) => s.startsWith("    at ") && !s.includes("<eval> (REPL")) : [];
+      this._writeOutput(`Uncaught Error: ${message}\nRequire stack:\n- ${paths.join("\n- ")}\n` +
+        (frames.length ? frames.join("\n") + " {\n" : "{\n") +
+        `  code: 'MODULE_NOT_FOUND',\n  requireStack: ${util.inspect(paths)}\n}\n`);
       return;
     }
-    if (error?.name === "SyntaxError" && this._pendingLine) this._writeOutput(this._pendingLine + "\n");
-    const message = util.types.isNativeError(error) || error instanceof Error ? String(error) : this.writer(error);
-    this._writeOutput(`Uncaught ${message}\n`);
+    if (util.types.isNativeError(error) || error instanceof Error) {
+      const source = syntaxSources.get(error);
+      if (source) this._writeOutput(syntaxContext(error, source));
+      const title = String(error);
+      const stack = Object.getOwnPropertyDescriptor(error, "stack")?.value;
+      let message = !source && typeof stack === "string" && stack.startsWith(title) ? stack : title;
+      const boundary = /\n    at <eval> \(REPL\d+:/.exec(message);
+      if (boundary) message = message.slice(0, boundary.index);
+      const keys = Object.keys(error).filter((k) => k !== "domainThrown" && k !== "domainEmitter");
+      let detail = "";
+      if (keys.length) {
+        detail = " {\n" + keys.map((key) => {
+          const desc = Object.getOwnPropertyDescriptor(error, key)!;
+          const value = "value" in desc ? util.inspect(desc.value, { colors: this.useColors }) : "[Getter]";
+          return "  " + key + ": " + value;
+        }).join(",\n") + "\n}";
+      }
+      const first = message.split("\n", 1)[0];
+      this._writeOutput((!keys.length && first.length + 9 > 80 ? "Uncaught:\n" : "Uncaught ") + message + detail + "\n");
+    } else {
+      this._writeOutput(`Uncaught ${this.writer(error)}\n`);
+    }
   };
   this._domain.on("error", (error: unknown) => {
     reportError(error);
@@ -392,7 +545,7 @@ export function REPLServer(
   });
   const finishEval = (err: unknown, ret: unknown, suppressPrompt = false) => {
     this._inEval = false;
-    if (err && (err instanceof Recoverable || isRecoverableError(err))) {
+    if (err && err instanceof Recoverable) {
       this._bufferedCommand += `${this._pendingLine ?? ""}\n`;
       if (!suppressPrompt && !this._exited) {
         this.displayPrompt(true);
@@ -433,7 +586,7 @@ export function REPLServer(
     this._pendingLine = code;
     this._inEval = true;
     this._domain.run(() =>
-      this.eval(code, this.context, "REPL", (err: unknown, ret: unknown) => finishEval(err, ret, suppressPrompt))
+      this.eval(code, this.context, `REPL${++replSequence}`, (err: unknown, ret: unknown) => finishEval(err, ret, suppressPrompt))
     );
   };
 
@@ -449,7 +602,7 @@ export function REPLServer(
     }
 
     const match = DOT_COMMAND_RE.exec(line);
-    if (match && this._bufferedCommand.length === 0) {
+    if (match && (!this._bufferedCommand || Object.hasOwn(this.commands, match[1]))) {
       const keyword = match[1];
       const rest = (match[2] ?? "").trim();
       const cmd = this.commands[keyword];
@@ -470,16 +623,21 @@ export function REPLServer(
       return;
     }
 
-    if (!opts.eval && line.trim() === "" && this._bufferedCommand.length === 0) {
+    if (!opts.eval && line === "" && this._bufferedCommand.length === 0) {
       this.displayPrompt();
       return;
     }
 
+    if (!opts.eval && !this._bufferedCommand && /^\s*npm\s+(?:--?)?[\w]+/.test(line)) {
+      this._writeOutput("npm should be run outside of the Node.js REPL, in your normal shell.\n(Press Ctrl+D to exit.)\n");
+      this.displayPrompt();
+      return;
+    }
     this.lines.push(line);
     const evalInput = `${this._bufferedCommand}${line}\n`;
     this._pendingLine = line;
     this._inEval = true;
-    this._domain.run(() => this.eval(evalInput, this.context, "REPL", finishEval));
+    this._domain.run(() => this.eval(evalInput, this.context, `REPL${++replSequence}`, finishEval));
   });
 
   this.on("SIGINT", () => {
@@ -559,9 +717,11 @@ REPLServer.prototype._defineDefaultCommands = function _defineDefaultCommands() 
   this.defineCommand("clear", {
     help: "Break, and also clear the local context",
     action(this: any) {
-      this._writeOutput("Clearing context...\n");
       this.clearBufferedCommand();
-      this.resetContext();
+      if (!this.useGlobal) {
+        this._writeOutput("Clearing context...\n");
+        this.resetContext();
+      }
     },
   });
 
@@ -575,12 +735,13 @@ REPLServer.prototype._defineDefaultCommands = function _defineDefaultCommands() 
   this.defineCommand("help", {
     help: "Print this help message",
     action(this: any) {
-      const names = Object.keys(this.commands).sort();
+      const names = Object.keys(this.commands).filter((key) => this.terminal || key !== "editor").sort();
       const width = Math.max(...names.map((k) => k.length)) + 3;
       for (const name of names) {
         const help = this.commands[name]?.help ?? "";
         this._writeOutput(`.${help ? name.padEnd(width) + help : name}\n`);
       }
+      this._writeOutput("\nPress Ctrl+C to abort current expression, Ctrl+D to exit the REPL\n");
     },
   });
 
@@ -592,10 +753,10 @@ REPLServer.prototype._defineDefaultCommands = function _defineDefaultCommands() 
         return;
       }
       try {
-        fs.writeFileSync(file, `${this.lines.join("\n")}\n`, "utf8");
+        fs.writeFileSync(file, this.lines.join("\n"), "utf8");
         this._writeOutput(`Session saved to: ${file}\n`);
-      } catch (err) {
-        this._writeOutput(`Failed to save: ${err instanceof Error ? err.message : String(err)}\n`);
+      } catch {
+        this._writeOutput(`Failed to save: ${file}\n`);
       }
     },
   });
@@ -608,6 +769,10 @@ REPLServer.prototype._defineDefaultCommands = function _defineDefaultCommands() 
         return;
       }
       try {
+        if (!fs.statSync(file).isFile()) {
+          this._writeOutput(`Failed to load: ${file} is not a valid file\n`);
+          return;
+        }
         const content = fs.readFileSync(file, "utf8");
         if (this.terminal) this._writeOutput(content + "\n");
         this.lines.push(content);
@@ -715,7 +880,16 @@ REPLServer.prototype.createContext = function createContext() {
   const ctx: Record<string, any> = this.useGlobal ? globalThis : vm.createContext();
   const filename = replPath("repl");
   const localRequire = Module.createRequire(filename);
+  const replModule = new Module(filename);
+  replModule.id = "<repl>";
+  replModule.filename = filename;
+  replModule.paths = (Module as any)._nodeModulePaths(path.dirname(filename));
+  if (this.useGlobal) {
+    Object.assign(ctx, { module: replModule, require: localRequire });
+    if (this._standalone) ctx.exports = replModule.exports;
+  }
   if (!this.useGlobal) {
+    vm.runInContext("Error", ctx).prepareStackTrace = prepareReplStack;
     // Snapshot application globals while keeping the realm's own intrinsics.
     for (const key of Object.keys(globalThis)) {
       if (key === "globalThis" || key === "global" || key === "process" || key === "console") continue;
@@ -723,9 +897,6 @@ REPLServer.prototype.createContext = function createContext() {
       if (desc?.configurable) Object.defineProperty(ctx, key, desc);
     }
     ctx.global = ctx;
-    const replModule = new Module("<repl>");
-    replModule.filename = filename;
-    replModule.paths = (Module as any)._nodeModulePaths(path.dirname(filename));
     const processView = new Proxy(process, {
       get(target, key) {
         if (["on", "addListener", "once", "prependListener", "prependOnceListener"].includes(key as string)) {
@@ -762,7 +933,7 @@ REPLServer.prototype.createContext = function createContext() {
     }
   }
   for (const name of builtinModules) {
-    if (name.includes("/") || Object.hasOwn(ctx, name) || name === "repl") continue;
+    if (name.includes("/") || Object.hasOwn(ctx, name)) continue;
     Object.defineProperty(ctx, name, {
       configurable: true,
       get() {
@@ -783,8 +954,12 @@ REPLServer.prototype.createContext = function createContext() {
       Object.defineProperty(ctx, key, {
         configurable: true,
         get: () => this[field],
-        set(value) {
+        set: (value) => {
           Object.defineProperty(ctx, key, { value, writable: true, configurable: true });
+          if (ctx === this.context) {
+            this[key === "_" ? "underscoreAssigned" : "underscoreErrAssigned"] = true;
+            this._writeOutput(`Expression assignment to ${key} now disabled.\n`);
+          }
         },
       });
     }
@@ -836,6 +1011,15 @@ REPLServer.prototype.complete = function complete(
     return;
   }
 
+  const specifier = /\b(require|import)\s*\(\s*(["'`])([^"'`]*)$/.exec(trimmed);
+  if (specifier) {
+    callback(null, completeModule(specifier[3], specifier[1] === "import", this.allowBlockingCompletions));
+    return;
+  }
+  if (/\b(?:require|import)\s*\(\s*(["'`])[^"'`]*\1$/.test(trimmed)) {
+    callback(null, [[], undefined as any]);
+    return;
+  }
   const file = this.allowBlockingCompletions && /\bfs(?:\.promises)?\.\s*[a-z]\w+\(\s*["']([^"']*)$/.exec(trimmed);
   if (file) {
     callback(null, completeFile(file[1]));
@@ -890,11 +1074,19 @@ REPLServer.prototype.completeOnEditorMode = function completeOnEditorMode(
   callback: NonNullable<ReplOptions["completer"]>
 ) {
   return (line: string, cb: (err: unknown, result: [string[], string]) => void) => {
-    if (this.editorMode) {
-      cb(null, [[], ""]);
-      return;
-    }
-    callback.call(this, line, cb);
+    if (!this.editorMode) return callback.call(this, line, cb);
+    callback.call(this, line, (error, result) => {
+      if (error || !result?.[0]?.length) return cb(error, result);
+      const [items, prefix] = result;
+      const matches = items.filter(Boolean);
+      let common = matches[0] ?? "";
+      for (const item of matches) {
+        let i = 0;
+        while (i < common.length && common[i] === item[i]) i++;
+        common = common.slice(0, i);
+      }
+      cb(null, [[common], prefix]);
+    });
   };
 };
 
@@ -910,13 +1102,13 @@ export function start(options?: string | ReplOptions, ...args: any[]) {
   return new (REPLServer as any)(options, ...args);
 }
 
-export default {
+const repl = {
   start,
   writer,
   REPLServer,
   REPL_MODE_SLOPPY,
   REPL_MODE_STRICT,
   Recoverable,
-  builtinModules,
-  _builtinLibs,
 };
+Object.defineProperties(repl, { builtinModules: builtins, _builtinLibs: builtins });
+export default repl;

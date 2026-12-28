@@ -5,12 +5,6 @@
       code: "ERR_WORKER_UNSUPPORTED_OPERATION",
     });
   };
-  Object.defineProperty(proc, "title", {
-    value: proc.title,
-    enumerable: true,
-    writable: true,
-    configurable: true,
-  });
   const readMask = proc.umask;
   proc.umask = function umask(mask) {
     if (mask !== undefined) return fail("Setting process.umask()");

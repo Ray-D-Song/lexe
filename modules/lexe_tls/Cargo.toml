@@ -49,6 +49,7 @@ lexe_context = { version = "0.1.20", path = "../../libs/lexe_context" }
 lexe_encoding = { version = "0.1.20", path = "../../libs/lexe_encoding" }
 lexe_events = { version = "0.1.20", path = "../lexe_events" }
 lexe_net = { version = "0.1.20", path = "../lexe_net" }
+lexe_process = { version = "0.1.20", path = "../lexe_process", default-features = false }
 lexe_stream = { version = "0.1.20", path = "../lexe_stream" }
 lexe_utils = { version = "0.1.20", path = "../../libs/lexe_utils", default-features = false }
 rquickjs = { version = "=0.12.1", default-features = false }

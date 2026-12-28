@@ -13,7 +13,9 @@ const MINIFY_JS = process.env.JS_MINIFY !== "0";
 const ENTRYPOINTS = [
   "_http_agent",
   "cluster",
+  "@lexe/cluster-worker",
   "domain",
+  "punycode",
   "stream",
   "stream/consumers",
   "stream/promises",
@@ -75,6 +77,8 @@ const ES_BUILD_OPTIONS = {
     "node:cluster",
     "domain",
     "node:domain",
+    "punycode",
+    "node:punycode",
     "console",
     "node:console",
     "crypto",

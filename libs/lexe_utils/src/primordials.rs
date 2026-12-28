@@ -43,6 +43,7 @@ pub struct BasePrimordials<'js> {
     pub function_date_get_time: Function<'js>,
     pub function_array_from: Function<'js>,
     pub function_own_keys: Function<'js>,
+    pub function_format_primitive: Function<'js>,
     pub function_array_buffer_is_view: Function<'js>,
     pub function_array_buffer_transfer: Function<'js>,
     pub function_get_own_property_descriptor: Function<'js>,
@@ -129,6 +130,20 @@ impl<'js> Primordial<'js> for BasePrimordials<'js> {
         let prototype_error: Object = constructor_error.get(PredefinedAtom::Prototype)?;
 
         let constructor_array: Object = globals.get(PredefinedAtom::Array)?;
+        // %s uses a custom string conversion when the user supplied one.
+        // Built-in conversion (for example Array#toString) would lose shape.
+        let function_format_primitive = ctx.eval(
+            r#"(() => {
+          const source = Function.prototype.call.bind(Function.prototype.toString);
+          const primitive = Symbol.toPrimitive;
+          const stringify = String;
+          const custom = fn => typeof fn === "function" && !source(fn).includes("[native code]");
+          return value => {
+            if (typeof value === "function" || custom(value[primitive]) || custom(value.toString))
+              return stringify(value);
+          };
+        })()"#,
+        )?;
         let function_own_keys = globals.get::<_, Object>("Reflect")?.get("ownKeys")?;
         let function_array_from: Function = constructor_array.get(PredefinedAtom::From)?;
 
@@ -232,6 +247,7 @@ impl<'js> Primordial<'js> for BasePrimordials<'js> {
             function_date_get_time,
             function_array_from,
             function_own_keys,
+            function_format_primitive,
             function_array_buffer_is_view,
             function_array_buffer_transfer,
             function_get_own_property_descriptor,

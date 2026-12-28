@@ -20,9 +20,13 @@ use rquickjs::{
 };
 
 const MAGIC: &[u8; 4] = b"LXCC";
-const CACHE_VERSION: u32 = 2;
+// Bytecode opcodes and first-line CJS location metadata changed together.
+const CACHE_VERSION: u32 = 3;
+pub(super) const CJS_PREFIX: &str =
+    "(function (exports, require, module, __filename, __dirname) { ";
 const KIND_CJS: u8 = 1;
 const KIND_ESM: u8 = 2;
+const KIND_STRIP: u8 = 6;
 const KIND_TRANSFORM: u8 = 7;
 const KIND_TRANSFORM_MAP: u8 = 8;
 
@@ -50,7 +54,8 @@ macro_rules! cache_debug {
 fn cache_type(kind: u8) -> &'static str {
     match kind {
         KIND_CJS => "CommonJS",
-        KIND_ESM => "ESModule",
+        KIND_ESM => "ESM",
+        KIND_STRIP => "StrippedTypeScript",
         KIND_TRANSFORM => "TransformedTypeScript",
         KIND_TRANSFORM_MAP => "TransformedTypeScriptWithSourceMaps",
         _ => "Unknown",
@@ -243,6 +248,7 @@ pub fn flush_compile_cache(ctx: Ctx<'_>, keep: Opt<Value<'_>>) -> Result<()> {
     };
 
     flush_dirty_to_disk(keep_mem);
+    cache_debug!("module.flushCompileCache() finished");
     Ok(())
 }
 
@@ -363,6 +369,10 @@ fn cache_key_and_digest(kind: u8, filename: &str, source_bytes: &[u8]) -> (Strin
     // unbounded series of duplicate blobs in the cache.
     let key = to_hex(&hasher.clone().finalize());
     #[cfg(feature = "process")]
+    if matches!(kind, KIND_CJS | KIND_ESM) && lexe_process::has_exec_flag("--trace-env-js-stack") {
+        hasher.update(b"detailed-locations\0");
+    }
+    #[cfg(feature = "process")]
     if matches!(kind, KIND_CJS | KIND_ESM)
         && lexe_process::has_exec_flag("--experimental-transform-types")
         && matches!(
@@ -402,7 +412,18 @@ fn read_cached_blob(
     let data = fs::read(&path);
     let status = match &data {
         Ok(blob) if decode_entry(blob, kind, digest, len).is_some() => "success",
-        Ok(_) => "mismatch",
+        Ok(blob) if blob.len() >= 49 && &blob[..4] == MAGIC && &blob[9..41] != digest => {
+            cache_debug!(
+                "reading cache from {} for {} {}...code hash mismatch: expected {}, found {}",
+                path.display(),
+                cache_type(kind),
+                name,
+                to_hex(digest),
+                to_hex(blob[9..41].try_into().unwrap())
+            );
+            return None;
+        },
+        Ok(_) => "invalid cache header or size mismatch",
         Err(_) => "miss",
     };
     cache_debug!(
@@ -455,22 +476,29 @@ fn store_cached_blob(key: String, blob: Vec<u8>, kind: u8, name: &str) {
     );
 }
 
+#[cfg(feature = "process")]
+pub(super) enum TransformMode {
+    Strip,
+    Transform,
+    SourceMap,
+}
+
 /// Transpilation and bytecode caches have different inputs. A warm load
 /// must restore the source map even if the compiled code is already cached.
 #[cfg(feature = "process")]
 pub(super) fn transform_cached<E>(
     name: &str,
     source: &str,
-    maps: bool,
+    mode: TransformMode,
     compile: impl FnOnce() -> std::result::Result<(String, String), E>,
 ) -> std::result::Result<(String, String), E> {
     if !is_enabled() {
         return compile();
     }
-    let kind = if maps {
-        KIND_TRANSFORM_MAP
-    } else {
-        KIND_TRANSFORM
+    let kind = match mode {
+        TransformMode::Strip => KIND_STRIP,
+        TransformMode::Transform => KIND_TRANSFORM,
+        TransformMode::SourceMap => KIND_TRANSFORM_MAP,
     };
     let (key, digest) = cache_key_and_digest(kind, name, source.as_bytes());
     if let Some(blob) = read_cached_blob(&key, kind, name, &digest, source.len()) {
@@ -553,7 +581,9 @@ pub fn compile_cjs_with_cache<'js>(
     wrapped_code: &str,
     filename: &str,
 ) -> Result<Function<'js>> {
-    let enabled = is_enabled();
+    // Coverage requires original input positions and a registration for
+    // every function, neither of which is in serialized bytecode.
+    let enabled = is_enabled() && !lexe_utils::coverage::active(ctx);
     let (key, digest) = if enabled {
         cache_key_and_digest(KIND_CJS, filename, wrapped_code.as_bytes())
     } else {
@@ -579,21 +609,31 @@ pub fn compile_cjs_with_cache<'js>(
         rquickjs::Exception::throw_syntax(ctx, "NUL byte in CommonJS module filename")
     })?;
     let ctx_raw = ctx.as_raw().as_ptr();
-    let mut eval_opts = qjs::JSEvalOptions {
-        version: qjs::JS_EVAL_OPTIONS_VERSION as std::ffi::c_int,
-        eval_flags: (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as std::ffi::c_int,
-        filename: c_file.as_ptr(),
-        line_num: 1,
+    // The stock Module.wrap prefix is not part of the source file. Keep
+    // custom wrappers untouched, including wrappers with extra lines.
+    let prefix = if wrapped_code.starts_with(CJS_PREFIX) {
+        CJS_PREFIX.len()
+    } else {
+        0
     };
     let compiled = unsafe {
-        qjs::JS_Eval2(
+        let _event =
+            lexe_utils::trace_events::script("V8.ScriptCompiler", filename, wrapped_code.len());
+        qjs::JS_CompilePrefixedScript(
             ctx_raw,
             c_code.as_ptr(),
             wrapped_code.len() as qjs::size_t,
-            &mut eval_opts,
+            c_file.as_ptr(),
+            prefix as qjs::size_t,
         )
     };
     if unsafe { qjs::JS_VALUE_GET_NORM_TAG(compiled) == qjs::JS_TAG_EXCEPTION } {
+        if enabled {
+            cache_debug!(
+                "skip persisting CommonJS {} because the cache was not initialized",
+                filename
+            );
+        }
         unsafe { qjs::JS_FreeValue(ctx_raw, compiled) };
         return Err(Error::Exception);
     }
@@ -640,6 +680,7 @@ pub fn declare_user_esm<'js>(ctx: &Ctx<'js>, name: &str, source: &[u8]) -> Resul
     unsafe {
         qjs::JS_SetNextModuleScope(raw, if hint { 2 } else { 1 });
     }
+    let _event = lexe_utils::trace_events::script("V8.ScriptCompiler", name, source.len());
     let module = Module::declare(ctx.clone(), name, source);
     // Also reset the one-shot flag if filename/source conversion failed.
     unsafe {
@@ -669,7 +710,9 @@ pub fn declare_esm_with_cache<'js>(
     module_name: &str,
     source: &[u8],
 ) -> Result<Module<'js>> {
-    let enabled = is_enabled();
+    // Coverage requires original input positions and a registration for
+    // every function, neither of which is in serialized bytecode.
+    let enabled = is_enabled() && !lexe_utils::coverage::active(ctx);
     let (key, digest) = if enabled {
         cache_key_and_digest(KIND_ESM, module_name, source)
     } else {
@@ -687,7 +730,14 @@ pub fn declare_esm_with_cache<'js>(
         }
     }
 
-    let module = declare_user_esm(ctx, module_name, source)?;
+    let module = declare_user_esm(ctx, module_name, source).inspect_err(|_| {
+        if enabled {
+            cache_debug!(
+                "skip persisting ESM {} because the cache was not initialized",
+                module_name
+            );
+        }
+    })?;
     if enabled {
         if let Ok(bc) = module.write(WriteOptions::default()) {
             let blob = encode_entry(KIND_ESM, &digest, source.len(), &bc);

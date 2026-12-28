@@ -4,7 +4,10 @@
 use crate::tls_socket::TlsSocket;
 use lexe_net::{PrefixedTcpStream, Socket};
 use rquickjs::{function::This, Class, Ctx, Exception, Function, IntoJs, Promise, Result, Value};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
@@ -18,6 +21,9 @@ pub(crate) struct Io {
     header: [u8; 5],
     seen: usize,
     pub(crate) ocsp: Option<StatusSlot>,
+    pub(crate) trace_records: Option<Arc<AtomicBool>>,
+    received: RecordHeaders,
+    sent: RecordHeaders,
 }
 
 pub(crate) type StatusSlot = Arc<std::sync::Mutex<Option<Vec<u8>>>>;
@@ -29,8 +35,122 @@ impl Io {
             header: [0; 5],
             seen: 0,
             ocsp: None,
+            trace_records: None,
+            received: RecordHeaders::default(),
+            sent: RecordHeaders::default(),
         }
     }
+}
+
+// enableTrace() can be called after the handshake. Keep track of
+// record boundaries even while logging is off, including partial reads
+// and writes. Never copy or print a payload.
+#[derive(Default)]
+struct RecordHeaders {
+    header: [u8; 5],
+    used: u8,
+    remaining: u16,
+    hello_seen: bool,
+}
+
+impl RecordHeaders {
+    fn advance(
+        &mut self,
+        mut bytes: &[u8],
+        mut on_record: impl FnMut(u8, u16, u16, Option<&'static str>),
+    ) {
+        while !bytes.is_empty() {
+            if self.remaining != 0 {
+                let n = bytes.len().min(self.remaining as usize);
+                self.remaining -= n as u16;
+                bytes = &bytes[n..];
+                continue;
+            }
+            let start = self.used as usize;
+            let n = bytes.len().min(5 - start);
+            self.header[start..start + n].copy_from_slice(&bytes[..n]);
+            self.used += n as u8;
+            bytes = &bytes[n..];
+            if self.used != 5 {
+                return;
+            }
+            let [kind, major, minor, hi, lo] = self.header;
+            let size = u16::from_be_bytes([hi, lo]);
+            // Only the first cleartext handshake message in each
+            // direction can identify the Hello. Its type may be split
+            // across transport reads from the record header.
+            let hello = if !self.hello_seen && kind == 22 && size != 0 {
+                let Some(first) = bytes.first() else {
+                    return;
+                };
+                self.hello_seen = true;
+                match first {
+                    1 => Some("ClientHello"),
+                    2 => Some("ServerHello"),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            self.used = 0;
+            self.remaining = size;
+            on_record(kind, u16::from_be_bytes([major, minor]), size, hello);
+        }
+    }
+}
+
+impl Io {
+    fn observe(&mut self, received: bool, bytes: &[u8]) {
+        let Some(flag) = &self.trace_records else {
+            return;
+        };
+        let enabled = flag.load(Ordering::Relaxed);
+        let (records, direction) = if received {
+            (&mut self.received, "Received")
+        } else {
+            (&mut self.sent, "Sent")
+        };
+        records.advance(bytes, |kind, version, size, hello| {
+            if enabled {
+                use std::io::Write;
+                let label = hello.unwrap_or(match kind {
+                    20 => "ChangeCipherSpec",
+                    21 => "Alert",
+                    22 => "Handshake",
+                    23 => "ApplicationData",
+                    _ => "Unknown",
+                });
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "{direction} TLS Record: {label}, version=0x{version:04x}, length={size}"
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn observes_fragmented_and_coalesced_tls_records() {
+    let mut headers = RecordHeaders::default();
+    let mut events = Vec::new();
+    for chunk in [
+        &[22, 3][..],
+        &[1, 0, 2],
+        &[1],
+        &[0, 23, 3, 3, 0, 0, 22, 3, 3, 0, 1, 2],
+    ] {
+        headers.advance(chunk, |kind, version, size, hello| {
+            events.push((kind, version, size, hello))
+        });
+    }
+    assert_eq!(
+        events,
+        [
+            (22, 0x0301, 2, Some("ClientHello")),
+            (23, 0x0303, 0, None),
+            (22, 0x0303, 1, None),
+        ]
+    );
 }
 
 impl AsyncRead for Io {
@@ -61,6 +181,9 @@ impl AsyncRead for Io {
                 }
             }
         }
+        if matches!(result, Poll::Ready(Ok(()))) {
+            self.observe(true, &data.filled()[offset..]);
+        }
         result
     }
 }
@@ -80,7 +203,11 @@ impl AsyncWrite for Io {
         {
             return Poll::Pending;
         }
-        Pin::new(&mut self.inner).poll_write(cx, data)
+        let result = Pin::new(&mut self.inner).poll_write(cx, data);
+        if let Poll::Ready(Ok(written)) = result {
+            self.observe(false, &data[..written]);
+        }
+        result
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -111,6 +238,14 @@ pub(crate) async fn attach<'js>(
                 .unwrap_or(0)
                 == 0
         {
+            let attempts: Value = source.get("autoSelectFamilyAttemptedAddresses")?;
+            if attempts.is_array() {
+                let owner = target.borrow().js_owner_ref();
+                owner
+                    .as_ref()
+                    .unwrap_or(target)
+                    .set("autoSelectFamilyAttemptedAddresses", attempts)?;
+            }
             let guard = socket.borrow_mut().track_handoff();
             let (read, write, prefix) = Socket::begin_handoff(ctx, socket.clone()).await?;
             TlsSocket::adopt_tcp_control(target, ctx, control, options)?;
@@ -123,8 +258,6 @@ pub(crate) async fn attach<'js>(
             dest.local_address = addresses.local_address();
             dest.local_port = addresses.local_port();
             dest.local_family = addresses.local_family();
-            dest.auto_select_family_attempted_addresses =
-                addresses.auto_select_family_attempted_addresses();
             return Ok(Io::new(
                 PrefixedTcpStream::new(prefix, read, write).track_close(guard),
             ));

@@ -61,7 +61,10 @@
     }
     const record = { listener, capture, signal };
     records.set(callback, record);
-    add.call(this, type, callback, { once, [resistStop]: !!options?.[resistStop] });
+    const key = globalThis.__lexeEventEmitterCtor?.kMaxEventTargetListeners;
+    const limit = (key && this[key]) ??
+      (typeof AbortSignal === "function" && this instanceof AbortSignal ? 0 : undefined);
+    add.call(this, type, callback, { once, limit, [resistStop]: !!options?.[resistStop] });
     if (signal) {
       record.abort = onAbort(new WeakRef(this), type, new WeakRef(callback));
       signal.addEventListener("abort", record.abort, { once: true, [resistStop]: true });

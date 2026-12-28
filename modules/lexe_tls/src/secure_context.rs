@@ -134,6 +134,12 @@ impl SecureContext {
             "no cipher match" => {
                 crate::error::throw_tls_error(ctx, "ERR_SSL_NO_CIPHER_MATCH", &err, &[])
             },
+            "key values mismatch" => crate::error::throw_tls_error(
+                ctx,
+                "ERR_OSSL_X509_KEY_VALUES_MISMATCH",
+                "error:05800074:x509 certificate routines::key values mismatch",
+                &[],
+            ),
             "ee key too small" => {
                 crate::error::throw_tls_error(ctx, "ERR_SSL_EE_KEY_TOO_SMALL", &err, &[])
             },
@@ -141,9 +147,30 @@ impl SecureContext {
         })
     }
 
+    // TLS, HTTP/2 and SNI all accept the JS wrapper. Only a branded native
+    // handle can supply its credentials, including after setOptions/addCACert.
+    pub(crate) fn from_handle(value: &Value<'_>) -> Result<Option<Self>> {
+        let Some(obj) = value.as_object() else {
+            return Ok(None);
+        };
+        let handle: Option<Value> = obj.get("context")?;
+        let handle = handle.as_ref().unwrap_or(value);
+        match rquickjs::Class::<JsSecureContext>::from_value(handle) {
+            Ok(class) => Ok(Some(class.borrow().inner.clone())),
+            Err(_) => {
+                // A failed rquickjs class probe can set a pending exception
+                // when given a plain TLS options object.
+                if value.ctx().has_exception() {
+                    value.ctx().catch();
+                }
+                Ok(None)
+            },
+        }
+    }
+
     pub fn from_js_value<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        if let Ok(class) = rquickjs::Class::<JsSecureContext>::from_value(&value) {
-            return Ok(class.borrow().inner.clone());
+        if let Some(context) = Self::from_handle(&value)? {
+            return Ok(context);
         }
         let options = parse_tls_options(ctx, value)?;
         Self::from_js_options(ctx, &options)
@@ -165,13 +192,6 @@ impl<'js> Trace<'js> for JsSecureContext {
 
 #[rquickjs::methods]
 impl<'js> JsSecureContext {
-    #[qjs(get)]
-    pub fn context(
-        this: rquickjs::function::This<rquickjs::Class<'js, Self>>,
-    ) -> rquickjs::Class<'js, Self> {
-        this.0
-    }
-
     // A branded, opaque credential. Never expose a native pointer to JS.
     #[qjs(get, rename = "_external")]
     pub fn external(

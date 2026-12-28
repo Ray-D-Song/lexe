@@ -4,15 +4,15 @@ import { EventEmitter as EE } from "node:events";
 // @ts-ignore
 import { AbortError } from "readable-stream/lib/ours/errors.js";
 // @ts-ignore
-import { Readable } from "readable-stream/lib/_stream_readable.js";
+import Readable from "readable-stream/lib/_stream_readable.js";
 // @ts-ignore
-import { Writable } from "readable-stream/lib/_stream_writable.js";
+import Writable from "readable-stream/lib/_stream_writable.js";
 // @ts-ignore
-import { Duplex } from "readable-stream/lib/_stream_duplex.js";
+import Duplex from "readable-stream/lib/_stream_duplex.js";
 // @ts-ignore
-import { Transform } from "readable-stream/lib/_stream_transform.js";
+import Transform from "readable-stream/lib/_stream_transform.js";
 // @ts-ignore
-import { PassThrough } from "readable-stream/lib/_stream_passthrough.js";
+import PassThrough from "readable-stream/lib/_stream_passthrough.js";
 // @ts-ignore
 import { destroyer } from "readable-stream/lib/internal/streams/destroy.js";
 // @ts-ignore
@@ -24,7 +24,6 @@ import { pipeline as runPipeline } from "readable-stream/lib/internal/streams/pi
 // @ts-ignore
 import compose from "readable-stream/lib/internal/streams/compose.js";
 
-import { inherits } from "node:util";
 // @ts-ignore
 import streamPromises from "readable-stream/lib/stream/promises.js";
 
@@ -102,15 +101,26 @@ const _uint8ArrayToBuffer = (chunk: Uint8Array) =>
     ? chunk
     : BufferCtor.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
 
-inherits(Stream, EE);
-// Native stdio exists before the JS stream module is loaded. Complete the
-// prototype chain here, retaining its synchronous write/end and event methods.
-const TtyOutput = process.getBuiltinModule("tty")?.WriteStream;
-if (TtyOutput) {
-  Object.setPrototypeOf(TtyOutput.prototype, Writable.prototype);
-  for (const output of [process.stdout, process.stderr]) {
-    if (output instanceof TtyOutput && !(output as any)._writableState)
-      Writable.call(output, { autoDestroy: false });
+const isDisturbed = Readable.isDisturbed;
+// The bundled stream constructors close over their own legacy Stream.
+// Link the public prototype chain as well, for instanceof and inheritance
+// of methods installed by applications on the exported Stream.
+Object.setPrototypeOf(Stream, EE);
+Object.setPrototypeOf(Stream.prototype, EE.prototype);
+for (const ctor of [Readable, Writable]) {
+  Object.setPrototypeOf(ctor, Stream);
+  Object.setPrototypeOf(ctor.prototype, Stream.prototype);
+}
+// Redirected stdout/stderr can be used before node:stream is loaded. Supply
+// Writable state for these native writers without forcing a terminal Socket
+// into existence while node:net itself is still linking.
+for (const output of [process.stdout, process.stderr] as any[]) {
+  if (output?._isStdio && !output.isTTY && !output._writableState) {
+    // Only the redirected stdio instance is a Writable. Terminal handles
+    // share its native prototype but have no Writable state of their own.
+    const methods = Object.getOwnPropertyDescriptors(Object.getPrototypeOf(output));
+    Object.setPrototypeOf(output, Object.create(Writable.prototype, methods));
+    Writable.call(output, { autoDestroy: false });
   }
 }
 Stream.Readable = Readable;
@@ -120,7 +130,8 @@ Stream.Transform = Transform;
 Stream.PassThrough = PassThrough;
 Stream.finished = finished;
 Stream.pipeline = pipeline;
-Stream.promises = promises;
+Object.defineProperty(Stream, "promises", { configurable: true, enumerable: true, get: () => promises });
+finished.finished = promises.finished;
 Stream._isArrayBufferView = _isArrayBufferView;
 Stream._isUint8Array = _isUint8Array;
 Stream._uint8ArrayToBuffer = _uint8ArrayToBuffer;
@@ -158,7 +169,7 @@ function streamEventNames(this: any) {
   if (this._readableState) order.push("data", "end", "readable");
   return [...order.filter(key => keys.includes(key)), ...keys.filter(key => !order.includes(key as string))];
 }
-Readable.prototype.eventNames = Writable.prototype.eventNames = streamEventNames;
+Stream.prototype.eventNames = streamEventNames;
 
 // Web stream adapters — bridge bundled Node.js streams to native web streams
 const enc = new TextEncoder();
@@ -416,17 +427,7 @@ function isDestroyed(stream: any): boolean | null {
   return !!(stream.destroyed || state?.destroyed);
 }
 
-function isDisturbed(stream: any): boolean {
-  return !!(
-    stream &&
-    (stream.readableDidRead ||
-      stream.readableAborted ||
-      stream._readableState?.dataEmitted ||
-      stream._readableState?.emittedReadable ||
-      stream._readableState?.endEmitted ||
-      stream._writableState?.ended)
-  );
-}
+// The bundled Readable also checks the shared Web Streams disturbed symbol.
 
 function isErrored(stream: any): boolean {
   return !!(

@@ -155,6 +155,7 @@ impl ModuleDef for TlsModule {
                 tls_handle_ctor,
                 net_socket_class,
                 lexe_utils::error::validators(ctx)?,
+                lexe_process::has_exec_flag("--trace-tls"),
             ))?;
             default.set("TLSSocket", tls_class.clone())?;
             ctx.globals().prop(

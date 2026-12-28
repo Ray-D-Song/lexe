@@ -51,6 +51,9 @@ pub enum WorkerToMain {
 
 #[derive(Debug)]
 pub enum MainToWorker {
+    HeapStatistics {
+        response: tokio::sync::oneshot::Sender<Result<Vec<(&'static str, f64)>, String>>,
+    },
     HeapSnapshot {
         filename: String,
         response: tokio::sync::oneshot::Sender<Result<String, String>>,

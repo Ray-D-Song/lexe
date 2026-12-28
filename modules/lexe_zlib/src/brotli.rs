@@ -16,31 +16,30 @@ enum BrotliCommand {
 }
 
 fn brotli_converter<'js>(
-    ctx: Ctx<'js>,
-    bytes: ObjectBytes<'js>,
+    _ctx: &Ctx<'js>,
     options: Opt<Value<'js>>,
     command: BrotliCommand,
-) -> Result<Value<'js>> {
-    let output = super::OutputOptions::parse(&ctx, &options)?;
-
-    let src = bytes.as_bytes(&ctx)?;
-    let result = match command {
-        BrotliCommand::Compress => {
-            let quality = options
-                .0
-                .as_ref()
-                .map(|opts| opts.get_optional::<_, u8>("level"))
-                .transpose()?
-                .flatten()
-                .unwrap_or(11);
-            lexe_compression::brotli::encoder_with_quality(src, quality)
-                .and_then(|reader| read_limited(reader, output.limit))
-        },
-        BrotliCommand::Decompress => {
-            read_limited(lexe_compression::brotli::decoder(src), output.limit)
-        },
+) -> Result<impl FnOnce(&[u8], usize) -> super::Conversion + Send + 'static> {
+    let quality = match command {
+        BrotliCommand::Compress => options
+            .0
+            .as_ref()
+            .map(|opts| opts.get_optional::<_, u8>("level"))
+            .transpose()?
+            .flatten()
+            .unwrap_or(11),
+        BrotliCommand::Decompress => 0,
     };
-    output.finish(&ctx, result.map(|bytes| (bytes, src.len() as u64)))
+    Ok(move |src: &[u8], limit: usize| {
+        let result = match command {
+            BrotliCommand::Compress => lexe_compression::brotli::encoder_with_quality(src, quality)
+                .and_then(|reader| read_limited(reader, limit)),
+            BrotliCommand::Decompress => {
+                read_limited(lexe_compression::brotli::decoder(src), limit)
+            },
+        };
+        result.map(|bytes| (bytes, src.len() as u64))
+    })
 }
 
 define_cb_function!(br_comp, brotli_converter, BrotliCommand::Compress);

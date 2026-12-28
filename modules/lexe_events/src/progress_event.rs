@@ -7,10 +7,7 @@ use lexe_utils::object::ObjectExt;
 #[rquickjs::class]
 #[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
 pub struct ProgressEvent {
-    event_type: String,
-    bubbles: bool,
-    cancelable: bool,
-    composed: bool,
+    pub(super) event: super::Event,
     length_computable: bool,
     loaded: f64,
     total: f64,
@@ -20,9 +17,7 @@ pub struct ProgressEvent {
 impl ProgressEvent {
     #[qjs(constructor)]
     pub fn new(ctx: Ctx<'_>, event_type: Coerced<String>, options: Opt<Value<'_>>) -> Result<Self> {
-        let mut bubbles = false;
-        let mut cancelable = false;
-        let mut composed = false;
+        let mut event = super::Event::from_type(event_type.0);
         let mut length_computable = false;
         let mut loaded = 0.0_f64;
         let mut total = 0.0_f64;
@@ -35,15 +30,7 @@ impl ProgressEvent {
                         "Failed to construct 'ProgressEvent': parameter 2 is not of type 'Object'.",
                     ));
                 }
-                if let Some(opt) = options.get_optional("bubbles")? {
-                    bubbles = opt;
-                }
-                if let Some(opt) = options.get_optional("cancelable")? {
-                    cancelable = opt;
-                }
-                if let Some(opt) = options.get_optional("composed")? {
-                    composed = opt;
-                }
+                event.read_options(&options)?;
                 if let Some(opt) = options.get_optional("lengthComputable")? {
                     length_computable = opt;
                 }
@@ -69,53 +56,30 @@ impl ProgressEvent {
         }
 
         Ok(Self {
-            event_type: event_type.0,
-            bubbles,
-            cancelable,
-            composed,
+            event,
             length_computable,
             loaded,
             total,
         })
     }
 
-    #[qjs(get)]
-    pub fn bubbles(&self) -> bool {
-        self.bubbles
-    }
-
-    #[qjs(get)]
-    pub fn cancelable(&self) -> bool {
-        self.cancelable
-    }
-
-    #[qjs(get)]
-    pub fn composed(&self) -> bool {
-        self.composed
-    }
-
-    #[qjs(get, rename = "type")]
-    pub fn event_type(&self) -> String {
-        self.event_type.clone()
-    }
-
-    #[qjs(get, rename = "lengthComputable")]
+    #[qjs(get, enumerable, configurable, rename = "lengthComputable")]
     pub fn length_computable(&self) -> bool {
         self.length_computable
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn loaded(&self) -> f64 {
         self.loaded
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn total(&self) -> f64 {
         self.total
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
+    #[qjs(prop, configurable, rename = PredefinedAtom::SymbolToStringTag)]
+    pub fn to_string_tag() -> &'static str {
         "ProgressEvent"
     }
 }
@@ -128,10 +92,7 @@ impl ProgressEvent {
         total: f64,
     ) -> Self {
         Self {
-            event_type: event_type.into(),
-            bubbles: false,
-            cancelable: false,
-            composed: false,
+            event: super::Event::from_type(event_type.into()),
             length_computable,
             loaded,
             total,

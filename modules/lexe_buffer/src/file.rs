@@ -94,7 +94,7 @@ impl File {
         })
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn size(&self) -> usize {
         self.blob.size()
     }
@@ -104,7 +104,7 @@ impl File {
         self.filename.clone()
     }
 
-    #[qjs(get, rename = "type")]
+    #[qjs(get, enumerable, configurable, rename = "type")]
     pub fn mime_type(&self) -> String {
         self.blob.mime_type()
     }
@@ -141,8 +141,8 @@ impl File {
         self.blob.bytes(ctx).await
     }
 
-    #[qjs(get, configurable, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
+    #[qjs(prop, configurable, rename = PredefinedAtom::SymbolToStringTag)]
+    pub fn to_string_tag() -> &'static str {
         stringify!(File)
     }
 }

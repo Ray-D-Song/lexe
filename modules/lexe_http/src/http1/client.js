@@ -25,6 +25,7 @@ function timeoutValue(ms) {
   return Math.trunc(ms);
 }
 function ClientRequest(input, options, callback) {
+  logHttp("creating client request");
   if (!(this instanceof ClientRequest)) return new ClientRequest(input, options, callback);
   const opts = normalizeOptions(input, options);
   if (typeof options === "function") callback = options;
@@ -87,7 +88,7 @@ function ClientRequest(input, options, callback) {
   this._onFinish = () => {
     if (this.res?.readableEnded) this[onClose]?.();
   };
-  this._startedAt = perfStart();
+  beginRequest(this, false);
   if (created.hasSubscribers) created.publish({ request: this });
   if (signal) {
     const abort = () => {

@@ -144,10 +144,14 @@ pub type JSDynamicImportHook = ::core::option::Option<
 extern "C" {
     pub fn JS_SetWorkerMemoryLimit(rt: *mut JSRuntime, limit: size_t, interval: size_t);
     pub fn JS_SetNearHeapLimitCallback(
-        rt: *mut JSRuntime, count: u32, cb: Option<unsafe extern "C" fn(*mut JSContext)>,
+        rt: *mut JSRuntime,
+        count: u32,
+        cb: Option<unsafe extern "C" fn(*mut JSContext)>,
     );
     pub fn JS_WorkerHeapExhausted(rt: *mut JSRuntime) -> bool;
     pub fn JS_GetLastGCMallocSize(rt: *mut JSRuntime) -> size_t;
+    pub fn JS_GetCurrentMallocSize(rt: *mut JSRuntime) -> size_t;
+    pub fn JS_QueryInstances(ctx: *mut JSContext, proto: JSValueConst, summary: bool) -> JSValue;
     pub fn JS_SetTickHandler(
         rt: *mut JSRuntime,
         handler: Option<unsafe extern "C" fn(*mut c_void, u64, *const c_char, *const c_char, i32)>,
@@ -157,9 +161,21 @@ extern "C" {
     );
     pub fn JS_SetMathRandomSeed(ctx: *mut JSContext, seed: u64);
     pub fn JS_SetGCHook(rt: *mut JSRuntime, gc_hook: JSGCHook, opaque: *mut c_void);
+    pub fn JS_CompilePrefixedScript(
+        ctx: *mut JSContext,
+        input: *const core::ffi::c_char,
+        len: size_t,
+        filename: *const core::ffi::c_char,
+        prefix: size_t,
+    ) -> JSValue;
     pub fn JS_CompileFunctionWrapper(
-        ctx: *mut JSContext, input: *const core::ffi::c_char, len: size_t,
-        filename: *const core::ffi::c_char, start: size_t, params_end: size_t, body_end: size_t,
+        ctx: *mut JSContext,
+        input: *const core::ffi::c_char,
+        len: size_t,
+        filename: *const core::ffi::c_char,
+        start: size_t,
+        params_end: size_t,
+        body_end: size_t,
     ) -> JSValue;
     pub fn JS_SetVMFunctionLocation(func: JSValueConst, line_offset: c_int, column_offset: c_int);
     pub fn JS_BindDynamicImport(func: JSValueConst, binding: JSValueConst);
@@ -168,13 +184,20 @@ extern "C" {
         cb: JSDynamicImportHook,
         opaque: *mut c_void,
     );
-    pub fn JS_IsUnsettledImport(ctx:*mut JSContext,value:JSValue)->bool;
-    pub fn JS_ThrowUnsettledImport(ctx:*mut JSContext);
+    pub fn JS_IsUnsettledImport(ctx: *mut JSContext, value: JSValue) -> bool;
+    pub fn JS_ThrowUnsettledImport(ctx: *mut JSContext);
     pub fn JS_SetNextModuleScope(ctx: *mut JSContext, scope: i32);
-    pub fn JS_PreviewCollection(ctx: *mut JSContext, value: JSValueConst, pairs: *mut bool) -> JSValue;
+    pub fn JS_PreviewCollection(
+        ctx: *mut JSContext,
+        value: JSValueConst,
+        pairs: *mut bool,
+    ) -> JSValue;
     pub fn JS_HasStackSpace(rt: *mut JSRuntime, reserve: size_t) -> bool;
-    pub fn JS_SetTimeZoneOffsetHandler(rt: *mut JSRuntime,
-        callback: Option<unsafe extern "C" fn(*mut JSContext, i64, bool) -> c_int>);
+    pub fn JS_SetLocalDateFormatter(ctx: *mut JSContext, value: JSValueConst);
+    pub fn JS_SetTimeZoneOffsetHandler(
+        rt: *mut JSRuntime,
+        callback: Option<unsafe extern "C" fn(*mut JSContext, i64, bool) -> c_int>,
+    );
     pub fn JS_SetDefaultAtomHashSeed(seed: u32);
     pub fn JS_GetAtomHashSeed(rt: *mut JSRuntime) -> u32;
     pub fn JS_SetModuleSourceLoader(ctx: *mut JSContext, loader: JSValueConst);
@@ -186,10 +209,17 @@ extern "C" {
     pub fn JS_GetPendingModuleName(ctx: *mut JSContext, line: *mut c_int) -> JSValue;
     pub fn JS_SetDynamicImportTrace(ctx: *mut JSContext, observer: JSValueConst);
     pub fn JS_MarkPromiseHandled(ctx: *mut JSContext, promise: JSValueConst);
-    pub fn JS_EnqueueHostJob(ctx: *mut JSContext, callback: JSValueConst, checkpoint: bool) -> c_int;
+    pub fn JS_EnqueueHostJob(
+        ctx: *mut JSContext,
+        callback: JSValueConst,
+        checkpoint: bool,
+    ) -> c_int;
     pub fn JS_EndHostCallback(ctx: *mut JSContext);
     pub fn JS_ComputeRealmSizes(
-        rt: *mut JSRuntime, realms: *const *mut JSContext, count: size_t, sizes: *mut i64,
+        rt: *mut JSRuntime,
+        realms: *const *mut JSContext,
+        count: size_t,
+        sizes: *mut i64,
     ) -> bool;
     pub fn JS_ComputeMemoryUsageWithBuffers(
         rt: *mut JSRuntime,
@@ -208,11 +238,70 @@ extern "C" {
     );
     pub fn JS_DiscardPendingJobsForContext(target_ctx: *mut JSContext);
     pub fn JS_GetSavedErrorStack(val: JSValueConst) -> JSValue;
+    pub fn JS_NewRegExpScope(ctx: *mut JSContext) -> JSValue;
+    pub fn JS_IsOneByteString(v: JSValueConst) -> bool;
+    pub fn JS_NativesSyntaxEnabled(rt: *mut JSRuntime) -> bool;
+    pub fn JS_AllowNativesSyntax(rt: *mut JSRuntime, enabled: bool);
+    pub fn JS_WithSnapshotCodec(
+        ctx: *mut JSContext,
+        entry: JSValueConst,
+        restore: bool,
+        callback: JSValueConst,
+    ) -> JSValue;
+    pub fn JS_SetLoadingBuiltin(ctx: *mut JSContext, builtin: bool) -> bool;
+    pub fn JS_SetCoverageHook(
+        rt: *mut JSRuntime,
+        hook: Option<
+            unsafe extern "C" fn(
+                *mut ::core::ffi::c_void,
+                i32,
+                *const ::core::ffi::c_void,
+                *const ::core::ffi::c_char,
+                usize,
+                usize,
+            ),
+        >,
+        opaque: *mut ::core::ffi::c_void,
+    );
+    pub fn JS_GetCoverageOpaque(rt: *mut JSRuntime) -> *mut ::core::ffi::c_void;
+    pub fn JS_SetTraceLocations(ctx: *mut JSContext, trace: bool);
+    pub fn JS_NewSharedArrayObject(
+        ctx: *mut JSContext,
+        id: u64,
+        len: u32,
+        owner: JSValueConst,
+        access: JSValueConst,
+    ) -> JSValue;
+    pub fn JS_FindSharedArrayObject(ctx: *mut JSContext, id: u64) -> JSValue;
+    pub fn JS_SharedArrayOwner(ctx: *mut JSContext, obj: JSValueConst) -> JSValue;
+    pub fn JS_SetAsmWarningHandler(ctx: *mut JSContext, handler: JSValueConst);
+    pub fn JS_MarkHostDataProperty(
+        ctx: *mut JSContext,
+        obj: JSValueConst,
+        name: *const core::ffi::c_char,
+    ) -> core::ffi::c_int;
+    pub fn JS_SetDefaultPrepareStackTrace(ctx: *mut JSContext, handler: JSValueConst);
+    pub fn JS_SetTraceUncaught(ctx: *mut JSContext, trace: bool);
+    pub fn JS_TakeThrowTrace(ctx: *mut JSContext) -> JSValue;
+    pub fn JS_GetDetachedConstructorName(obj: JSValueConst) -> JSValue;
+    pub fn JS_GetTypedArrayExtraKeys(
+        ctx: *mut JSContext,
+        obj: JSValueConst,
+        hidden: bool,
+    ) -> JSValue;
     pub fn JS_SetWorkerId(rt: *mut JSRuntime, id: u64);
     pub fn JS_SetVMInterruptHandler(rt: *mut JSRuntime, cb: JSInterruptHandler);
     pub fn JS_WakeWorker(id: u64);
-    pub fn JS_NewDOMException(ctx: *mut JSContext, message: JSValueConst, name: JSValueConst) -> JSValue;
-    pub fn JS_GetDOMExceptionInfo(val: JSValueConst, message: *mut JSValue, name: *mut JSValue) -> bool;
+    pub fn JS_NewDOMException(
+        ctx: *mut JSContext,
+        message: JSValueConst,
+        name: JSValueConst,
+    ) -> JSValue;
+    pub fn JS_GetDOMExceptionInfo(
+        val: JSValueConst,
+        message: *mut JSValue,
+        name: *mut JSValue,
+    ) -> bool;
     pub fn JS_GetSharedArrayBufferOpaque(rt: *mut JSRuntime) -> *mut core::ffi::c_void;
     pub fn JS_AtomicsWaitAsync(
         ctx: *mut JSContext,
@@ -232,19 +321,19 @@ extern "C" {
         m: *mut JSModuleDef,
         idx: c_int,
     ) -> JSValue;
-    pub fn JS_SetModuleReqModule(
-        m: *mut JSModuleDef,
-        idx: c_int,
-        dep: *mut JSModuleDef,
-    ) -> c_int;
+    pub fn JS_SetModuleReqModule(m: *mut JSModuleDef, idx: c_int, dep: *mut JSModuleDef) -> c_int;
     pub fn JS_SetModuleResolved(m: *mut JSModuleDef, resolved: bool);
     pub fn JS_VmLinkModule(ctx: *mut JSContext, m: *mut JSModuleDef) -> c_int;
     pub fn JS_VmEvaluateModule(ctx: *mut JSContext, m: *mut JSModuleDef) -> JSValue;
     pub fn JS_GetModuleStatus(m: *mut JSModuleDef) -> c_int;
     pub fn JS_GetModuleEvalException(ctx: *mut JSContext, m: *mut JSModuleDef) -> JSValue;
     pub fn JS_ModuleHasTLA(m: *mut JSModuleDef) -> bool;
-    pub fn JS_RequireModule(ctx: *mut JSContext, base: *const c_char, name: *const c_char,
-                            declared_meta: JSValueConst) -> JSValue;
+    pub fn JS_RequireModule(
+        ctx: *mut JSContext,
+        base: *const c_char,
+        name: *const c_char,
+        declared_meta: JSValueConst,
+    ) -> JSValue;
     pub fn JS_IsNonDetachableArrayBuffer(obj: JSValueConst) -> c_int;
     pub fn JS_SetNonDetachableArrayBuffer(obj: JSValueConst, non_detachable: bool) -> c_int;
     pub fn JS_IsSharedArrayBuffer(obj: JSValueConst) -> bool;

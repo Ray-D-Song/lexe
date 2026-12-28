@@ -455,7 +455,17 @@ impl ModuleDef for NetModule {
             Class::<Socket>::define(default)?;
             Class::<Server>::define(default)?;
 
-            Server::add_event_emitter_prototype(ctx)?;
+            let server = Server::inherit_event_emitter(ctx)?;
+            for key in [
+                "address",
+                "close",
+                "getConnections",
+                "listen",
+                "ref",
+                "unref",
+            ] {
+                server.prop(key, lexe_utils::class::Enumerable)?;
+            }
 
             // `net.Socket` is a JS `Duplex`; the native class is its `_handle`.
             let handle_ctor = Function::new(ctx.clone(), Socket::handle_factory)?;

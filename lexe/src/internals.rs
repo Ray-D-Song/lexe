@@ -42,7 +42,7 @@ impl ModuleDef for TestBinding {
         let seed = unsafe {
             rquickjs::qjs::JS_GetAtomHashSeed(rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()))
         };
-        let make:rquickjs::Function=ctx.eval(r#"(seed=>{
+        let make:rquickjs::Function=ctx.eval(r#"((seed, traceEvents)=>{
           const v8={getHashSeed:()=>BigInt(seed)};
           const methods={
             resetStdioForTesting() {
@@ -68,10 +68,12 @@ impl ModuleDef for TestBinding {
           return function internalBinding(name) {
             if(name==="process_methods")return methods;
             if(name==="v8")return v8;
+            if(name==="trace_events")return traceEvents;
             return process.binding(name);
           };
         })"#)?;
-        let binding: rquickjs::Function = make.call((seed,))?;
+        let binding: rquickjs::Function =
+            make.call((seed, lexe_process::trace_events::binding(ctx)?))?;
         export_default(ctx, exports, |default| {
             default.set("internalBinding", binding)
         })
@@ -80,7 +82,8 @@ impl ModuleDef for TestBinding {
 
 struct InternalUtil;
 
-const REGEXP_OPERATIONS: [&str; 3] = [
+const UTIL_EXPORTS: [&str; 4] = [
+    "WeakReference",
     "SideEffectFreeRegExpPrototypeExec",
     "SideEffectFreeRegExpPrototypeSymbolReplace",
     "SideEffectFreeRegExpPrototypeSymbolSplit",
@@ -88,7 +91,7 @@ const REGEXP_OPERATIONS: [&str; 3] = [
 
 impl ModuleDef for InternalUtil {
     fn declare(declare: &Declarations) -> Result<()> {
-        for name in REGEXP_OPERATIONS {
+        for name in UTIL_EXPORTS {
             declare.declare(name)?;
         }
         declare.declare("default")?;
@@ -103,13 +106,16 @@ impl ModuleDef for InternalUtil {
           const proto = RegExp.prototype;
           const exec = proto.exec, replace = proto[Symbol.replace], split = proto[Symbol.split];
           return {
+            WeakReference: class WeakReference extends WeakRef {
+              get() { return this.deref(); }
+            },
             SideEffectFreeRegExpPrototypeExec(re, text) { return call(exec, re, text); },
             SideEffectFreeRegExpPrototypeSymbolReplace(re, text, sub) { return call(replace, re, text, sub); },
             SideEffectFreeRegExpPrototypeSymbolSplit(re, text, limit) { return call(split, re, text, limit); },
           };
         })()"#)?;
         export_default(ctx, exports, |default| {
-            for name in REGEXP_OPERATIONS {
+            for name in UTIL_EXPORTS {
                 default.set(name, api.get::<_, rquickjs::Function>(name)?)?;
             }
             Ok(())

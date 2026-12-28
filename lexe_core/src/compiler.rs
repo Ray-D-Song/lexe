@@ -8,7 +8,7 @@ use zstd::bulk::Compressor;
 
 use crate::bytecode::{add_bytecode_header, LARGE_BYTECODE};
 use crate::compiler_common::{human_file_size, DummyLoader, DummyResolver};
-use crate::libs::{logging::print_error_and_exit, utils::result::ResultExt};
+use crate::libs::logging::print_error_and_exit;
 use crate::modules::embedded::COMPRESSION_DICT;
 
 fn compress_module(bytes: &[u8]) -> io::Result<Vec<u8>> {
@@ -25,16 +25,12 @@ fn compress_module(bytes: &[u8]) -> io::Result<Vec<u8>> {
     Ok(add_bytecode_header(compressed, Some(uncompressed_len)))
 }
 
-fn compile_bytecode(input_filename: &Path) -> rquickjs::Result<Vec<u8>> {
+fn compile_bytecode(input_filename: &Path, source: String) -> rquickjs::Result<Vec<u8>> {
     let rt = Runtime::new()?;
     rt.set_loader((DummyResolver,), (DummyLoader,));
     let ctx = Context::full(&rt)?;
     let bytes = ctx.with(|ctx| {
         (|| {
-            let source = fs::read_to_string(input_filename).or_throw_msg(
-                &ctx,
-                &["Unable to load: ", &input_filename.to_string_lossy()].concat(),
-            )?;
             trace!("JS size: {}", human_file_size(source.len()));
             let module_name = input_filename
                 .with_extension("")
@@ -53,8 +49,17 @@ fn compile_bytecode(input_filename: &Path) -> rquickjs::Result<Vec<u8>> {
 pub async fn compile_file_to_bytes(
     input_filename: &Path,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    let source = fs::read_to_string(input_filename)
+        .map_err(|e| format!("Unable to load: {}: {e}", input_filename.display()))?;
+    compile_source_to_bytes(input_filename, source)
+}
+
+pub fn compile_source_to_bytes(
+    input_filename: &Path,
+    source: String,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     // Drop QuickJS and its module graph before allocating the zstd workspace.
-    let bytes = compile_bytecode(input_filename)?;
+    let bytes = compile_bytecode(input_filename, source)?;
     trace!("Bytecode size: {}", human_file_size(bytes.len()));
     let compressed = compress_module(&bytes)?;
     trace!(

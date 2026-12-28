@@ -195,6 +195,12 @@ where
         self.inner.settings.send_settings(settings)
     }
 
+    pub(crate) fn queue_initial_window_size(&mut self, size: WindowSize) {
+        let mut settings = frame::Settings::default();
+        settings.set_initial_window_size(Some(size));
+        self.inner.settings.queue_settings(settings);
+    }
+
     /// Send a new SETTINGS frame with extended CONNECT protocol enabled.
     pub(crate) fn set_enable_connect_protocol(&mut self) -> Result<(), UserError> {
         let mut settings = frame::Settings::default();

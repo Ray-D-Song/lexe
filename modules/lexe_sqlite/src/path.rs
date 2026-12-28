@@ -23,12 +23,17 @@ pub fn parse_path<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Vec<u8>> {
         }
         // Use the same decoding and path checks as node:url. In particular,
         // validate NUL bytes after decoding percent escapes.
-        lexe_url::file_url_to_path(
+        let decoded = lexe_url::file_url_to_path(
             ctx.clone(),
             rquickjs::function::Opt(Some(value)),
             rquickjs::function::Opt(None),
-        )?
-        .into_bytes()
+        )?;
+        if decoded.contains('\0') {
+            return Err(invalid());
+        }
+        // sqlite3_open_v2 receives SQLITE_OPEN_URI. Preserve SQLite URI
+        // options (notably mode=ro) and keep encoded '?' and '#' literal.
+        url.borrow().href().into_bytes()
     } else if let Ok(view) = TypedArray::<u8>::from_value(value) {
         view.as_bytes().ok_or_else(invalid)?.to_vec()
     } else {

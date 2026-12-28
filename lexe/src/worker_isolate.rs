@@ -103,6 +103,11 @@ async fn run_worker_isolate_async(
         .await
         .map_err(|e| WorkerError::init_failed(e.to_string()))?;
 
+    #[cfg(all(feature = "base", not(target_family = "wasm")))]
+    crate::inspector::install(&vm, None)
+        .await
+        .map_err(|e| WorkerError::init_failed(e.to_string()))?;
+
     #[cfg(not(target_family = "wasm"))]
     vm.ctx
         .with(|ctx| crate::node_cli::initialize_isolate(&ctx, start.thread_id))
@@ -284,6 +289,8 @@ async fn run_worker_isolate_async(
                 }
             }
 
+            #[cfg(feature = "base")]
+            crate::diagnostics_cli::configure_near_limit(&ctx);
             let set_entry=|name:String| {
                 let _=ctx.store_userdata(lexe_core::modules::module::extensions::EntryPath(name));
             };
@@ -472,6 +479,17 @@ for (const key of Object.keys(globalThis)) {{
 async fn handle_main_event(vm: &Vm, ev: Option<MainToWorker>) -> bool {
     let _turn = lexe_utils::perf::ActiveTurnGuard::enter(vm.js_runtime_key());
     match ev {
+        Some(MainToWorker::HeapStatistics { response }) => {
+            #[cfg(feature = "base")]
+            let result = vm
+                .ctx
+                .with(|ctx| Ok(Vec::from(lexe_core::modules::v8::heap_statistics(&ctx))))
+                .await;
+            #[cfg(not(feature = "base"))]
+            let result = Err("heap statistics are unavailable in this build".into());
+            let _ = response.send(result);
+            false
+        },
         Some(MainToWorker::HeapSnapshot { filename, response }) => {
             #[cfg(feature = "base")]
             let result = vm

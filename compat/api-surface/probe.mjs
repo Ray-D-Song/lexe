@@ -19,6 +19,7 @@ const TRACKED_MODULES = [
   "diagnostics_channel",
   "dns",
   "dns/promises",
+  "domain",
   "events",
   "fs",
   "fs/promises",
@@ -35,6 +36,7 @@ const TRACKED_MODULES = [
   "path/win32",
   "perf_hooks",
   "process",
+  "punycode",
   "querystring",
   "readline",
   "readline/promises",
@@ -46,10 +48,13 @@ const TRACKED_MODULES = [
   "stream/promises",
   "stream/web",
   "string_decoder",
+  "sys",
   "test",
+  "test/reporters",
   "timers",
   "timers/promises",
   "tls",
+  "trace_events",
   "tty",
   "url",
   "util",
@@ -61,7 +66,7 @@ const TRACKED_MODULES = [
   "zlib",
 ];
 
-const NODE_ONLY_MODULES = new Set(["sea", "sqlite", "test"]);
+const NODE_ONLY_MODULES = new Set(["sea", "sqlite", "test", "test/reporters"]);
 
 const TRACKED_GLOBALS = [
   "AbortController",

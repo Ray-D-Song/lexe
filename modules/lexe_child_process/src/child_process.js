@@ -281,7 +281,7 @@
   for (const method of Object.values(methods)) {
     Object.defineProperty(method, Symbol.for("nodejs.util.promisify.custom"), {
       configurable: true,
-      value(...args) {
+      value: { [method.name](...args) {
         let complete;
         const pending = new Promise((resolve, reject) => {
           complete = (error, stdout, stderr) => {
@@ -292,7 +292,7 @@
         // Argument validation throws synchronously, even after promisify().
         pending.child = method(...args, complete);
         return pending;
-      },
+      } }[method.name],
     });
   }
   Object.assign(api, methods);

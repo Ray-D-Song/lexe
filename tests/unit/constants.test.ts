@@ -143,3 +143,22 @@ it("keeps the selected cipher list on crypto.constants and the core default on b
   expect(cryptoConstants.defaultCoreCipherList).toBe(defaultCoreCipherList);
   expect(cryptoConstants.defaultCipherList).toBe(require("node:tls").DEFAULT_CIPHERS);
 });
+
+it("keeps native constants read-only while allowing namespaced extensions", () => {
+  for (const [module, name] of [
+    ["fs", "F_OK"], ["fs/promises", "O_RDWR"], ["os", "UV_UDP_REUSEADDR"],
+    ["buffer", "MAX_LENGTH"], ["crypto", "RSA_PKCS1_PADDING"], ["http2", "HTTP2_HEADER_METHOD"],
+  ]) {
+    const ns = require("node:" + module);
+    const obj = ns.constants;
+    expect(Object.getOwnPropertyDescriptor(obj, name)).toEqual({
+      value: obj[name], writable: false, configurable: false, enumerable: true,
+    });
+    expect(Reflect.set(obj, name, 0)).toBe(false);
+    expect(Object.isExtensible(obj)).toBe(true);
+  }
+  const h2 = require("node:http2").constants;
+  expect("NGHTTP2_ERR_DEFERRED" in h2).toBe(true);
+  expect(Object.keys(h2).includes("NGHTTP2_ERR_DEFERRED")).toBe(false);
+  expect(require("node:fs").constants).toBe(require("node:fs/promises").constants);
+});

@@ -184,6 +184,8 @@ function dateFields(data, ms) {
     millis: date.getUTCMilliseconds(),
     offset: info.offset,
     abbreviation: info.abbreviation,
+    daylight: info.daylight,
+    instant: ms,
   };
 }
 function datePattern(data) {
@@ -275,17 +277,31 @@ function dateTextWidth(requested, token) {
 }
 function zoneLabel(data, info, style) {
   const offset = info.offset;
-  if (!offset && data.zone.timeZone === "UTC" && !style.endsWith("Offset"))
-    return style === "long" ? "Coordinated Universal Time" : "UTC";
-  if (
-    style === "short" &&
-    info.abbreviation &&
-    /^[A-Z]{2,5}$/.test(info.abbreviation)
-  )
-    return info.abbreviation;
-  if (style === "long" || style.endsWith("Generic")) {
+  if (!style.endsWith("Offset")) {
     const id = data.zone.timeZone;
-    if (id.includes("/"))
+    const names = localized("zoneNames", data.base);
+    const periods = table("zonePeriods")[id];
+    const width = style.startsWith("long") ? 0 : 1;
+    let region;
+    if (periods) {
+      for (let i = 0; i < periods.length; ++i) {
+        const p = periods[i];
+        if ((p[1] === null || info.instant >= p[1]) &&
+            (p[2] === null || info.instant < p[2])) {
+          region = p[0];
+          break;
+        }
+      }
+    }
+    // Some IANA records use negative winter saving (e.g. Dublin).
+    // For GMT regions daylight names describe the positive summer offset.
+    const summer = region === "GMT" ? offset > 0 : info.daylight;
+    const specific = summer ? "daylight" : "standard";
+    const key = style.endsWith("Generic") ? "generic" : specific;
+    const name = names[id]?.[width]?.[key] ?? names[region]?.[width]?.[key];
+    if (name) return name;
+    if (id === "UTC") return names.UTC?.[width]?.standard ?? "UTC";
+    if (key === "generic" && id.includes("/"))
       return id.split("/").at(-1).replaceAll("_", " ") + " Time";
   }
   if (!offset) return "GMT";
@@ -294,8 +310,8 @@ function zoneLabel(data, info, style) {
   return (
     "GMT" +
     (offset < 0 ? "-" : "+") +
-    (style === "longOffset" ? two(hours) : hours) +
-    (minutes || style === "longOffset" ? ":" + two(minutes) : "")
+    (style.startsWith("long") ? two(hours) : hours) +
+    (minutes || style.startsWith("long") ? ":" + two(minutes) : "")
   );
 }
 function yearName(info, base) {
@@ -578,4 +594,15 @@ for (const [key, required] of [
     }.format,
     0
   );
+}
+
+
+// Date(), toTimeString and toString share the engine's local offset.
+// Resolve the current zone on each call, even for a previously created Date.
+function formatLocalDate(text, ms) {
+  const zone = timeZone(undefined);
+  const info = zone.zone.at(ms);
+  info.instant = ms;
+  const label = zoneLabel({ zone, base: "en" }, info, "long");
+  return text + " (" + label + ")";
 }

@@ -14,8 +14,10 @@ fs = ["tokio/fs"]
 bytearray-buffer = ["tokio/sync"]
 
 [dependencies]
+serde_json = "1"
+url = { version = "2", features = ["std"], default-features = false }
 rquickjs = { version = "=0.12.1", features = ["macro", "futures"], default-features = false }
-tokio = { version = "1", features = ["sync", "io-util", "time", "macros"], default-features = false }
+tokio = { version = "1", features = ["sync", "io-util", "time", "macros", "rt"], default-features = false }
 tracing = { version = "0.1", default-features = false }
 
 [target.'cfg(unix)'.dependencies]

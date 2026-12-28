@@ -6,96 +6,41 @@ use lexe_async_hooks::NativeRequest;
 
 use rquickjs::{function::Args, Ctx, Exception, Function, Null, Result, Value};
 
-pub fn io_error_code(err: &io::Error) -> &'static str {
-    // Windows and Unix disagree on which `ErrorKind` an invalid descriptor
-    // maps to, so the platform code wins when it is `EBADF`.
-    #[cfg(unix)]
-    if let Some(raw) = err.raw_os_error() {
-        match raw {
-            libc::EPERM => return "EPERM",
-            libc::EBUSY => return "EBUSY",
-            libc::EBADF => return "EBADF",
-            libc::ELOOP => return "ELOOP",
-            libc::ENOTEMPTY => return "ENOTEMPTY",
-            libc::EXDEV => return "EXDEV",
-            libc::EMFILE => return "EMFILE",
-            libc::ENFILE => return "ENFILE",
-            libc::EROFS => return "EROFS",
-            libc::ENAMETOOLONG => return "ENAMETOOLONG",
-            libc::ESPIPE => return "ESPIPE",
-            libc::EFBIG => return "EFBIG",
-            libc::ENODEV => return "ENODEV",
-            libc::ENXIO => return "ENXIO",
-            libc::ENOSPC => return "ENOSPC",
-            libc::ENOSYS => return "ENOSYS",
-            #[allow(unreachable_patterns)]
-            libc::ENOTSUP | libc::EOPNOTSUPP => return "ENOTSUP",
-            _ => {},
-        }
-    }
-    #[cfg(windows)]
-    if err.raw_os_error() == Some(6) || err.raw_os_error() == Some(9) {
-        return "EBADF";
-    }
-    match err.kind() {
-        io::ErrorKind::NotFound => "ENOENT",
-        io::ErrorKind::PermissionDenied => "EACCES",
-        io::ErrorKind::AlreadyExists => "EEXIST",
-        io::ErrorKind::InvalidInput => "EINVAL",
-        io::ErrorKind::TimedOut => "ETIMEDOUT",
-        io::ErrorKind::Interrupted => "EINTR",
-        io::ErrorKind::WouldBlock => "EAGAIN",
-        io::ErrorKind::IsADirectory => "EISDIR",
-        io::ErrorKind::NotADirectory => "ENOTDIR",
-        io::ErrorKind::BrokenPipe => "EPIPE",
-        io::ErrorKind::ConnectionRefused => "ECONNREFUSED",
-        io::ErrorKind::ConnectionReset => "ECONNRESET",
-        io::ErrorKind::ConnectionAborted => "ECONNABORTED",
-        io::ErrorKind::NotConnected => "ENOTCONN",
-        io::ErrorKind::AddrInUse => "EADDRINUSE",
-        io::ErrorKind::AddrNotAvailable => "EADDRNOTAVAIL",
-        io::ErrorKind::OutOfMemory => "ENOMEM",
-        io::ErrorKind::WriteZero => "EIO",
-        // `EBADF` has no stable `ErrorKind` on all platforms; the raw code is
-        // checked above so a closed or write-only descriptor reports what Node
-        // reports instead of `UNKNOWN`.
-        io::ErrorKind::Unsupported => "EBADF",
-        io::ErrorKind::UnexpectedEof => "EOF",
-        _ => "UNKNOWN",
-    }
-}
+pub use lexe_utils::fs_error::{create_fs_error, io_error_code, throw_fs_error};
 
-pub fn create_fs_error<'js>(
-    ctx: &Ctx<'js>,
+/// rquickjs callbacks have no JS stack frame of their own. Preserve
+/// the public synchronous API at the boundary where a syscall failed.
+pub(crate) fn sync_error(
+    ctx: &Ctx<'_>,
     err: io::Error,
     syscall: &str,
     path: &str,
-) -> Result<Exception<'js>> {
-    let code = io_error_code(&err);
-    let description = match code {
-        "ENOENT" => "no such file or directory".to_owned(),
-        "EISDIR" => "illegal operation on a directory".to_owned(),
-        "EEXIST" => "file already exists".to_owned(),
-        "EFBIG" => "file too large".to_owned(),
-        "ENOTDIR" => "not a directory".to_owned(),
-        _ => err.to_string(),
+    api: &str,
+) -> rquickjs::Error {
+    let error = match create_fs_error(ctx, err, syscall, path) {
+        Ok(error) => error,
+        Err(err) => return err,
     };
-    let message = format!("{code}: {description}, {syscall} '{path}'");
-    let exception = lexe_utils::error::system_error(ctx, &message)?;
-    exception.as_object().set("code", code)?;
-    if let Some(errno) = err.raw_os_error() {
-        exception.as_object().set("errno", -errno)?;
+    let object = error.as_object();
+    if let Ok(stack) = object.get::<_, String>("stack") {
+        if stack.starts_with("    at ") || stack == "Error" || stack.is_empty() {
+            let message = object.get::<_, String>("message").unwrap_or_default();
+            let rest = if stack.starts_with("    at ") {
+                stack.trim_end()
+            } else {
+                ""
+            };
+            let mut text = format!("Error: {message}\n    at Object.{api} (node:fs)");
+            if !rest.is_empty() {
+                text.push('\n');
+                text.push_str(rest);
+            }
+            if let Err(e) = object.set("stack", text) {
+                return e;
+            }
+        }
     }
-    exception.as_object().set("path", path)?;
-    exception.as_object().set("syscall", syscall)?;
-    Ok(exception)
-}
-
-pub fn throw_fs_error(ctx: &Ctx<'_>, err: io::Error, syscall: &str, path: &str) -> rquickjs::Error {
-    match create_fs_error(ctx, err, syscall, path) {
-        Ok(exception) => exception.throw(),
-        Err(error) => error,
-    }
+    error.throw()
 }
 
 /// Keep the initiating async resource alive across native I/O. Completion

@@ -343,7 +343,8 @@ impl<'js> DatabaseInner<'js> {
         self.connection.set(db);
         self.open_generation
             .set(self.open_generation.get().saturating_add(1));
-        self.enable_load_extension.set(self.config.allow_extension);
+        self.enable_load_extension
+            .set(self.config.allow_extension && !lexe_utils::permissions::is_enabled());
 
         let dqs = if self.config.enable_dqs { 1 } else { 0 };
         unsafe {
@@ -371,7 +372,7 @@ impl<'js> DatabaseInner<'js> {
             return Err(ctx.throw(err));
         }
 
-        if self.config.allow_extension {
+        if self.enable_load_extension.get() {
             let r =
                 unsafe { sqlite3_db_config_enable(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1) };
             if r != SQLITE_OK {
@@ -833,6 +834,12 @@ impl<'js> DatabaseSync<'js> {
             throw_invalid_arg_type(&ctx, "allow", "boolean", &js_type_name(&allow))
         })?;
 
+        if allow && lexe_utils::permissions::is_enabled() {
+            return Err(throw_load_extension_error(
+                &ctx,
+                "Cannot load SQLite extensions when the permission model is enabled",
+            ));
+        }
         if allow && !self.inner.config.allow_extension {
             return Err(throw_invalid_state(
                 &ctx,
@@ -877,6 +884,12 @@ impl<'js> DatabaseSync<'js> {
         self.inner.require_open(&ctx)?;
         self.inner.require_not_authorizing(&ctx)?;
 
+        if lexe_utils::permissions::is_enabled() {
+            return Err(throw_load_extension_error(
+                &ctx,
+                "Cannot load SQLite extensions when the permission model is enabled",
+            ));
+        }
         if !self.inner.config.allow_extension || !self.inner.enable_load_extension.get() {
             return Err(throw_invalid_state(
                 &ctx,

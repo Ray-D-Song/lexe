@@ -120,6 +120,7 @@ fn submit_read<'js>(
     }
     let resource = NativeRequest::with_handle(&ctx, "FSREQCALLBACK", handle)?;
     ctx.clone().spawn_exit_simple(async move {
+        let _event = crate::trace::request("read");
         let result = fd
             .blocking(&ctx, "read", move |file| {
                 read_chunks(file, &[length], position)
@@ -154,6 +155,7 @@ fn submit_write<'js>(
 ) -> Result<()> {
     let fd = FdRef::new(fd, "write");
     ctx.clone().spawn_exit_simple(async move {
+        let _event = crate::trace::request("write");
         let result = fd
             .blocking(&ctx, "write", write)
             .await
@@ -205,6 +207,7 @@ pub fn readv_callback<'js>(
     let lengths: Vec<_> = views.iter().map(|v| v.len()).collect();
     let fd = FdRef::new(fd, "read");
     ctx.clone().spawn_exit_simple(async move {
+        let _event = crate::trace::request("readv");
         let result = fd
             .blocking(&ctx, "read", move |file| read_chunks(file, &lengths, pos))
             .await
@@ -251,6 +254,7 @@ pub fn writev_callback<'js>(
 
 /// `fs.fstat(fd[, options], cb)`.
 pub fn fstat_callback<'js>(ctx: Ctx<'js>, fd: Value<'js>, args: Rest<Value<'js>>) -> Result<()> {
+    let _event = crate::trace::request("fstat");
     let fd = crate::validate::fd(&ctx, &fd)?;
     let mut rest = args.0;
     let callback = take_callback(&ctx, &mut rest)?;
@@ -266,6 +270,7 @@ pub fn ftruncate_callback<'js>(
     fd: Value<'js>,
     mut args: Rest<Value<'js>>,
 ) -> Result<()> {
+    let _event = crate::trace::request("ftruncate");
     let fd = crate::validate::fd(&ctx, &fd)?;
     let len = crate::validate::length(&ctx, args.0.first().filter(|v| !v.is_function()))?;
     let callback = take_callback(&ctx, &mut args.0)?;
@@ -280,6 +285,7 @@ pub fn fchmod_callback<'js>(
     mode: Value<'js>,
     args: Rest<Value<'js>>,
 ) -> Result<()> {
+    let _event = crate::trace::request("fchmod");
     let fd = crate::validate::fd(&ctx, &fd)?;
     let mode = crate::validate::mode(&ctx, &mode)?;
     let mut rest = args.0;
@@ -296,6 +302,7 @@ pub fn fchown_callback<'js>(
     gid: rquickjs::function::Opt<Value<'js>>,
     args: Rest<Value<'js>>,
 ) -> Result<()> {
+    let _event = crate::trace::request("fchown");
     let uid = uid.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
     let gid = gid.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
     let (uid, gid) = crate::validate::owner(&ctx, &uid, &gid)?;
@@ -313,6 +320,7 @@ pub fn fsync_callback<'js>(ctx: Ctx<'js>, fd: Value<'js>, args: Rest<Value<'js>>
     let callback = take_callback(&ctx, &mut rest)?;
     let fd = FdRef::new(fd, "fsync");
     ctx.clone().spawn_exit_simple(async move {
+        let _event = crate::trace::request("fsync");
         let result = fd.blocking(&ctx, "fsync", std::fs::File::sync_all).await;
         report(&ctx, callback, result.and_then(|v| into_cb_value(&ctx, v)))
     });
@@ -330,6 +338,7 @@ pub fn fdatasync_callback<'js>(
     let callback = take_callback(&ctx, &mut rest)?;
     let fd = FdRef::new(fd, "fdatasync");
     ctx.clone().spawn_exit_simple(async move {
+        let _event = crate::trace::request("fdatasync");
         let result = fd
             .blocking(&ctx, "fdatasync", std::fs::File::sync_data)
             .await;
@@ -346,6 +355,7 @@ pub fn futimes_callback<'js>(
     mtime: Value<'js>,
     args: Rest<Value<'js>>,
 ) -> Result<()> {
+    let _event = crate::trace::request("futime");
     let mut rest = args.0;
     let callback = take_callback(&ctx, &mut rest)?;
     let fd = crate::validate::fd(&ctx, &fd)?;

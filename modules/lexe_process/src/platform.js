@@ -1,4 +1,4 @@
-(function install(proc, validators, parseSignal, debug, setId) {
+(function install(proc, validators, parseSignal, debug, setId, openStdio, isTTY, environmentFlags) {
   "use strict";
   const { coded, invalidType, outOfRange } = validators;
   // Preserve the native EventEmitter instance while giving process its own
@@ -11,8 +11,63 @@
   Object.defineProperty(proc, Symbol.toStringTag, {
     value: "process",
     writable: true,
-    configurable: true,
+    configurable: false,
   });
+
+  // Avoid allocating three TTY handles in every isolate at startup. The
+  // module's named exports and global getters share one stream per fd.
+  for (const [fd, name] of ["stdin", "stdout", "stderr"].entries()) {
+    let stream;
+    Object.defineProperty(proc, name, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (!stream) {
+          if (isTTY(fd) && typeof proc.getBuiltinModule === "function") {
+            stream = terminal(fd);
+          } else {
+            stream = openStdio(proc, fd);
+          }
+        }
+        return stream;
+      },
+    });
+  }
+
+  // The named process exports are initialized during node:stream linking.
+  // Keep their identity stable without resolving net.Socket on that stack.
+  function terminal(fd) {
+    const target = { fd, isTTY: true, _isStdio: true };
+    const lazy = new Proxy({}, {
+      get(_, key) { initialize(); return Reflect.get(target, key); },
+      has(_, key) { initialize(); return Reflect.has(target, key); },
+      getPrototypeOf() { initialize(); return Object.getPrototypeOf(target); },
+    });
+    Object.setPrototypeOf(target, lazy);
+    function initialize() {
+      if (Object.getPrototypeOf(target) !== lazy) return;
+      const tty = proc.getBuiltinModule("tty");
+      const Stream = fd === 0 ? tty.ReadStream : tty.WriteStream;
+      Object.setPrototypeOf(target, Stream.prototype);
+      Stream.call(target, fd, { writable: false });
+    }
+    return target;
+  }
+
+  const finalization = proc.finalization;
+  for (const [key, init] of [
+    ["allowedNodeEnvironmentFlags", environmentFlags],
+    ["finalization", () => finalization],
+  ]) {
+    let value;
+    Object.defineProperty(proc, key, {
+      enumerable: true, configurable: true,
+      get() { return value ??= init(); },
+      set(next) {
+        Object.defineProperty(proc, key, { value: next, writable: true, enumerable: true, configurable: true });
+      },
+    });
+  }
 
   // Expose only bindings implemented by this runtime. Keep the distinction
   // between an unavailable private binding and a missing method.

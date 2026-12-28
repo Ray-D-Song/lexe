@@ -44,9 +44,9 @@
   };
 
   Object.defineProperties(StringDecoder.prototype, {
-    lastChar: { get() { return Buffer.from(getDecoder(this).lastChar); } },
-    lastNeed: { get() { return getDecoder(this).lastNeed; } },
-    lastTotal: { get() { return getDecoder(this).lastTotal; } },
+    lastChar: { enumerable: true, configurable: true, get() { return Buffer.from(getDecoder(this).lastChar); } },
+    lastNeed: { enumerable: true, configurable: true, get() { return getDecoder(this).lastNeed; } },
+    lastTotal: { enumerable: true, configurable: true, get() { return getDecoder(this).lastTotal; } },
   });
   exports.StringDecoder = StringDecoder;
 })

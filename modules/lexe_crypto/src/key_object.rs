@@ -93,7 +93,30 @@ pub struct KeyObject {
     pub(crate) material: KeyMaterial,
 }
 
+#[derive(JsLifetime)]
+struct KeyPrototypes<'js>(Object<'js>);
+
+// Deserializing a message may create the first key in a realm before
+// the receiving worker has imported node:crypto.
+pub(crate) fn key_prototypes<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    if let Some(types) = ctx.userdata::<KeyPrototypes>() {
+        return Ok(types.0.clone());
+    }
+    let base = Class::<KeyObject>::prototype(ctx)?
+        .ok_or_else(|| Exception::throw_message(ctx, "Missing KeyObject prototype"))?;
+    let build: rquickjs::Function = ctx.eval(include_str!("key_types.js"))?;
+    let types: Object = build.call((base,))?;
+    ctx.store_userdata(KeyPrototypes(types.clone()))
+        .map_err(|_| Exception::throw_message(ctx, "Cannot initialize key prototypes"))?;
+    Ok(types)
+}
+
 impl KeyObject {
+    pub(crate) fn into_instance<'js>(self, ctx: Ctx<'js>) -> Result<Class<'js, Self>> {
+        let proto = key_prototypes(&ctx)?.get(self.key_type())?;
+        Class::instance_proto(self, proto)
+    }
+
     pub(crate) fn from_material(material: KeyMaterial) -> Self {
         Self { material }
     }
@@ -228,12 +251,12 @@ impl KeyObject {
         Err(Exception::throw_type(&ctx, "Illegal constructor"))
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
+    #[qjs(prop, configurable, rename = PredefinedAtom::SymbolToStringTag)]
+    pub fn to_string_tag() -> &'static str {
         "KeyObject"
     }
 
-    #[qjs(get, rename = "type")]
+    #[qjs(get, configurable, rename = "type")]
     pub fn key_type(&self) -> &'static str {
         match &self.material {
             KeyMaterial::Opaque(key) => key.0.kind.as_str(),
@@ -257,7 +280,7 @@ impl KeyObject {
         }
     }
 
-    #[qjs(get, rename = "symmetricKeySize")]
+    #[qjs(get, configurable, rename = "symmetricKeySize")]
     pub fn symmetric_key_size<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         match &self.material {
             KeyMaterial::Opaque(key) if key.0.kind == crate::subtle::KeyKind::Secret => {
@@ -268,7 +291,7 @@ impl KeyObject {
         }
     }
 
-    #[qjs(get, rename = "asymmetricKeyType")]
+    #[qjs(get, configurable, rename = "asymmetricKeyType")]
     pub fn asymmetric_key_type<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         let name = match &self.material {
             KeyMaterial::Opaque(key) => return key.asymmetric_type().into_js(&ctx),
@@ -291,7 +314,7 @@ impl KeyObject {
         name.into_js(&ctx)
     }
 
-    #[qjs(get, rename = "asymmetricKeyDetails")]
+    #[qjs(get, configurable, rename = "asymmetricKeyDetails")]
     pub fn asymmetric_key_details<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         let obj = Object::new(ctx.clone())?;
         match &self.material {
@@ -351,7 +374,7 @@ impl KeyObject {
         key: Class<'js, crate::subtle::CryptoKey<'js>>,
     ) -> Result<Class<'js, Self>> {
         let mat = bridge::material_from_crypto(&ctx, &key.borrow())?;
-        Class::instance(ctx, Self::from_material(mat))
+        Self::from_material(mat).into_instance(ctx)
     }
 
     #[qjs(rename = "toCryptoKey")]
@@ -712,17 +735,17 @@ pub fn create_secret_key<'js>(
 
 pub(crate) fn secret_instance<'js>(ctx: Ctx<'js>, bytes: Vec<u8>) -> Result<Class<'js, KeyObject>> {
     let secret = crate::secure_heap::SecretBytes::new(&ctx, bytes)?;
-    Class::instance(ctx, KeyObject::from_material(KeyMaterial::Secret(secret)))
+    KeyObject::from_material(KeyMaterial::Secret(secret)).into_instance(ctx)
 }
 
 pub fn create_private_key<'js>(ctx: Ctx<'js>, key: Value<'js>) -> Result<Class<'js, KeyObject>> {
     let ko = parse_private_key_value(&ctx, key)?;
-    Class::instance(ctx, ko)
+    ko.into_instance(ctx)
 }
 
 pub fn create_public_key<'js>(ctx: Ctx<'js>, key: Value<'js>) -> Result<Class<'js, KeyObject>> {
     let ko = parse_public_key_value(&ctx, key)?;
-    Class::instance(ctx, ko)
+    ko.into_instance(ctx)
 }
 
 pub(crate) fn parse_private_key_value<'js>(ctx: &Ctx<'js>, key: Value<'js>) -> Result<KeyObject> {

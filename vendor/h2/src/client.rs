@@ -1429,6 +1429,13 @@ where
         Ok(())
     }
 
+    /// Queue a SETTINGS update even while earlier frames await acknowledgement.
+    /// Callers using this API must bound the number of outstanding updates.
+    pub fn queue_initial_window_size(&mut self, size: u32) {
+        assert!(size <= proto::MAX_WINDOW_SIZE);
+        self.inner.queue_initial_window_size(size);
+    }
+
     /// Queue a final GOAWAY with a last-stream ID and opaque data.
     /// Zero uses the last stream processed by the connection.
     pub fn send_goaway(&mut self, last: u32, reason: Reason, data: bytes::Bytes) {

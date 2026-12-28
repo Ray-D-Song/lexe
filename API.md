@@ -539,11 +539,12 @@ Supports [Agent](https://nodejs.org/api/https.html#class-httpsagent), `globalAge
 
 ## http2
 
-Node-compatible HTTP/2 surface via native module `lexe_http2`:
+- `createServer()` and `createSecureServer()` accept cleartext and TLS connections. The compatibility API exposes `Http2ServerRequest` and `Http2ServerResponse`.
+- `performServerHandshake(socket[, options])` accepts an existing socket and returns a server session.
+- `connect()` creates a client session. Use `request()` to open streams. The session emits `connect` when the transport is ready.
+- `getDefaultSettings()`, `getPackedSettings()` and `getUnpackedSettings()` expose HTTP/2 settings. The module also exports `constants` and `sensitiveHeaders`.
 
-- `createServer()` / `createSecureServer()` — h2c or TLS+ALPN `h2`, emitting `(req, res)` as `Http2ServerRequest` and `Http2ServerResponse` instances with response header and `write()`/`end()` buffering.
-- `connect()` — h2c or `https` client session with `request()` and `connect` event.
-- `Http2ServerRequest`, `Http2ServerResponse`, `performServerHandshake` (throws `ERR_HTTP2_ERROR` until server socket handoff is implemented), `constants` (253 entries), `getDefaultSettings()`, 6-byte `getPackedSettings()` / `getUnpackedSettings()`, and `sensitiveHeaders` are exported from the native module.
+See [session lifetime and settings](docs/compatibility.md#nodehttp2) for the behavior of in-flight requests, acknowledgements and shutdown.
 
 ## module
 
@@ -562,12 +563,13 @@ Supported public APIs:
 
 CommonJS loader facade (also on the default `Module` export):
 
-- `Module` constructor with `prototype.require()`
+- `Module` constructor with `prototype.require()`, `prototype.load()` and `prototype._compile()`
 - `require.resolve(request, { paths? })` and `require.cache`
-- `Module._resolveFilename`, `Module._nodeModulePaths`, `Module._cache` — exposed for CommonJS ecosystem compatibility (e.g. Next.js require hooks); writable but not a full Node internals implementation
+- Loader integration through `Module._load`, `Module._resolveFilename`, `Module._nodeModulePaths` and `Module._cache`
+- QuickJS bytecode cache through `enableCompileCache()`, `getCompileCacheDir()` and `flushCompileCache()`. See [loader behavior](docs/compatibility.md#nodemodule).
 
 > [!NOTE]
-> Does not implement `Module._load` or complete `require.main` semantics. **N-API** native addon (`.node`) loading is available when built with `--features napi` (see `make compat-napi`). **V8 C++ ABI** addons (Node 24 / `NODE_MODULE_VERSION` 137, e.g. better-sqlite3) load when built with `--features v8-compat` (see `make compat-v8`, `make compat-better-sqlite3`); this is a QuickJS-backed V8 shim, not a full V8 engine. N-API: `napi_wrap` / `napi_add_finalizer` finalizers run on GC (deferred to safe points); nested handle scopes use a flat arena so outer `napi_value` handles remain valid; thread-safe functions and async work use a per-env driver on the JS thread (`napi_ref`/`napi_unref` TSFN affect event-loop lifetime). See `compat/README.md`. `require.extensions` and `Module._compile` are supported for CommonJS loading hooks (for example Next.js config transpilation); they do not affect static ESM `import` resolution.
+> **N-API** native addon (`.node`) loading is available when built with `--features napi` (see `make compat-napi`). **V8 C++ ABI** addons (Node 24 / `NODE_MODULE_VERSION` 137, e.g. better-sqlite3) load when built with `--features v8-compat` (see `make compat-v8`, `make compat-better-sqlite3`); this is a QuickJS-backed V8 shim, not a full V8 engine. N-API: `napi_wrap` / `napi_add_finalizer` finalizers run on GC (deferred to safe points); nested handle scopes use a flat arena so outer `napi_value` handles remain valid; thread-safe functions and async work use a per-env driver on the JS thread (`napi_ref`/`napi_unref` TSFN affect event-loop lifetime). See `compat/README.md`. `require.extensions` and `Module._compile` are supported for CommonJS loading hooks (for example Next.js config transpilation); they do not affect static ESM `import` resolution.
 
 ## net
 
@@ -680,7 +682,9 @@ _process is available globally_
 
 Process is an EventEmitter. Explicit `process.exit(code)` emits `"exit"` synchronously before terminating. When the event loop drains naturally, `"beforeExit"` then `"exit"` are emitted with the current `process.exitCode`. OS signals (`SIGINT`, `SIGTERM`, `SIGHUP` on Unix; Ctrl+C on Windows) are bridged to `process.emit("signal", name)`; default termination matches Node when no `"signal"` listener is registered.
 
-`process.version` / `process.versions.node` advertise Node `24.3.0` for ecosystem gates; `process.versions.lexe` and CLI `--version` remain the real Lexe version.
+`process.version` and `process.versions.node` advertise Node `24.3.0` for ecosystem checks. `process.versions.lexe` and the CLI's `--version` report the installed Lexe version.
+
+`process.config.variables.node_use_amaro` indicates built-in TypeScript support. `process.features.typescript` reports `"strip"`, `"transform"` or `false` for this invocation. Lexe implements these modes with its own loader.
 
 [abort](https://nodejs.org/api/process.html#processabort)
 
@@ -794,12 +798,12 @@ named exports) combining:
 ## v8
 
 Node-compatible subset of the `v8` module. Heap statistics are derived from **QuickJS**
-`JS_ComputeMemoryUsage`, not Google V8 (heap space name is always `"quickjs"`;
-when `malloc_limit === 0`, `heap_size_limit` is `Number.MAX_SAFE_INTEGER`).
-`setFlagsFromString` is a compatibility no-op (does not configure QuickJS).
+`JS_ComputeMemoryUsage`. The space breakdown estimates growth, retained allocations and code
+from a single heap. When `malloc_limit === 0`, `heap_size_limit` is `Number.MAX_SAFE_INTEGER`.
+`setFlagsFromString` handles the `--allow-natives-syntax` compatibility switch. Other V8 tuning flags have no effect.
 `serialize`/`deserialize`/`Serializer`/`Deserializer`/`DefaultSerializer`/`DefaultDeserializer`
 use Lexe's structured-clone wire codec (`clone_wire`) plus V8 header/primitive framing (`0xFF 0x0F`).
-QuickJS heap snapshots and allocation sampling are available with the coverage limitations described in [Memory diagnostics](docs/memory-diagnostics.md). `queryObjects`, `startupSnapshot`, and coverage APIs are not implemented.
+QuickJS heap snapshots and allocation sampling are available with the coverage limitations described in [Memory diagnostics](docs/memory-diagnostics.md). See [runtime differences](docs/compatibility.md#nodev8) for `GCProfiler`, `queryObjects`, `startupSnapshot` and function coverage through `NODE_V8_COVERAGE`, `takeCoverage()` and `stopCoverage()`.
 
 [cachedDataVersionTag](https://nodejs.org/api/v8.html#v8cacheddataversiontag)
 
@@ -809,13 +813,17 @@ QuickJS heap snapshots and allocation sampling are available with the coverage l
 
 [getHeapCodeStatistics](https://nodejs.org/api/v8.html#v8getheapcodestatistics)
 
-[setFlagsFromString](https://nodejs.org/api/v8.html#v8setflagsfromstringflags) (no-op)
+[setFlagsFromString](https://nodejs.org/api/v8.html#v8setflagsfromstringflags)
 
 [serialize](https://nodejs.org/api/v8.html#v8serializevalue) / [deserialize](https://nodejs.org/api/v8.html#v8deserializebuffer)
 
 [Serializer](https://nodejs.org/api/v8.html#class-v8serializer) / [DefaultSerializer](https://nodejs.org/api/v8.html#class-v8defaultserializer)
 
 [Deserializer](https://nodejs.org/api/v8.html#class-v8deserializer) / [DefaultDeserializer](https://nodejs.org/api/v8.html#class-v8defaultdeserializer)
+
+## punycode
+
+The legacy `node:punycode` module exports `encode()`, `decode()`, `toASCII()`, `toUnicode()`, `ucs2.encode()`, `ucs2.decode()` and `version`. The conversion functions operate on individual domain labels. Loading the module can emit deprecation warning `DEP0040`.
 
 ## querystring
 
@@ -971,22 +979,21 @@ _Also available globally_
 
 ## tls
 
-Partial `node:tls` support:
-
-- Client: `connect()`, `TLSSocket`, `createSecureContext()`, `checkServerIdentity()`
-- Server: `createServer()` and `Server` (`listen`, `close`, `addContext`, `setSecureContext`)
-- STARTTLS upgrade through `connect({ socket, ... })`
-- TLS 1.2 and TLS 1.3 with the configured `tls-ring`, `tls-aws-lc`, `tls-graviola`, or `tls-openssl` backend
-
-PFX, custom cipher/signature configuration, DH parameters, CRLs, PSK, OCSP, session/ticket resumption, async `SNICallback`, `ALPNCallback`, soft mTLS, and related advanced APIs are not supported. `TLSSocket.write()` currently returns `true` without backpressure or `drain` signaling. See [`modules/lexe_tls/README.md`](modules/lexe_tls/README.md).
+- `connect()` and `TLSSocket` support TLS 1.2 and TLS 1.3, including STARTTLS over an existing socket. Writes support backpressure and `drain`.
+- `SecureContext()`, `new SecureContext()` and `createSecureContext(options)` expose a native credential handle in `context`. Use the wrapper with `connect({ secureContext })`, `server.addContext()` or an asynchronous `SNICallback`.
+- `createServer()` supports client certificate requests, ALPN selection and session resumption. Certificate formats, signature selection and cipher support depend on the configured backend. See [TLS support and limits](docs/compatibility.md#nodetls).
 
 ## inspector
 
-Startup probe only — Lexe does **not** implement the Node Inspector debugging protocol.
+`Session` and `node:inspector/promises` support selected Runtime, Network and HeapProfiler commands.
+`open()` starts a loopback-only listener. [url](https://nodejs.org/api/inspector.html#inspectorurl) returns its WebSocket address until `close()`.
+`waitForDebugger()` waits for a client to resume execution.
+See [supported commands and limits](docs/compatibility.md#nodeinspector).
 
-[url](https://nodejs.org/api/inspector.html#inspectorurl) — always returns `undefined`
+## trace_events
 
-> `Session`, `open()`, `close()`, and `waitForDebugger()` are intentionally not exported.
+`createTracing({ categories })` enables and disables groups of trace points through the returned tracing object.
+`getEnabledCategories()` reports active categories. See [trace output](docs/compatibility.md#nodetrace_events).
 
 ## tty
 
@@ -996,7 +1003,7 @@ Startup probe only — Lexe does **not** implement the Node Inspector debugging 
 
 [WriteStream](https://nodejs.org/api/tty.html#class-ttywritestream)
 
-> `ReadStream` / `WriteStream` (including `process.stdin` / `stdout` / `stderr` and arbitrary file descriptors) support `ref()` / `unref()`, non-stdio reads/writes, and automatic `SIGWINCH`-driven `"resize"` events on `WriteStream`. Stdin reader tasks stop blocking exit when unref'd; readline follows `process.stdin`.
+Terminal streams inherit from `net.Socket`. `ReadStream` supports decoding, pausing and raw mode. `WriteStream` supports corked writes and reports window size changes through `resize` on Unix. Both support `ref()` and `unref()`. Redirected stdio uses separate native readers and writers.
 
 ## url
 
@@ -1074,8 +1081,8 @@ Startup probe only — Lexe does **not** implement the Node Inspector debugging 
 [TextEncoder](https://nodejs.org/api/util.html#class-utiltextencoder)
 
 > [!NOTE]
-> `util.promisify.custom` and multi-value callback result mapping are not implemented.
-> Callbacks follow the Node error-first convention and only the first success value is resolved.
+> `util.promisify()` uses a function's `util.promisify.custom` implementation when present.
+> The default wrapper accepts an error-first callback and resolves to its first success value.
 >
 > `format` does not append a trailing newline. `inspect.custom` uses the `nodejs.util.inspect.custom` symbol.
 >
@@ -1088,7 +1095,7 @@ Startup probe only — Lexe does **not** implement the Node Inspector debugging 
 ## vm
 
 > [!IMPORTANT]
-> Lexe provides full `node:vm` context, script, and module APIs backed by separate QuickJS contexts in the same runtime. As in Node.js, `vm` contexts share a runtime and are **not** a security boundary.
+> Lexe runs scripts and modules in QuickJS contexts within the same runtime. These contexts offer **no security isolation**. See the [VM limitations](docs/compatibility.md#nodevm).
 
 - [Script](https://nodejs.org/api/vm.html#class-vmscript) (`new vm.Script()`, `vm.createScript()`, `createCachedData()`, `runInContext()`, `runInNewContext()`, `runInThisContext()`, `sourceURL`, `sourceMapURL`, `cachedData`, `cachedDataProduced`, `cachedDataRejected`)
 - [createContext](https://nodejs.org/api/vm.html#vmcreatecontextcontextobject-options) / [isContext](https://nodejs.org/api/vm.html#vmiscontextobject) / [runInContext](https://nodejs.org/api/vm.html#vmrunincontextcode-contextifiedobject-options) / [runInNewContext](https://nodejs.org/api/vm.html#vmruninnewcontextcode-contextobject-options) / [runInThisContext](https://nodejs.org/api/vm.html#vmruninthiscontextcode-options)
@@ -1107,6 +1114,7 @@ Workers run on **OS threads** with a **separate QuickJS `AsyncRuntime` isolate**
 - `Worker` options/events: `workerData`, `env` (`SHARE_ENV` or isolated map) / `argv` / `name` / `eval` / `stdin` / `stdout` / `stderr` / `resourceLimits`, `online` / `message` / `error` / `exit`, piped `worker.stdin` / `worker.stdout` / `worker.stderr`
 - `transferList` for detached `ArrayBuffer` / `MessagePort` / `AbortSignal` (structured clone); **`SharedArrayBuffer`** via process-wide QuickJS SAB hooks (shared backing store; Atomics when views share memory)
 - In-process `MessageChannel` / `MessagePort` (structured clone + microtasks), `moveMessagePortToContext()` across `node:vm` contexts
+- Opt-in `SharedArray` with fixed indices, shared identity and atomic slot operations under `--harmony-struct`. See [supported values](docs/compatibility.md#nodeworker_threads).
 - `getEnvironmentData` / `setEnvironmentData` with worker sync
 - `postMessageToThread()` / `process` `"workerMessage"` cross-thread messaging, `resourceLimits`
 
@@ -1513,7 +1521,7 @@ Implemented:
 >
 > `externref` lifetime: to preserve JS identity for every Wasm reference safely, Lexe retains the `Persistent<Value>` associated with an `externref` until its WebAssembly realm is torn down.
 
-Not implemented: `WebAssembly.Function`, `Tag`, `Exception`, JSPI (`Suspending`/`promising`), `v128` crossing the JS/Wasm boundary, and `.wasm` ESM loading. Lexe does not provide a WebAssembly-level security sandbox or execution-time/memory quota beyond what `wasmz` enforces.
+`WebAssembly.Tag`, `JSTag` and `Exception` expose JavaScript exception values. Native Wasm exceptions crossing into JavaScript still surface as runtime errors. The `--experimental-wasm-modules` flag enables ESM imports. `WebAssembly.Function`, JSPI and passing `v128` values across the JS boundary remain unavailable. See the [Wasm implementation limits](docs/compatibility.md#wasm-js-api-2).
 
 > [!IMPORTANT]
 > Building `lexe_webassembly` requires Zig `0.17.1` (to compile `wasmz`) and Rust `1.86` or newer.

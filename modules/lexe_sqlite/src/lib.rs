@@ -179,6 +179,20 @@ impl ModuleDef for SqliteModule {
         default.set("DatabaseSync", wrap.call::<_, Function>((ctor,))?)?;
         install_database_sync_extras(ctx)?;
         Class::<StatementSync>::define(&default)?;
+        if let Some(proto) = Class::<DatabaseSync>::prototype(ctx)? {
+            lexe_utils::class::enumerable_members_except(
+                &proto,
+                &[
+                    "createTagStore",
+                    "dispose",
+                    "enableDefensive",
+                    "setAuthorizer",
+                ],
+            )?;
+        }
+        if let Some(proto) = Class::<StatementSync>::prototype(ctx)? {
+            lexe_utils::class::enumerable_members(&proto)?;
+        }
 
         let constants = Object::new(ctx.clone())?;
         define_constants(&constants)?;

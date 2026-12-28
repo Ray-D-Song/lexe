@@ -71,12 +71,23 @@ describe("lexe compile", async () => {
     expect(compileResult.signal).toEqual(undefined);
 
     const source = await run("fixtures/throw.js");
+    const binary = await run(tmpOutput);
+    const file = require("node:fs").realpathSync("fixtures/throw.js");
+    const bin = require("node:path").basename(process.argv0).replace(/\.exe$/i, "");
+    const diagnostic = "42\n(Use `" + bin + " --trace-uncaught ...` to show where the exception was thrown)\n\nNode.js " +
+      process.version + "\n";
     expect(source).toEqual({
       stdout: "",
-      stderr: "Uncaught exception\n42\n",
+      stderr: "\n" + file + ":1\nthrow 42;\n^\n" + diagnostic,
       status: 1,
     });
-    expect(await run(tmpOutput)).toEqual(source);
+    // Bytecode retains the module name and line, without embedding source
+    // or reading a possibly unrelated file relative to the new cwd.
+    expect(binary).toEqual({
+      stdout: "",
+      stderr: "fixtures/throw:1\n" + diagnostic,
+      status: 1,
+    });
   });
 
   it("can create a self-contained executable", async () => {
@@ -127,6 +138,12 @@ it("writes a standalone Lexe SEA payload and protects its input files", async ()
       await fs.writeFile(config, JSON.stringify({ main, output: out, assets: { data: asset } }));
       return spawnCapture(process.execPath, ["--experimental-sea-config", config]);
     };
+    const fromConfig = () => spawnCapture(process.execPath, ["--experimental-sea-config", config]);
+    await fs.writeFile(config, '{"main"');
+    expect((await fromConfig()).stderr).toContain("SyntaxError: Expected ':' after property name");
+    await fs.writeFile(config, JSON.stringify({ main, output, useSnapshot: "no" }));
+    expect((await fromConfig()).stderr).toContain('"useSnapshot" field');
+    expect((await generate(dir)).stderr).toContain("Cannot write output to " + dir);
     expect((await generate(output)).code).toBe(0);
     const blob = await fs.readFile(output);
     expect(blob.subarray(0, 5).toString()).toBe("lsea1");

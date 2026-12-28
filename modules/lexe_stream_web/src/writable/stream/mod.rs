@@ -134,7 +134,7 @@ impl<'js> WritableStream<'js> {
     }
 
     // readonly attribute boolean locked;
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     fn locked(&self) -> bool {
         // Return ! IsWritableStreamLocked(this).
         self.is_writable_stream_locked()

@@ -9,6 +9,7 @@ pub mod bytes;
 pub mod class;
 pub mod clone;
 pub mod clone_wire;
+pub mod coverage;
 pub mod crypto_constants;
 pub mod ctx;
 pub mod diagnostics;
@@ -19,6 +20,7 @@ pub mod error_messages;
 pub mod event_loop;
 pub mod fork_ipc;
 pub mod fs;
+pub mod fs_error;
 pub mod hash;
 pub mod io;
 pub mod js_lexer;
@@ -34,10 +36,12 @@ pub mod primordials;
 pub mod provider;
 pub mod result;
 pub mod reuse_list;
+pub mod shared_array;
 pub mod shared_array_buffer;
 pub mod string;
 pub mod sysinfo;
 pub mod time;
+pub mod trace_events;
 
 pub mod signals;
 

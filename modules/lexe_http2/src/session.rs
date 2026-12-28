@@ -5,7 +5,7 @@ use lexe_buffer::Buffer;
 use lexe_timers::IdleTimeout;
 use lexe_utils::bytes::ObjectBytes;
 use rquickjs::{prelude::This, Ctx, Function, Object, Result, Symbol, Value};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 use tokio::io::AsyncWrite;
 
 // h2 couples stream and connection credit. Leave room for other streams when
@@ -75,10 +75,9 @@ pub(crate) struct Control<'js> {
     link: Rc<Link>,
     notify: Function<'js>,
     initial: Vec<u8>,
-    update: Rc<RefCell<Option<Vec<u8>>>>,
+    updates: Rc<RefCell<VecDeque<Vec<u8>>>>,
     window: u32,
     applied_target: Option<u32>,
-    pending: bool,
     server: bool,
     idle: IdleTimeout,
     start: Option<f64>,
@@ -104,9 +103,9 @@ impl<'js> Control<'js> {
     ) -> Result<Self> {
         let init: Function = session.get(Symbol::new_global(ctx.clone(), "lexe.http2.session")?)?;
         let link = Link::new(server);
-        let update = Rc::new(RefCell::new(None));
+        let updates = Rc::new(RefCell::new(VecDeque::new()));
         let target = link.clone();
-        let queue = update.clone();
+        let queue = updates.clone();
         let send = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, kind: String, data: Value<'js>| -> Result<()> {
@@ -142,7 +141,7 @@ impl<'js> Control<'js> {
                     let id = u32::from_be_bytes(bytes[..4].try_into().unwrap()) & 0x7fff_ffff;
                     target.send_frame(crate::wire::ALTSVC, id, &bytes[4..]);
                 } else if kind == "settings" {
-                    queue.replace(Some(bytes));
+                    queue.borrow_mut().push_back(bytes);
                     target.ready.notify_one();
                 }
                 Ok(())
@@ -168,7 +167,7 @@ impl<'js> Control<'js> {
             out.set("remoteWindowSize", state.remote_window.get())?;
             out.set(
                 "outboundQueueSize",
-                state.frame_count.get() + usize::from(state.settings.borrow().is_some()),
+                state.frame_count.get() + state.settings.borrow().len(),
             )?;
             // h2 does not expose the sizes of its HPACK dynamic tables.
             out.set("deflateDynamicTableSize", 0)?;
@@ -200,7 +199,7 @@ impl<'js> Control<'js> {
             link,
             notify: result.get("notify")?,
             initial,
-            update,
+            updates,
             window,
             server,
             idle,
@@ -214,7 +213,6 @@ impl<'js> Control<'js> {
                 lexe_utils::perf::PerfEntryKind::Http2,
             )
             .then(lexe_utils::time::monotonic_elapsed_ms),
-            pending: false,
             applied_target: None,
         })
     }
@@ -264,18 +262,13 @@ impl<'js> Control<'js> {
     }
 
     pub fn wrap<T: AsyncWrite + Unpin>(&self, io: T) -> SessionIo<T> {
-        if pairs(&self.initial).any(|(id, value)| {
-            if id == 6 && !(16384..=0xff_ffff).contains(&value) {
-                return true;
-            }
-            if self.server {
-                !matches!(id, 3..=6 | 8)
-            } else {
-                !(1..=6).contains(&id)
-            }
-        }) {
-            self.link.settings.replace(Some(self.initial.clone()));
-        }
+        // A client handshake can still be buffered when the first explicit
+        // update is submitted. Include even the empty initial frame so each
+        // payload maps to the correct non-ACK SETTINGS on the wire.
+        self.link
+            .settings
+            .borrow_mut()
+            .push_back(self.initial.clone());
         SessionIo::new(io, self.link.clone(), self.server)
     }
 
@@ -328,8 +321,10 @@ impl<'js> Control<'js> {
         target
     }
 
-    pub fn has_update(&self) -> bool {
-        self.pending || self.update.borrow().is_some()
+    // Finish writing the queued SETTINGS before going away. Waiting for
+    // ACKs here would let an unresponsive peer keep an idle session alive.
+    pub fn settings_queued(&self) -> bool {
+        !self.updates.borrow().is_empty() || !self.link.settings.borrow().is_empty()
     }
 
     pub fn deliver(&mut self) -> Result<()> {
@@ -337,29 +332,20 @@ impl<'js> Control<'js> {
             let event = self.link.events.borrow_mut().pop_front();
             let Some((name, payload)) = event else { break };
             self.idle.touch();
-            if name == "ack" {
-                self.pending = false;
-            }
             self.notify.call::<_, ()>((name, Buffer(payload)))?;
         }
         Ok(())
     }
 
-    /// h2 permits a single outstanding settings update. Its public runtime
-    /// setter covers the stream window. Use it to keep h2's ACK state in
-    /// sync and include the other requested fields in that same frame.
-    pub fn submit(&mut self, submit: impl FnOnce(u32) -> std::result::Result<(), h2::Error>) {
-        let mut update = self.update.borrow_mut();
-        let Some(payload) = update.as_ref() else {
-            return;
-        };
-        let window = pairs(payload)
-            .find(|(id, _)| *id == 4)
-            .map_or(self.window, |(_, value)| value);
-        if submit(window).is_ok() {
-            self.pending = true;
-            self.window = window;
-            self.link.settings.replace(update.take());
+    /// Mirror each JS SETTINGS frame in h2 so receive windows are applied
+    /// on the corresponding ACK, including updates queued before handshake.
+    pub fn submit(&mut self, mut submit: impl FnMut(u32)) {
+        for payload in self.updates.borrow_mut().drain(..) {
+            if let Some((_, size)) = pairs(&payload).find(|(id, _)| *id == 4) {
+                self.window = size;
+            }
+            submit(self.window);
+            self.link.settings.borrow_mut().push_back(payload);
         }
     }
 }

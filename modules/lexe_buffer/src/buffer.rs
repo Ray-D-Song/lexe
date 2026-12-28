@@ -334,7 +334,7 @@ fn from<'js>(
     Ok(Value::new_undefined(ctx))
 }
 
-pub(crate) fn is_buffer<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<bool> {
+pub fn is_buffer<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<bool> {
     if let Some(object) = value.as_object() {
         let constructor = BufferPrimordials::get(&ctx)?;
         return Ok(object.is_instance_of(&constructor.constructor));
@@ -1147,9 +1147,6 @@ pub(crate) fn set_prototype<'js>(ctx: &Ctx<'js>, constructor: Object<'js>) -> Re
 
     let methods: Function = load_methods(ctx)?;
     let public: Object = methods.call((natives, constructor.clone(), super::MAX_LENGTH))?;
-
-    //not assessable from js
-    prototype.prop(PredefinedAtom::Meta, stringify!(Buffer))?;
 
     ctx.globals().set(stringify!(Buffer), public)?;
 

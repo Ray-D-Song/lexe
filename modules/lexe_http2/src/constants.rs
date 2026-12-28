@@ -1,15 +1,27 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use rquickjs::{Ctx, Object, Result};
+use rquickjs::{object::Property, Ctx, Object, Result};
 
-const INT_CONSTANTS: &[(&str, i64)] = &[
-    ("NGHTTP2_ERR_FRAME_SIZE_ERROR", -522),
+// nghttp2 internals are readable by name, but excluded from enumeration.
+const INTERNAL: &[(&str, i64)] = &[
     ("NGHTTP2_ERR_STREAM_CLOSED", -510),
     ("NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE", -509),
     ("NGHTTP2_ERR_DEFERRED", -508),
     ("NGHTTP2_ERR_INVALID_ARGUMENT", -501),
     ("NGHTTP2_ERR_NOMEM", -901),
+    ("NGHTTP2_HCAT_REQUEST", 0),
+    ("NGHTTP2_HCAT_RESPONSE", 1),
+    ("NGHTTP2_HCAT_PUSH_RESPONSE", 2),
+    ("NGHTTP2_HCAT_HEADERS", 3),
+    ("NGHTTP2_NV_FLAG_NONE", 0),
+    ("NGHTTP2_NV_FLAG_NO_INDEX", 1),
+    ("STREAM_OPTION_EMPTY_PAYLOAD", 1),
+    ("STREAM_OPTION_GET_TRAILERS", 2),
+];
+
+const INT_CONSTANTS: &[(&str, i64)] = &[
+    ("NGHTTP2_ERR_FRAME_SIZE_ERROR", -522),
     ("NGHTTP2_SESSION_SERVER", 0),
     ("NGHTTP2_SESSION_CLIENT", 1),
     ("NGHTTP2_STREAM_STATE_IDLE", 1),
@@ -61,14 +73,6 @@ const INT_CONSTANTS: &[(&str, i64)] = &[
     ("NGHTTP2_INADEQUATE_SECURITY", 12),
     ("NGHTTP2_HTTP_1_1_REQUIRED", 13),
     ("NGHTTP2_DEFAULT_WEIGHT", 16),
-    ("NGHTTP2_HCAT_REQUEST", 0),
-    ("NGHTTP2_HCAT_RESPONSE", 1),
-    ("NGHTTP2_HCAT_PUSH_RESPONSE", 2),
-    ("NGHTTP2_HCAT_HEADERS", 3),
-    ("NGHTTP2_NV_FLAG_NONE", 0),
-    ("NGHTTP2_NV_FLAG_NO_INDEX", 1),
-    ("STREAM_OPTION_EMPTY_PAYLOAD", 1),
-    ("STREAM_OPTION_GET_TRAILERS", 2),
     ("HTTP_STATUS_CONTINUE", 100),
     ("HTTP_STATUS_SWITCHING_PROTOCOLS", 101),
     ("HTTP_STATUS_PROCESSING", 102),
@@ -301,10 +305,13 @@ const STR_CONSTANTS: &[(&str, &str)] = &[
 pub fn define_constants<'js>(ctx: &Ctx<'js>, target: &Object<'js>) -> Result<()> {
     let constants = Object::new(ctx.clone())?;
     for &(name, val) in INT_CONSTANTS {
-        constants.set(name, val)?;
+        constants.prop(name, Property::from(val).enumerable())?;
     }
     for &(name, val) in STR_CONSTANTS {
-        constants.set(name, val)?;
+        constants.prop(name, Property::from(val).enumerable())?;
+    }
+    for &(name, val) in INTERNAL {
+        constants.prop(name, Property::from(val))?;
     }
     target.set("constants", constants)?;
     Ok(())

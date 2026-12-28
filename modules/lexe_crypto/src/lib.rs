@@ -147,7 +147,9 @@ fn get_random_bytes<'js>(
     let request = lexe_async_hooks::NativeRequest::new(&ctx, "RANDOMBYTESREQUEST")?;
     let result = Value::new_undefined(ctx.clone());
     ctx.clone().spawn_exit_simple(async move {
-        let bytes = tokio::task::spawn_blocking(move || random_byte_array(length)).await;
+        let bytes =
+            lexe_utils::trace_events::spawn_blocking("crypto", move || random_byte_array(length))
+                .await;
         let _scope = request.enter()?;
         let completion = match bytes {
             Ok(bytes) => callback.call::<_, ()>((Null, Buffer(bytes))),
@@ -359,8 +361,8 @@ impl Crypto {
         ))
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
+    #[qjs(prop, configurable, rename = PredefinedAtom::SymbolToStringTag)]
+    pub fn to_string_tag() -> &'static str {
         stringify!(Crypto)
     }
 }
@@ -534,7 +536,11 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         try_rebuild: |ctx, handle| {
             handle
                 .downcast_ref::<KeyObject>()
-                .map(|key| Class::instance(ctx.clone(), key.clone()).map(|v| v.into_value()))
+                .map(|key| {
+                    key.clone()
+                        .into_instance(ctx.clone())
+                        .map(|v| v.into_value())
+                })
                 .transpose()
         },
     });
@@ -751,6 +757,7 @@ impl ModuleDef for CryptoModule {
             declare.declare("sign")?;
             declare.declare("verify")?;
             declare.declare("X509Certificate")?;
+            declare.declare("setEngine")?;
             declare.declare("Certificate")?;
         }
 
@@ -809,7 +816,7 @@ impl ModuleDef for CryptoModule {
             default.set("getCurves", Func::from(get_curves))?;
             default.set("fips", 0)?;
             default.set("getFips", Func::from(|| 0i32))?;
-            default.set("constants", constants)?;
+            default.prop("constants", Property::from(constants).enumerable())?;
 
             #[cfg(feature = "_rustcrypto")]
             {
@@ -873,7 +880,21 @@ impl ModuleDef for CryptoModule {
             default.set("crypto", crypto.clone())?;
             default.set("webcrypto", crypto)?;
             let install: rquickjs::Function = ctx.eval(include_str!("classic.js"))?;
-            install.call::<_, ()>((default.clone(), lexe_utils::error::validators(ctx)?))?;
+            #[cfg(feature = "_rustcrypto")]
+            let key_types = Some(key_object::key_prototypes(ctx)?);
+            #[cfg(not(feature = "_rustcrypto"))]
+            let key_types: Option<Object> = None;
+            install.call::<_, ()>((
+                default.clone(),
+                lexe_utils::error::validators(ctx)?,
+                key_types,
+            ))?;
+            // Retain Lexe named imports while hiding the legacy CJS properties
+            // from Object.keys. Reading the alias would realize its getter.
+            exports.export("fips", 0)?;
+            for alias in ["prng", "rng", "pseudoRandomBytes"] {
+                exports.export(alias, default.get::<_, rquickjs::Function>("randomBytes")?)?;
+            }
             Ok(())
         })?;
 

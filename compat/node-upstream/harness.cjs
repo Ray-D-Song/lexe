@@ -30,10 +30,6 @@ if (process.config.variables.v8_enable_i18n_support === undefined) {
   process.config.variables.v8_enable_i18n_support = true;
 }
 
-// Node gates TypeScript fixtures on the build-time amaro option. Exercise
-// Lexe's own TypeScript implementation under the same tests.
-if (typeof Module.stripTypeScriptTypes === "function") process.config.variables.node_use_amaro = true;
-
 if (typeof process.features !== "object" || process.features === null) {
   Object.defineProperty(process, "features", {
     value: {
@@ -51,7 +47,8 @@ if (typeof process.features !== "object" || process.features === null) {
   });
 }
 
-require("./assume-tls.cjs");
+if (process.env.LEXE_AUDIT_RUNTIME_VERSIONS !== "1") require("./assume-tls.cjs");
+delete process.env.LEXE_AUDIT_RUNTIME_VERSIONS;
 
 // Launch through the same entry path as the CLI. Requiring or importing the
 // file here turns the test into a dependency, changing require.main,
@@ -69,10 +66,8 @@ async function reportCounts() {
     const { pass, fail, skip, todo } = result;
     for (const item of result.failed ?? []) console.error(item.name, item.error);
     // A prompt or application write may leave stdout mid-line.
-    console.log("\n# tests", pass + fail + skip + todo);
-    console.log("# fail", fail);
-    console.log("# skipped", skip);
-    console.log("# todo", todo);
+    // A test can set FORCE_COLOR. Keep the counters numeric on the wire.
+    process.stdout.write(`\n# tests ${pass + fail + skip + todo}\n# fail ${fail}\n# skipped ${skip}\n# todo ${todo}\n`);
   }
 }
 

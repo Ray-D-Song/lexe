@@ -22,7 +22,15 @@ it("exposes inspect.custom and toUSVString", () => {
 });
 
 it("supports debuglog and util.types predicates", () => {
-  const logger = debuglog("TEST");
+  let calls = 0;
+  const logger = debuglog("TEST", (log) => {
+    expect(typeof log).toBe("function");
+    calls++;
+  });
+  expect(calls).toBe(0);
+  logger("one");
+  logger("two");
+  expect(calls).toBe(1);
   expect(typeof logger).toBe("function");
   expect(typeof logger.enabled).toBe("boolean");
   expect(typeof defaultImport.debug).toBe("function");
@@ -343,4 +351,37 @@ describe("transferableAbortController and transferableAbortSignal", () => {
     expect(got).toEqual({ aborted: true, reason: "cross-worker-cancel" });
     expect(await exited).toBe(0);
   });
+});
+
+it("distinguishes shared children from cycles and invokes inherited getters on the receiver", () => {
+  class Box {
+    constructor(public count: number) {}
+    get doubled() { return this.count * 2; }
+  }
+  const child = { n: 1 };
+  expect(defaultImport.inspect({ a: child, b: child })).toBe("{ a: { n: 1 }, b: { n: 1 } }");
+  expect(defaultImport.inspect(new Box(4), { getters: true, showHidden: true }))
+    .toBe("Box { count: 4, [doubled]: [Getter: 8] }");
+  const failure = { [defaultImport.inspect.custom]() { throw new Error("custom failure"); } };
+  expect(() => defaultImport.inspect(failure)).toThrow("custom failure");
+});
+
+it("does not truncate integers and consumes CSS arguments in formatted output", () => {
+  expect(defaultImport.format("%c%d %s %i", "color:red", 2n ** 70n, Symbol("x"), Symbol()))
+    .toBe("1180591620717411303424n Symbol(x) NaN");
+  expect(defaultImport.stripVTControlCharacters("\x1b]8;;https://example.org\x1b\\label\x1b]8;;\x1b\\"))
+    .toBe("label");
+  const buf = Object.assign(Buffer.from("A"), { data: new Uint8Array(0) });
+  expect(defaultImport.inspect(buf)).toBe("<Buffer 41, data: Uint8Array(0) []>");
+  expect(() => Buffer.alloc(2, "x", 20 as any)).toThrow(TypeError);
+});
+
+it("preserves the receiver and falsy rejection reason in callbackify", async () => {
+  const task = { f: defaultImport.callbackify(async function fail() { throw 0; }) };
+  expect(task.f.length).toBe(1);
+  expect(task.f.name).toBe("failCallbackified");
+  const result: any = await new Promise(resolve => task.f(function (error) {
+    resolve({ receiver: this === task, code: error.code, reason: error.reason });
+  }));
+  expect(result).toEqual({ receiver: true, code: "ERR_FALSY_VALUE_REJECTION", reason: 0 });
 });

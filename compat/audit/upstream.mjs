@@ -130,12 +130,21 @@ export function privateDependency(id, source, actual) {
   )?.[0];
 }
 
+// The stock test/common suite uses OpenSSL as a TLS feature probe. Do
+// not invent dependency versions for unrelated tests or their children.
+export function usesCryptoGate(source) {
+  // The shared TLS connection fixture checks common.hasCrypto on load.
+  return /\b(?:hasCrypto|hasOpenSSL3?|hasQuic)\b|\bcommon\/(?:crypto|wpt)\b|!\s*process\.versions\.openssl\b/.test(source) ||
+    /\bfixtures\.path\(\s*["']tls-connect(?:\.js)?["']\s*\)/.test(source);
+}
+
 export function relaunchesWithCrypto(source) {
-  // A test that relaunches itself also evaluates common.hasCrypto in
-  // its descendants. Carry the same test-only capability marker through
+  // Tests may relaunch themselves or a sibling test that checks
+  // common.hasCrypto. Carry the same test-only capability marker through
   // NODE_OPTIONS there, without preloading the full test harness.
-  return /\bhasCrypto\b/.test(source) &&
-    /\b(?:__filename\b|import\.meta\.filename\b|process\.argv\s*\[\s*1\s*\]|cluster\.fork\s*\()/.test(source) &&
+  return usesCryptoGate(source) &&
+    (/\b(?:__filename\b|import\.meta\.filename\b|process\.argv\s*\[\s*1\s*\]|cluster\.fork\s*\()/.test(source) ||
+      /\b(?:__dirname|import\.meta\.dirname)\s*,\s*["']test-[^/"']+\.m?js["']/.test(source)) &&
     /\b(?:child_process|worker_threads|cluster)\b/.test(source);
 }
 
@@ -184,6 +193,7 @@ export async function runUpstream(test, opts) {
       ...(childTLS ? { NODE_OPTIONS: "--require " + JSON.stringify(marker) } : {}),
       NODE_SKIP_FLAG_CHECK: "1",
       ...(collect ? { LEXE_AUDIT_TEST_COUNT: "1" } : {}),
+      ...(!opts.direct && !usesCryptoGate(source) ? { LEXE_AUDIT_RUNTIME_VERSIONS: "1" } : {}),
     }),
     tree
   );

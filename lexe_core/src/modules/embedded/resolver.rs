@@ -12,6 +12,11 @@ use crate::modules::path;
 
 use super::{BYTECODE_CACHE, CJS_IMPORT_PREFIX};
 
+// Worker bootstrap consumes NODE_UNIQUE_ID. Remember the role for
+// subsequent ESM and CommonJS imports without consulting mutable JS state.
+#[derive(rquickjs::JsLifetime)]
+pub struct ClusterWorker;
+
 #[derive(Debug, Default)]
 pub struct EmbeddedResolver;
 
@@ -19,7 +24,7 @@ pub struct EmbeddedResolver;
 impl Resolver for EmbeddedResolver {
     fn resolve(
         &mut self,
-        _ctx: &Ctx,
+        ctx: &Ctx,
         base: &str,
         name: &str,
         _attr: Option<ImportAttributes>,
@@ -32,6 +37,13 @@ impl Resolver for EmbeddedResolver {
         }
         let name = name.trim_start_matches("node:").trim_end_matches("/");
 
+        // The worker facade imports the shared implementation once.
+        if name == "cluster"
+            && base != "lexe:cluster-worker"
+            && ctx.userdata::<ClusterWorker>().is_some()
+        {
+            return Ok("lexe:cluster-worker".into());
+        }
         let base = base.trim_start_matches(CJS_IMPORT_PREFIX);
 
         trace!("Try resolve '{}' from '{}'", name, base);

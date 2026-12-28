@@ -170,7 +170,6 @@ pub struct ChildProcess<'js> {
     command: String,
     kill_tx: Option<Sender<i32>>,
     pid: Option<u32>,
-    killed: bool,
     exit_code: Option<i32>,
     signal_code: Option<String>,
     connected: bool,
@@ -193,7 +192,7 @@ impl<'js> ChildProcess<'js> {
     pub fn js_ctor(ctx: Ctx<'js>) -> Result<Class<'js, Self>> {
         let rt_ptr = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
         let rt_key = lexe_utils::event_loop::rt_key_from_ptr(rt_ptr as *mut std::ffi::c_void);
-        Class::instance(
+        let child = Class::instance(
             ctx,
             Self {
                 emitter: EventEmitter::new(),
@@ -203,7 +202,6 @@ impl<'js> ChildProcess<'js> {
                 command: String::new(),
                 kill_tx: None,
                 pid: None,
-                killed: false,
                 exit_code: None,
                 signal_code: None,
                 connected: false,
@@ -213,62 +211,37 @@ impl<'js> ChildProcess<'js> {
                 #[cfg(unix)]
                 ipc_outbound: None,
             },
-        )
+        )?;
+        Self::init_state(&child)?;
+        child.set("spawnfile", Null)?;
+        Ok(child)
     }
 
-    #[qjs(get, enumerable)]
-    fn pid(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        self.pid.into_js(&ctx)
-    }
-
-    #[qjs(get, enumerable)]
-    fn spawnfile(&self) -> String {
-        self.spawnfile.clone()
-    }
-
-    #[qjs(get, enumerable)]
-    fn spawnargs(&self) -> Vec<String> {
-        self.spawnargs.clone()
-    }
-
-    #[qjs(get, enumerable)]
-    fn killed(&self) -> bool {
-        self.killed
-    }
-
-    #[qjs(get, enumerable, rename = "exitCode")]
-    fn exit_code(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        match self.exit_code {
-            Some(c) => c.into_js(&ctx),
-            None => Ok(Null.into_value(ctx)),
-        }
-    }
-
-    #[qjs(get, enumerable, rename = "signalCode")]
-    fn signal_code(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        match &self.signal_code {
-            Some(s) => s.into_js(&ctx),
-            None => Ok(Null.into_value(ctx)),
-        }
-    }
-
-    #[qjs(get, enumerable)]
-    fn connected(&self) -> bool {
-        self.connected
+    #[qjs(skip)]
+    fn init_state(child: &Class<'js, Self>) -> Result<()> {
+        child.set("connected", false)?;
+        child.set("killed", false)?;
+        child.set("exitCode", Null)?;
+        child.set("signalCode", Null)?;
+        Ok(())
     }
 
     #[allow(unused_variables)]
-    fn kill(&mut self, ctx: Ctx<'js>, signal: Opt<Value<'js>>) -> Result<bool> {
-        if self.exit_code.is_some() || self.signal_code.is_some() {
-            return Ok(false);
-        }
-        if let Some(pid) = self.pid {
+    fn kill(this: This<Class<'js, Self>>, ctx: Ctx<'js>, signal: Opt<Value<'js>>) -> Result<bool> {
+        let pid = {
+            let child = this.try_borrow()?;
+            if child.exit_code.is_some() || child.signal_code.is_some() {
+                return Ok(false);
+            }
+            child.pid
+        };
+        if let Some(pid) = pid {
             #[cfg(unix)]
             {
                 let sig = parse_signal(signal.0)?;
                 let ok = kill(&ctx, pid as i32, sig, true)?;
                 if ok && sig != 0 {
-                    self.killed = true;
+                    this.set("killed", true)?;
                 }
                 return Ok(ok);
             }
@@ -282,10 +255,11 @@ impl<'js> ChildProcess<'js> {
                         .or_else(|_| Ok(false));
                 }
 
-                if let Some(tx) = self.kill_tx.take() {
+                let tx = this.try_borrow_mut()?.kill_tx.take();
+                if let Some(tx) = tx {
                     let ok = tx.send(signal).is_ok();
                     if ok {
-                        self.killed = true;
+                        this.set("killed", true)?;
                     }
                     return Ok(ok);
                 }
@@ -319,31 +293,6 @@ impl<'js> ChildProcess<'js> {
             }
         }
         this.0
-    }
-
-    fn send(
-        this: This<Class<'js, Self>>,
-        ctx: Ctx<'js>,
-        message: Value<'js>,
-        rest: Rest<Value<'js>>,
-    ) -> Result<bool> {
-        #[cfg(unix)]
-        return ipc_channel::child_send(this, ctx, message, rest);
-        #[cfg(not(unix))]
-        {
-            let _ = (this, ctx, message, rest);
-            Ok(false)
-        }
-    }
-
-    fn disconnect(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> Result<()> {
-        #[cfg(unix)]
-        return ipc_channel::child_disconnect(this, ctx);
-        #[cfg(not(unix))]
-        {
-            let _ = (this, ctx);
-            Ok(())
-        }
     }
 }
 
@@ -402,7 +351,6 @@ impl<'js> ChildProcess<'js> {
             command: cfg.command.clone(),
             args: cfg.args,
             pid: None,
-            killed: false,
             exit_code: None,
             signal_code: None,
             connected: false,
@@ -422,6 +370,13 @@ impl<'js> ChildProcess<'js> {
         } else {
             Class::instance(ctx.clone(), instance)?
         };
+        Self::init_state(&instance)?;
+        let (file, args) = {
+            let child = instance.try_borrow()?;
+            (child.spawnfile.clone(), child.spawnargs.clone())
+        };
+        instance.set("spawnfile", file)?;
+        instance.set("spawnargs", args)?;
         loop_ref.register_owner(&instance)?;
         lexe_utils::diagnostics::publish(&ctx, "child_process", |ctx| {
             let message = rquickjs::Object::new(ctx.clone())?;
@@ -635,7 +590,7 @@ impl<'js> ChildProcess<'js> {
                         }
 
                         if outcome == WaitOutcome::TimedOut {
-                            instance2.borrow_mut().killed = true;
+                            instance2.set("killed", true)?;
                         }
 
                         let code = match exit_code {
@@ -669,6 +624,8 @@ impl<'js> ChildProcess<'js> {
                             }
                         }
 
+                        instance2.set("exitCode", code.clone())?;
+                        instance2.set("signalCode", signal.clone())?;
                         {
                             let _scope = process_resource.enter()?;
                             ChildProcess::emit_completion(
@@ -766,6 +723,7 @@ impl<'js> ChildProcess<'js> {
                         state.exit_code = Some(errno);
                         state.spawnargs.iter().skip(1).cloned().collect::<Vec<_>>()
                     };
+                    instance3.set("exitCode", errno)?;
                     let ex = options::make_errno_error(
                         &ctx3,
                         err_code,
@@ -1190,7 +1148,10 @@ impl ModuleDef for ChildProcessModule {
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
         let ctor = Class::<ChildProcess>::create_constructor(ctx)?
             .or_throw_msg(ctx, "Failed to create ChildProcess constructor")?;
-        ChildProcess::add_event_emitter_prototype(ctx)?;
+        let proto = ChildProcess::inherit_event_emitter(ctx)?;
+        for name in ["kill", "ref", "unref"] {
+            proto.prop(name, lexe_utils::class::Enumerable)?;
+        }
         DefaultWritableStream::add_event_emitter_prototype(ctx)?;
         DefaultWritableStream::add_writable_stream_prototype(ctx)?;
         DefaultReadableStream::add_event_emitter_prototype(ctx)?;

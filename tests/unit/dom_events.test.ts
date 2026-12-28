@@ -27,6 +27,41 @@ describe("DOM Events", () => {
     expect(seen).toEqual(["ping"]);
   });
 
+  it("reinitializes derived events only between dispatches", () => {
+    const event = new CustomEvent("before", { detail: 7, composed: true });
+    expect(Object.hasOwn(CustomEvent.prototype, "type")).toBe(false);
+    expect(() => (event as any).initEvent()).toThrow(TypeError);
+    event.initEvent("during", true, true);
+    const getType = Object.getOwnPropertyDescriptor(Event.prototype, "type")!.get!;
+    expect(getType.call(event)).toBe("during");
+    expect(event.composed && event.bubbles && event.cancelable).toBe(true);
+    const target = new EventTarget();
+    let code = "";
+    target.addEventListener("during", () => {
+      event.initEvent("ignored");
+      try { target.dispatchEvent(event); } catch (e: any) { code = e.code; }
+      event.preventDefault();
+    });
+    expect(target.dispatchEvent(event)).toBe(false);
+    expect(code).toBe("ERR_EVENT_RECURSION");
+    expect(event.type).toBe("during");
+    event.initEvent("after");
+    expect([event.type, event.bubbles, event.cancelable, event.detail]).toEqual(["after", false, false, 7]);
+    expect(event.returnValue).toBe(true);
+    (event as any)[Symbol.for("lexe.event.isTrusted")] = true;
+    expect(event.isTrusted).toBe(false);
+  });
+
+  it("returns a fresh MessageEvent from the legacy initializer", () => {
+    const original = new MessageEvent("original", { data: 1 });
+    const next = (original as any).initMessageEvent("new", true, true, 2, "origin", "id");
+    expect(next).toBeInstanceOf(MessageEvent);
+    expect([next.type, next.data, next.origin, next.lastEventId]).toEqual(["new", 2, "origin", "id"]);
+    expect([original.type, original.data]).toEqual(["original", 1]);
+    expect(Object.isFrozen(next.ports)).toBe(true);
+    expect(() => next.initMessageEvent.call(new Event("x"), "y")).toThrow();
+  });
+
   it("supports Event phases, preventDefault, stopImmediatePropagation, and composedPath", () => {
     const ev = new Event("submit", { bubbles: true, cancelable: true, composed: true });
     expect(ev.type).toBe("submit");

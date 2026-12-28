@@ -6,7 +6,9 @@ describe("BroadcastChannel", () => {
     const ch = new BroadcastChannel("test-proto");
     expect(ch).toBeInstanceOf(EventTarget);
     expect(ch.name).toBe("test-proto");
-    expect((ch as any)[Symbol.toStringTag]).toBe("BroadcastChannel");
+    // Like Node 24, the channel inherits both the tag and the listener methods.
+    expect((ch as any)[Symbol.toStringTag]).toBe("EventTarget");
+    expect(ch.addEventListener).toBe(EventTarget.prototype.addEventListener);
     ch.close();
   });
 

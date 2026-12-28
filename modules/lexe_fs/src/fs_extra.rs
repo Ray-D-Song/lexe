@@ -140,6 +140,7 @@ pub fn copy_file_sync<'js, const REPLACE: bool>(
     dest: Value<'js>,
     mode: Opt<Value<'js>>,
 ) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.copyfile");
     let src = crate::realpath::named_path(&ctx, src, "src")?;
     let dest = crate::realpath::named_path(&ctx, dest, "dest")?;
     lexe_utils::permissions::ensure_fs_read(&ctx, &src)?;
@@ -154,6 +155,7 @@ pub async fn copy_file<'js, const REPLACE: bool>(
     dest: Value<'js>,
     mode: Opt<Value<'js>>,
 ) -> Result<()> {
+    let _event = crate::trace::request("copyfile");
     let src = crate::realpath::named_path(&ctx, src, "src")?;
     let dest = crate::realpath::named_path(&ctx, dest, "dest")?;
     lexe_utils::permissions::ensure_fs_read(&ctx, &src)?;
@@ -240,6 +242,7 @@ pub(crate) fn cp_conflict(
 
 /// `fs.promises.link(existingPath, newPath)`.
 pub async fn link<'js>(ctx: Ctx<'js>, existing: Value<'js>, new_path: Value<'js>) -> Result<()> {
+    let _event = crate::trace::request("link");
     let existing = crate::realpath::named_path(&ctx, existing, "existingPath")?;
     let new_path = crate::realpath::named_path(&ctx, new_path, "newPath")?;
     lexe_utils::permissions::ensure_fs_read(&ctx, &existing)?;
@@ -251,6 +254,7 @@ pub async fn link<'js>(ctx: Ctx<'js>, existing: Value<'js>, new_path: Value<'js>
 }
 
 pub fn link_sync<'js>(ctx: Ctx<'js>, existing: Value<'js>, new_path: Value<'js>) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.link");
     let existing = crate::realpath::named_path(&ctx, existing, "existingPath")?;
     let new_path = crate::realpath::named_path(&ctx, new_path, "newPath")?;
     lexe_utils::permissions::ensure_fs_read(&ctx, &existing)?;
@@ -266,6 +270,7 @@ pub async fn truncate<'js>(
     path: rquickjs::Value<'js>,
     len: Opt<rquickjs::Value<'js>>,
 ) -> Result<()> {
+    let _event = crate::trace::request("truncate");
     let len = crate::validate::length(&ctx, len.0.as_ref())?;
     let path = crate::realpath::validated_path(&ctx, path)?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
@@ -285,6 +290,7 @@ pub fn truncate_sync<'js>(
     path: rquickjs::Value<'js>,
     len: Opt<rquickjs::Value<'js>>,
 ) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.truncate");
     let len = crate::validate::length(&ctx, len.0.as_ref())?;
     let path = crate::realpath::validated_path(&ctx, path)?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
@@ -334,6 +340,7 @@ pub async fn chown<'js>(
     uid: Value<'js>,
     gid: Value<'js>,
 ) -> Result<()> {
+    let _event = crate::trace::request("chown");
     set_owner(&ctx, path, uid, gid, true)
 }
 
@@ -343,6 +350,7 @@ pub fn chown_sync<'js>(
     uid: Value<'js>,
     gid: Value<'js>,
 ) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.chown");
     set_owner(&ctx, path, uid, gid, true)
 }
 
@@ -352,6 +360,7 @@ pub async fn lchown<'js>(
     uid: Value<'js>,
     gid: Value<'js>,
 ) -> Result<()> {
+    let _event = crate::trace::request("lchown");
     set_owner(&ctx, path, uid, gid, false)
 }
 
@@ -361,25 +370,30 @@ pub fn lchown_sync<'js>(
     uid: Value<'js>,
     gid: Value<'js>,
 ) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.lchown");
     set_owner(&ctx, path, uid, gid, false)
 }
 
 /// `fs.promises.utimes(path, atime, mtime)`; times are seconds (number) or Date.
 pub async fn utimes(ctx: Ctx<'_>, path: String, atime: f64, mtime: f64) -> Result<()> {
+    let _event = crate::trace::request("utime");
     utimes_impl(&ctx, &path, atime, mtime, true)
 }
 
 pub fn utimes_sync(ctx: Ctx<'_>, path: String, atime: f64, mtime: f64) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.utimes");
     utimes_impl(&ctx, &path, atime, mtime, true)
 }
 
 /// `fs.promises.lutimes(path, atime, mtime)` — `utimes` without following
 /// symlinks.
 pub async fn lutimes(ctx: Ctx<'_>, path: String, atime: f64, mtime: f64) -> Result<()> {
+    let _event = crate::trace::request("lutime");
     utimes_impl(&ctx, &path, atime, mtime, false)
 }
 
 pub fn lutimes_sync(ctx: Ctx<'_>, path: String, atime: f64, mtime: f64) -> Result<()> {
+    let _event = crate::trace::sync("fs.sync.lutimes");
     utimes_impl(&ctx, &path, atime, mtime, false)
 }
 

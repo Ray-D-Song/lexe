@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import http2 from "node:http2";
@@ -206,6 +207,79 @@ it("closes a rejected POST even when the writer is idle or blocked on the receiv
       client.destroy();
       server.close();
     }
+  }
+});
+
+it("pipelines SETTINGS before the request and unbinds its socket before the peer closes", async () => {
+  const server = net.createServer({ allowHalfOpen: true });
+  const accepted = once(server, "connection");
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const client = http2.connect(`http://127.0.0.1:${(server.address() as net.AddressInfo).port}`);
+  const socket = client.socket;
+  assert.ok(socket);
+  const callbacks: number[] = [];
+  let peer: net.Socket | undefined;
+  try {
+    for (const initialWindowSize of [1234, 5678, 9999]) {
+      client.settings({ initialWindowSize }, (err, settings) => {
+        assert.ifError(err);
+        callbacks.push(settings.initialWindowSize!);
+      });
+    }
+    const req = client.request();
+    req.resume();
+    req.end();
+    const [[remote]] = await Promise.all([accepted, once(req, "ready")]);
+    peer = remote;
+
+    // Withhold all ACKs until HEADERS arrives. Do not assume TCP read boundaries.
+    const updates: number[] = [];
+    async function read(size: number): Promise<Buffer> {
+      if (!size) return Buffer.alloc(0);
+      let data;
+      while ((data = remote.read(size)) === null) await once(remote, "readable");
+      return data;
+    }
+    await read(24); // client connection preface
+    while (true) {
+      const header = await read(9);
+      const payload = await read(header.readUIntBE(0, 3));
+      if (header[3] === 1) break;
+      if (header[3] === 4) updates.push(http2.getUnpackedSettings(payload).initialWindowSize ?? 65535);
+    }
+    const eof = once(remote, "end");
+    remote.resume();
+    expect(updates).toEqual([65535, 1234, 5678, 9999]);
+    expect(callbacks).toEqual([]);
+    const ack = Buffer.from([0, 0, 0, 4, 1, 0, 0, 0, 0]);
+    const closed = once(req, "close");
+    remote.write(Buffer.concat([
+      Buffer.from([0, 0, 0, 4, 0, 0, 0, 0, 0]), ack, ack, ack,
+      Buffer.from([0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88]), // 200, END_STREAM
+    ]));
+    await closed;
+    // The final update remains unacknowledged. It cannot keep the
+    // session open indefinitely or produce a successful callback.
+    expect(callbacks).toEqual([1234, 5678]);
+    expect(client.pendingSettingsAck).toBe(true);
+
+    const done = once(client, "close");
+    client.close();
+    expect(client.socket).toBe(socket);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(client.socket).toBeUndefined();
+    const unbound = { code: "ERR_HTTP2_SOCKET_UNBOUND" };
+    assert.throws(() => socket.bytesRead, unbound);
+    assert.throws(() => Reflect.set(socket, "test", true), unbound);
+    assert.throws(() => socket instanceof net.Socket, unbound);
+    await eof;
+    remote.end();
+    await done;
+    expect(callbacks).toEqual([1234, 5678]);
+  } finally {
+    peer?.destroy();
+    client.destroy();
+    server.close();
   }
 });
 

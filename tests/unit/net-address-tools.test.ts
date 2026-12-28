@@ -54,6 +54,7 @@ describe("net.BlockList", () => {
   it("checks live rules on each resolved endpoint and falls back to an allowed address", async () => {
     const rules = new net.BlockList();
     const socket = new net.Socket({ blockList: rules });
+    expect(Object.getOwnPropertyDescriptor(socket, "blockList")?.value).toBe(rules);
     const server = net.createServer((peer) => peer.end());
     const attempts: string[] = [];
     const errors: string[] = [];

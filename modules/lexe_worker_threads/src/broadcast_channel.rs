@@ -13,7 +13,6 @@ use lexe_exceptions::{DOMException, DOMExceptionName};
 use lexe_utils::clone_wire::{deserialize, serialize, CloneWirePayload};
 use lexe_utils::event_loop::{self, wait_until_io_unref, EventLoopRef};
 use rquickjs::{
-    atom::PredefinedAtom,
     class::{Trace, Tracer},
     function::Opt,
     prelude::This,
@@ -128,15 +127,9 @@ impl<'js> BroadcastChannel<'js> {
     }
 
     pub fn install_prototype(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<()> {
-        Self::add_event_target_prototype(ctx)?;
-
-        if let Some(proto) = Class::<Self>::prototype(ctx)? {
-            if let Some(et_proto) = globals
-                .get::<_, Option<Object>>("EventTarget")?
-                .and_then(|ctor| ctor.get::<_, Option<Object>>("prototype").ok().flatten())
-            {
-                let _ = proto.set_prototype(Some(&et_proto));
-            }
+        let proto = Self::inherit_event_target(ctx, &globals.get("BroadcastChannel")?)?;
+        for name in ["name", "close", "postMessage"] {
+            proto.prop(name, lexe_utils::class::Enumerable)?;
         }
         let setup: Function = ctx.eval(r#"((proto, state) => {
             function check(self) {
@@ -267,7 +260,7 @@ impl<'js> BroadcastChannel<'js> {
         self.name.clone()
     }
 
-    #[qjs(get, rename = "onmessage")]
+    #[qjs(get, enumerable, configurable, rename = "onmessage")]
     pub fn get_onmessage(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         match &self.on_message {
             Some(f) => Ok(f.clone().into_value()),
@@ -319,7 +312,7 @@ impl<'js> BroadcastChannel<'js> {
         Ok(())
     }
 
-    #[qjs(get, rename = "onmessageerror")]
+    #[qjs(get, enumerable, configurable, rename = "onmessageerror")]
     pub fn get_onmessageerror(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         match &self.on_message_error {
             Some(f) => Ok(f.clone().into_value()),
@@ -416,10 +409,5 @@ impl<'js> BroadcastChannel<'js> {
     pub fn unref(this: This<Class<'js, Self>>) -> Class<'js, Self> {
         this.0.borrow().loop_ref.unreference();
         this.0
-    }
-
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
-        stringify!(BroadcastChannel)
     }
 }

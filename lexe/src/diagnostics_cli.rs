@@ -1,5 +1,5 @@
 //! Memory-only startup options. Embedded applications receive their arguments intact.
-use rquickjs::{Ctx, Object, Result};
+use rquickjs::{function::This, Ctx, Function, Object, Result};
 use std::{env, sync::OnceLock};
 
 #[derive(Default)]
@@ -99,14 +99,28 @@ pub fn arguments(raw: Vec<String>, embedded: bool) -> std::result::Result<Vec<St
         .map_err(|_| "diagnostic options already initialized")?;
     Ok(output)
 }
-pub fn snapshot_signal() -> bool {
-    OPTIONS.get().is_some_and(|o| o.signal)
+// The threshold is computed from the per-isolate allocator limit.
+pub fn configure_near_limit(ctx: &Ctx<'_>) {
+    if let Some(count) = lexe_process::exec_option("--heapsnapshot-near-heap-limit")
+        .and_then(|n| n.parse::<u32>().ok())
+    {
+        lexe_core::modules::v8::heap::set_near_limit(ctx.clone(), count);
+    }
 }
 
 pub fn initialize(ctx: &Ctx<'_>) -> Result<()> {
+    configure_near_limit(ctx);
     let Some(options) = OPTIONS.get() else {
         return Ok(());
     };
+    if options.signal {
+        let process: Object = ctx.globals().get("process")?;
+        let on: Function = process.get("on")?;
+        let listener = Function::new(ctx.clone(), |ctx: Ctx| snapshot(&ctx))?;
+        on.call::<_, ()>((This(process), "SIGUSR2", listener))?;
+        #[cfg(unix)]
+        lexe_process::route_self_signal(libc::SIGUSR2, crate::signal_bridge::queue_snapshot_signal);
+    }
     if !options.sampling {
         return Ok(());
     }
@@ -141,7 +155,7 @@ pub fn initialize(ctx: &Ctx<'_>) -> Result<()> {
     setup.call((config,))
 }
 
-pub fn snapshot(ctx: &Ctx<'_>) {
+fn snapshot(ctx: &Ctx<'_>) {
     let directory = OPTIONS
         .get()
         .and_then(|o| o.directory.as_deref())

@@ -279,6 +279,31 @@ it("distinguishes missing files, cached syntax errors and completed ES modules",
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+it("caches stripped types and required ESM without reusing stale code or wrapper positions", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-compile-strip-"));
+  try {
+    const main = path.join(root, "main.cts");
+    const dep = path.join(root, "dep.mjs");
+    fs.writeFileSync(main, 'require("./dep.mjs"); const n: number = 1; console.log(n);');
+    fs.writeFileSync(dep, 'console.log("first"); export {};');
+    const run = () => spawnCapture(process.execPath, ["--trace-require-module=all", "--trace-warnings", main], {
+      env: { ...process.env, NODE_COMPILE_CACHE: path.join(root, "cache"), NODE_DEBUG_NATIVE: "COMPILE_CACHE" },
+    });
+    const cold = await run();
+    expect(cold.stdout).toBe("first\n1\n");
+    expect(cold.stderr).toContain("saving transpilation cache for StrippedTypeScript");
+    const warm = await run();
+    expect(warm.stdout).toBe(cold.stdout);
+    expect(warm.stderr).toContain("retrieving transpile cache for StrippedTypeScript");
+    expect(warm.stderr).toContain("skip persisting ESM");
+    expect(warm.stderr).toContain("main.cts:1:1");
+    fs.writeFileSync(dep, 'console.log("other"); export {};');
+    expect((await run()).stdout).toBe("other\n1\n");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("maps transformed TypeScript call sites while retaining the generated coordinates", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-ts-maps-"));
   try {

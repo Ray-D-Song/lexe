@@ -31,6 +31,7 @@ it("exports node:test surface", () => {
   expect(typeof beforeEach).toBe("function");
   expect(typeof afterEach).toBe("function");
   expect(nodeTest).toBe(test);
+  expect(Object.hasOwn(nodeTest, "TestContext")).toBe(false);
   expect(isBuiltin("test")).toBe(false);
   expect(isBuiltin("node:test")).toBe(true);
   expect([test.skip, test.only, test.todo]).toEqual([skip, only, todo]);
@@ -368,7 +369,7 @@ it("runs isolated files in parallel, bounds suite concurrency and orders file re
       require("node:test").test("other file", () => require("node:fs").writeFileSync("marker", "ready"));
     `);
     const result = spawnSync(process.execPath, [
-      "--test", "--test-concurrency", "2", "--test-timeout=5000", "first.cjs", "second.cjs",
+      "--test", "--test-reporter=tap", "--test-concurrency", "2", "--test-timeout=5000", "first.cjs", "second.cjs",
     ], { cwd: dir, timeout: 7000, encoding: "utf8" });
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.match(result.stdout, /queued visitor[\s\S]*other file[\s\S]*# pass 4/);
@@ -385,4 +386,70 @@ it("counts each aborted file without executing queued files", async () => {
   }).toArray();
   const failures = events.filter(event => event.type === "test:fail");
   expect(failures.map(event => event.data.details.error.failureType)).toEqual(["testAborted", "testAborted"]);
+});
+
+it("runs shared preloads in the root suite and filters a sorted CLI shard", () => {
+  const fs = require("node:fs");
+  const { join } = require("node:path");
+  const { spawnSync } = require("node:child_process");
+  const dir = fs.mkdtempSync(join(require("node:os").tmpdir(), "lexe-test-files-"));
+  try {
+    fs.writeFileSync(join(dir, "setup.cjs"), `
+      const { before, after } = require("node:test");
+      before(() => { globalThis.ready = true; });
+      after(() => { console.log("cleanup"); });
+    `);
+    for (const name of ["c", "a", "b"]) {
+      fs.writeFileSync(join(dir, name + ".test.cjs"), `
+        const { suite, test } = require("node:test");
+        suite("suite-${name}", () => {
+          test("include", t => t.assert.ok(globalThis.ready));
+          test("exclude", () => { throw Error("unexpected"); });
+        });
+      `);
+    }
+    const result = spawnSync(process.execPath, [
+      "--test", "--require", "./setup.cjs", "--test-isolation=none",
+      "--test-shard=1/2", "--test-skip-pattern=/exclude/", "*.test.cjs",
+    ], { cwd: dir, timeout: 5000, encoding: "utf8" });
+    assert.strictEqual(result.status, 0, result.stderr + result.stdout);
+    assert.match(result.stdout, /cleanup[\s\S]*▶ suite-a[\s\S]*▶ suite-c[\s\S]*pass 2/);
+    assert.doesNotMatch(result.stdout, /suite-b|exclude/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("distinguishes deadline cancellation, todo and late failed assertions in standalone tests", () => {
+  const { spawnSync } = require("node:child_process");
+  const child = spawnSync(process.execPath, ["-e", `
+    const test = require("node:test");
+    let signal;
+    test("pending", { timeout: 15 }, t => {
+      signal = t.signal;
+      return new Promise(() => {});
+    }).finally(() => test("resumed", t => t.assert.ok(signal.aborted)));
+    test("todo", { todo: "" }, () => { throw Error("expected"); });
+    test("planned", t => {
+      t.plan(1, { wait: 1000 });
+      setImmediate(() => t.assert.fail("planned failure"));
+    });
+  `], { timeout: 5000, encoding: "utf8" });
+  assert.strictEqual(child.status, 1, child.stderr + child.stdout);
+  assert.match(child.stdout, /tests 4[\s\S]*pass 1[\s\S]*fail 1[\s\S]*cancelled 1[\s\S]*todo 1/);
+  assert.match(child.stdout, /planned failure/);
+});
+
+it("lcov accepts object mode coverage events through a Transform", async () => {
+  const reporters = require("node:test/reporters");
+  const output = new reporters.lcov();
+  output.end({
+    type: "test:coverage",
+    data: { summary: { files: [{
+      path: "sample.js", lines: [{ line: 2, count: 3 }], totalLineCount: 1, coveredLineCount: 1,
+    }] } },
+  });
+  let record = "";
+  for await (const chunk of output) record += chunk;
+  expect(record).toContain("SF:sample.js\nDA:2,3\nLF:1\nLH:1\nend_of_record");
 });

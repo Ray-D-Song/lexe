@@ -110,17 +110,27 @@ impl WorkerError {
             "TypeError" => BasePrimordials::get(ctx)?.constructor_type_error.clone(),
             "RangeError" => BasePrimordials::get(ctx)?.constructor_range_error.clone(),
             "SyntaxError" | "ReferenceError" | "EvalError" | "URIError" => {
-                ctx.globals().get(self.name)?
+                ctx.globals().get(self.name.as_str())?
             },
             _ => BasePrimordials::get(ctx)?.constructor_error.clone(),
         };
         let error: rquickjs::Object = ctor.construct((self.message,))?;
+        // The exception may be an Error with a custom name, e.g. a
+        // DeprecationWarning promoted to an exception in a worker.
+        if !self.name.is_empty()
+            && error.get::<_, String>("name").ok().as_deref() != Some(&self.name)
+        {
+            error.prop("name", Property::from(self.name).writable().configurable())?;
+        }
         if let Some(code) = self.code {
             error.set("code", code)?;
         }
-        if let Some(stack) = self.stack {
-            error.prop("stack", Property::from(stack).writable().configurable())?;
-        }
+        // Never substitute a parent-thread stack if the worker getter threw.
+        let stack = match self.stack {
+            Some(stack) => stack.into_js(ctx)?,
+            None => Value::new_undefined(ctx.clone()),
+        };
+        error.prop("stack", Property::from(stack).writable().configurable())?;
         Ok(error)
     }
 }

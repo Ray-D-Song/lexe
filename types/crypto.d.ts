@@ -17,6 +17,58 @@
 declare module "crypto" {
   import { Buffer } from "buffer";
   type BinaryLike = string | QuickJS.ArrayBufferView;
+  class KeyObject {
+    private constructor();
+    readonly type: "public" | "private" | "secret";
+    readonly asymmetricKeyType?: string;
+    readonly asymmetricKeyDetails?: Record<string, unknown>;
+    readonly symmetricKeySize?: number;
+    equals(otherKeyObject: KeyObject): boolean;
+    export(options: { type: string; format: "pem" }): string;
+    export(options?: { type?: string; format: "der" }): Buffer;
+  }
+  function createPrivateKey(key: BinaryLike | { key: BinaryLike; type?: string; format?: "der" | "pem" }): KeyObject;
+  function createPublicKey(key: BinaryLike | KeyObject | { key: BinaryLike; type?: string; format?: "der" | "pem" }): KeyObject;
+  /** The provider is selected at build time. Switching engines throws. */
+  function setEngine(id: string, flags?: number): never;
+
+  interface X509CheckOptions {
+    subject?: "default" | "always" | "never";
+    wildcards?: boolean;
+    partialWildcards?: boolean;
+    multiLabelWildcards?: boolean;
+    singleLabelSubdomains?: boolean;
+  }
+  class X509Certificate {
+    constructor(buffer: BinaryLike);
+    readonly ca: boolean;
+    readonly fingerprint: string;
+    readonly fingerprint256: string;
+    readonly fingerprint512: string;
+    readonly infoAccess: string | undefined;
+    readonly issuer: string;
+    readonly issuerCertificate: X509Certificate | undefined;
+    readonly keyUsage: string[] | undefined;
+    readonly publicKey: KeyObject;
+    readonly raw: Buffer;
+    readonly serialNumber: string;
+    readonly subject: string;
+    readonly subjectAltName: string | undefined;
+    readonly validFrom: string;
+    readonly validFromDate: Date;
+    readonly validTo: string;
+    readonly validToDate: Date;
+    checkEmail(email: string, options?: X509CheckOptions): string | undefined;
+    checkHost(name: string, options?: X509CheckOptions): string | undefined;
+    checkIP(ip: string, options?: X509CheckOptions): string | undefined;
+    checkIssued(otherCert: X509Certificate): boolean;
+    checkPrivateKey(privateKey: KeyObject): boolean;
+    verify(publicKey: KeyObject): boolean;
+    toLegacyObject(): Record<string, unknown>;
+    toJSON(): string;
+    toString(): string;
+  }
+
   type BinaryToTextEncoding = "base64" | "hex";
   type CharacterEncoding = "utf8" | "utf-8" | "utf16le" | "utf-16le" | "latin1";
   type LegacyCharacterEncoding = "ascii";
@@ -902,6 +954,11 @@ declare module "crypto" {
    * Its top-level `subtle` aliases `webcrypto.subtle`.
    */
   interface NodeCryptoModule {
+    X509Certificate: typeof X509Certificate;
+    KeyObject: typeof KeyObject;
+    createPrivateKey: typeof createPrivateKey;
+    createPublicKey: typeof createPublicKey;
+    setEngine: typeof setEngine;
     createHash: typeof createHash;
     createHmac: typeof createHmac;
     publicEncrypt: typeof publicEncrypt;
@@ -922,6 +979,12 @@ declare module "crypto" {
   const crypto: RuntimeCryptoGlobal;
 
   const _default: NodeCryptoModule;
+  export {
+    crypto, webcrypto, subtle, Hash, Hmac, constants, createHash, createHmac, publicEncrypt,
+    randomBytes, randomInt, randomUUID, randomFillSync, randomFill, getRandomValues,
+    KeyObject, createPrivateKey, createPublicKey, X509Certificate, setEngine,
+    BinaryLike, BinaryToTextEncoding, Encoding, RsaPublicKey, UUID, X509CheckOptions,
+  };
   export default _default;
 }
 

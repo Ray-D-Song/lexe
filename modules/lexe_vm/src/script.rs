@@ -211,6 +211,11 @@ impl<'js> VmScriptNative<'js> {
     ) -> Result<Value<'js>> {
         let (timeout_ms, break_on_sigint, display) =
             parse_run_options(caller_ctx, run_options.as_ref())?;
+        let _trace = lexe_utils::trace_events::Span::begin(
+            "node,node.vm,node.vm.script",
+            "RunInContext",
+            || lexe_utils::trace_events::json!({}),
+        );
         let binding = import_binding(caller_ctx, self.import_spec(referencing), true)?;
         let interrupt_guard = InterruptGuard::enter(caller_ctx, timeout_ms, break_on_sigint);
 
@@ -444,6 +449,11 @@ fn compile_script_native<'js>(
     if !code.is_string() {
         return Err(throw_invalid_arg_type(ctx, "code", "of type string", &code));
     }
+    let _trace = lexe_utils::trace_events::Span::begin(
+        "node,node.vm,node.vm.script",
+        "ContextifyScript::New",
+        || lexe_utils::trace_events::json!({}),
+    );
     let code_cstr = JsCString::from_value(ctx, &code)?;
     let opts = parse_script_options(ctx, options)?;
     let _ = validated_cstring(ctx, "options.filename", &opts.filename)?;
@@ -639,6 +649,9 @@ pub fn install_script_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 }
                 return this[kNative].createCachedData();
             };
+            for (const name of ["runInContext", "runInNewContext", "runInThisContext"]) {
+                Object.defineProperty(Script.prototype, name, { enumerable: false });
+            }
             function createScript(code, options) {
                 return new Script(code, options);
             }

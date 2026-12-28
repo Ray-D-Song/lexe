@@ -163,7 +163,7 @@ impl WasmMemory {
         })
     }
 
-    #[qjs(get)]
+    #[qjs(get, configurable, enumerable)]
     pub fn buffer<'js>(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         let realm = require_same_realm(&ctx, self.realm_id)?;
         let mem = self.handle.borrow().clone();
@@ -176,8 +176,8 @@ impl WasmMemory {
         grow(&ctx, &realm.state, &mut mem, u64::from(delta))
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
+    #[qjs(prop, configurable, rename = PredefinedAtom::SymbolToStringTag)]
+    pub fn to_string_tag() -> &'static str {
         "WebAssembly.Memory"
     }
 }

@@ -23,6 +23,10 @@ const SYSCALL: &str = "realpath";
 pub(crate) struct RealpathOptions(Option<String>);
 
 impl RealpathOptions {
+    pub(crate) fn is_buffer(&self) -> bool {
+        self.0.as_deref() == Some("buffer")
+    }
+
     pub(crate) fn new(ctx: &Ctx<'_>, label: Option<String>) -> Result<Self> {
         if let Some(enc) = &label {
             if !enc.is_empty() && enc != "buffer" && NodeEncoding::parse(enc).is_none() {
@@ -271,6 +275,7 @@ fn finish_canonicalize<const NATIVE: bool>(
 }
 
 async fn do_canonicalize_async<const NATIVE: bool>(path: &str) -> io::Result<String> {
+    let _event = crate::trace::request("realpath");
     finish_canonicalize::<NATIVE>(path, tokio_fs::canonicalize(path).await)
 }
 
@@ -280,6 +285,7 @@ pub fn realpath_sync<'js, const NATIVE: bool>(
     path: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
+    let _event = crate::trace::sync("fs.sync.realpath");
     let options = parse_options(&ctx, options.0)?;
     let path = path_from_value(&ctx, path)?;
     match finish_canonicalize::<NATIVE>(&path, std::fs::canonicalize(&path)) {

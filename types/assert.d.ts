@@ -3,37 +3,48 @@
  */
 declare module "assert" {
   /**
-   * An alias of {@link ok}.
+   * An alias of {@link assert.ok}.
    * @param value The input that is checked for being truthy.
    */
   function assert(value: unknown, message?: string | Error): asserts value;
-  /**
-   * Tests if `value` is truthy.
-   *
-   * If `value` is not truthy, an `AssertionError` is thrown with a `message` property set equal to the value of the `message` parameter. If the `message` parameter is `undefined`, a default
-   * error message is assigned. If the `message` parameter is an instance of an `Error` then it will be thrown instead of the `AssertionError`.
-   * If no arguments are passed in at all `message` will be set to the string:`` 'No value argument passed to `assert.ok()`' ``.
-   *
-   * ```js
-   * import * as assert from 'assert';
-   *
-   * assert.ok(true);
-   * // OK
-   * assert.ok(1);
-   * // OK
-   *
-   * assert.ok();
-   * // TypeError: Error calling function with 0 argument(s) while 1 where expected
-   *
-   * assert.ok(false, 'it\'s false');
-   * // AssertionError: it's false
-   *
-   * assert.ok(false);
-   * // AssertionError: The expression was evaluated to a falsy value
-   *
-   * assert.ok(0);
-   * // AssertionError: The expression was evaluated to a falsy value
-   * ```
-   */
-  function ok(value: unknown, message?: string | Error): asserts value;
+  namespace assert {
+    type Message = string | Error;
+    type ExpectedError = RegExp | object | ((err: unknown) => boolean);
+    type AsyncBlock = Promise<unknown> | (() => Promise<unknown>);
+    function ok(value: unknown, message?: Message): asserts value;
+    function ifError(error: unknown): asserts error is null | undefined;
+    function fail(message?: Message): never;
+    function equal(actual: unknown, expected: unknown, message?: Message): void;
+    function notEqual(actual: unknown, expected: unknown, message?: Message): void;
+    function strictEqual<T>(actual: unknown, expected: T, message?: Message): asserts actual is T;
+    function notStrictEqual(actual: unknown, expected: unknown, message?: Message): void;
+    function deepEqual(actual: unknown, expected: unknown, message?: Message): void;
+    function notDeepEqual(actual: unknown, expected: unknown, message?: Message): void;
+    function deepStrictEqual<T>(actual: unknown, expected: T, message?: Message): asserts actual is T;
+    function notDeepStrictEqual(actual: unknown, expected: unknown, message?: Message): void;
+    function partialDeepStrictEqual(actual: unknown, expected: unknown, message?: Message): void;
+    function throws(fn: () => unknown, expected?: ExpectedError | string, message?: Message): void;
+    function doesNotThrow(fn: () => unknown, expected?: ExpectedError | string, message?: Message): void;
+    function rejects(block: AsyncBlock, expected?: ExpectedError | string, message?: Message): Promise<void>;
+    function doesNotReject(block: AsyncBlock, expected?: ExpectedError | string, message?: Message): Promise<void>;
+    function match(value: string, pattern: RegExp, message?: Message): void;
+    function doesNotMatch(value: string, pattern: RegExp, message?: Message): void;
+    const strict: typeof assert;
+  }
+  export = assert;
+}
+
+declare module "node:assert" {
+  import assert = require("assert");
+  export = assert;
+}
+
+declare module "assert/strict" {
+  import assert = require("assert");
+  export = assert.strict;
+}
+
+declare module "node:assert/strict" {
+  import assert = require("assert/strict");
+  export = assert;
 }

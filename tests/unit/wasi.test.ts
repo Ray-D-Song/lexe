@@ -65,6 +65,10 @@ describe("node:wasi", () => {
     expect(keys).toContain("path_open");
     const imp = wasi.getImportObject();
     expect(imp.wasi_snapshot_preview1).toBe(wasi.wasiImport);
+    const replacement = { ...wasi.wasiImport };
+    expect(Object.hasOwn(wasi, "wasiImport")).toBe(true);
+    Object.assign(wasi, { wasiImport: replacement });
+    expect(wasi.getImportObject().wasi_snapshot_preview1).toBe(replacement);
   });
 
   it("runs a WASI command module with args and returnOnExit", () => {

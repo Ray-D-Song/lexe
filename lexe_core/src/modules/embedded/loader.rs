@@ -142,10 +142,14 @@ impl EmbeddedLoader {
         if let Some(bytes) = BYTECODE_CACHE.get(cache_name) {
             trace!("Loading embedded module: {}\n", cache_name);
 
-            return Ok((
-                Self::load_bytecode_module(ctx, bytes)?,
-                Some(cache_name.into()),
-            ));
+            // RegExp statics are observable per realm. The regular
+            // expressions in the bundled runtime must not affect them.
+            // Mark only this in-memory module, never user bytecode.
+            let raw = ctx.as_raw().as_ptr();
+            let previous = unsafe { rquickjs::qjs::JS_SetLoadingBuiltin(raw, true) };
+            let loaded = Self::load_bytecode_module(ctx.clone(), bytes);
+            unsafe { rquickjs::qjs::JS_SetLoadingBuiltin(raw, previous) };
+            return Ok((loaded?, Some(cache_name.into())));
         }
 
         if path.starts_with("file:")

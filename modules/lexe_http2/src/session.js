@@ -1,6 +1,8 @@
 (function (http2, client, server, { pack, unpack, invalid, fail }, { invalidType, outOfRange }) {
   const init = Symbol.for("lexe.http2.session");
   const control = Symbol("session control");
+  const detach = Symbol.for("lexe.http2.detach");
+  const active = Symbol.for("lexe.http2.active");
   const clock = () => globalThis.performance?.now?.() ?? Date.now();
   const defaults = {
     ...http2.getDefaultSettings(),
@@ -50,8 +52,9 @@
   function bindSocket(session, socket, synthetic) {
     if (bound.has(socket)) fail(Error, "ERR_HTTP2_SOCKET_BOUND", "The socket is already bound to an Http2Session");
     bound.add(socket);
+    let attached = true;
     const transport = () => {
-      if (!socket) fail(Error, "ERR_HTTP2_SOCKET_UNBOUND", "The socket has been disconnected from the Http2Session");
+      if (!attached) fail(Error, "ERR_HTTP2_SOCKET_UNBOUND", "The socket has been disconnected from the Http2Session");
       return socket;
     };
     const owner = (key) => {
@@ -103,7 +106,7 @@
         },
       }
     );
-    Object.defineProperty(session, "socket", { get: () => socket && proxy, configurable: true });
+    Object.defineProperty(session, "socket", { get: () => attached ? proxy : undefined, configurable: true });
     // A handed-off net.Socket can still be destroyed via its prototype.
     // Its original close must stop h2 and release active file transfers.
     const detached = () => {
@@ -113,12 +116,21 @@
     };
     const track = !synthetic && socket._handle && typeof socket.once === "function";
     if (track) socket.once("close", detached);
+    // Retire the public proxy on idle client close. Keep the real socket
+    // bound until h2 has finished writing and draining peer control frames.
+    if (!session[control].isServer) {
+      session[detach] = () => {
+        if (!session[control].connected || !session.closed || session[active]?.size) return;
+        session[detach] = undefined;
+        setImmediate(() => { attached = false; });
+      };
+    }
     session.once("close", () => {
-      const transport = socket;
-      if (track) transport.removeListener("close", detached);
+      attached = false;
+      if (track) socket.removeListener("close", detached);
+      bound.delete(socket);
+      if (!synthetic && !socket.destroyed) socket.destroy?.();
       socket = undefined;
-      bound.delete(transport);
-      if (!synthetic && !transport.destroyed) transport.destroy?.();
     });
   }
 
@@ -199,7 +211,6 @@
         const item = pending.shift();
         if (!item) return;
         info.local = merge(info.local, unpack(item.data));
-        if (pending.length) send("settings", pending[0].data);
         item.callback?.(null, info.local, clock() - item.start);
         this.emit("localSettings", info.local);
       } else if (type === "ping") {
@@ -289,7 +300,7 @@
       id = originOrStream;
       if (!Number.isInteger(id) || id < 1 || id > 0xffffffff)
         throw outOfRange("originOrStream", "> 0 && < 4294967296", id);
-      if (!this[Symbol.for("lexe.http2.active")]?.has(id)) return;
+      if (!this[active]?.has(id)) return;
     } else {
       origin = originName(originOrStream, true);
     }
@@ -344,7 +355,8 @@
       });
       return this.destroy(error);
     }
-    if (info.pending.push({ data, callback, start: clock() }) === 1) info.send("settings", data);
+    info.pending.push({ data, callback, start: clock() });
+    info.send("settings", data);
   }
 
   function ping(payload, callback) {
@@ -376,6 +388,13 @@
     info.send("ping", data);
     return true;
   }
+
+  const close = client.close;
+  client.close = function (callback) {
+    const result = Reflect.apply(close, this, arguments);
+    this[detach]?.();
+    return result;
+  };
 
   for (const proto of [client, server]) {
     proto[Symbol.for("nodejs.rejection")] = function (error, event, stream) {
@@ -426,7 +445,7 @@
       bufferSize: {
         get() {
           let size = 0;
-          const streams = this[Symbol.for("lexe.http2.active")];
+          const streams = this[active];
           if (streams) for (const stream of streams.values()) size += stream.bufferSize;
           return size;
         },

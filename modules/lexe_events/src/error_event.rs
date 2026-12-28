@@ -12,10 +12,7 @@ use lexe_utils::object::ObjectExt;
 #[rquickjs::class]
 #[derive(JsLifetime)]
 pub struct ErrorEvent<'js> {
-    event_type: String,
-    bubbles: bool,
-    cancelable: bool,
-    composed: bool,
+    pub(super) event: super::Event,
     message: String,
     filename: String,
     lineno: u32,
@@ -37,9 +34,7 @@ impl<'js> ErrorEvent<'js> {
         event_type: Coerced<String>,
         options: Opt<Value<'js>>,
     ) -> Result<Self> {
-        let mut bubbles = false;
-        let mut cancelable = false;
-        let mut composed = false;
+        let mut event = super::Event::from_type(event_type.0);
         let mut message = String::new();
         let mut filename = String::new();
         let mut lineno = 0_u32;
@@ -54,15 +49,7 @@ impl<'js> ErrorEvent<'js> {
                         "Failed to construct 'ErrorEvent': parameter 2 is not of type 'Object'.",
                     ));
                 }
-                if let Some(opt) = options.get_optional("bubbles")? {
-                    bubbles = opt;
-                }
-                if let Some(opt) = options.get_optional("cancelable")? {
-                    cancelable = opt;
-                }
-                if let Some(opt) = options.get_optional("composed")? {
-                    composed = opt;
-                }
+                event.read_options(&options)?;
                 if let Some(opt) = options.get_optional::<_, Coerced<String>>("message")? {
                     message = opt.0;
                 }
@@ -82,10 +69,7 @@ impl<'js> ErrorEvent<'js> {
         }
 
         Ok(Self {
-            event_type: event_type.0,
-            bubbles,
-            cancelable,
-            composed,
+            event,
             message,
             filename,
             lineno,
@@ -94,53 +78,33 @@ impl<'js> ErrorEvent<'js> {
         })
     }
 
-    #[qjs(get)]
-    pub fn bubbles(&self) -> bool {
-        self.bubbles
-    }
-
-    #[qjs(get)]
-    pub fn cancelable(&self) -> bool {
-        self.cancelable
-    }
-
-    #[qjs(get)]
-    pub fn composed(&self) -> bool {
-        self.composed
-    }
-
-    #[qjs(get, rename = "type")]
-    pub fn event_type(&self) -> String {
-        self.event_type.clone()
-    }
-
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn message(&self) -> String {
         self.message.clone()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn filename(&self) -> String {
         self.filename.clone()
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn lineno(&self) -> u32 {
         self.lineno
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn colno(&self) -> u32 {
         self.colno
     }
 
-    #[qjs(get)]
+    #[qjs(get, enumerable, configurable)]
     pub fn error(&self) -> Value<'js> {
         self.error.clone()
     }
 
-    #[qjs(get, rename = PredefinedAtom::SymbolToStringTag)]
-    pub fn to_string_tag(&self) -> &'static str {
+    #[qjs(prop, configurable, rename = PredefinedAtom::SymbolToStringTag)]
+    pub fn to_string_tag() -> &'static str {
         stringify!(ErrorEvent)
     }
 }

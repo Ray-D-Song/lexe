@@ -49,7 +49,8 @@ declare global {
   /**
    * A [`Blob`](https://developer.mozilla.org/en-US/docs/Web/API/Blob) encapsulates immutable, raw data.
    */
-  class Blob {
+  var Blob: {
+    prototype: Blob;
     /**
      * Creates a new `Blob` object containing a concatenation of the given sources.
      *
@@ -58,7 +59,9 @@ declare global {
      *
      * String sources are also copied into the `Blob`.
      */
-    constructor(parts: Array<ArrayBuffer | string | Blob>, opts?: BlobOpts);
+    new (parts?: Array<ArrayBuffer | QuickJS.ArrayBufferView | string | Blob>, opts?: BlobOpts): Blob;
+  };
+  interface Blob {
     /**
      * The total size of the `Blob` in bytes.
      */
@@ -98,15 +101,18 @@ declare global {
     lastModified?: number;
   }
 
-  class File extends Blob {
+  var File: {
+    prototype: File;
     /**
      * Returns a newly constructed File.
      */
-    constructor(
-      data: Array<ArrayBuffer | string | Blob>,
+    new (
+      data: Array<ArrayBuffer | QuickJS.ArrayBufferView | string | Blob>,
       fileName: string,
       opts?: FileOpts
-    );
+    ): File;
+  };
+  interface File extends Blob {
     /**
      * Name of the file referenced by the File object.
      */
@@ -240,6 +246,8 @@ declare global {
      * Contains the duplex mode of the request.
      */
     readonly duplex: "half";
+    readonly isHistoryNavigation: boolean;
+    readonly isReloadNavigation: boolean;
     /**
      * The {@link Agent} associated with the request.
      */

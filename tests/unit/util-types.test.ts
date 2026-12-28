@@ -270,12 +270,10 @@ it("inspect exposes colors, styles and defaultOptions", () => {
   expect(util.inspect.defaultOptions.colors).toBe(false);
 });
 
-it("console.log still lays objects out over multiple lines", () => {
-  // The compact form above is `inspect`'s; console output keeps the expanded
-  // layout it had before.
-  const text = util.format("%o", { a: 1, b: 2 });
-  expect(text).toContain("\n");
-  expect(text).not.toContain("\r");
+it("formats small objects on one line unless the caller explicitly requests expansion", () => {
+  const object = { a: 1, b: 2 };
+  expect(util.format("%o", object)).toBe("{ a: 1, b: 2 }");
+  expect(util.formatWithOptions({ compact: false }, "%o", object)).toBe("{\n  a: 1,\n  b: 2\n}");
 });
 
 describe("util.types native, module namespace, and cross-realm parity", () => {

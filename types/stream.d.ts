@@ -2,8 +2,12 @@ declare module "stream" {
   import { EventEmitter } from "events";
   import { Buffer } from "buffer";
 
+  export class Stream extends EventEmitter {
+    pipe<T extends { write(chunk: any): unknown }>(destination: T, options?: { end?: boolean }): T;
+  }
+
   class ReadableStreamInner
-    extends EventEmitter
+    extends Stream
     implements QuickJS.ReadableStream
   {
     /**
@@ -83,6 +87,17 @@ declare module "stream" {
      * @param size Optional argument to specify how much data to read.
      */
     read(size?: number): Buffer | null;
+    readonly readable: boolean;
+    readonly readableEnded: boolean;
+    readonly readableLength: number;
+    readonly readableHighWaterMark: number;
+    readonly destroyed: boolean;
+    pause(): this;
+    resume(): this;
+    isPaused(): boolean;
+    setEncoding(encoding: string): this;
+    push(chunk: unknown, encoding?: string): boolean;
+    [Symbol.asyncIterator](): AsyncIterableIterator<any>;
 
     /**
      * Destroy the stream. Optionally emit an `'error'` event, and emit a `'close'` event. After this call, the readable
@@ -158,9 +173,11 @@ declare module "stream" {
   }
 
   class WritableStreamInner
-    extends EventEmitter
+    extends Stream
     implements QuickJS.WritableStream
   {
+    readonly destroyed: boolean;
+    destroy(error?: Error): this;
     /**
      * The `writable.write()` method writes some data to the stream, and calls the
      * supplied `callback` once the data has been fully handled. If an error
@@ -198,7 +215,16 @@ declare module "stream" {
         | ArrayBuffer
         | SharedArrayBuffer,
       callback?: (error?: Error | null) => void
-    ): void;
+    ): boolean;
+    write(chunk: string, encoding: string, callback?: (error?: Error | null) => void): boolean;
+    readonly writable: boolean;
+    readonly writableEnded: boolean;
+    readonly writableFinished: boolean;
+    readonly writableLength: number;
+    readonly writableHighWaterMark: number;
+    readonly writableNeedDrain: boolean;
+    cork(): void;
+    uncork(): void;
 
     /**
      * Calling the `writable.end()` method signals that no more data will be written
@@ -206,7 +232,9 @@ declare module "stream" {
      *
      * Calling the {@link write} method after calling {@link end} will raise an error.
      */
-    end(): this;
+    end(callback?: () => void): this;
+    end(chunk?: string | Uint8Array, callback?: () => void): this;
+    end(chunk: string, encoding: string, callback?: () => void): this;
 
     /**
      * Event emitter
@@ -293,7 +321,16 @@ declare module "stream" {
         | ArrayBuffer
         | SharedArrayBuffer,
       callback?: (error?: Error | null) => void
-    ): void;
+    ): boolean;
+    write(chunk: string, encoding: string, callback?: (error?: Error | null) => void): boolean;
+    readonly writable: boolean;
+    readonly writableEnded: boolean;
+    readonly writableFinished: boolean;
+    readonly writableLength: number;
+    readonly writableHighWaterMark: number;
+    readonly writableNeedDrain: boolean;
+    cork(): void;
+    uncork(): void;
 
     /**
      * Calling the `writable.end()` method signals that no more data will be written
@@ -301,7 +338,9 @@ declare module "stream" {
      *
      * Calling the {@link write} method after calling {@link end} will raise an error.
      */
-    end(): this;
+    end(callback?: () => void): this;
+    end(chunk?: string | Uint8Array, callback?: () => void): this;
+    end(chunk: string, encoding: string, callback?: () => void): this;
 
     /**
      * Event emitter
@@ -343,6 +382,23 @@ declare module "stream" {
     removeListener(event: "finish", listener: () => void): this;
   }
 
+  export function duplexPair(options?: {
+    highWaterMark?: number;
+    objectMode?: boolean;
+    allowHalfOpen?: boolean;
+  }): [DefaultDuplexStream, DefaultDuplexStream];
+  export function pipeline<T extends { write(chunk: any): unknown; end(): unknown }>(
+    source: QuickJS.ReadableStream | Iterable<unknown> | AsyncIterable<unknown>,
+    destination: T,
+    callback: (error?: Error | null) => void
+  ): T;
+
+  export type { DefaultReadableStream, DefaultWritableStream, DefaultDuplexStream };
+  export {
+    DefaultReadableStream as Readable, DefaultWritableStream as Writable,
+    DefaultDuplexStream as Duplex,
+  };
+
   global {
     namespace QuickJS {
       interface ReadableStream extends EventEmitter {
@@ -363,4 +419,8 @@ declare module "stream" {
       }
     }
   }
+}
+
+declare module "node:stream" {
+  export * from "stream";
 }

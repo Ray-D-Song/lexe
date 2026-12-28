@@ -8,6 +8,11 @@ const { AsyncResource } = require("node:async_hooks");
 const channel = process.getBuiltinModule("diagnostics_channel")?.channel ?? (() => ({ hasSubscribers: false }));
 const net = require("node:net");
 const { nextTick } = process;
+let debugHttp;
+function logHttp(message) {
+  debugHttp ??= require("node:util").debuglog("http", (log) => { debugHttp = log; });
+  debugHttp(message);
+}
 const { Buffer } = require("node:buffer");
 const empty = Buffer.alloc(0);
 const resource = Symbol("asyncResource");
@@ -203,7 +208,6 @@ function IncomingMessage(socket) {
 }
 inherit(IncomingMessage, Readable);
 Object.defineProperty(IncomingMessage.prototype, "connection", {
-  configurable: true,
   get() {
     return this.socket;
   },
@@ -217,7 +221,6 @@ for (const key of ["headers", "trailers", "headersDistinct", "trailersDistinct"]
   const raw = key.startsWith("headers") ? "rawHeaders" : "rawTrailers";
   const distinct = key.endsWith("Distinct");
   Object.defineProperty(IncomingMessage.prototype, key, {
-    configurable: true,
     enumerable: false,
     get() {
       if (this[store] !== undefined) return this[store];

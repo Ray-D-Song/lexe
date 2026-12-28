@@ -259,7 +259,7 @@ pub fn parse_compile_args(args: &[String]) -> Result<CompileArgs, String> {
 
     let mut paths = Vec::new();
     if let Some(cfg_path) = sea_config {
-        let cfg = load_sea_config(&cfg_path)?;
+        let cfg = load_sea_config(&cfg_path, false)?;
         input = input.or(cfg.main);
         output = output.or(cfg.output);
         paths = cfg.assets;
@@ -303,21 +303,63 @@ fn resolve_sea_existing_path(cfg_dir: &Path, raw: &str) -> PathBuf {
     p
 }
 
-fn load_sea_config(path: &Path) -> Result<ParsedSeaConfig, String> {
-    use simd_json::prelude::{ValueAsObject, ValueAsScalar, ValueTryIntoObject};
-
-    let mut raw = fs::read(path)
-        .map_err(|e| format!("Failed to read SEA config '{}': {e}", path.display()))?;
-    let val = simd_json::to_owned_value(&mut raw)
-        .map_err(|e| format!("Invalid JSON in SEA config '{}': {e}", path.display()))?;
+// Standalone generation has no CLI fallback for main/output. "compile"
+// can instead supply either field as an explicit argument.
+fn load_sea_config(path: &Path, standalone: bool) -> Result<ParsedSeaConfig, String> {
+    let file = path.display();
+    let raw = fs::read(path)
+        .map_err(|e| format!("Cannot read single executable configuration from {file}: {e}"))?;
+    let val: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
+        // Use the same syntax diagnostics as JSON.parse when possible.
+        let detail = rquickjs::Runtime::new()
+            .ok()
+            .and_then(|rt| {
+                let ctx = rquickjs::Context::full(&rt).ok()?;
+                ctx.with(|ctx| {
+                    if ctx.json_parse(raw).is_ok() {
+                        return None;
+                    }
+                    ctx.catch().as_object()?.get::<_, String>("message").ok()
+                })
+            })
+            .unwrap_or_else(|| e.to_string());
+        format!("SyntaxError: {detail}\nCannot parse JSON from {file}")
+    })?;
     let obj = val
-        .try_into_object()
-        .map_err(|_| format!("SEA config '{}' must be a JSON object", path.display()))?;
+        .as_object()
+        .ok_or_else(|| format!("SEA config '{file}' must be a JSON object"))?;
+    for key in ["main", "output"] {
+        if (standalone || obj.contains_key(key))
+            && !obj
+                .get(key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+        {
+            return Err(format!(
+                "\"{key}\" field of {file} is not a non-empty string"
+            ));
+        }
+    }
+    for key in [
+        "disableExperimentalSEAWarning",
+        "useSnapshot",
+        "useCodeCache",
+    ] {
+        if obj.get(key).is_some_and(|v| !v.is_boolean()) {
+            return Err(format!("\"{key}\" field of {file} is not a Boolean"));
+        }
+    }
+    if val["useSnapshot"] == true {
+        return Err("The Lexe SEA format cannot embed V8 startup snapshots".into());
+    }
 
-    let cfg_dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let cfg_dir = if standalone {
+        Path::new(".")
+    } else {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    };
 
     let main_raw = obj.get("main").and_then(|v| v.as_str().map(str::to_string));
     let main_rel_to_cfg = main_raw
@@ -340,19 +382,10 @@ fn load_sea_config(path: &Path) -> Result<ParsedSeaConfig, String> {
 
     let mut assets = Vec::new();
     if let Some(assets_val) = obj.get("assets") {
-        let assets_obj = assets_val.as_object().ok_or_else(|| {
-            format!(
-                "SEA config '{}' \"assets\" must be a JSON object",
-                path.display()
-            )
-        })?;
+        let invalid = || format!("\"assets\" field of {file} is not a map of strings");
+        let assets_obj = assets_val.as_object().ok_or_else(invalid)?;
         for (key, path_val) in assets_obj {
-            let Some(asset_path_raw) = path_val.as_str() else {
-                return Err(format!(
-                    "SEA config '{}' asset '{key}' path must be a string",
-                    path.display()
-                ));
-            };
+            let asset_path_raw = path_val.as_str().ok_or_else(invalid)?;
             assets.push((
                 key.clone(),
                 resolve_sea_existing_path(cfg_dir, asset_path_raw),
@@ -1015,7 +1048,7 @@ pub async fn emit_sea_blob(path: &Path) -> Result<(), ExecError> {
         Ok(())
     };
     check("fs.read", path)?;
-    let cfg = load_sea_config(path)?;
+    let cfg = load_sea_config(path, true)?;
     let main = cfg.main.ok_or("SEA config requires a main script")?;
     let output = PathBuf::from(cfg.output.ok_or("SEA config requires an output file")?);
     check("fs.read", &main)?;
@@ -1023,6 +1056,8 @@ pub async fn emit_sea_blob(path: &Path) -> Result<(), ExecError> {
     for (_, asset) in &cfg.assets {
         check("fs.read", asset)?;
     }
+    let source = fs::read_to_string(&main)
+        .map_err(|e| format!("Cannot read main script {}: {e}", main.display()))?;
     if let Ok(dest) = fs::canonicalize(&output) {
         for input in [path, main.as_path()]
             .into_iter()
@@ -1033,18 +1068,20 @@ pub async fn emit_sea_blob(path: &Path) -> Result<(), ExecError> {
             }
         }
     }
-    let bytes = compile_file_to_bytes(&main).await?;
+    let bytes = lexe_core::compiler::compile_source_to_bytes(&main, source)?;
     let payload = sea_blob(&bytes, &cfg.assets)?;
+    let failed = |e| format!("Cannot write output to {}: {e}", output.display());
     let tmp = output.with_extension(format!("{}.sea.tmp", std::process::id()));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&tmp)?;
+        .open(&tmp)
+        .map_err(failed)?;
     let written = file.write_all(&payload);
     drop(file);
     if let Err(error) = written.and_then(|()| fs::rename(&tmp, &output)) {
         let _ = fs::remove_file(tmp);
-        return Err(error.into());
+        return Err(failed(error).into());
     }
     Ok(())
 }

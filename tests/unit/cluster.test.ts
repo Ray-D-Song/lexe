@@ -26,6 +26,7 @@ describe("node:cluster parity", () => {
     expect(cjs).toBe(legacy);
     expect(cluster).toBe(cjs);
     expect(isPrimary).toBe(true);
+    expect(Object.hasOwn(cjs, "worker")).toBe(false);
     expect(isMaster).toBe(true);
     expect(isWorker).toBe(false);
     expect(SCHED_NONE).toBe(1);
@@ -65,10 +66,10 @@ describe("node:cluster parity", () => {
       fs.writeFileSync(
         workerFile,
         `
-import cluster from "node:cluster";
+import cluster, { worker } from "node:cluster";
 import net from "node:net";
 
-if (!cluster.isWorker || !cluster.worker || "NODE_UNIQUE_ID" in process.env) {
+if (!cluster.isWorker || !worker || worker !== cluster.worker || "fork" in cluster || "NODE_UNIQUE_ID" in process.env) {
   throw new Error("expected worker context");
 }
 

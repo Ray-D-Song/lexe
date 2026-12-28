@@ -4,7 +4,7 @@ pub use self::security::{get_allow_list, get_deny_list, set_allow_list, set_deny
 use self::{form_data::FormData, headers::Headers, request::Request, response::Response};
 use lexe_buffer::Blob;
 use lexe_utils::{
-    class::CustomInspectExtension,
+    class::{enumerable_members, enumerable_members_except, CustomInspectExtension, Enumerable},
     primordials::{BasePrimordials, Primordial},
 };
 use rquickjs::{prelude::Func, Class, Ctx, Result, Value};
@@ -49,6 +49,25 @@ pub fn init(ctx: &Ctx) -> Result<()> {
     Class::<Response>::define(&globals)?;
     Class::<Headers>::define_with_custom_inspect(&globals)?;
     Headers::init_iteration(ctx)?;
+    for name in ["FormData", "Request", "Response", "Headers"] {
+        let ctor: rquickjs::Object = globals.get(name)?;
+        let proto: rquickjs::Object = ctor.get("prototype")?;
+        if name == "Request" {
+            // Agent is a Lexe transport option, outside the Web IDL attributes.
+            enumerable_members_except(&proto, &["agent"])?;
+            proto.prop(
+                "attribute",
+                rquickjs::object::Property::from(rquickjs::Undefined).enumerable(),
+            )?;
+        } else {
+            enumerable_members(&proto)?;
+        }
+        if name == "Response" {
+            for method in ["error", "json", "redirect"] {
+                ctor.prop(method, Enumerable)?;
+            }
+        }
+    }
     globals.prop(
         RESPONSE_BRAND_CHECK_KEY,
         Func::from(has_native_response_brand),
