@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::wire::{Link, SessionIo};
+use crate::wire::{Link, PeerEnd, SessionIo};
 use lexe_buffer::Buffer;
 use lexe_timers::IdleTimeout;
 use lexe_utils::bytes::ObjectBytes;
@@ -69,12 +69,23 @@ impl Limits {
     }
 }
 
+pub(super) struct PendingAccept {
+    initial: bytes::Bytes,
+    link: Rc<Link>,
+}
+
+impl PendingAccept {
+    pub(super) fn rejection(&self) -> Option<Buffer> {
+        self.link.reject_before_handoff(&self.initial).map(Buffer)
+    }
+}
+
 pub(crate) struct Control<'js> {
     pub limits: Limits,
     pub padding: h2::ext::Padding,
     link: Rc<Link>,
     notify: Function<'js>,
-    initial: Vec<u8>,
+    initial: bytes::Bytes,
     updates: Rc<RefCell<VecDeque<Vec<u8>>>>,
     window: u32,
     applied_target: Option<u32>,
@@ -198,7 +209,7 @@ impl<'js> Control<'js> {
             limits: Limits::read(options, &initial, server, &link)?,
             link,
             notify: result.get("notify")?,
-            initial,
+            initial: initial.into(),
             updates,
             window,
             server,
@@ -268,7 +279,7 @@ impl<'js> Control<'js> {
         self.link
             .settings
             .borrow_mut()
-            .push_back(self.initial.clone());
+            .push_back(self.initial.to_vec());
         SessionIo::new(io, self.link.clone(), self.server)
     }
 
@@ -296,8 +307,27 @@ impl<'js> Control<'js> {
         Ok(())
     }
 
+    pub(super) fn pending_accept(&self) -> PendingAccept {
+        PendingAccept {
+            initial: self.initial.clone(),
+            link: self.link.clone(),
+        }
+    }
+
     pub fn connected(&self) -> Result<()> {
         self.notify.call(("connected",))
+    }
+
+    pub fn watch_peer_end(&self) {
+        self.link.peer_end.set(PeerEnd::Watching);
+    }
+
+    pub fn peer_end_pending(&self) -> bool {
+        self.link.peer_end.get() == PeerEnd::Pending
+    }
+
+    pub fn resume_peer_end(&self) {
+        self.link.peer_end.set(PeerEnd::PassThrough);
     }
 
     pub async fn ready(&self) {

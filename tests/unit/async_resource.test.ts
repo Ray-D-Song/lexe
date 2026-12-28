@@ -169,7 +169,7 @@ describe("runInAsyncScope", () => {
 });
 
 describe("hook lifecycle", () => {
-  it("emits init/before/after/destroy for a unique resource type", () => {
+  it("emits init/before/after/destroy for a unique resource type", async () => {
     const type = uniqueType();
     const events: Array<{ kind: string; asyncId?: number; type?: string }> = [];
     let resourceAsyncId = -1;
@@ -222,7 +222,9 @@ describe("hook lifecycle", () => {
 
     const returned = resource.emitDestroy();
     expect(returned).toBe(resource);
-
+    await Promise.resolve();
+    expect(events.map((e) => e.kind)).toEqual(["init", "before", "after"]);
+    await new Promise<void>(resolve => setImmediate(resolve));
     hook.disable();
 
     expect(events.map((e) => e.kind)).toEqual([
@@ -490,6 +492,8 @@ describe("automatic destroy", () => {
       resource.emitDestroy();
     })();
 
+    expect(destroyed).toEqual([]);
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(destroyed).toEqual([asyncId]);
 
     // Give GC a chance to fire a second destroy if the flag failed.
@@ -549,6 +553,7 @@ describe("automatic destroy", () => {
     });
     hook2.enable();
     manual.emitDestroy();
+    await new Promise<void>(resolve => setImmediate(resolve));
     hook2.disable();
     hook.disable();
 

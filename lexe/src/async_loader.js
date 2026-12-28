@@ -45,7 +45,7 @@
       : { format: data.format, importAttributes: data.importAttributes };
     async function dispatch(index, specifier, context) {
       if (index === hooks.length) {
-        if (resolving) return defaultResolve(specifier, context.parentURL);
+        if (resolving) return defaultResolve(specifier, context.parentURL, context.conditions);
         const result = defaultLoad(specifier, context.format);
         // A null CommonJS source delegates to the normal CJS loader. A hook
         // may replace it with code to opt into the ESM require translator.
@@ -105,9 +105,12 @@
           result.source != null &&
           typeof result.source !== "string" &&
           !ArrayBuffer.isView(result.source) &&
-          !(result.source instanceof ArrayBuffer)
+          !(result.source instanceof ArrayBuffer) &&
+          !(typeof SharedArrayBuffer === "function" && result.source instanceof SharedArrayBuffer)
         )
-          fail("ERR_INVALID_RETURN_PROPERTY_VALUE", label + " must return a string or buffer for source");
+          fail("ERR_INVALID_RETURN_PROPERTY_VALUE",
+            'Expected a string, an ArrayBuffer, or a TypedArray to be returned for the "source" from the ' +
+            hook.url + " 'load' function but got type " + typeof result.source + ".");
         if (result.responseURL != null && (typeof result.responseURL !== "string" || !URL.canParse(result.responseURL)))
           fail("ERR_INVALID_RETURN_PROPERTY_VALUE", label + " must return a URL string for responseURL");
       }
@@ -123,6 +126,8 @@
         shortCircuit: true,
       };
     let source = result.source;
+    if (typeof SharedArrayBuffer === "function" && source instanceof SharedArrayBuffer)
+      source = new Uint8Array(source);
     if (ArrayBuffer.isView(source)) source = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
     return { source, format: result.format, responseURL: result.responseURL, shortCircuit: true };
   }

@@ -71,6 +71,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for TransferredWriter<T> {
 pub const DEFAULT_HIGH_WATER_MARK: usize = if cfg!(windows) { 16 * 1024 } else { 64 * 1024 };
 
 pub struct WritableStreamInner<'js> {
+    pub write_resource: Option<lexe_async_hooks::NativeAsyncResource>,
     emitter: EventEmitter<'js>,
     command_tx: UnboundedSender<WriteCommand<'js>>,
     command_rx: Option<UnboundedReceiver<WriteCommand<'js>>>,
@@ -99,6 +100,7 @@ impl<'js> WritableStreamInner<'js> {
         let (destroy_tx, _) = broadcast::channel::<Option<Value<'js>>>(1);
 
         Self {
+            write_resource: None,
             command_tx: tx,
             command_rx: Some(rx),
             emitter,
@@ -655,12 +657,21 @@ where
                                     Some(WriteCommand::End(callback)) => {
                                         // Only the transport shutdown can report an already
                                         // closed peer. Always propagate failed data flushes.
-                                        let result = match writer.flush().await {
-                                            Err(error) => Err(error),
-                                            Ok(()) => match writer.shutdown().await {
-                                                Err(e) if this2.borrow().shutdown_complete(&e) => Ok(()),
-                                                result => result,
-                                            },
+                                        let result = tokio::select! {
+                                            biased;
+                                            // Native end() may still be flushing buffered
+                                            // stdin when the child exits and destroys it.
+                                            error = destroy_rx.recv(), if callback.is_none() => {
+                                                set_destroyed_and_error(&mut is_destroyed, &mut error_value, error);
+                                                break;
+                                            }
+                                            result = async {
+                                                writer.flush().await?;
+                                                match writer.shutdown().await {
+                                                    Err(e) if this2.borrow().shutdown_complete(&e) => Ok(()),
+                                                    result => result,
+                                                }
+                                            } => result,
                                         };
                                         if let Some(callback) = callback {
                                             match result {
@@ -731,6 +742,8 @@ where
 
             if emit_close && !handoff_completed.load(Ordering::SeqCst) {
                 this.borrow_mut().inner_mut().is_closed = true;
+                let resource = this.borrow_mut().inner_mut().write_resource.take();
+                let _scope = resource.map(|r| r.enter(&ctx2, (*this).clone())).transpose()?;
                 Self::emit_close(this,&ctx2,had_error)?;
             }
 

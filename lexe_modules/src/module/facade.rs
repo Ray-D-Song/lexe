@@ -23,8 +23,11 @@ pub struct ModuleFacadeState<'js> {
     pub constructor: Constructor<'js>,
     pub(crate) native_stat: Function<'js>,
     pub(crate) cycle: Function<'js>,
+    get_parent: Function<'js>,
+    set_parent: Function<'js>,
     pub(crate) make_require: Function<'js>,
     pub(crate) cache_source_map: Function<'js>,
+    pub(crate) record_failed_module: Function<'js>,
     pub(crate) global_paths: std::rc::Rc<Vec<String>>,
     pub cache: Object<'js>,
     pub extensions: Object<'js>,
@@ -269,17 +272,56 @@ fn populate_module_instance<'js>(
     )?;
     module.set("loaded", false)?;
     module.set("children", children)?;
-    match parent {
-        Some(parent) => module.set("parent", parent)?,
-        None => module.set("parent", Value::new_null(ctx.clone()))?,
-    }
-    Ok(())
+    set_module_parent(module, parent)
 }
 
-fn link_child_to_parent<'js>(parent: &Object<'js>, child: &Object<'js>) -> Result<()> {
-    let children: Array = parent.get("children")?;
-    children.set(children.len(), child.clone())?;
-    Ok(())
+// Internal graph maintenance bypasses the deprecated public accessors.
+pub(super) fn set_module_parent<'js>(
+    module: &Object<'js>,
+    parent: Option<Object<'js>>,
+) -> Result<()> {
+    let ctx = module.ctx();
+    let set = ctx
+        .userdata::<RefCell<ModuleFacadeState>>()
+        .or_throw(ctx)?
+        .borrow()
+        .set_parent
+        .clone();
+    let value = parent
+        .map(Object::into_value)
+        .unwrap_or_else(|| Value::new_null(ctx.clone()));
+    set.call((module.clone(), value))
+}
+
+pub(super) fn module_parent<'js>(module: &Object<'js>) -> Result<Object<'js>> {
+    let ctx = module.ctx();
+    let get = ctx
+        .userdata::<RefCell<ModuleFacadeState>>()
+        .or_throw(ctx)?
+        .borrow()
+        .get_parent
+        .clone();
+    get.call((module.clone(),))
+}
+
+// Custom require receivers can omit children. For a cached module, preserve
+// its first parent and add at most one edge to each subsequent parent.
+pub(super) fn link_child_to_parent<'js>(
+    parent: &Object<'js>,
+    child: &Object<'js>,
+    cached: bool,
+) -> Result<()> {
+    let Some(children) = parent.get::<_, Option<Array>>("children")? else {
+        return Ok(());
+    };
+    if cached {
+        for entry in children.iter::<Value>() {
+            if entry?.as_object() == Some(child) {
+                return Ok(());
+            }
+        }
+    }
+    children.set(children.len(), child.clone())
 }
 
 pub(super) fn module_constructor<'js>(
@@ -563,7 +605,7 @@ pub fn get_or_create_module_record<'js>(
     cache.set(filename, record.clone())?;
 
     if let Some(parent) = parent {
-        link_child_to_parent(&parent, &record)?;
+        link_child_to_parent(&parent, &record, false)?;
     }
 
     Ok(record)
@@ -588,7 +630,7 @@ const MODULE_EXTRAS_JS: &str = include_str!("module_extras.js");
 fn install_module_extras<'js>(
     ctx: &Ctx<'js>,
     module_ctor: &Constructor<'js>,
-) -> Result<Function<'js>> {
+) -> Result<(Function<'js>, Function<'js>)> {
     super::compile_cache::init_from_env();
     let install: Function = ctx.eval(MODULE_EXTRAS_JS)?;
     let extras: Object = install.call((Func::from(|source: String| {
@@ -635,7 +677,46 @@ fn install_module_extras<'js>(
         })"#,
     )?;
     define_prop.call::<_, ()>((module_ctor.clone(),))?;
-    extras.get("cacheSourceMap")
+    #[cfg(feature = "process")]
+    let _ = ctx.store_userdata(lexe_process::FailedModuleLookup(
+        extras.get("failedModule")?,
+    ));
+    Ok((
+        extras.get("cacheSourceMap")?,
+        extras.get("recordFailedModule")?,
+    ))
+}
+
+pub(crate) fn register_source_map<'js>(
+    ctx: &Ctx<'js>,
+    filename: &str,
+    source: &str,
+    owner: Option<&Object<'js>>,
+) -> Result<()> {
+    if !source.contains("sourceMappingURL=") {
+        return Ok(());
+    }
+    // Avoid copying a potentially large bundle into JS when maps are off.
+    #[cfg(feature = "process")]
+    if let Some(process) = ctx
+        .globals()
+        .get::<_, Option<Object>>(rquickjs::Symbol::new_global(ctx.clone(), "lexe.process")?)?
+    {
+        let key = rquickjs::Symbol::new_global(ctx.clone(), "lexe.sourceMapsSupport")?;
+        if let Some(support) = process.get::<_, Option<Object>>(key)? {
+            if !support.get::<_, bool>("enabled")? {
+                return Ok(());
+            }
+        }
+    }
+    let cache = ctx
+        .userdata::<RefCell<ModuleFacadeState>>()
+        .map(|state| state.borrow().cache_source_map.clone());
+    if let Some(cache) = cache {
+        let url = super::resolver::path_or_url_to_file_url(filename);
+        cache.call::<_, ()>((url, rquickjs::Undefined, source, owner.cloned()))?;
+    }
+    Ok(())
 }
 
 fn module_static_load<'js>(
@@ -958,7 +1039,14 @@ pub fn init_module_facade<'js>(
     module_ctor.set("_findPath", Func::from(module_find_path))?;
     let native_stat = Function::new(ctx.clone(), module_static_stat)?;
     let setup: Function = ctx.eval(include_str!("loader_state.js"))?;
-    let cycle: Function = setup.call((module_ctor.clone(), native_stat.clone()))?;
+    #[cfg(feature = "process")]
+    let pending = lexe_process::pending_deprecation(ctx);
+    #[cfg(not(feature = "process"))]
+    let pending = false;
+    let state: Object = setup.call((module_ctor.clone(), native_stat.clone(), pending))?;
+    let cycle = state.get("circularExports")?;
+    let get_parent = state.get("getParent")?;
+    let set_parent = state.get("setParent")?;
     module_ctor.set("_pathCache", ctx.eval::<Value, _>("Object.create(null)")?)?;
     module_ctor.set("_debug", Func::from(|| ()))?;
     module_ctor.set("_preloadModules", Func::from(|| ()))?;
@@ -987,7 +1075,7 @@ pub fn init_module_facade<'js>(
     module_ctor.set("isBuiltin", Func::from(super::is_builtin))?;
     module_ctor.set("registerHooks", Func::from(register_hooks))?;
     module_ctor.set("Module", module_ctor.clone())?;
-    let cache_source_map = install_module_extras(ctx, &module_ctor)?;
+    let (cache_source_map, record_failed_module) = install_module_extras(ctx, &module_ctor)?;
 
     let mut options = rquickjs::context::EvalOptions::default();
     options.filename = Some("node:internal/modules/helpers".into());
@@ -1002,7 +1090,10 @@ pub fn init_module_facade<'js>(
     ctx.store_userdata(RefCell::new(ModuleFacadeState {
         constructor: module_ctor.clone(),
         cache_source_map,
+        record_failed_module,
         native_stat,
+        get_parent,
+        set_parent,
         cycle,
         global_paths,
         make_require,

@@ -214,16 +214,28 @@ impl<'js> Console<'js> {
             ColorMode::Always => true,
             ColorMode::Never => false,
             ColorMode::Auto => {
+                // CI providers can advertise color support even when the
+                // destination is a pipe. Only an explicit override wins there.
+                if let Some(level) = lexe_utils::env_store::current_env_map(ctx)
+                    .read()
+                    .unwrap()
+                    .get("FORCE_COLOR")
+                {
+                    return matches!(level.as_str(), "" | "1" | "2" | "3" | "true");
+                }
                 if let Some(stream) = self.target_stream(ctx, use_stderr) {
-                    if let Ok(has_colors) = stream.get::<_, Function>("hasColors") {
-                        match has_colors.call::<_, bool>((This(stream.clone()),)) {
-                            Ok(enabled) => return enabled,
+                    if !stream.get::<_, bool>("isTTY").unwrap_or(false) {
+                        return false;
+                    }
+                    if let Ok(depth) = stream.get::<_, Function>("getColorDepth") {
+                        match depth.call::<_, f64>((This(stream),)) {
+                            Ok(depth) => return depth > 2.0,
                             Err(_) => {
                                 let _ = ctx.catch();
                             },
                         }
                     }
-                    stream.get::<_, bool>("isTTY").unwrap_or(false)
+                    true
                 } else if use_stderr {
                     stderr().is_terminal()
                 } else {

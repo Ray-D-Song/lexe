@@ -35,6 +35,12 @@ mod transform;
 pub mod utils;
 mod writable;
 
+fn locked_stream_error(ctx: &Ctx<'_>, kind: &str) -> rquickjs::Error {
+    let error =
+        rquickjs::Exception::throw_type(ctx, &format!("Invalid state: {kind}Stream is locked"));
+    lexe_utils::error::with_code(ctx, error, "ERR_INVALID_STATE")
+}
+
 // Public API for creating streams from Rust
 pub use readable::stream::tee_readable_stream;
 pub use readable::stream::ReadableStream;

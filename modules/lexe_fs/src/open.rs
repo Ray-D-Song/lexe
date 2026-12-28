@@ -3,12 +3,12 @@
 use std::path::PathBuf;
 
 use crate::errors::throw_fs_error;
-use crate::fd_sync::{throw_invalid_arg_type, throw_invalid_arg_value};
+use crate::fd_sync::throw_invalid_arg_value;
 use lexe_utils::result::ResultExt;
 use rquickjs::{function::Opt, Ctx, Result, Value};
 use tokio::fs::OpenOptions;
 
-use super::file_handle::{crt_flags, crt_flags_for_node_open, FileHandle};
+use super::file_handle::{crt_flags, FileHandle};
 
 fn parse_open_mode(ctx: &Ctx<'_>, mode: Opt<Value<'_>>) -> Result<u32> {
     match mode.0 {
@@ -19,172 +19,127 @@ fn parse_open_mode(ctx: &Ctx<'_>, mode: Opt<Value<'_>>) -> Result<u32> {
     }
 }
 
-fn configure_string_flags(
-    ctx: &Ctx<'_>,
-    flag_str: &str,
-    options: &mut std::fs::OpenOptions,
-) -> Result<(bool, bool, i32)> {
-    let (needs_read, needs_write) = match flag_str {
-        "r" | "rs" | "sr" => {
-            options.read(true);
-            (true, false)
-        },
-        "r+" | "rs+" | "sr+" => {
-            options.read(true).write(true);
-            (true, true)
-        },
-        "w" => {
-            options.write(true).create(true).truncate(true);
-            (false, true)
-        },
-        "wx" | "xw" => {
-            options.write(true).create_new(true);
-            (false, true)
-        },
-        "w+" => {
-            options.read(true).write(true).create(true).truncate(true);
-            (true, true)
-        },
-        "wx+" | "xw+" => {
-            options.read(true).write(true).create_new(true);
-            (true, true)
-        },
-        "a" | "as" => {
-            options.append(true).create(true);
-            (false, true)
-        },
-        "ax" | "xa" => {
-            options.append(true).create_new(true);
-            (false, true)
-        },
-        "a+" | "as+" => {
-            options.read(true).append(true).create(true);
-            (true, true)
-        },
-        "ax+" | "xa+" => {
-            options.read(true).append(true).create_new(true);
-            (true, true)
-        },
-        _ => {
-            return Err(throw_invalid_arg_value(
-                ctx,
-                &format!("The argument 'flags' is invalid. Received '{flag_str}'"),
-            ));
-        },
+#[cfg(unix)]
+mod flags {
+    pub use libc::{
+        O_ACCMODE, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_SYNC, O_TRUNC, O_WRONLY,
     };
-    Ok((needs_read, needs_write, crt_flags_for_node_open(flag_str)))
+}
+#[cfg(not(unix))]
+mod flags {
+    pub use super::crt_flags::{O_APPEND, O_RDONLY, O_RDWR, O_WRONLY};
+    pub const O_ACCMODE: i32 = 3;
+    pub const O_CREAT: i32 = 256;
+    pub const O_TRUNC: i32 = 512;
+    pub const O_EXCL: i32 = 1024;
+    pub const O_SYNC: i32 = 0;
 }
 
-fn configure_numeric_flags(
+pub(crate) fn named_flags(name: &str) -> Option<i32> {
+    use flags::*;
+    Some(match name {
+        "r" => O_RDONLY,
+        "rs" | "sr" => O_RDONLY | O_SYNC,
+        "r+" => O_RDWR,
+        "rs+" | "sr+" => O_RDWR | O_SYNC,
+        "w" => O_TRUNC | O_CREAT | O_WRONLY,
+        "wx" | "xw" => O_TRUNC | O_CREAT | O_WRONLY | O_EXCL,
+        "w+" => O_TRUNC | O_CREAT | O_RDWR,
+        "wx+" | "xw+" => O_TRUNC | O_CREAT | O_RDWR | O_EXCL,
+        "a" => O_APPEND | O_CREAT | O_WRONLY,
+        "ax" | "xa" => O_APPEND | O_CREAT | O_WRONLY | O_EXCL,
+        "as" | "sa" => O_APPEND | O_CREAT | O_WRONLY | O_SYNC,
+        "a+" => O_APPEND | O_CREAT | O_RDWR,
+        "ax+" | "xa+" => O_APPEND | O_CREAT | O_RDWR | O_EXCL,
+        "as+" | "sa+" => O_APPEND | O_CREAT | O_RDWR | O_SYNC,
+        _ => return None,
+    })
+}
+
+pub(crate) fn string_to_flags(ctx: &Ctx<'_>, value: Opt<Value<'_>>) -> Result<i32> {
+    let Some(v) = value.0.filter(|v| !v.is_undefined() && !v.is_null()) else {
+        return Ok(flags::O_RDONLY);
+    };
+    if let Some(name) = v.as_string() {
+        let name = name.to_string()?;
+        return named_flags(&name).ok_or_else(|| {
+            throw_invalid_arg_value(
+                ctx,
+                &format!("The argument 'flags' is invalid. Received '{name}'"),
+            )
+        });
+    }
+    if v.is_number() {
+        let n = crate::validate::integer(ctx, &v, "flags", i32::MIN as f64, u32::MAX as f64)?;
+        return Ok((n as i64) as i32);
+    }
+    let received = v
+        .as_bool()
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| v.type_of().as_str().to_owned());
+    Err(throw_invalid_arg_value(
+        ctx,
+        &format!("The argument 'flags' is invalid. Received {received}"),
+    ))
+}
+
+pub(crate) fn crt_access(bits: i32) -> Option<i32> {
+    use flags::*;
+    let access = match bits & O_ACCMODE {
+        O_RDONLY => crt_flags::O_RDONLY,
+        O_WRONLY => crt_flags::O_WRONLY,
+        O_RDWR => crt_flags::O_RDWR,
+        _ => return None,
+    };
+    let append = if bits & O_APPEND != 0 {
+        crt_flags::O_APPEND
+    } else {
+        0
+    };
+    Some(access | append | crt_flags::O_BINARY)
+}
+
+fn configure_flags(
     ctx: &Ctx<'_>,
     bits: i32,
     options: &mut std::fs::OpenOptions,
 ) -> Result<(bool, bool, i32)> {
+    use flags::*;
+    let access = bits & O_ACCMODE;
+    let crt = crt_access(bits).ok_or_else(|| {
+        throw_invalid_arg_value(
+            ctx,
+            &format!("The argument 'flags' is invalid. Received {bits}"),
+        )
+    })?;
+    let read = access != O_WRONLY;
+    let write = access != O_RDONLY;
+    options.read(read).write(write);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-
-        let acc = bits & libc::O_ACCMODE;
-        let has_append = (bits & libc::O_APPEND) != 0;
-        let has_creat = (bits & libc::O_CREAT) != 0;
-        let has_excl = (bits & libc::O_EXCL) != 0;
-        let has_trunc = (bits & libc::O_TRUNC) != 0;
-
-        let (mut crt, needs_read, needs_write_acc) = match acc {
-            x if x == libc::O_RDONLY => {
-                options.read(true);
-                (crt_flags::O_RDONLY | crt_flags::O_BINARY, true, false)
-            },
-            x if x == libc::O_WRONLY => {
-                options.write(true);
-                (crt_flags::O_WRONLY | crt_flags::O_BINARY, false, true)
-            },
-            x if x == libc::O_RDWR => {
-                options.read(true).write(true);
-                (crt_flags::O_RDWR | crt_flags::O_BINARY, true, true)
-            },
-            _ => {
-                return Err(throw_invalid_arg_value(
-                    ctx,
-                    &format!("The argument 'flags' is invalid. Received {bits}"),
-                ));
-            },
-        };
-        if has_append {
-            options.append(true);
-            crt |= crt_flags::O_APPEND;
-        }
-        if has_creat && has_excl {
-            options.create_new(true);
-        } else if has_creat {
-            options.create(true);
-        }
-        if has_trunc {
-            options.truncate(true);
-        }
-
-        let handled =
-            libc::O_ACCMODE | libc::O_APPEND | libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC;
-        let extra = bits & !handled;
-        if extra != 0 {
-            options.custom_flags(extra);
-        }
-
-        let needs_write = needs_write_acc || has_append || has_creat || has_trunc;
-        Ok((needs_read, needs_write, crt))
+        // Preserve all non-access flags, including O_SYNC and O_NOFOLLOW.
+        // OpenOptions::append would turn O_RDONLY | O_APPEND into a writer.
+        options.custom_flags(bits & !O_ACCMODE);
     }
     #[cfg(not(unix))]
     {
-        const O_RDONLY: i32 = 0;
-        const O_WRONLY: i32 = 1;
-        const O_RDWR: i32 = 2;
-        const O_APPEND: i32 = 8;
-        const O_CREAT: i32 = 256;
-        const O_TRUNC: i32 = 512;
-        const O_EXCL: i32 = 1024;
-
-        let acc = bits & 3;
-        let has_append = (bits & O_APPEND) != 0;
-        let has_creat = (bits & O_CREAT) != 0;
-        let has_excl = (bits & O_EXCL) != 0;
-        let has_trunc = (bits & O_TRUNC) != 0;
-
-        let (mut crt, needs_read, needs_write_acc) = match acc {
-            O_RDONLY => {
-                options.read(true);
-                (crt_flags::O_RDONLY | crt_flags::O_BINARY, true, false)
-            },
-            O_WRONLY => {
-                options.write(true);
-                (crt_flags::O_WRONLY | crt_flags::O_BINARY, false, true)
-            },
-            O_RDWR => {
-                options.read(true).write(true);
-                (crt_flags::O_RDWR | crt_flags::O_BINARY, true, true)
-            },
-            _ => {
-                return Err(throw_invalid_arg_value(
-                    ctx,
-                    &format!("The argument 'flags' is invalid. Received {bits}"),
-                ));
-            },
-        };
-        if has_append {
+        if bits & O_APPEND != 0 && write {
             options.append(true);
-            crt |= crt_flags::O_APPEND;
         }
-        if has_creat && has_excl {
-            options.create_new(true);
-        } else if has_creat {
-            options.create(true);
+        if bits & O_CREAT != 0 {
+            if bits & O_EXCL != 0 {
+                options.create_new(true);
+            } else {
+                options.create(true);
+            }
         }
-        if has_trunc {
+        if bits & O_TRUNC != 0 {
             options.truncate(true);
         }
-
-        let needs_write = needs_write_acc || has_append || has_creat || has_trunc;
-        Ok((needs_read, needs_write, crt))
     }
+    let may_modify = write || bits & (O_CREAT | O_TRUNC) != 0;
+    Ok((read, may_modify, crt))
 }
 
 /// Shared flag/mode parsing and permission enforcement for `fs.promises.open` and `fs.openSync`.
@@ -195,27 +150,8 @@ pub(crate) fn build_std_open_options(
     mode: Opt<Value<'_>>,
 ) -> Result<(std::fs::OpenOptions, i32)> {
     let mut options = std::fs::OpenOptions::new();
-    let (needs_read, needs_write, crt) = match flags.0 {
-        None => configure_string_flags(ctx, "r", &mut options)?,
-        Some(v) if v.is_undefined() || v.is_null() => {
-            configure_string_flags(ctx, "r", &mut options)?
-        },
-        Some(v) if v.is_string() => {
-            let s = v.as_string().unwrap().to_string()?;
-            configure_string_flags(ctx, &s, &mut options)?
-        },
-        Some(v) if v.is_number() => {
-            let n = crate::validate::integer(ctx, &v, "flags", i32::MIN as f64, u32::MAX as f64)?;
-            configure_numeric_flags(ctx, (n as i64) as i32, &mut options)?
-        },
-        Some(_) => {
-            return Err(throw_invalid_arg_type(
-                ctx,
-                "The \"flags\" argument must be of type string or number",
-            ));
-        },
-    };
-
+    let bits = string_to_flags(ctx, flags)?;
+    let (needs_read, needs_write, crt) = configure_flags(ctx, bits, &mut options)?;
     let parsed_mode = parse_open_mode(ctx, mode)?;
     #[cfg(unix)]
     {
@@ -242,9 +178,12 @@ pub async fn open<'js>(
     path: Value<'js>,
     flags: Opt<Value<'js>>,
     mode: Opt<Value<'js>>,
-) -> Result<FileHandle> {
+) -> Result<rquickjs::Class<'js, FileHandle>> {
     let _event = crate::trace::request("open");
-    prepare_open(&ctx, path, flags, mode)?.execute(ctx).await
+    let file = prepare_open(&ctx, path, flags, mode)?
+        .execute(ctx.clone())
+        .await?;
+    crate::file_transfer::wrap(&ctx, file)
 }
 
 pub fn open_callback<'js>(
@@ -311,6 +250,36 @@ mod tests {
     use lexe_test::{call_test, given_file, test_async_with, ModuleEvaluator};
 
     use crate::FsPromisesModule;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn synchronous_open_flags_reach_the_kernel() {
+        use std::os::fd::AsRawFd;
+        let path = given_file("open modes").await;
+        test_async_with(|ctx| {
+            Box::pin(async move {
+                for (name, access, append) in [
+                    ("rs", libc::O_RDONLY, false),
+                    ("sr+", libc::O_RDWR, false),
+                    ("as", libc::O_WRONLY, true),
+                    ("sa+", libc::O_RDWR, true),
+                ] {
+                    let mut opts = std::fs::OpenOptions::new();
+                    super::configure_flags(&ctx, super::named_flags(name).unwrap(), &mut opts)
+                        .unwrap();
+                    let file = opts.open(&path).unwrap();
+                    // SAFETY: file owns a live descriptor throughout this non-mutating call.
+                    let actual = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+                    assert_ne!(actual, -1);
+                    assert_eq!(actual & libc::O_ACCMODE, access);
+                    assert_eq!(actual & libc::O_SYNC, libc::O_SYNC);
+                    assert_eq!(actual & libc::O_APPEND != 0, append);
+                }
+                std::fs::remove_file(path).unwrap();
+            })
+        })
+        .await;
+    }
 
     #[tokio::test]
     async fn test_file_handle_read() {

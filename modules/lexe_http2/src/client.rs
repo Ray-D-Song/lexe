@@ -123,7 +123,6 @@ pub struct ClientHttp2Session<'js> {
     response_ends: crate::wire::ResponseEnds,
     next_id: std::rc::Rc<std::cell::Cell<u32>>,
     pub(crate) limits: Option<crate::session::Limits>,
-    reserved_pushes: usize,
     closed: bool,
     destroyed: bool,
     encrypted: bool,
@@ -165,7 +164,6 @@ impl<'js> ClientHttp2Session<'js> {
                 response_ends: Default::default(),
                 next_id: Default::default(),
                 limits: None,
-                reserved_pushes: 0,
                 closed: false,
                 destroyed: false,
                 encrypted,
@@ -582,14 +580,6 @@ impl<'js> ClientHttp2Session<'js> {
                         },
                         _ = &mut push_stop_rx => break,
                     };
-                    {
-                        let state = push_session.borrow();
-                        // Dropping the unaccepted promise sends CANCEL. Count
-                        // reservations only until the pushed response starts.
-                        if state.limits.as_ref().is_some_and(|l| state.reserved_pushes >= l.reserved) {
-                            continue;
-                        }
-                    }
                     let (push_req, push_resp_fut) = push.into_parts();
                     let p_method = push_req.method().to_string();
                     let p_path = push_req
@@ -635,11 +625,8 @@ impl<'js> ClientHttp2Session<'js> {
                     );
                     let push_ctx2 = push_ctx.clone();
                     let mut shutdown = push_shutdown.clone();
-                    push_session.borrow_mut().reserved_pushes += 1;
-                    let owner = push_session.clone();
                     push_ctx.spawn_exit_simple(async move {
                         let result = push_resp_fut.await;
-                        owner.borrow_mut().reserved_pushes -= 1;
                         let Ok(push_resp) = result else {
                             emit_stream_error_and_close(
                                 &push_ctx2,
@@ -989,6 +976,9 @@ where
         },
     };
 
+    if let Some(limits) = &session.borrow().limits {
+        send_request.set_max_reserved_remote_streams(limits.reserved);
+    }
     conn.set_padding(control.padding);
     session.borrow().idle.touch();
     let _ = handshake_tx.send(Ok(send_request));
@@ -1281,6 +1271,18 @@ pub fn connect<'js>(
         }
     }
 
+    // A server may send SETTINGS, GOAWAY and FIN in the same packet as
+    // the connection is accepted. Leave those bytes with the transport
+    // until the h2 reader takes ownership, even while waiting for connect.
+    match &handoff_target {
+        Some(HandoffTarget::Tls(socket)) => {
+            TlsSocket::pause_reading(This(socket.clone()));
+        },
+        Some(HandoffTarget::Net(socket)) => {
+            NetSocket::pause_reading(This(socket.clone()));
+        },
+        _ => {},
+    }
     let ctx2 = ctx.clone();
     ctx.spawn_exit_simple(async move {
         let pending = session.clone();

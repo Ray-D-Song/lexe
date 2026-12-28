@@ -844,6 +844,21 @@ describe("worker_threads Worker spawn", () => {
     }
   });
 
+  it("rejects a zero heap budget before running user code and leaves the parent usable", async () => {
+    const { Worker } = await import("node:worker_threads");
+    const events: string[] = [];
+    const worker = new Worker('require("worker_threads").parentPort.postMessage("ran")', {
+      eval: true, resourceLimits: { maxOldGenerationSizeMb: 0, maxYoungGenerationSizeMb: 0 },
+    });
+    worker.on("message", message => events.push(message));
+    worker.on("error", (error: any) => events.push(error.code));
+    const status = await new Promise<number>(resolve => worker.once("exit", resolve));
+    expect(events).toEqual(["ERR_WORKER_OUT_OF_MEMORY"]);
+    expect(status).toBe(1);
+    const sibling = new Worker("process.exitCode = 0", { eval: true });
+    expect(await new Promise<number>(resolve => sibling.once("exit", resolve))).toBe(0);
+  });
+
   it("exposes resourceLimits on main, worker, and Worker instance", async () => {
     const { Worker, resourceLimits } = await import("node:worker_threads");
     expect(resourceLimits).toEqual({});

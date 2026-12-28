@@ -2,11 +2,241 @@ const CWD = process.cwd();
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { spawnCapture } from "./test-utils";
 
 const FIXTURES = `${CWD}/fixtures/module-format`;
 
 describe("module format detection", () => {
+  it("retains failed module diagnostics after rolling back require.cache", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-load-errors-"));
+    const main = path.join(dir, "main.cjs");
+    try {
+      fs.writeFileSync(main, 'require("./broken.mjs");');
+      fs.writeFileSync(path.join(dir, "broken.mjs"), "var a b;");
+      const syntax = await spawnCapture(process.execPath, [main]);
+      expect(syntax.code).toBe(1);
+      expect(syntax.stderr).toContain("var a b;");
+      expect(syntax.stderr).toContain("SyntaxError: Unexpected identifier 'b'");
+
+      const map = { version: 3, sources: ["original.ts"], mappings: "AAAA", names: [] };
+      fs.writeFileSync(path.join(dir, "throws.cjs"), 'throw Error("probe");\n//# sourceMappingURL=data:application/json;base64,' +
+        Buffer.from(JSON.stringify(map)).toString("base64"));
+      fs.writeFileSync(main, 'import("./throws.cjs");');
+      const mapped = await spawnCapture(process.execPath, ["--enable-source-maps", main]);
+      expect(mapped.code).toBe(1);
+      expect(mapped.stderr).toMatch(/original\.ts:1/);
+
+      const secret = path.join(dir, "unrelated.txt");
+      fs.writeFileSync(secret, "not part of this module");
+      fs.writeFileSync(main, 'require("./forged.cjs");');
+      fs.writeFileSync(path.join(dir, "forged.cjs"),
+        'throw Object.assign(new Error("forged"), {stack: ' +
+        JSON.stringify("Error: forged\n    at " + secret + ":1:1") + '});');
+      const forged = await spawnCapture(process.execPath, [main]);
+      expect(forged.code).toBe(1);
+      expect(forged.stderr).toContain("forged");
+      expect(forged.stderr).not.toContain("not part of this module");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps scoped package hints and lets load hooks supply a modified node URL", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-hook-urls-"));
+    try {
+      const pkg = path.join(dir, "node_modules", "@test", "pkg");
+      fs.mkdirSync(pkg, { recursive: true });
+      fs.writeFileSync(path.join(pkg, "package.json"), "{}");
+      fs.writeFileSync(path.join(pkg, "index.js"), "module.exports = 42;");
+      const main = path.join(dir, "main.mjs");
+      fs.writeFileSync(main, `
+        import assert from "node:assert/strict";
+        import { registerHooks } from "node:module";
+        await assert.rejects(import("@test/pkg/index"), /Did you mean to import "@test\\/pkg\\/index\\.js"/);
+        const hook = registerHooks({
+          resolve(id, ctx, next) {
+            if (id === "custom") return {url: "node:os?custom", shortCircuit: true};
+            return next(id, ctx);
+          },
+          load(url, ctx, next) {
+            if (url === "node:os?custom")
+              return {format: "module", source: "export default 42", shortCircuit: true};
+            return next(url, ctx);
+          }
+        });
+        assert.equal((await import("custom")).default, 42);
+        await assert.rejects(import("node:not-a-builtin"), { code: "ERR_UNKNOWN_BUILTIN_MODULE" });
+        hook.deregister();
+      `);
+      expect(await spawnCapture(process.execPath, [main])).toEqual({ code: 0, stdout: "", stderr: "" });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("records a cached module once under each parent and keeps its original parent", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-cached-child-"));
+    try {
+      fs.writeFileSync(path.join(dir, "child.cjs"), "module.exports = module;");
+      for (const name of ["a", "b"]) {
+        fs.writeFileSync(path.join(dir, name + ".cjs"),
+          'require("./child.cjs"); require("./child.cjs"); module.exports = module;');
+      }
+      const entry = path.join(dir, "main.cjs");
+      fs.writeFileSync(entry, `
+        const assert = require("node:assert/strict");
+        const a = require("./a.cjs"), b = require("./b.cjs");
+        assert.equal(a.children.length, 1);
+        assert.equal(b.children.length, 1);
+        assert.equal(a.children[0], b.children[0]);
+        assert.equal(b.children[0].parent, a);
+      `);
+      expect(await spawnCapture(process.execPath, [entry])).toEqual({ code: 0, stdout: "", stderr: "" });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("scopes loader conditions to nextResolve and lets the hook handle missing files", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-resolve-hook-"));
+    try {
+      const pkg = path.join(dir, "node_modules", "probe");
+      fs.mkdirSync(pkg, { recursive: true });
+      fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({
+        exports: { custom: "./custom.mjs", default: "./plain.mjs" },
+      }));
+      fs.writeFileSync(path.join(pkg, "custom.mjs"), "export default 1;");
+      fs.writeFileSync(path.join(pkg, "plain.mjs"), "export default 2;");
+      const loader = path.join(dir, "loader.mjs");
+      fs.writeFileSync(loader, `
+        export async function resolve(spec, context, next) {
+          if (spec === "custom-probe")
+            return next("probe", { ...context, conditions: ["custom", ...context.conditions] });
+          if (spec === "./missing.mjs") {
+            try { await next(spec); } catch (err) {
+              if (err.code !== "ERR_MODULE_NOT_FOUND") throw err;
+              return { url: "data:text/javascript,export default 3", shortCircuit: true };
+            }
+            throw Error("nextResolve accepted a missing file");
+          }
+          return next(spec);
+        }
+      `);
+      const entry = path.join(dir, "main.mjs");
+      fs.writeFileSync(entry, `
+        import custom from "custom-probe";
+        import plain from "probe";
+        import fallback from "./missing.mjs";
+        console.log(custom, plain, fallback);
+      `);
+      expect(await spawnCapture(process.execPath, ["--no-warnings", "--experimental-loader", loader, entry]))
+        .toEqual({ code: 0, stdout: "1 2 3\n", stderr: "" });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves relative URLs against a supplied parent and detects extensionless Wasm", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-resolve-meta-"));
+    try {
+      fs.writeFileSync(path.join(dir, "package.json"), '{"type":"module"}');
+      fs.writeFileSync(path.join(dir, "empty"), Buffer.from("0061736d01000000", "hex"));
+      const pkg = path.join(dir, "node_modules", "plain");
+      fs.mkdirSync(pkg, { recursive: true });
+      fs.writeFileSync(path.join(pkg, "package.json"), "{}");
+      const entry = path.join(dir, "main.mjs");
+      fs.writeFileSync(entry, `
+        import assert from "node:assert/strict";
+        import { registerHooks } from "node:module";
+        import * as wasm from "./empty";
+        assert.deepEqual(Object.keys(wasm), []);
+        const parent = new URL("./dir/entry.mjs", import.meta.url);
+        assert.equal(import.meta.resolve("./missing.mjs", parent), new URL("./missing.mjs", parent).href);
+        assert.throws(() => import.meta.resolve(".", {}), { code: "ERR_INVALID_ARG_TYPE" });
+        assert.throws(() => import.meta.resolve(".", "data:,x"), { code: "ERR_UNSUPPORTED_RESOLVE_REQUEST" });
+        assert.throws(() => import.meta.resolve("fs/"), { code: "ERR_MODULE_NOT_FOUND" });
+        assert.equal(import.meta.resolve("plain/"), new URL("./node_modules/plain/", import.meta.url).href);
+        const missing = new URL("./node_modules/plain/missing", import.meta.url).href;
+        assert.equal(import.meta.resolve("plain/missing"), missing);
+        await assert.rejects(import("plain/missing"), { code: "ERR_MODULE_NOT_FOUND" });
+        registerHooks({ resolve(spec, ctx, next) { return next(spec, ctx); } });
+        assert.equal(import.meta.resolve("plain/missing"), missing);
+      `);
+      expect(await spawnCapture(process.execPath, [
+        "--no-warnings", "--experimental-import-meta-resolve", "--experimental-wasm-modules", entry,
+      ])).toEqual({ code: 0, stdout: "", stderr: "" });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes live require(esm) bindings without adding markers to import()", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-live-default-"));
+    try {
+      fs.writeFileSync(path.join(dir, "value.mjs"),
+        "export let count = 1; export { count as default }; export function inc() { count++; }");
+      fs.writeFileSync(path.join(dir, "index.mjs"),
+        'export { default, count, inc } from "./value.mjs";');
+      fs.writeFileSync(path.join(dir, "entry.cjs"), `
+        const assert = require("node:assert/strict");
+        const { isModuleNamespaceObject } = require("node:util/types");
+        assert.throws(() => require("./value"), { code: "MODULE_NOT_FOUND" });
+        assert.throws(() => require("."), { code: "MODULE_NOT_FOUND" });
+        const ns = require("./index.mjs");
+        assert.ok(isModuleNamespaceObject(ns));
+        assert.equal(Object.getPrototypeOf(ns), null);
+        assert.equal(Object.isExtensible(ns), false);
+        assert.deepEqual(Object.keys(ns), ["__esModule", "count", "default", "inc"]);
+        assert.equal(ns.__esModule, true);
+        assert.equal(Reflect.set(ns, "count", 100), false);
+        assert.equal(Reflect.set(ns, "__esModule", false), false);
+        ns.inc();
+        assert.equal(ns.default, 2);
+        import("./index.mjs").then(esm => {
+          assert.equal("__esModule" in esm, false);
+          assert.equal(esm.count, 2);
+          esm.inc();
+          assert.equal(ns.count, 3);
+          assert.equal(ns, require("./index.mjs"));
+          console.log("ok");
+        });
+      `);
+      const run = await spawnCapture(process.execPath, [path.join(dir, "entry.cjs")]);
+      expect({ ...run, stdout: run.stdout.trim() }).toEqual({ code: 0, stdout: "ok", stderr: "" });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("treats a symlinked Worker entry as main when preserving dependency symlinks", async () => {
+    if (process.platform === "win32") return;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-worker-entry-"));
+    try {
+      const real = path.join(dir, "real");
+      fs.mkdirSync(real);
+      fs.writeFileSync(path.join(real, "worker.cjs"),
+        'require("node:worker_threads").parentPort.postMessage(require("./value.cjs"))');
+      fs.writeFileSync(path.join(real, "value.cjs"), 'module.exports = "real"');
+      fs.writeFileSync(path.join(dir, "value.cjs"), 'module.exports = "alias"');
+      const alias = path.join(dir, "alias.cjs");
+      fs.symlinkSync(path.join(real, "worker.cjs"), alias);
+      const run = await spawnCapture(process.execPath, [
+        "--preserve-symlinks", "-e", `
+          const { Worker } = require("node:worker_threads");
+          const run = execArgv => new Promise((resolve, reject) =>
+            new Worker(process.argv[1], { execArgv }).on("message", resolve).on("error", reject));
+          Promise.all([run(["--preserve-symlinks"]),
+                       run(["--preserve-symlinks", "--preserve-symlinks-main"])])
+            .then(values => console.log(values.join(",")));
+        `, alias,
+      ]);
+      expect({ ...run, stdout: run.stdout.trim() }).toEqual({ code: 0, stdout: "real,alias", stderr: "" });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("runs typeless extensionless CommonJS as a CLI entry", async () => {
     const { code, stdout, stderr } = await spawnCapture(process.argv0, [
       `${FIXTURES}/typeless/cli`,
@@ -232,6 +462,11 @@ it("distinguishes recursive CommonJS dependencies from re-entry into an evaluati
     const result = await spawnCapture(process.execPath, [entry]);
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("ERR_REQUIRE_CYCLE_MODULE");
+    const caught = await spawnCapture(process.execPath, ["-e",
+      "import(" + JSON.stringify(pathToFileURL(entry).href) + ").catch(e => console.log(e))",
+    ]);
+    expect(caught.code).toBe(0);
+    expect(caught.stdout.split("\n", 1)[0]).toContain("ERR_REQUIRE_CYCLE_MODULE");
   } finally { fs.rmSync(dir, {recursive:true,force:true}); }
 });
 
@@ -486,6 +721,49 @@ it("reuses a synchronous module whose dependency finished top-level await", asyn
     ].join("\n"));
     const { code, stdout, stderr } = await spawnCapture(process.execPath, [entry]);
     expect({ code, stdout, stderr }).toEqual({ code: 0, stdout: "true\n", stderr: "" });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("reports deprecated package path segments before normalization without warning twice for a trailing map", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-package-maps-"));
+  try {
+    fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({
+      name: "mapped",
+      imports: {
+        "#match/*": "./file.cjs",
+        "#missing/*": { import: "./absent/*", require: "./file.cjs" },
+      },
+      exports: {
+        "./double": ".//file.cjs",
+        "./prefix*": "./file.cjs",
+        "./tail*": "./file.cjs",
+      },
+    }));
+    fs.writeFileSync(path.join(root, "file.cjs"), "module.exports = 42;");
+    const entry = path.join(root, "entry.cjs");
+    fs.writeFileSync(entry, `
+      const assert = require("node:assert/strict");
+      const warnings = [];
+      process.on("warning", warning => {
+        assert.ok(warning.stack.includes(warning.message));
+        warnings.push(warning.code);
+      });
+      for (const key of ["mapped/double", "mapped/prefix/value", "#match/x//y", "mapped/tail/"]) {
+        assert.equal(require(key), 42);
+      }
+      require.resolve("mapped/tail/");
+      assert.throws(() => require("#match/x/"), { code: "ERR_INVALID_MODULE_SPECIFIER" });
+      assert.rejects(import("#missing//x"), error => {
+        assert.equal(error.code, "ERR_MODULE_NOT_FOUND");
+        assert.doesNotMatch(error.message, /Did you mean to import/);
+        return true;
+      });
+      process.on("exit", () => console.log(warnings.join(",")));
+    `);
+    const result = await spawnCapture(process.execPath, ["--no-warnings", entry]);
+    expect(result).toEqual({ code: 0, stdout: "DEP0166,DEP0166,DEP0166,DEP0155,DEP0166\n", stderr: "" });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

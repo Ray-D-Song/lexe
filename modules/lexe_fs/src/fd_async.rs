@@ -361,7 +361,7 @@ pub fn futimes_callback<'js>(
     let fd = crate::validate::fd(&ctx, &fd)?;
     let atime_secs = utimes_value_to_secs(&ctx, atime)?;
     let mtime_secs = utimes_value_to_secs(&ctx, mtime)?;
-    let result = crate::fd_sync::with_fd(&ctx, fd, "futimes", |entry| {
+    let result = crate::fd_sync::with_fd(&ctx, fd, "futime", |entry| {
         set_file_times_fd(&entry.file, atime_secs, mtime_secs)
     });
     report(&ctx, callback, result.and_then(|v| into_cb_value(&ctx, v)))

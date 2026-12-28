@@ -42,7 +42,15 @@ pub struct BasePrimordials<'js> {
     // Functions
     pub function_date_get_time: Function<'js>,
     pub function_array_from: Function<'js>,
+    pub function_to_string: Function<'js>,
+    pub function_bigint: Function<'js>,
+    pub function_map_entries: Function<'js>,
+    pub function_map_set: Function<'js>,
+    pub function_set_values: Function<'js>,
+    pub function_set_add: Function<'js>,
+    pub function_regexp_parts: Function<'js>,
     pub function_own_keys: Function<'js>,
+    pub custom_promisify_args: rquickjs::Symbol<'js>,
     pub function_format_primitive: Function<'js>,
     pub function_array_buffer_is_view: Function<'js>,
     pub function_array_buffer_transfer: Function<'js>,
@@ -116,6 +124,32 @@ impl<'js> Primordial<'js> for BasePrimordials<'js> {
 
         let constructor_regexp: Constructor = globals.get(PredefinedAtom::RegExp)?;
         let prototype_regexp: Object = constructor_regexp.get(PredefinedAtom::Prototype)?;
+        // RegExp.prototype.flags reads ordinary properties from its receiver.
+        // Structured clone must read the original flags even if a subclass
+        // shadows source, flags, or individual getters.
+        let function_regexp_parts = ctx.eval(
+            r#"(() => {
+            const getter = name => Object.getOwnPropertyDescriptor(RegExp.prototype, name)?.get;
+            const source = getter("source"), apply = Reflect.apply;
+            const flags = ["hasIndices", "global", "ignoreCase", "multiline", "dotAll",
+                "unicode", "unicodeSets", "sticky"].map(getter);
+            return re => {
+                let s = "";
+                for (let i = 0; i < flags.length; i++)
+                    if (flags[i] && apply(flags[i], re, [])) s += "dgimsuvy"[i];
+                return [apply(source, re, []), s];
+            };
+        })()"#,
+        )?;
+        let function_to_string = globals
+            .get::<_, Object>("Function")?
+            .get::<_, Object>(PredefinedAtom::Prototype)?
+            .get("toString")?;
+        let function_bigint = globals.get("BigInt")?;
+        let function_map_entries = prototype_map.get("entries")?;
+        let function_map_set = prototype_map.get("set")?;
+        let function_set_values = prototype_set.get("values")?;
+        let function_set_add = prototype_set.get("add")?;
 
         let constructor_uint8array: Constructor = globals.get(PredefinedAtom::Uint8Array)?;
         let constructor_arraybuffer: Constructor = globals.get(PredefinedAtom::ArrayBuffer)?;
@@ -138,8 +172,8 @@ impl<'js> Primordial<'js> for BasePrimordials<'js> {
           const primitive = Symbol.toPrimitive;
           const stringify = String;
           const custom = fn => typeof fn === "function" && !source(fn).includes("[native code]");
-          return value => {
-            if (typeof value === "function" || custom(value[primitive]) || custom(value.toString))
+          return (value, target) => {
+            if (typeof target === "function" || custom(target[primitive]) || custom(target.toString))
               return stringify(value);
           };
         })()"#,
@@ -246,7 +280,18 @@ impl<'js> Primordial<'js> for BasePrimordials<'js> {
             prototype_data_view,
             function_date_get_time,
             function_array_from,
+            function_to_string,
+            function_bigint,
+            function_map_entries,
+            function_map_set,
+            function_set_values,
+            function_set_add,
+            function_regexp_parts,
             function_own_keys,
+            custom_promisify_args: rquickjs::Symbol::with_description(
+                ctx.clone(),
+                "customPromisifyArgs",
+            )?,
             function_format_primitive,
             function_array_buffer_is_view,
             function_array_buffer_transfer,

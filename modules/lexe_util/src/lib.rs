@@ -4,6 +4,7 @@ pub mod text_decoder;
 pub mod text_encoder;
 
 use lexe_logging::{format_inspect, format_values_with_options, FormatOptions};
+pub use lexe_utils::dotenv::parse_env_content;
 use lexe_utils::{
     class::CUSTOM_INSPECT_SYMBOL_DESCRIPTION,
     module::{export_default, ModuleInfo},
@@ -15,41 +16,35 @@ use rquickjs::{
     prelude::Rest,
     ArrayBuffer, Class, Ctx, Function, Object, Result, Symbol, Value,
 };
-use std::collections::HashMap;
 use text_decoder::TextDecoder;
 use text_encoder::TextEncoder;
 
+fn text_receiver<'js, C: rquickjs::class::JsClass<'js>>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+) -> Result<Class<'js, C>> {
+    if let Some(class) = value.as_object().and_then(Class::<C>::from_object) {
+        return Ok(class);
+    }
+    Err(lexe_utils::error::with_code(
+        ctx,
+        rquickjs::Exception::throw_type(
+            ctx,
+            &format!("Value of \"this\" must be of type {}", C::NAME),
+        ),
+        "ERR_INVALID_THIS",
+    ))
+}
+
 fn create_promisify<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
-    ctx.eval(
-        r#"(function () {
-  const kCustomPromisifiedSymbol = Symbol.for("nodejs.util.promisify.custom");
-
-  function promisify(original) {
-    if (typeof original !== "function") {
-      throw new TypeError('The "original" argument must be of type function');
-    }
-
-    const custom = original[kCustomPromisifiedSymbol];
-    if (custom !== undefined) {
-      if (typeof custom !== "function") {
-        throw new TypeError('The "util.promisify.custom" argument must be of type function');
-      }
-      return custom;
-    }
-
-    return function (...args) {
-      return new Promise((resolve, reject) => {
-        original.call(this, ...args, (error, value) => {
-          if (error) reject(error);
-          else resolve(value);
-        });
-      });
-    };
-  }
-  promisify.custom = kCustomPromisifiedSymbol;
-  return promisify;
-})()"#,
-    )
+    use lexe_utils::primordials::{BasePrimordials, Primordial};
+    let factory: Function = ctx.eval(include_str!("promisify.js"))?;
+    let names = BasePrimordials::get(ctx)?.custom_promisify_args.clone();
+    factory.call((
+        lexe_utils::error::validators(ctx)?,
+        names,
+        ctx.globals().get::<_, Function>("__lexeIsPromise")?,
+    ))
 }
 
 fn create_to_usv_string<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
@@ -586,33 +581,18 @@ const UTIL_EXTRAS_JS: &str = r#"(function (validators) {
     [-113, ["EHOSTUNREACH", "host is unreachable"]],
   ]);
 
-  const getSystemErrorMap = () => SYSTEM_ERRORS;
+  // A caller can mutate both the map and its [name, message] pairs.
+  const getSystemErrorMap = () => new Map(Array.from(SYSTEM_ERRORS, ([id, pair]) => [id, [...pair]]));
 
-  function getSystemErrorName(err) {
-    // Node rejects a non-negative code here too (`ERR_OUT_OF_RANGE`).
-    if (typeof err !== "number" || !Number.isInteger(err) || err >= 0) {
-      const error = new RangeError(
-        'The value of "err" is out of range. It must be a negative integer. Received ' + err
-      );
-      error.code = "ERR_OUT_OF_RANGE";
-      throw error;
-    }
+  function systemError(err, index) {
+    if (typeof err !== "number") throw invalidType("err", "of type number", err);
+    if (!Number.isSafeInteger(err) || err >= 0) throw outOfRange("err", "a negative integer", err);
     const entry = SYSTEM_ERRORS.get(err);
-    if (entry) return entry[0];
-    return "Unknown system error " + err;
+    return entry ? entry[index] : "Unknown system error " + err;
   }
 
-  function getSystemErrorMessage(err) {
-    if (typeof err !== "number" || !Number.isInteger(err) || err >= 0) {
-      const error = new RangeError(
-        'The value of "err" is out of range. It must be a negative integer. Received ' + err
-      );
-      error.code = "ERR_OUT_OF_RANGE";
-      throw error;
-    }
-    const entry = SYSTEM_ERRORS.get(err);
-    return entry ? entry[1] : "Unknown system error " + err;
-  }
+  function getSystemErrorName(err) { return systemError(err, 0); }
+  function getSystemErrorMessage(err) { return systemError(err, 1); }
 
   // --- signals ------------------------------------------------------------
   const SIGNAL_NUMBERS = {
@@ -839,30 +819,35 @@ const UTIL_EXTRAS_JS: &str = r#"(function (validators) {
   }
 
   // --- aborted ------------------------------------------------------------
-  function aborted(signal, resource) {
-    if (typeof signal !== "object" || signal === null || typeof signal.aborted !== "boolean") {
-      throw new TypeError('The "signal" argument must be an AbortSignal');
+  const abortCleanup = new FinalizationRegistry(({ signal, listener }) => {
+    const fn = listener.deref();
+    if (fn) signal.deref()?.removeEventListener("abort", fn);
+  });
+
+  // Keep the resource out of the listener's closure. Collection cancels
+  // observation, leaving the promise pending even if abort races cleanup.
+  function observeAbort(signal, resource) {
+    const { promise, resolve } = Promise.withResolvers();
+    const ref = new WeakRef(resource);
+    function onAbort(event) {
+      abortCleanup.unregister(onAbort);
+      if (ref.deref() !== undefined) resolve(event);
     }
-    const target = resource && typeof resource === "object" ? resource : null;
-    return new Promise((resolve, reject) => {
-      if (signal.aborted) {
-        const error = signal.reason !== undefined
-          ? signal.reason
-          : new Error("The operation was aborted");
-        if (target && typeof target.destroy === "function") target.destroy(error);
-        reject(error);
-        return;
-      }
-      const onAbort = () => {
-        const error = signal.reason !== undefined
-          ? signal.reason
-          : new Error("The operation was aborted");
-        if (target && typeof target.destroy === "function") target.destroy(error);
-        reject(error);
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-      resolve(() => signal.removeEventListener("abort", onAbort));
+    signal.addEventListener("abort", onAbort, {
+      once: true, [Symbol.for("lexe.event.resistStop")]: true,
     });
+    abortCleanup.register(resource, {
+      signal: new WeakRef(signal), listener: new WeakRef(onAbort),
+    }, onAbort);
+    return promise;
+  }
+
+  async function aborted(signal, resource) {
+    if (!(signal instanceof AbortSignal))
+      throw invalidType("signal", "an instance of AbortSignal", signal);
+    if (resource === null || (typeof resource !== "object" && typeof resource !== "function"))
+      throw invalidType("resource", "of type object", resource);
+    if (!signal.aborted) return observeAbort(signal, resource);
   }
 
   function inherits(ctor, superCtor) {
@@ -1052,255 +1037,6 @@ fn create_deprecate<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
 })"#,
     )?
     .call((lexe_utils::error::validators(ctx)?,))
-}
-
-/// States for the dotenv / `util.parseEnv` state machine (Node 24.3).
-///
-/// Quoted variants document the machine; quote bodies are resolved via
-/// lookahead in `BeforeValue` (closed → multi-line; unclosed → until NL).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-enum ParseEnvState {
-    LineStart,
-    Key,
-    BeforeValue,
-    UnquotedValue,
-    SingleQuotedValue,
-    DoubleQuotedValue,
-    BacktickValue,
-    AfterQuotedValue,
-    Comment,
-}
-
-fn is_env_ws(c: char) -> bool {
-    c == ' ' || c == '\t' || c == '\u{0c}'
-}
-
-/// Find the relative index of a closing quote in `rest`.
-///
-/// Node 24.3 does **not** treat `\"` as an escaped closer — the first matching
-/// quote character ends the value (so `A="a\"b"` yields value `a\`).
-fn find_closing_quote(rest: &[char], opener: char) -> Option<usize> {
-    rest.iter().position(|&ch| ch == opener)
-}
-
-/// Node 24.3 `util.parseEnv` double-quote expansion: only `\n` is converted
-/// to a newline. All other escape sequences (including `\r`, `\t`, `\"`, `\\`)
-/// are left as literal two-character sequences in the value.
-fn expand_double_quoted_escapes(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                },
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn normalize_env_key(raw_key: &str) -> Option<String> {
-    let mut k = raw_key.trim().to_string();
-    if let Some(rest) = k.strip_prefix("export ") {
-        k = rest.trim().to_string();
-    }
-    if k.is_empty() {
-        None
-    } else {
-        Some(k)
-    }
-}
-
-fn store_pair(store: &mut HashMap<String, String>, raw_key: &str, value: String) {
-    if let Some(k) = normalize_env_key(raw_key) {
-        store.insert(k, value);
-    }
-}
-
-/// Parse dotenv-style content into key/value pairs (later keys win).
-///
-/// Behavior matches Node 24.3 `util.parseEnv` / `Dotenv::ParseContent`:
-/// UTF-8 BOM, LF/CRLF, optional `export` prefix, quoted multi-line values
-/// (when a closing quote exists later), `#` comments outside quotes, invalid
-/// lines ignored. Unclosed quotes take only until the first newline (including
-/// the opening quote), matching Node fixtures.
-pub fn parse_env_content(content: &str) -> HashMap<String, String> {
-    let mut store: HashMap<String, String> = HashMap::new();
-
-    // Strip UTF-8 BOM and normalize CRLF → LF (Node strips all `\r`).
-    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let normalized: String = content.chars().filter(|&c| c != '\r').collect();
-    let bytes = normalized.as_str();
-    let chars: Vec<char> = bytes.chars().collect();
-    let len = chars.len();
-    let mut i = 0usize;
-    let mut state = ParseEnvState::LineStart;
-    let mut key = String::new();
-    let mut value = String::new();
-
-    while i < len {
-        let c = chars[i];
-        match state {
-            ParseEnvState::LineStart => {
-                if c == '\n' || is_env_ws(c) {
-                    i += 1;
-                    continue;
-                }
-                if c == '#' {
-                    state = ParseEnvState::Comment;
-                    i += 1;
-                    continue;
-                }
-                key.clear();
-                value.clear();
-                key.push(c);
-                state = ParseEnvState::Key;
-                i += 1;
-            },
-            ParseEnvState::Key => {
-                if c == '\n' {
-                    // Invalid line (no '=').
-                    key.clear();
-                    state = ParseEnvState::LineStart;
-                    i += 1;
-                } else if c == '=' {
-                    state = ParseEnvState::BeforeValue;
-                    i += 1;
-                } else {
-                    key.push(c);
-                    i += 1;
-                }
-            },
-            ParseEnvState::BeforeValue => {
-                if c == '\n' {
-                    store_pair(&mut store, &key, String::new());
-                    key.clear();
-                    value.clear();
-                    state = ParseEnvState::LineStart;
-                    i += 1;
-                } else if is_env_ws(c) {
-                    i += 1;
-                } else if c == '\'' || c == '"' || c == '`' {
-                    // Lookahead for closing quote (may span lines). Double quotes
-                    // treat `\"` as escaped so the quote does not close.
-                    // If no closer exists in the remaining content, take only until
-                    // first newline including the opening quote (Node MULTI_NOT_VALID_QUOTE).
-                    let opener = c;
-                    let rest = &chars[i + 1..];
-                    let close_rel = find_closing_quote(rest, opener);
-                    if let Some(rel) = close_rel {
-                        // Closed quote found (possibly multi-line).
-                        let inner: String = rest[..rel].iter().collect();
-                        let v = if opener == '"' {
-                            expand_double_quoted_escapes(&inner)
-                        } else {
-                            inner
-                        };
-                        store_pair(&mut store, &key, v);
-                        key.clear();
-                        value.clear();
-                        // Advance past opening quote + inner + closing quote.
-                        i = i + 1 + rel + 1;
-                        state = ParseEnvState::AfterQuotedValue;
-                    } else {
-                        // Unclosed: value is opening quote + content until newline/EOF.
-                        let mut incomplete = String::new();
-                        incomplete.push(opener);
-                        i += 1; // skip opener
-                        while i < len && chars[i] != '\n' {
-                            incomplete.push(chars[i]);
-                            i += 1;
-                        }
-                        store_pair(&mut store, &key, incomplete);
-                        key.clear();
-                        value.clear();
-                        if i < len && chars[i] == '\n' {
-                            i += 1;
-                        }
-                        state = ParseEnvState::LineStart;
-                    }
-                } else if c == '#' {
-                    store_pair(&mut store, &key, String::new());
-                    key.clear();
-                    value.clear();
-                    state = ParseEnvState::Comment;
-                    i += 1;
-                } else {
-                    value.push(c);
-                    state = ParseEnvState::UnquotedValue;
-                    i += 1;
-                }
-            },
-            ParseEnvState::UnquotedValue => {
-                if c == '\n' {
-                    let v = value.trim_end_matches(|ch: char| is_env_ws(ch)).to_string();
-                    store_pair(&mut store, &key, v);
-                    key.clear();
-                    value.clear();
-                    state = ParseEnvState::LineStart;
-                    i += 1;
-                } else if c == '#' {
-                    let v = value.trim_end_matches(|ch: char| is_env_ws(ch)).to_string();
-                    store_pair(&mut store, &key, v);
-                    key.clear();
-                    value.clear();
-                    state = ParseEnvState::Comment;
-                    i += 1;
-                } else {
-                    value.push(c);
-                    i += 1;
-                }
-            },
-            // Quoted states are entered only via BeforeValue lookahead; kept for
-            // documentation of the machine. AfterQuotedValue handles the tail.
-            ParseEnvState::SingleQuotedValue
-            | ParseEnvState::DoubleQuotedValue
-            | ParseEnvState::BacktickValue => {
-                // Unreachable in normal flow — BeforeValue handles quotes.
-                i += 1;
-            },
-            ParseEnvState::AfterQuotedValue => {
-                // After closing quote: whitespace and `#` comments (and other junk) ignored until NL.
-                if c == '\n' {
-                    state = ParseEnvState::LineStart;
-                    i += 1;
-                } else if c == '#' {
-                    state = ParseEnvState::Comment;
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-            },
-            ParseEnvState::Comment => {
-                if c == '\n' {
-                    state = ParseEnvState::LineStart;
-                }
-                i += 1;
-            },
-        }
-    }
-
-    // EOF flush for unfinished unquoted / empty values.
-    match state {
-        ParseEnvState::BeforeValue => {
-            store_pair(&mut store, &key, String::new());
-        },
-        ParseEnvState::UnquotedValue => {
-            let v = value.trim_end_matches(|ch: char| is_env_ws(ch)).to_string();
-            store_pair(&mut store, &key, v);
-        },
-        _ => {},
-    }
-
-    store
 }
 
 fn parse_env_js<'js>(
@@ -1610,22 +1346,9 @@ fn create_style_text<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
     return false;
   }
 
-  // Reuse stream.getColorDepth / hasColors / isTTY — mirrors internal/util/colors.shouldColorize.
   function shouldColorize(stream) {
-    const env = (globalThis.process && process.env) || {};
-    if (env.FORCE_COLOR !== undefined) {
-      if (typeof stream?.getColorDepth === "function") {
-        return stream.getColorDepth() > 2;
-      }
-      if (typeof stream?.hasColors === "function") {
-        return stream.hasColors();
-      }
-      // FORCE_COLOR set: colorize unless TERM=dumb and no depth helper.
-      return env.TERM !== "dumb";
-    }
-    if (stream && typeof stream.hasColors === "function") {
-      return stream.hasColors();
-    }
+    const forced = globalThis.process?.env?.FORCE_COLOR;
+    if (forced !== undefined) return ["", "1", "2", "3", "true"].includes(forced);
     return !!(stream && stream.isTTY && (
       typeof stream.getColorDepth === "function" ? stream.getColorDepth() > 2 : true
     ));
@@ -1837,7 +1560,7 @@ fn create_parse_args<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
     ctx.eval(PARSE_ARGS_JS)
 }
 
-/// Install `util.inspect.custom` on the five built-ins that define one in Node.
+/// Install the per-type `util.inspect.custom` implementations.
 const INSPECT_CUSTOM_JS: &str = include_str!("inspect_custom.js");
 
 fn install_custom_inspect<'js>(
@@ -1847,7 +1570,7 @@ fn install_custom_inspect<'js>(
 ) -> Result<()> {
     let factory: Function<'js> = ctx.eval(INSPECT_CUSTOM_JS)?;
     let installer: Function<'js> = factory.call((symbol,))?;
-    installer.call::<_, ()>((inspect_fn,))?;
+    installer.call::<_, ()>((inspect_fn, Func::from(text_decoder::inspect_handle)))?;
     Ok(())
 }
 

@@ -134,10 +134,24 @@ function environmentSnapshotForSpawn(): Record<string, unknown> {
 type TransferList = Iterable<unknown>;
 type MessageTransfer = TransferList | { transfer?: TransferList };
 
-function argumentError(name: string, expected: string): TypeError {
-  return Object.assign(new TypeError('The "' + name + '" argument must be ' + expected), {
-    code: "ERR_INVALID_ARG_TYPE",
+function codedError<T extends Error>(error: T, code: string): T {
+  Object.assign(error, { code });
+  const name = error.name + " [" + code + "]";
+  if (typeof error.stack === "string" && error.stack.startsWith(error.name + ":"))
+    error.stack = name + error.stack.slice(error.name.length);
+  return Object.defineProperty(error, "toString", {
+    configurable: true, writable: true,
+    value() { return this.name + " [" + this.code + "]: " + this.message; },
   });
+}
+
+function argumentError(name: string, expected: string): TypeError {
+  return codedError(new TypeError('The "' + name + '" argument must be ' + expected), "ERR_INVALID_ARG_TYPE");
+}
+
+function invalidExecArgv(flag: string): Error {
+  return codedError(new Error("Initiated Worker with invalid execArgv flags: " + flag),
+                    "ERR_WORKER_INVALID_EXEC_ARGV");
 }
 
 function received(value: unknown): string {
@@ -210,8 +224,19 @@ const workerFlags = new Set([
   "--no-addons",
   "--no-experimental-sqlite",
   "--experimental-vm-modules",
+  "--experimental-detect-module",
+  "--no-experimental-detect-module",
   "--trace-exit",
   "--frozen-intrinsics",
+  "--async-context-frame",
+  "--no-async-context-frame",
+  "--experimental-eventsource",
+  "--no-experimental-eventsource",
+  "--experimental-websocket",
+  "--no-experimental-websocket",
+  "--network-family-autoselection",
+  "--enable-network-family-autoselection",
+  "--no-network-family-autoselection",
   "--experimental-require-module",
   "--no-experimental-require-module",
   "--preserve-symlinks",
@@ -231,12 +256,21 @@ function validateExecArgv(flags: string[], fromEnv = false): string[] {
     const flag = result[i].replace(/^[^=]*/, (key) => key.replaceAll("_", "-"));
     if (flag === "--" && !fromEnv) return result.slice(0, i);
     if (workerFlags.has(flag)) continue;
+    if (!fromEnv && (flag === "--expose-internals" || flag === "--no-expose-internals")) continue;
+    const name = flag.split("=", 1)[0];
+    if (name === "--disable-proto" || name === "--dns-result-order" ||
+        name === "--network-family-autoselection-attempt-timeout") {
+      const mode = flag.includes("=") ? flag.slice(flag.indexOf("=") + 1) : result[++i];
+      if (name === "--disable-proto" && (mode === "delete" || mode === "throw")) continue;
+      if (name === "--dns-result-order" && ["ipv4first", "ipv6first", "verbatim"].includes(mode)) continue;
+      if (name === "--network-family-autoselection-attempt-timeout" &&
+          /^\d+$/.test(mode) && Number(mode) <= 0xffffffff) continue;
+      throw invalidExecArgv(flag);
+    }
     if (flag === "--heapsnapshot-near-heap-limit" || flag.startsWith("--heapsnapshot-near-heap-limit=")) {
       const value = flag.includes("=") ? flag.slice(flag.indexOf("=") + 1) : result[++i];
       if (/^\d+$/.test(value) && Number(value) <= 0xffffffff) continue;
-      throw Object.assign(new Error("Invalid Worker option " + flag), {
-        code: "ERR_WORKER_INVALID_EXEC_ARGV",
-      });
+      throw invalidExecArgv(flag);
     }
     if (fromEnv && process.allowedNodeEnvironmentFlags.has(flag)) {
       if (["--title", "-r", "--import", "--require", "--input-type", "--disable-warning"].includes(flag)) {
@@ -262,9 +296,7 @@ function validateExecArgv(flags: string[], fromEnv = false): string[] {
       (fromEnv && /^--title=.+/.test(flag))
     )
       continue;
-    throw Object.assign(new Error("Invalid Worker option " + flag), {
-      code: "ERR_WORKER_INVALID_EXEC_ARGV",
-    });
+    throw invalidExecArgv(flag);
   }
   return result;
 }
@@ -336,104 +368,79 @@ function reportListenerError(error: unknown): void {
   });
 }
 
-const listenersChanged = Symbol("listenersChanged");
+const listenersChanged = Symbol.for("lexe.event.listenersChanged");
+const nodeListener = Symbol.for("lexe.event.nodeListener");
 const enqueueParent = Symbol("enqueueParent");
 const deliver = Symbol("deliver");
 
 // The Node-style and DOM-style APIs share a single EventTarget. The former
 // unwraps event data and the latter retains the event and its target.
 class NodeEventTarget extends EventTarget {
-  #listeners = new Map<string, Map<MessageListener, EventListener>>();
-  #normal = new Map<string, Map<MessageListener, MessageListener>>();
-  [listenersChanged](_type: string, _adding: boolean): void {}
+  static get defaultMaxListeners() { return EventEmitter.defaultMaxListeners; }
 
-  addEventListener(type: string, listener: any, options?: boolean | AddEventListenerOptions) {
-    if (listener == null) return;
-    const once = typeof options === "object" && options?.once;
-    const signal = typeof options === "object" && options?.signal;
-    if (signal && signal.aborted) return;
-    let listeners = this.#listeners.get(type);
-    if (!listeners) this.#listeners.set(type, (listeners = new Map()));
-    if (listeners.has(listener)) return;
-    const callback = (event: Event) => {
-      if (once) this.removeEventListener(type, listener);
-      try {
-        if (typeof listener === "function") listener.call(this, event);
-        else listener.handleEvent(event);
-      } catch (error) {
-        reportListenerError(error);
-      }
-    };
-    super.addEventListener(type, callback);
-    listeners.set(listener, callback);
-    if (signal) signal.addEventListener("abort", () => this.removeEventListener(type, listener), { once: true });
-    this[listenersChanged](type, true);
-  }
-
-  removeEventListener(type: string, listener: any) {
-    const listeners = this.#listeners.get(type);
-    const callback = listeners?.get(listener);
-    if (!callback) return;
-    super.removeEventListener(type, callback);
-    listeners!.delete(listener);
-    this[listenersChanged](type, false);
-  }
-
-  listenerCount(type: string): number {
-    return this.#listeners.get(type)?.size ?? 0;
-  }
-
-  #subscribe(type: string, listener: MessageListener, once: boolean): this {
-    if (typeof listener !== "function") throw argumentError("listener", "of type function");
-    let callbacks = this.#normal.get(type);
-    if (!callbacks) this.#normal.set(type, (callbacks = new Map()));
-    if (callbacks.has(listener)) return this;
-    const callback = (event: any) => {
-      if (once) this.off(type, listener);
-      listener.call(this, type === "message" || type === "messageerror" ? event.data : event.detail);
-    };
-    callbacks.set(listener, callback);
-    this.addEventListener(type, callback);
+  setMaxListeners(n: number): this {
+    checkNodeEventTarget(this);
+    if (typeof n !== "number") throw argumentError("n", "of type number");
+    if (!(n >= 0)) {
+      throw Object.assign(new RangeError('The value of "n" is out of range'), { code: "ERR_OUT_OF_RANGE" });
+    }
+    (this as any)[(EventEmitter as any).kMaxEventTargetListeners] = n;
     return this;
   }
 
+  getMaxListeners(): number {
+    checkNodeEventTarget(this);
+    return (this as any)[(EventEmitter as any).kMaxEventTargetListeners] ?? EventEmitter.defaultMaxListeners;
+  }
+
+  eventNames(): string[] {
+    checkNodeEventTarget(this);
+    return (this as any)[Symbol.for("lexe.event.names")]();
+  }
+
+  listenerCount(type: string): number {
+    checkNodeEventTarget(this);
+    return (this as any)[Symbol.for("lexe.event.listeners")](type).length;
+  }
+
   on(type: string, listener: MessageListener): this {
-    return this.#subscribe(type, listener, false);
+    checkNodeEventTarget(this);
+    this.addEventListener(type, listener as EventListener, { [nodeListener]: true } as AddEventListenerOptions);
+    return this;
   }
 
   once(type: string, listener: MessageListener): this {
-    return this.#subscribe(type, listener, true);
+    checkNodeEventTarget(this);
+    this.addEventListener(type, listener as EventListener, { once: true, [nodeListener]: true } as AddEventListenerOptions);
+    return this;
   }
 
   addListener(type: string, listener: MessageListener): this {
+    checkNodeEventTarget(this);
     return this.on(type, listener);
   }
 
   off(type: string, listener: MessageListener): this {
-    const callbacks = this.#normal.get(type);
-    const callback = callbacks?.get(listener);
-    if (callback) {
-      this.removeEventListener(type, callback);
-      callbacks!.delete(listener);
-    }
+    checkNodeEventTarget(this);
+    this.removeEventListener(type, listener as EventListener);
     return this;
   }
 
   removeListener(type: string, listener: MessageListener): this {
+    checkNodeEventTarget(this);
     return this.off(type, listener);
   }
 
   removeAllListeners(type?: string): this {
-    for (const name of type === undefined ? this.#listeners.keys() : [type]) {
-      for (const listener of this.#listeners.get(name)?.keys() ?? []) {
-        this.removeEventListener(name, listener);
-      }
-      this.#normal.delete(name);
-    }
+    checkNodeEventTarget(this);
+    for (const name of type === undefined ? this.eventNames() : [type])
+      (this as any)[Symbol.for("lexe.event.clear")](name);
     return this;
   }
 
   emit(type: string, data?: unknown): boolean {
+    checkNodeEventTarget(this);
+    if (typeof type !== "string") throw argumentError("type", "of type string");
     const handled = this.listenerCount(type) > 0;
     this[deliver](type, data);
     return handled;
@@ -449,8 +456,13 @@ class NodeEventTarget extends EventTarget {
     if ((type === "message" || type === "messageerror") && data === undefined) {
       Object.defineProperty(event, "data", { value: undefined, configurable: true });
     }
-    this.dispatchEvent(event);
+    (this as any)[Symbol.for("lexe.event.deliver")](event, data);
   }
+}
+
+function checkNodeEventTarget(value: unknown) {
+  if (!(value instanceof NodeEventTarget))
+    throw Object.assign(new TypeError('Value of "this" must be of type NodeEventTarget'), { code: "ERR_INVALID_THIS" });
 }
 
 function invalidPortConstructor(): never {

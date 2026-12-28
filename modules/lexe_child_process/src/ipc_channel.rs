@@ -180,6 +180,42 @@ async fn write_packets(writer: Arc<OwnedWriteHalf>, mut packets: UnboundedReceiv
     }
 }
 
+#[derive(rquickjs::JsLifetime)]
+struct ChannelDeprecation;
+
+fn warn_channel(ctx: &Ctx<'_>) -> Result<()> {
+    if ctx.userdata::<ChannelDeprecation>().is_none() {
+        ctx.store_userdata(ChannelDeprecation)?;
+        let process: Object = ctx.globals().get("process")?;
+        let emit: Function = process.get("emitWarning")?;
+        emit.call::<_, ()>((
+            This(process),
+            "_channel is deprecated. Use ChildProcess.channel instead.",
+            "DeprecationWarning",
+            "DEP0129",
+        ))?;
+    }
+    Ok(())
+}
+
+fn install_channel<'js>(target: &Object<'js>, channel: Object<'js>) -> Result<()> {
+    target.set("channel", channel)?;
+    target.prop(
+        "_channel",
+        rquickjs::object::Accessor::new(
+            |this: This<Object<'js>>| -> Result<Value<'js>> {
+                warn_channel(this.ctx())?;
+                this.get("channel")
+            },
+            |this: This<Object<'js>>, value: Value<'js>| {
+                warn_channel(this.ctx())?;
+                this.set("channel", value)
+            },
+        )
+        .configurable(),
+    )
+}
+
 fn channel_object<'js>(ctx: &Ctx<'js>, fd: i32, channel: Arc<EventLoopRef>) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
     obj.set("fd", fd)?;
@@ -239,7 +275,7 @@ pub fn install_child_process_ipc(ctx: &Ctx<'_>, stream: UnixStream) -> Result<Ch
 
     let rt = lexe_utils::perf::rt_key_for_ctx(ctx);
     let channel = EventLoopRef::new_unreferenced_named(rt, "PipeWrap");
-    process.set("channel", channel_object(ctx, fd, channel.clone())?)?;
+    install_channel(&process, channel_object(ctx, fd, channel.clone())?)?;
     let listeners = Cell::new(0u8);
     let inbox = Rc::new(RefCell::new(Some(rx)));
     process
@@ -446,7 +482,7 @@ fn send<'js>(
     peer: Object<'js>,
     writer: Option<IpcWriter>,
     mode: SerializationMode,
-    message: Value<'js>,
+    message: Opt<Value<'js>>,
     rest: Rest<Value<'js>>,
 ) -> Result<bool> {
     let mut args = rest.0;
@@ -488,6 +524,31 @@ fn send<'js>(
         }
         return Ok(false);
     };
+    // Validate the original message before packaging any native handle.
+    let message = message
+        .0
+        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    if message.is_undefined() {
+        return Err(throw_coded(
+            &ctx,
+            true,
+            "ERR_MISSING_ARGS",
+            "The \"message\" argument must be specified",
+        ));
+    }
+    if !(message.is_string()
+        || message.is_number()
+        || message.is_bool()
+        || message.is_null()
+        || (message.is_object() && !message.is_function()))
+    {
+        return Err(lexe_utils::error::invalid_arg_with_expectation(
+            &ctx,
+            "message",
+            "one of type string, object, number, or boolean",
+            Some(&message),
+        ));
+    }
     let source = args
         .first()
         .filter(|arg| !arg.is_null() && !arg.is_undefined());
@@ -612,14 +673,6 @@ fn encode_packet<'js>(
             Ok(IpcPacket::Clone(wire))
         },
         SerializationMode::Json => {
-            if message.is_undefined() {
-                return Err(throw_coded(
-                    ctx,
-                    true,
-                    "ERR_MISSING_ARGS",
-                    "The \"message\" argument must be specified",
-                ));
-            }
             let Some(json_str) = ctx.json_stringify(message)? else {
                 return Err(throw_coded(
                     ctx,
@@ -642,7 +695,7 @@ fn decode_packet<'js>(ctx: &Ctx<'js>, pkt: IpcPacket) -> Result<Value<'js>> {
 
 fn child_process_send<'js>(
     ctx: Ctx<'js>,
-    message: Value<'js>,
+    message: Opt<Value<'js>>,
     rest: Rest<Value<'js>>,
 ) -> Result<bool> {
     let writer = CHILD_IPC_TX.get().and_then(|m| m.lock().unwrap().clone());
@@ -671,8 +724,8 @@ pub fn attach_ipc_to_child<'js>(
     ipc_loop_ref: Arc<lexe_utils::event_loop::EventLoopRef>,
     serialization: SerializationMode,
 ) -> Result<()> {
-    instance.set(
-        "channel",
+    install_channel(
+        &instance,
         channel_object(ctx, stream.as_raw_fd(), ipc_loop_ref.clone())?,
     )?;
     let (read_half, write_half) = stream.into_split();
@@ -737,7 +790,7 @@ fn emit_ipc_message<'js>(
 pub fn child_send<'js>(
     this: This<Class<'js, ChildProcess<'js>>>,
     ctx: Ctx<'js>,
-    message: Value<'js>,
+    message: Opt<Value<'js>>,
     rest: Rest<Value<'js>>,
 ) -> Result<bool> {
     let (outbound, mode) = {

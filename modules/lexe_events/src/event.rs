@@ -3,7 +3,7 @@
 use rquickjs::{
     atom::PredefinedAtom,
     prelude::{Opt, This},
-    Coerced, Exception, Object, Result, Value,
+    Coerced, Ctx, Exception, Object, Result, Value,
 };
 
 use lexe_utils::object::ObjectExt;
@@ -15,6 +15,7 @@ pub struct Event {
     bubbles: bool,
     cancelable: bool,
     composed: bool,
+    trusted: bool,
 }
 
 impl Event {
@@ -24,12 +25,28 @@ impl Event {
             bubbles: false,
             cancelable: false,
             composed: false,
+            trusted: false,
+        }
+    }
+
+    pub fn trusted(event_type: &str) -> Self {
+        Self {
+            trusted: true,
+            ..Self::from_type(event_type.to_owned())
         }
     }
 
     pub(super) fn read_options(&mut self, options: &Value) -> Result<()> {
         if options.is_null() || options.is_undefined() {
             return Ok(());
+        }
+        if !options.is_object() || options.is_array() || options.is_function() {
+            return Err(lexe_utils::error::invalid_arg(
+                options.ctx(),
+                "options",
+                "object",
+                Some(options),
+            ));
         }
         for (name, slot) in [
             ("bubbles", &mut self.bubbles),
@@ -72,6 +89,29 @@ fn with_event<T>(object: &Object, access: impl FnOnce(&mut Event) -> T) -> Resul
     ))
 }
 
+pub(super) fn is_event(value: Value<'_>) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    let ctx = obj.ctx();
+    super::probe_class::<Event>(ctx, obj).is_some()
+        || super::probe_class::<super::CustomEvent>(ctx, obj).is_some()
+        || super::probe_class::<super::MessageEvent>(ctx, obj).is_some()
+        || super::probe_class::<super::ErrorEvent>(ctx, obj).is_some()
+        || super::probe_class::<super::ProgressEvent>(ctx, obj).is_some()
+        || super::probe_class::<super::CloseEvent>(ctx, obj).is_some()
+}
+
+pub(super) fn event_type(ctx: &Ctx<'_>, name: Opt<Coerced<String>>) -> Result<Coerced<String>> {
+    name.0.ok_or_else(|| {
+        lexe_utils::error::with_code(
+            ctx,
+            Exception::throw_type(ctx, "The \"type\" argument must be specified"),
+            "ERR_MISSING_ARGS",
+        )
+    })
+}
+
 pub(super) fn reinitialize(
     object: Object,
     event_type: String,
@@ -88,12 +128,26 @@ pub(super) fn reinitialize(
 #[rquickjs::methods]
 impl Event {
     #[qjs(constructor)]
+    pub fn construct(
+        ctx: Ctx<'_>,
+        name: Opt<Coerced<String>>,
+        options: Opt<Value<'_>>,
+    ) -> Result<Self> {
+        Self::new(event_type(&ctx, name)?, options)
+    }
+
+    #[qjs(skip)]
     pub fn new(event_type: Coerced<String>, options: Opt<Value<'_>>) -> Result<Self> {
         let mut event = Self::from_type(event_type.0);
         if let Some(options) = options.0 {
             event.read_options(&options)?;
         }
         Ok(event)
+    }
+
+    #[qjs(get, enumerable, rename = "isTrusted")]
+    pub fn is_trusted(this: This<Object<'_>>) -> Result<bool> {
+        with_event(&this, |event| event.trusted)
     }
 
     #[qjs(get, enumerable, configurable)]

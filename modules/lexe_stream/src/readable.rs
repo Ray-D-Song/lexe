@@ -1057,6 +1057,8 @@ where
                     this2.borrow_mut().inner_mut().is_destroyed = true;
                 } else {
                     this2.borrow_mut().inner_mut().is_ended = true;
+                    let resource = this2.borrow().inner().read_resource;
+                    let _scope = resource.map(|r| r.enter(&ctx3, (*this2).clone())).transpose()?;
                     on_end();
                     Self::emit_str(this2.clone(), &ctx3, "end", vec![], false)?;
                 }
@@ -1076,6 +1078,8 @@ where
 
             if emit_close && !handoff_completed.load(Ordering::SeqCst) {
                 this.borrow_mut().inner_mut().is_closed = true;
+                let resource = this.borrow_mut().inner_mut().read_resource.take();
+                let _scope = resource.map(|r| r.enter(&ctx2, (*this).clone())).transpose()?;
                 Self::emit_close(this,&ctx2,had_error)?;
             }
 

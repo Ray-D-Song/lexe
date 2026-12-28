@@ -7,7 +7,6 @@ use std::sync::Arc;
 use lexe_core::modules::module::register_worker::{
     set_module_hooks_worker_runner, HookResponse, HooksRequest, ModuleHooksWorkerStart,
 };
-use lexe_core::modules::module_builder::{ModuleBuilder, ModuleBuilderConfig};
 use lexe_core::vm::{Vm, VmOptions};
 use lexe_utils::clone_wire::{deserialize, serialize};
 use lexe_utils::error::WorkerError;
@@ -89,14 +88,10 @@ async fn run_worker_isolate_async(
     let vm_opts = VmOptions {
         sqlite_enabled,
         max_stack_size: start.resource_limits.js_stack_bytes(),
-        module_builder: ModuleBuilder::with_config(ModuleBuilderConfig { sqlite_enabled })
-            .with_global(lexe_core::modules::embedded::init)
-            .with_global(lexe_core::builtins_inspect::init)
-            .with_global(lexe_worker_threads::init)
-            .with_module(lexe_core::modules::lexe::hex::LexeHexModule)
-            .with_module(lexe_core::modules::lexe::qjs::LexeQjsModule)
-            .with_module(lexe_core::modules::lexe::util::LexeUtilModule)
-            .with_module(lexe_core::modules::lexe::xml::LexeXmlModule),
+        module_builder: crate::cli_module_builder(
+            sqlite_enabled,
+            lexe_process::has_exec_flag("--expose-internals"),
+        ),
         ..VmOptions::default()
     };
     let vm = Vm::from_options(vm_opts)
@@ -104,7 +99,7 @@ async fn run_worker_isolate_async(
         .map_err(|e| WorkerError::init_failed(e.to_string()))?;
 
     #[cfg(all(feature = "base", not(target_family = "wasm")))]
-    crate::inspector::install(&vm, None)
+    crate::inspector::install(&vm, false, None)
         .await
         .map_err(|e| WorkerError::init_failed(e.to_string()))?;
 
@@ -277,10 +272,21 @@ async fn run_worker_isolate_async(
             );
 
             if let Some(old_mb) = resource_limits.max_old_generation_size_mb {
-                if old_mb > 0.0 && old_mb.is_finite() {
+                if old_mb >= 0.0 && old_mb.is_finite() {
                     let bytes = (old_mb * 1024.0 * 1024.0) as usize;
                     unsafe {
                         let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+                        // In QuickJS zero disables the limit. An explicit zero
+                        // budget must fail before running the worker entry.
+                        if bytes == 0 {
+                            return Err(WorkerError::out_of_memory());
+                        }
+                        if rquickjs::qjs::JS_GetCurrentMallocSize(rt) as usize >= bytes {
+                            rquickjs::qjs::JS_RunGC(rt);
+                            if rquickjs::qjs::JS_GetCurrentMallocSize(rt) as usize >= bytes {
+                                return Err(WorkerError::out_of_memory());
+                            }
+                        }
                         let interval = resource_limits.max_young_generation_size_mb
                             .filter(|&mb| mb.is_finite() && mb > 0.0)
                             .map_or(0, |mb| (mb * 1024.0 * 1024.0) as usize);
@@ -327,7 +333,7 @@ async fn run_worker_isolate_async(
                 set_entry(start.script.clone());
                 format!("await import({:?});", start.script)
             } else {
-                let script_path = resolve_script(&ctx, &start.script)?;
+                let script_path = resolve_script(&start.script)?;
                 let import_url = Url::from_file_path(&script_path)
                     .map_err(|_| format!("Path is not absolute: {script_path}"))?;
                 set_entry(script_path);
@@ -581,16 +587,26 @@ async fn handle_main_event(vm: &Vm, ev: Option<MainToWorker>) -> bool {
     }
 }
 
-fn resolve_script(_ctx: &Ctx<'_>, script: &str) -> Result<String, String> {
-    if let Some(path) = script.strip_prefix("file://") {
-        return Ok(path.to_string());
-    }
-    let path = std::path::PathBuf::from(script);
-    if path.is_absolute() {
-        return Ok(script.to_string());
-    }
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    Ok(cwd.join(path).to_string_lossy().into_owned())
+fn resolve_script(script: &str) -> Result<String, String> {
+    let path = if script.starts_with("file://") {
+        Url::parse(script)
+            .ok()
+            .and_then(|u| u.to_file_path().ok())
+            .ok_or_else(|| format!("Invalid worker entry URL: {script}"))?
+    } else {
+        std::path::absolute(script).map_err(|e| e.to_string())?
+    };
+    // The worker's entry is its main module. --preserve-symlinks applies
+    // to its dependencies and must not change its relative import base.
+    let path = if lexe_process::has_exec_flag("--preserve-symlinks-main") {
+        path
+    } else {
+        path.canonicalize().unwrap_or(path)
+    };
+    let path = path.to_string_lossy();
+    #[cfg(windows)]
+    let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+    Ok(path.to_string())
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -631,16 +647,7 @@ fn run_module_hooks_worker(start: ModuleHooksWorkerStart) {
 async fn run_module_hooks_worker_async(mut start: ModuleHooksWorkerStart) {
     let thread_id = lexe_worker_threads::start_internal_thread();
     let vm_opts = VmOptions {
-        module_builder: ModuleBuilder::with_config(ModuleBuilderConfig {
-            sqlite_enabled: false,
-        })
-        .with_global(lexe_core::modules::embedded::init)
-        .with_global(lexe_core::builtins_inspect::init)
-        .with_global(lexe_worker_threads::init)
-        .with_module(lexe_core::modules::lexe::hex::LexeHexModule)
-        .with_module(lexe_core::modules::lexe::qjs::LexeQjsModule)
-        .with_module(lexe_core::modules::lexe::util::LexeUtilModule)
-        .with_module(lexe_core::modules::lexe::xml::LexeXmlModule),
+        module_builder: crate::cli_module_builder(false, false),
         ..VmOptions::default()
     };
     let vm = match Vm::from_options(vm_opts).await {
@@ -714,7 +721,6 @@ async fn run_module_hooks_worker_async(mut start: ModuleHooksWorkerStart) {
 
 fn init_loader_worker<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     use lexe_core::modules::module::{facade, loader, resolver};
-    use rquickjs::function::Opt;
     ctx.globals().prop(
         "__lexeInternalThread",
         rquickjs::object::Property::from(true),
@@ -730,13 +736,11 @@ fn init_loader_worker<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         ctx.clone(),
         |ctx: Ctx<'js>,
          specifier: String,
-         parent: Opt<Option<String>>|
+         parent: Option<String>,
+         conditions: Option<Vec<String>>|
          -> rquickjs::Result<Object<'js>> {
-            let parent = parent
-                .0
-                .flatten()
-                .unwrap_or_else(|| resolver::path_or_url_to_file_url(""));
-            let url = resolver::default_esm_resolve(&ctx, &specifier, &parent)?;
+            let parent = parent.unwrap_or_else(|| resolver::path_or_url_to_file_url(""));
+            let url = resolver::default_hook_resolve(&ctx, &specifier, &parent, conditions)?;
             let result = Object::new(ctx)?;
             loader::set_resolve_format(&result, &url, false)?;
             result.set("url", url)?;

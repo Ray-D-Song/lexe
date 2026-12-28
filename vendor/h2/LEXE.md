@@ -11,6 +11,14 @@ Keep the MIT license and review these changes on each upgrade.
   reset on a peer-initiated stream. Error resets still discard queued frames.
 * Include promised server streams in the graceful shutdown check before their
   first response HEADERS, without using a concurrent stream slot early.
+* Allow clients to set a separate bound for reserved pushes. Charge a
+  concurrent stream slot on the first final response and cancel excess
+  promises through the existing reset budget. Other clients retain h2's
+  shared limit.
+* Accept peer resets and window updates for a promised stream while its
+  response HEADERS wait for a concurrency slot. Streams whose PUSH_PROMISE
+  has not been sent are still idle. Unlink cancelled responses immediately
+  even when the peer keeps the concurrent stream limit at zero.
 * Allow a client to skip unused odd stream IDs, without allowing reuse.
 * Expose explicit GOAWAY frames with last stream ID, reason and debug data.
 * Allow Lexe to queue multiple SETTINGS updates and apply acknowledged

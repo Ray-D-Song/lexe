@@ -347,7 +347,10 @@ async fn poll_drivers(vm: &Vm) {
             let _active = lexe_utils::perf::ActiveTurnGuard::enter(rt_key);
             let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
             lexe_timers::resume_timer_loop_if_idle(&ctx)?;
-            driver_poll::poll_native_drivers(rt);
+            {
+                let _span = lexe_utils::trace_events::environment("RunAndClearNativeImmediates");
+                driver_poll::poll_native_drivers(rt);
+            }
             lexe_utils::perf::flush_pending_gc(&ctx);
             Ok::<_, rquickjs::Error>(())
         })

@@ -33,7 +33,7 @@ pub fn install(ctx: &Ctx<'_>, transport: impl Transport + 'static) -> Result<()>
     Ok(())
 }
 
-fn url(ctx: Ctx<'_>) -> Option<String> {
+pub fn url(ctx: Ctx<'_>) -> Option<String> {
     ctx.userdata::<Endpoint>()
         .and_then(|endpoint| endpoint.0.url())
 }

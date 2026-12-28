@@ -237,6 +237,7 @@ extern "C" {
         cb: Option<unsafe extern "C" fn(*mut JSContext)>,
     );
     pub fn JS_DiscardPendingJobsForContext(target_ctx: *mut JSContext);
+    pub fn JS_RecordHostErrorStack(val: JSValueConst);
     pub fn JS_GetSavedErrorStack(val: JSValueConst) -> JSValue;
     pub fn JS_NewRegExpScope(ctx: *mut JSContext) -> JSValue;
     pub fn JS_IsOneByteString(v: JSValueConst) -> bool;
@@ -321,7 +322,11 @@ extern "C" {
         m: *mut JSModuleDef,
         idx: c_int,
     ) -> JSValue;
-    pub fn JS_SetModuleReqModule(m: *mut JSModuleDef, idx: c_int, dep: *mut JSModuleDef) -> c_int;
+    pub fn JS_VmOwnSyntheticModule(ctx: *mut JSContext, m: *mut JSModuleDef) -> JSValue;
+    pub fn JS_SetModuleReqModule(
+        ctx: *mut JSContext, m: *mut JSModuleDef, idx: c_int, dep: *mut JSModuleDef,
+        owner: JSValueConst,
+    ) -> c_int;
     pub fn JS_SetModuleResolved(m: *mut JSModuleDef, resolved: bool);
     pub fn JS_VmLinkModule(ctx: *mut JSContext, m: *mut JSModuleDef) -> c_int;
     pub fn JS_VmEvaluateModule(ctx: *mut JSContext, m: *mut JSModuleDef) -> JSValue;
@@ -333,7 +338,10 @@ extern "C" {
         base: *const c_char,
         name: *const c_char,
         declared_meta: JSValueConst,
+        interop: bool,
     ) -> JSValue;
+    pub fn JS_GetBoxedPrimitive(val: JSValueConst) -> JSValue;
+    pub fn JS_UncloneableName(val: JSValueConst) -> *const c_char;
     pub fn JS_IsNonDetachableArrayBuffer(obj: JSValueConst) -> c_int;
     pub fn JS_SetNonDetachableArrayBuffer(obj: JSValueConst, non_detachable: bool) -> c_int;
     pub fn JS_IsSharedArrayBuffer(obj: JSValueConst) -> bool;

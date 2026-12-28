@@ -9,6 +9,24 @@ use rquickjs::{
     qjs, Ctx, Error, Function, Module, Object, Result, Value,
 };
 
+// Imports can detect Wasm in a module or ambiguous package scope. A
+// CommonJS entry still goes through its script parser before ESM fallback.
+#[cfg(all(feature = "webassembly", feature = "process"))]
+pub(crate) fn extensionless_wasm(ctx: &Ctx<'_>, path: &str) -> Result<bool> {
+    use std::io::Read;
+    if !crate::package::resolver::file_extname(path).is_empty() {
+        return Ok(false);
+    }
+    lexe_utils::permissions::ensure_fs_read(ctx, path)?;
+    let format = detect_file_format(path).map_err(|e| e.throw(ctx))?;
+    if format.is_cjs() && !format.allow_esm_loader_fallback() {
+        return Ok(false);
+    }
+    let mut magic = [0u8; 4];
+    let mut file = std::fs::File::open(path)?;
+    Ok(file.read_exact(&mut magic).is_ok() && magic == *b"\0asm")
+}
+
 extern "C" {
     fn JS_IsLoadedModuleByName(
         ctx: *mut qjs::JSContext,
@@ -168,7 +186,8 @@ impl PackageLoader {
         //json files can never be from CJS imports as they are handled by require
         if !from_cjs_import {
             #[cfg(all(feature = "webassembly", feature = "process"))]
-            if path.ends_with(".wasm") && lexe_process::has_exec_flag("--experimental-wasm-modules")
+            if lexe_process::has_exec_flag("--experimental-wasm-modules")
+                && (path.ends_with(".wasm") || extensionless_wasm(&ctx, path)?)
             {
                 crate::module::resolver::validate_import_attributes(&ctx, path, attr.as_ref())?;
                 let url = crate::module::resolver::path_or_url_to_file_url(raw_path);

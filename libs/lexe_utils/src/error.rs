@@ -296,6 +296,15 @@ pub fn invalid_arg(
     expected: &str,
     value: Option<&Value<'_>>,
 ) -> rquickjs::Error {
+    invalid_arg_with_expectation(ctx, name, &format!("of type {expected}"), value)
+}
+
+pub fn invalid_arg_with_expectation(
+    ctx: &Ctx<'_>,
+    name: &str,
+    expected: &str,
+    value: Option<&Value<'_>>,
+) -> rquickjs::Error {
     let target = match value.map(crate::object::proxy_target).transpose() {
         Ok(target) => target,
         Err(err) => return err,
@@ -330,7 +339,7 @@ pub fn invalid_arg(
     } else {
         "argument"
     };
-    let msg = format!("The \"{name}\" {kind} must be of type {expected}. Received {received}");
+    let msg = format!("The \"{name}\" {kind} must be {expected}. Received {received}");
     with_code(
         ctx,
         rquickjs::Exception::throw_type(ctx, &msg),

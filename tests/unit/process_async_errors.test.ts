@@ -92,8 +92,9 @@ it("exposes explicit GC and async storage diagnostics only when requested", () =
     gc();
     console.log(require("internal/async_context_frame").enabled);
   `;
-  const child = run(source, 0, ["--expose-gc", "--expose-internals"]);
-  assert.equal(child.stdout.trim(), "false");
+  const flags = ["--expose-gc", "--expose-internals"];
+  assert.equal(run(source, 0, flags).stdout.trim(), "true");
+  assert.equal(run(source, 0, [...flags, "--no-async-context-frame"]).stdout.trim(), "false");
   assert.equal(run("console.log(typeof gc)").stdout.trim(), "undefined");
 });
 

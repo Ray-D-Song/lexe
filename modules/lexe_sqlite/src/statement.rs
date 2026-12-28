@@ -171,23 +171,13 @@ impl<'js> StatementInner<'js> {
 
     pub(crate) fn execute_run(self: &Rc<Self>, ctx: &Ctx<'js>) -> Result<Object<'js>> {
         let stmt = self.as_ptr();
-        let r = unsafe { ffi::sqlite3_step(stmt) };
-
-        if let Some(pending) = self.database.take_pending_exception() {
-            let _ = self.reset_after_execution(ctx);
-            return Err(ctx.throw(pending));
-        }
-
-        if r != SQLITE_DONE && r != SQLITE_ROW {
-            let _ = self.reset_after_execution(ctx);
-            return Err(throw_sqlite_error(ctx, self.database.connection()));
-        }
-
+        // A RETURNING row is produced before SQLite commits the statement.
+        // reset completes it and reports any error from step or commit.
+        unsafe { ffi::sqlite3_step(stmt) };
+        self.reset_after_execution(ctx)?;
         let db = self.database.connection();
         let changes = unsafe { ffi::sqlite3_changes64(db) };
         let last_id = unsafe { ffi::sqlite3_last_insert_rowid(db) };
-
-        let _ = self.reset_after_execution(ctx);
 
         // Result metadata has Object.prototype, unlike a row returned by get().
         let result = Object::new(ctx.clone())?;
@@ -288,11 +278,8 @@ impl<'js> StatementInner<'js> {
                 ));
             }
 
-            if self.is_finalized() {
-                return Err(throw_sqlite_error(ctx, ptr::null_mut()));
-            }
-
             let value: Value = named.get(key.as_str())?;
+            self.require_live(ctx)?;
             bind_js_value(ctx, stmt, index, value)?;
         }
 
@@ -382,6 +369,7 @@ impl<'js> StatementSync<'js> {
         args: Rest<Value<'js>>,
     ) -> Result<Class<'js, StatementIterator<'js>>> {
         self.inner.require_live(&ctx)?;
+        let _busy = BusyScope::new(&self.inner.database);
         self.inner.bind_params(&ctx, &args)?;
         self.inner.execute_iterate(ctx)
     }
@@ -515,6 +503,7 @@ impl<'js> StatementIterator<'js> {
             return iterator_result(&ctx, true);
         }
 
+        let _busy = BusyScope::new(&self.inner.database);
         let stmt = self.inner.as_ptr();
         let r = unsafe { ffi::sqlite3_step(stmt) };
 
@@ -533,8 +522,14 @@ impl<'js> StatementIterator<'js> {
             return Err(throw_sqlite_error(&ctx, self.inner.database.connection()));
         }
 
-        let value = self.inner.row_value(&ctx, stmt)?;
-        iterator_result_with_value(&ctx, false, value)
+        let result = self
+            .inner
+            .row_value(&ctx, stmt)
+            .and_then(|value| iterator_result_with_value(&ctx, false, value));
+        if result.is_err() {
+            self.finish(&ctx);
+        }
+        result
     }
 
     #[qjs(rename = "return")]
@@ -546,9 +541,13 @@ impl<'js> StatementIterator<'js> {
 
 impl<'js> StatementIterator<'js> {
     fn finish(&self, ctx: &Ctx<'js>) {
-        self.done.set(true);
+        if self.done.replace(true) {
+            return;
+        }
         self.inner.iterator_active.set(false);
-        let _ = self.inner.reset_after_execution(ctx);
+        if !self.inner.is_finalized() {
+            let _ = self.inner.reset_after_execution(ctx);
+        }
     }
 }
 
@@ -567,9 +566,11 @@ impl<'js> Drop for StatementIterator<'js> {
     }
 }
 
-impl<'js> Drop for StatementSync<'js> {
+// The iterator and SQL tag cache share the native statement. Only the last
+// owner releases it, unless an explicit database close finalized it first.
+impl Drop for StatementInner<'_> {
     fn drop(&mut self) {
-        self.inner.finalize();
+        self.finalize();
     }
 }
 

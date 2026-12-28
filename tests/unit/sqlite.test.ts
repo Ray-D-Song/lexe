@@ -62,6 +62,65 @@ describe("sqlite constants", () => {
 });
 
 describe("DatabaseSync basics", () => {
+  it("keeps the statement alive for temporary and evicted iterators until close", () => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      const sql = "SELECT 1 AS v UNION ALL SELECT 2";
+      const iter = db.prepare(sql).iterate();
+      expect(Array.from(iter, row => row.v)).toEqual([1, 2]);
+      const store = db.createTagStore(1);
+      const cached = store.iterate`SELECT 3 AS v UNION ALL SELECT 4`;
+      store.get`SELECT 0`;
+      expect(Array.from(cached, row => row.v)).toEqual([3, 4]);
+      const unfinished = db.prepare(sql).iterate();
+      expect(unfinished.next().value.v).toBe(1);
+      db.close();
+      expect(() => unfinished.next()).toThrow(/finalized/);
+      unfinished.return?.();
+    } finally {
+      if (db.isOpen) db.close();
+    }
+  });
+
+  it("finishes RETURNING before reading changes and validates changeset callbacks", () => {
+    const db = new DatabaseSync(":memory:");
+    const { throws } = require("node:assert/strict");
+    try {
+      db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, n)");
+      const insert = db.prepare("INSERT INTO t(n) VALUES (?), (?) RETURNING id");
+      expect(insert.run(1, 2)).toEqual({ changes: 2, lastInsertRowid: 2 });
+      expect(insert.run(3, 4)).toEqual({ changes: 2, lastInsertRowid: 4 });
+      const changes = db.createSession().changeset();
+      throws(() => db.applyChangeset(null as any), {
+        code: "ERR_INVALID_ARG_TYPE", message: 'The "changeset" argument must be a Uint8Array.',
+      });
+      for (const key of ["filter", "onConflict"]) {
+        throws(() => db.applyChangeset(changes, { [key]: null } as any), {
+          code: "ERR_INVALID_ARG_TYPE", message: 'The "options.' + key + '" argument must be a function.',
+        });
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("reports SQLite range errors for extra parameters and leaves the statement reusable", () => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      const stmt = db.prepare("SELECT ? AS v");
+      const { throws } = require("node:assert/strict");
+      for (const extra of [null, 2, 3n, "extra", new Uint8Array([4])]) {
+        throws(() => stmt.get(1, extra), {
+          code: "ERR_SQLITE_ERROR", errcode: 25, errstr: "column index out of range",
+          message: "column index out of range",
+        });
+      }
+      expect(stmt.get(7)?.v).toBe(7);
+    } finally {
+      db.close();
+    }
+  });
+
   it("round trips distinct 64-bit keys through queries, UDFs and run results", () => {
     const db = new DatabaseSync(":memory:");
     try {

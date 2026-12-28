@@ -7,9 +7,10 @@ use rquickjs::{
     Class, Ctx, Function, Object, Result, Value,
 };
 
+pub use crate::lookup::set_default_result_order;
 use crate::lookup::{
     get_default_result_order, lookup, lookup_promise, lookup_service_callback,
-    lookup_service_promise, set_default_result_order, DNS_ADDRCONFIG, DNS_ALL, DNS_V4MAPPED,
+    lookup_service_promise, DNS_ADDRCONFIG, DNS_ALL, DNS_V4MAPPED,
 };
 use crate::resolver::NativeResolver;
 
@@ -43,6 +44,23 @@ const DNS_ERROR_CONSTANTS: [(&str, &str); 24] = [
     ("ADDRGETNETWORKPARAMS", "EADDRGETNETWORKPARAMS"),
     ("CANCELLED", "ECANCELLED"),
 ];
+
+// Each callback DNS query owns a resource independent of the Promise and
+// of any other requests sharing its completion function.
+fn query_completion<'js>(ctx: Ctx<'js>) -> Result<Function<'js>> {
+    let request = lexe_async_hooks::NativeRequest::new(&ctx, "QUERYWRAP")?;
+    Function::new(
+        ctx,
+        rquickjs::function::OnceFn::from(
+            move |callback: Function<'js>,
+                  args: rquickjs::function::Rest<Value<'js>>|
+                  -> Result<()> {
+                let _scope = request.enter()?;
+                callback.call((args,))
+            },
+        ),
+    )
+}
 
 const DNS_JS_FACTORY: &str = r#"(function (
   NativeResolver,
@@ -190,6 +208,11 @@ const DNS_JS_FACTORY: &str = r#"(function (
     }
   }
 
+  function completeQuery(promise, cb) {
+    const complete = lookups.queryCompletion();
+    promise.then((result) => complete(cb, null, result), (error) => complete(cb, error));
+  }
+
   class CallbackResolver extends ResolverBase {
     resolve(hostname, rrtypeOrCb, cb) {
       let rrtype = rrtypeOrCb;
@@ -200,10 +223,7 @@ const DNS_JS_FACTORY: &str = r#"(function (
       validateHostname(hostname);
       validateRrtype(rrtype);
       validateCallback(cb);
-      this._handle.query(hostname, rrtype, false).then(
-        (res) => cb(null, res),
-        (err) => cb(err)
-      );
+      completeQuery(this._handle.query(hostname, rrtype, false), cb);
     }
 
     resolve4(hostname, optionsOrCb, cb) {
@@ -215,10 +235,7 @@ const DNS_JS_FACTORY: &str = r#"(function (
       }
       validateHostname(hostname);
       validateCallback(cb);
-      this._handle.query(hostname, "A", ttl).then(
-        (res) => cb(null, res),
-        (err) => cb(err)
-      );
+      completeQuery(this._handle.query(hostname, "A", ttl), cb);
     }
 
     resolve6(hostname, optionsOrCb, cb) {
@@ -230,19 +247,13 @@ const DNS_JS_FACTORY: &str = r#"(function (
       }
       validateHostname(hostname);
       validateCallback(cb);
-      this._handle.query(hostname, "AAAA", ttl).then(
-        (res) => cb(null, res),
-        (err) => cb(err)
-      );
+      completeQuery(this._handle.query(hostname, "AAAA", ttl), cb);
     }
 
     reverse(ip, cb) {
       const checked = this._handle.validateReverseIp(ip);
       validateCallback(cb);
-      this._handle.reverse(checked).then(
-        (res) => cb(null, res),
-        (err) => cb(err)
-      );
+      completeQuery(this._handle.reverse(checked), cb);
     }
   }
 
@@ -263,10 +274,7 @@ const DNS_JS_FACTORY: &str = r#"(function (
       if (typeof options === "function") cb = options;
       validateHostname(hostname);
       validateCallback(cb);
-      this._handle.query(hostname, rrtype, false).then(
-        (res) => cb(null, res),
-        (err) => cb(err)
-      );
+      completeQuery(this._handle.query(hostname, rrtype, false), cb);
     };
   }
 
@@ -368,6 +376,7 @@ fn shared_dns_objects<'js>(ctx: &Ctx<'js>) -> Result<(Object<'js>, Object<'js>)>
     lookups.set("lookupPromise", Func::from(Async(lookup_promise)))?;
     lookups.set("lookupServicePromise", Func::from(lookup_service_promise))?;
     lookups.set("lookupCallback", Func::from(lookup))?;
+    lookups.set("queryCompletion", Func::from(query_completion))?;
     lookups.set("serviceCallback", Func::from(lookup_service_callback))?;
     let get_order_fn = Function::new(ctx.clone(), get_default_result_order)?;
     let set_order_fn = Function::new(ctx.clone(), set_default_result_order)?;
@@ -450,8 +459,18 @@ impl ModuleDef for DnsModule {
             default.set("V4MAPPED", DNS_V4MAPPED)?;
             default.set("ALL", DNS_ALL)?;
 
-            for key in ["lookup", "lookupService"] {
-                default.set(key, callbacks.get::<_, Value>(key)?)?;
+            use lexe_utils::primordials::{BasePrimordials, Primordial};
+            let args = BasePrimordials::get(ctx)?.custom_promisify_args.clone();
+            for (key, fields) in [
+                ("lookup", ["address", "family"]),
+                ("lookupService", ["hostname", "service"]),
+            ] {
+                let method: Function = callbacks.get(key)?;
+                method.prop(
+                    args.as_atom(),
+                    rquickjs::object::Property::from(fields.to_vec()).configurable(),
+                )?;
+                default.set(key, method)?;
             }
             default.set(
                 "getDefaultResultOrder",

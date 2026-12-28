@@ -39,11 +39,28 @@ writeHeapSnapshot('after.heapsnapshot');
 ```
 
 `node:v8.writeHeapSnapshot()` and `getHeapSnapshot()` use the same exporter.
-`getHeapSnapshot()` returns a file-backed Readable and removes its temporary file
-when the stream closes. Consume or destroy the stream to release it.
+`getHeapSnapshot()` returns a file-backed Readable. Its private descriptor
+is unlinked on Unix before writing and marked for deletion on close on Windows.
+Reading takes one 64 KiB chunk at a time without creating file I/O promises.
+This allows snapshot capture inside a Promise hook. Consume or destroy the
+stream to release the descriptor promptly. File permission checks still apply.
 `Worker.getHeapSnapshot()` requests collection on the worker's own JS thread and
 returns a promise for that stream. Each file describes one runtime. Worker files
 are not simultaneous process-wide snapshots.
+
+For collection timing, `--trace-gc` writes the process ID, QuickJS allocator
+bytes before and after each cycle collection, and elapsed milliseconds to
+stdout. `--no-trace-gc` turns it off. With `--expose-gc`, `gc()` collects
+synchronously and `gc({ execution: "async" })` returns a promise that resolves
+after collection in a later event-loop turn. Workers inherit these process flags.
+
+An active `v8.GCProfiler` samples heap counters immediately before and after
+each collection. This adds two heap walks per recorded collection, excluded
+from the collection duration. `externalMemory` counts live buffer storage,
+`peakMallocedMemory` is the largest sampled allocation total in the profile,
+and `totalHeapSizeExecutable` counts QuickJS bytecode. Global handle counters
+are zero. There is one `quickjs` space. Use `--trace-gc` for a lower-overhead
+measurement when you only need allocator totals and elapsed time.
 
 `getMemoryStats()` reports QuickJS heap statistics, JS object wrapper counts by
 class, diagnostic identity/sample counts, and on Linux RSS plus file/socket

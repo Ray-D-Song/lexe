@@ -1,4 +1,95 @@
+import assert from "node:assert/strict";
+
 describe("structuredClone", () => {
+  it("round trips deeply nested cyclic graphs without recursive native calls", async () => {
+    const { serialize, deserialize } = await import("node:v8");
+    const root: any = {};
+    let item = root;
+    for (let i = 0; i < 4096; i++) item = item.next = { i };
+    item.back = root;
+    const result = deserialize(serialize(root));
+    let cursor = result;
+    for (let i = 0; i < 4096; i++) cursor = cursor.next;
+    assert.equal(cursor.i, 4095);
+    assert.equal(cursor.back, result);
+  });
+
+  it("retains sparse arrays, boxed values and cycles through serialization and worker messages", async () => {
+    const { serialize, deserialize } = await import("node:v8");
+    const { Worker } = await import("node:worker_threads");
+    const array: any = new Array(1_000_000);
+    const box = Object(9223372036854775809n);
+    box.valueOf = () => assert.fail("must read the internal primitive");
+    array[51] = undefined;
+    array[999_998] = box;
+    array["00"] = box;
+    array.self = array;
+    const graph = [array, box, Object(-0), Object(false), Object("text")];
+    function verify([copy, bigint, number, bool, text]: any[]) {
+      assert.equal(copy.length, 1_000_000);
+      assert.deepEqual(Object.keys(copy), ["51", "999998", "00", "self"]);
+      assert.equal(copy.self, copy);
+      assert.equal(copy["00"], bigint);
+      assert.equal(copy[999_998], bigint);
+      assert.equal(bigint.valueOf(), 9223372036854775809n);
+      assert.ok(Object.is(number.valueOf(), -0));
+      assert.equal(bool.valueOf(), false);
+      assert.equal(text.valueOf(), "text");
+    }
+    verify(structuredClone(graph));
+    verify(deserialize(serialize(graph)));
+    const worker = new Worker(`
+      const { parentPort, workerData } = require("node:worker_threads");
+      parentPort.postMessage(workerData);
+    `, { eval: true, workerData: graph });
+    try {
+      verify(await new Promise<any[]>((resolve, reject) => {
+        worker.once("message", resolve);
+        worker.once("error", reject);
+      }));
+    } finally {
+      await worker.terminate();
+    }
+  });
+
+  it("uses native brands and slots when cloning collections, dates and regexps", () => {
+    const fail = () => assert.fail("must not invoke user overrides");
+    const set = new Set([1, 2]);
+    const map = new Map([[set, set]]);
+    Object.defineProperty(set, Symbol.iterator, { value: fail });
+    Object.defineProperty(map, Symbol.iterator, { value: fail });
+    const re = /a/gi;
+    Object.defineProperties(re, { flags: { get: fail }, global: { get: fail } });
+    const date = new Date(1234);
+    Object.setPrototypeOf(date, null);
+    const fake = Object.create(Map.prototype);
+    fake.answer = 42;
+    const copy = structuredClone({ map, set, re, date, fake });
+    assert.equal(copy.map.get(copy.set), copy.set);
+    assert.deepEqual([...copy.set], [1, 2]);
+    assert.equal(copy.re.flags, "gi");
+    assert.equal(copy.date.getTime(), 1234);
+    assert.deepEqual(copy.fake, { answer: 42 });
+  });
+
+  it("rejects uncloneable internal slots before detaching transferables", () => {
+    const buf = new ArrayBuffer(16);
+    const fn = () => 3;
+    const text = Function.prototype.toString.call(fn);
+    Object.defineProperty(fn, "toString", { get() { assert.fail("user toString"); } });
+    assert.throws(() => structuredClone(fn), {
+      name: "DataCloneError", message: text + " could not be cloned.",
+    });
+    for (const value of [
+      Object(Symbol("box")), new WeakRef({}), new FinalizationRegistry(() => {}),
+      [1].values(), new Set().entries(), new Map().keys(), (function* () {})(),
+      Promise.resolve(1),
+    ]) {
+      assert.throws(() => structuredClone({ buf, value }, { transfer: [buf] }), { name: "DataCloneError" });
+      assert.equal(buf.byteLength, 16);
+    }
+  });
+
   it("preserves nested collections, graph identity and cycles across clone boundaries", async () => {
     const { serialize, deserialize } = await import("node:v8");
     const { MessageChannel } = await import("node:worker_threads");

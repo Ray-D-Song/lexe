@@ -89,6 +89,7 @@ pub struct ListenerOptions<'js> {
     prepend: bool,
     once: bool,
     resist_stop: bool,
+    weak: bool,
     raw: Option<Function<'js>>,
     target_limit: Option<f64>,
 }
@@ -103,6 +104,7 @@ pub struct EventItem<'js> {
     raw: Option<Function<'js>>,
     once: bool,
     resist_stop: bool,
+    weak: bool,
     warned: bool,
     /// Shared with emit snapshots so recursive `emit` can mark a once listener
     /// as fired and outer snapshots skip a second call (Node onceWrapper).
@@ -143,12 +145,13 @@ fn remove_listener_by_id<'js, T: Emitter<'js>>(
     };
     let removed = items.remove(pos);
     let now_empty = items.is_empty();
+    let removed_last = !removed.weak && items.iter().all(|item| item.weak);
     if now_empty {
         events.remove(index);
     }
     drop(events);
 
-    if now_empty {
+    if removed_last {
         notify_change::<T>(ctx, &this.0, key, false)?;
     }
 
@@ -220,6 +223,7 @@ fn probe_class<'js, C: JsClass<'js>>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Optio
 #[derive(Clone, Copy)]
 struct NativeSource {
     name: &'static str,
+    event_target: bool,
     listeners: for<'a> fn(&Object<'a>) -> Result<Option<Events<'a>>>,
     changed: for<'a> fn(&Object<'a>, &EventKey<'a>, bool) -> Result<()>,
 }
@@ -231,7 +235,7 @@ unsafe impl<'js> JsLifetime<'js> for NativeSources {
     type Changed<'to> = Self;
 }
 
-fn register_source<'js, C: Emitter<'js>>(ctx: &Ctx<'js>) -> Result<()>
+fn register_source<'js, C: Emitter<'js>>(ctx: &Ctx<'js>, event_target: bool) -> Result<()>
 where
     for<'a> C::Changed<'a>: Emitter<'a>,
 {
@@ -245,6 +249,7 @@ where
     if !sources.iter().any(|s| s.name == name) {
         sources.push(NativeSource {
             name,
+            event_target,
             listeners: |object| {
                 object
                     .as_class::<C::Changed<'_>>()
@@ -506,7 +511,7 @@ where
         for<'a> Self::Changed<'a>: Emitter<'a>,
     {
         init(ctx)?;
-        register_source::<Self>(ctx)?;
+        register_source::<Self>(ctx, true)?;
         let parent: Object = ctx.globals().get("EventTarget")?;
         let proto = Class::<Self>::prototype(ctx)?.or_throw_msg(ctx, "Missing native prototype")?;
         proto.set_prototype(Some(&parent.get("prototype")?))?;
@@ -518,7 +523,7 @@ where
     where
         for<'a> Self::Changed<'a>: Emitter<'a>,
     {
-        register_source::<Self>(ctx)?;
+        register_source::<Self>(ctx, false)?;
         let parent = Class::<EventEmitter>::prototype(ctx)?
             .or_throw_msg(ctx, "Missing EventEmitter prototype")?;
         if !parent.contains_key("on")? {
@@ -579,12 +584,23 @@ where
             .or_throw_msg(ctx, "Prototype for EventTarget not found")?;
 
         let on = Function::new(ctx.clone(), Self::evt_add_event_listener)?;
-        let off = Function::new(ctx.clone(), Self::remove_event_listener)?;
+        let off = Function::new(ctx.clone(), Self::evt_remove_event_listener)?;
 
         let listeners = Function::new(ctx.clone(), Self::listeners)?;
         let install: Function = ctx.eval(include_str!("event_target.js"))?;
-        install.call::<_, ()>((proto.clone(), on, off, listeners))?;
-        proto.set("dispatchEvent", Func::from(Self::evt_dispatch_event))?;
+        let native = Object::new(ctx.clone())?;
+        native.set("names", Func::from(Self::event_names))?;
+        native.set("dispatch", Func::from(Self::evt_dispatch_event))?;
+        native.set("isTarget", Func::from(Self::is_event_target))?;
+        native.set("isEvent", Func::from(event::is_event))?;
+        install.call::<_, ()>((
+            proto.clone(),
+            on,
+            off,
+            listeners,
+            native,
+            lexe_utils::error::validators(ctx)?,
+        ))?;
 
         Ok(proto)
     }
@@ -640,10 +656,11 @@ where
                 .iter()
                 .rposition(|item| item.callback == listener || item.raw.as_ref() == Some(&listener))
             {
-                removed_cb = Some(items.remove(pos).callback);
+                let removed = items.remove(pos);
+                removed_last = !removed.weak && items.iter().all(|item| item.weak);
+                removed_cb = Some(removed.callback);
                 if items.is_empty() {
                     events.remove(index);
-                    removed_last = true;
                 }
             }
         };
@@ -736,6 +753,49 @@ where
         Self::add_event_listener(this, ctx, event, listener, true, true)
     }
 
+    fn is_event_target(ctx: Ctx<'js>, value: Value<'js>) -> Result<bool> {
+        let Some(object) = value.as_object() else {
+            return Ok(false);
+        };
+        if probe_class::<Self>(&ctx, object).is_some() {
+            return Ok(true);
+        }
+        if let Some(registry) = ctx.userdata::<NativeSources>() {
+            for source in registry.0.borrow().iter().filter(|s| s.event_target) {
+                if (source.listeners)(object)?.is_some() {
+                    return Ok(true);
+                }
+                if ctx.has_exception() {
+                    let _ = ctx.catch();
+                    break;
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn evt_remove_event_listener(
+        this: This<Object<'js>>,
+        ctx: Ctx<'js>,
+        event: Value<'js>,
+        listener: Function<'js>,
+    ) -> Result<()> {
+        // DOM removal has no EventEmitter removeListener meta-event.
+        let key = EventKey::from_value(&ctx, event)?;
+        let events = Self::resolve_events_from(&ctx, &this)?;
+        let id = events
+            .read()
+            .or_throw(&ctx)?
+            .iter()
+            .find(|(name, _)| name == &key)
+            .and_then(|(_, entries)| entries.iter().find(|item| item.callback == listener))
+            .map(|item| item.id);
+        if let Some(id) = id {
+            remove_listener_by_id::<Self>(&ctx, &this, &key, id, false)?;
+        }
+        Ok(())
+    }
+
     fn evt_add_event_listener(
         this: This<Object<'js>>,
         ctx: Ctx<'js>,
@@ -743,15 +803,16 @@ where
         listener: Function<'js>,
         options: Opt<Object<'js>>,
     ) -> Result<Object<'js>> {
-        let (once, resist_stop, target_limit) = if let Some(options) = options.0 {
+        let (once, resist_stop, weak, target_limit) = if let Some(options) = options.0 {
             let marker = Symbol::new_global(ctx.clone(), "lexe.event.resistStop")?;
             (
                 options.get::<_, Option<bool>>("once")?.unwrap_or(false),
                 options.get::<_, Option<bool>>(marker)?.unwrap_or(false),
+                options.get::<_, Option<bool>>("weak")?.unwrap_or(false),
                 options.get::<_, Value>("limit")?.as_number(),
             )
         } else {
-            (false, false, None)
+            (false, false, false, None)
         };
         Self::add_listener_inner(
             this,
@@ -761,6 +822,7 @@ where
             ListenerOptions {
                 once,
                 resist_stop,
+                weak,
                 target_limit,
                 ..Default::default()
             },
@@ -799,24 +861,26 @@ where
             prepend,
             once,
             resist_stop,
+            weak,
             raw,
             target_limit,
         } = options;
-        // Node emits "newListener" *before* inserting, without holding the list lock.
-        // Always emit, including when event is "newListener" or "removeListener"
-        // (emit-before-insert avoids infinite recursion on the same registration).
-        // Propagate listener exceptions (do not swallow).
-        Self::do_emit(
-            to_event(&ctx, "newListener")?,
-            This(this.0.clone()),
-            &ctx,
-            Rest(vec![event.clone(), listener.clone().into_value()]),
-            false,
-        )?;
-
+        if target_limit.is_none() {
+            // Node emits "newListener" *before* inserting, without holding the list lock.
+            // Always emit, including when event is "newListener" or "removeListener"
+            // (emit-before-insert avoids infinite recursion on the same registration).
+            // Propagate listener exceptions (do not swallow).
+            Self::do_emit(
+                to_event(&ctx, "newListener")?,
+                This(this.0.clone()),
+                &ctx,
+                Rest(vec![event.clone(), listener.clone().into_value()]),
+                false,
+            )?;
+        }
         // Converting keys and reading user-visible properties can re-enter
         // the emitter. Never do either with the listener table locked.
-        let key = EventKey::from_value(&ctx, event)?;
+        let key = EventKey::from_value(&ctx, event.clone())?;
         let max = match target_limit {
             Some(limit) => limit,
             None => Self::get_max_listeners(This(this.0.clone()), ctx.clone())?,
@@ -834,6 +898,9 @@ where
             },
         };
 
+        // Weak-only listeners must not keep a timeout or composite signal
+        // alive. Notify the owner when the first strong listener arrives.
+        is_new = !weak && (is_new || items.iter().all(|item| item.weak));
         let warned = items.len() > 1 && items[0].warned;
         let item = EventItem {
             raw,
@@ -842,6 +909,7 @@ where
             callback: listener,
             once,
             resist_stop,
+            weak,
             fired: Rc::new(Cell::new(false)),
         };
         if !prepend {
@@ -858,10 +926,22 @@ where
         }
         drop(events);
         if warn {
-            let send: Function = ctx.eval(r#"(function (emitter, type, count, max) {
+            let send: Function = ctx.eval(r#"(function (emitter, type, count, max, dom) {
                 const proc = globalThis[Symbol.for("lexe.process")];
                 if (!proc?.emitWarning) return;
                 const name = emitter.constructor?.name || "EventEmitter";
+                if (dom) {
+                    const tag = emitter[Symbol.toStringTag];
+                    const description = name === "EventTarget" || name === "NodeEventTarget"
+                        ? name : "[" + name + (tag && tag !== name ? " [" + tag + "]" : "") + "]";
+                    const warning = new Error("Possible EventTarget memory leak detected. " +
+                        count + " " + String(type) + " listeners added to " + description +
+                        ". MaxListeners is " + max + ". Use events.setMaxListeners() to increase limit");
+                    proc.emitWarning(Object.assign(warning, {
+                        name: "MaxListenersExceededWarning", target: emitter, type, count,
+                    }));
+                    return;
+                }
                 const warning = new Error("Possible EventEmitter memory leak detected. " +
                     count + " " + String(type) + " listeners added to [" + name +
                     "]. MaxListeners is " + max + ". Use emitter.setMaxListeners() to increase limit");
@@ -869,7 +949,7 @@ where
                     name: "MaxListenersExceededWarning", emitter, type, count,
                 }));
             })"#)?;
-            send.call::<_, ()>((this.0.clone(), event_key_to_value(&ctx, &key)?, count, max))?;
+            send.call::<_, ()>((this.0.clone(), event, count, max, target_limit.is_some()))?;
         }
         if is_new {
             notify_change::<Self>(&ctx, &this.0, &key, true)?;
@@ -963,15 +1043,7 @@ where
                     lexe_utils::ctx::defer_call(&callback, (this_val, Rest(call_args)))?;
                 } else {
                     let ret: Value<'js> = callback.call((this_val, Rest(call_args)))?;
-                    if !dom_dispatch {
-                        attach_capture_rejection(ctx, &this.0, ret, &event, &args.0)?;
-                    } else if let Some(ev_obj) = args.0.first().and_then(|v| v.as_object()) {
-                        let stop_imm_sym =
-                            Symbol::new_global(ctx.clone(), "lexe.event.stopImmediate")?;
-                        if ev_obj.get::<_, Option<bool>>(stop_imm_sym)? == Some(true) {
-                            break;
-                        }
-                    }
+                    attach_capture_rejection(ctx, &this.0, ret, &event, &args.0)?;
                 }
             }
         }
@@ -983,7 +1055,17 @@ where
             let callbacks = items.clone();
             drop(events_read);
 
-            let mut stopped = false;
+            // Node retains propagation state when the same Event is dispatched
+            // again. Check before consuming each once listener, including the first.
+            let propagation = if dom_dispatch {
+                let key = Symbol::new_global(ctx.clone(), "lexe.event.stopImmediate")?;
+                args.0
+                    .first()
+                    .and_then(Value::as_object)
+                    .map(|ev| (ev, key))
+            } else {
+                None
+            };
             for EventItem {
                 id,
                 callback,
@@ -994,8 +1076,10 @@ where
                 ..
             } in callbacks
             {
-                if stopped && !resist_stop {
-                    continue;
+                if let Some((ev, key)) = &propagation {
+                    if !resist_stop && ev.get::<_, Option<bool>>(key.clone())? == Some(true) {
+                        continue;
+                    }
                 }
                 if was_once {
                     // Already consumed by a recursive emit — skip (Node fired).
@@ -1003,7 +1087,7 @@ where
                         continue;
                     }
                     // Node: removeListener, then fired=true, then call listener.
-                    let _ = remove_listener_by_id::<Self>(ctx, &this, &key, id, true)?;
+                    let _ = remove_listener_by_id::<Self>(ctx, &this, &key, id, !dom_dispatch)?;
                     fired.set(true);
                 }
                 let callback = if was_once {
@@ -1019,12 +1103,6 @@ where
                     let ret: Value<'js> = callback.call((this_val, Rest(call_args)))?;
                     if !dom_dispatch {
                         attach_capture_rejection(ctx, &this.0, ret, &event, &args.0)?;
-                    } else if let Some(ev_obj) = args.0.first().and_then(|v| v.as_object()) {
-                        let stop_imm_sym =
-                            Symbol::new_global(ctx.clone(), "lexe.event.stopImmediate")?;
-                        if ev_obj.get::<_, Option<bool>>(stop_imm_sym)? == Some(true) {
-                            stopped = true;
-                        }
                     }
                 }
             }
@@ -1110,8 +1188,6 @@ where
         let target_sym = Symbol::new_global(ctx.clone(), "lexe.event.target")?;
         let current_target_sym = Symbol::new_global(ctx.clone(), "lexe.event.currentTarget")?;
         let phase_sym = Symbol::new_global(ctx.clone(), "lexe.event.eventPhase")?;
-        let stop_imm_sym = Symbol::new_global(ctx.clone(), "lexe.event.stopImmediate")?;
-        let stopped_sym = Symbol::new_global(ctx.clone(), "lexe.event.stopped")?;
         let default_prevented_sym = Symbol::new_global(ctx.clone(), "lexe.event.defaultPrevented")?;
 
         if event_obj.get_optional::<_, i32>(phase_sym.clone())? == Some(2) {
@@ -1131,20 +1207,6 @@ where
         let _ = event_obj.set(target_sym, this.0.clone());
         let _ = event_obj.set(current_target_sym.clone(), this.0.clone());
         let _ = event_obj.set(phase_sym.clone(), 2i32);
-        let _ = event_obj.set(stop_imm_sym.clone(), false);
-        let _ = event_obj.set(stopped_sym, false);
-        // Preserve plain non-Event mock object support in tests.
-        let is_native_event = probe_class::<Event>(&ctx, event_obj).is_some()
-            || probe_class::<CustomEvent>(&ctx, event_obj).is_some()
-            || probe_class::<ErrorEvent>(&ctx, event_obj).is_some()
-            || probe_class::<CloseEvent>(&ctx, event_obj).is_some()
-            || probe_class::<MessageEvent>(&ctx, event_obj).is_some()
-            || probe_class::<ProgressEvent>(&ctx, event_obj).is_some();
-        if !is_native_event {
-            let _ = event_obj.set("target", this.0.clone());
-            let _ = event_obj.set("currentTarget", this.0.clone());
-        }
-
         let res = Self::do_emit_inner(
             event_type,
             this,
@@ -1156,10 +1218,6 @@ where
 
         let _ = event_obj.set(current_target_sym, rquickjs::Null);
         let _ = event_obj.set(phase_sym, 0i32);
-        let _ = event_obj.set(stop_imm_sym, false);
-        if !is_native_event {
-            let _ = event_obj.set("currentTarget", rquickjs::Null);
-        }
         res?;
         let default_prevented = event_obj
             .get_optional::<_, bool>(default_prevented_sym)?
@@ -1793,224 +1851,15 @@ impl ModuleDef for EventsModule {
         let eear_ctor: Function<'js> = built.get("EventEmitterAsyncResource")?;
         let listener_count_fn: Function<'js> = ctor.get("listenerCount")?;
 
-        // Node: EventEmitter.on(emitter, eventName[, options]) → AsyncIterator
-        // Semantics aligned with Node 24.3 (always yield args as array; watermark
-        // pause/resume; no event drop over HWM).
-        let on_static: Function = ctx.eval(
-            r#"(function () {
-  return function on(emitter, event, options) {
-    if (emitter == null || typeof emitter.on !== "function") {
-      throw new TypeError('The "emitter" argument must be an EventEmitter');
-    }
-    if (options === undefined || options === null) {
-      options = {};
-    } else if (typeof options !== "object" || Array.isArray(options)) {
-      throw new TypeError('The "options" argument must be of type object. Received ' + options);
-    }
-
-    const signal = options.signal;
-    if (signal != null) {
-      if (typeof signal !== "object" || typeof signal.aborted !== "boolean") {
-        throw new TypeError('The "options.signal" property must be an AbortSignal.');
-      }
-      if (signal.aborted) {
-        const err = new Error("The operation was aborted");
-        err.name = "AbortError";
-        if (signal.reason !== undefined) {
-          try { err.cause = signal.reason; } catch (_) {}
-        }
-        throw err;
-      }
-    }
-
-    const closeEvents = options.close;
-    if (closeEvents != null && !Array.isArray(closeEvents)) {
-      throw new TypeError('The "options.close" property must be an array. Received ' + closeEvents);
-    }
-    const closes = closeEvents || [];
-
-    function validatePositiveInteger(value, name) {
-      if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || !Number.isFinite(value)) {
-        throw new TypeError('The "' + name + '" property must be a positive integer. Received ' + value);
-      }
-      return value;
-    }
-
-    // Support both highWaterMark/highWatermark and lowWaterMark/lowWatermark (Node).
-    const highWaterMark = validatePositiveInteger(
-      options.highWaterMark ?? options.highWatermark ?? Number.MAX_SAFE_INTEGER,
-      "options.highWaterMark"
-    );
-    const lowWaterMark = validatePositiveInteger(
-      options.lowWaterMark ?? options.lowWatermark ?? 1,
-      "options.lowWaterMark"
-    );
-
-    const queue = [];
-    const waiters = [];
-    let finished = false;
-    let error = null;
-    let paused = false;
-
-    function maybePause() {
-      if (!paused && queue.length > highWaterMark && typeof emitter.pause === "function") {
-        paused = true;
-        try { emitter.pause(); } catch (_) {}
-      }
-    }
-
-    function maybeResume() {
-      if (paused && queue.length < lowWaterMark && typeof emitter.resume === "function") {
-        paused = false;
-        try { emitter.resume(); } catch (_) {}
-      }
-    }
-
-    function rejectAll(err) {
-      while (waiters.length) {
-        const w = waiters.shift();
-        try { w.reject(err); } catch (_) {}
-      }
-    }
-
-    function resolveAllDone() {
-      const result = { value: undefined, done: true };
-      while (waiters.length) {
-        const w = waiters.shift();
-        try { w.resolve(result); } catch (_) {}
-      }
-    }
-
-    function onData() {
-      if (finished) return;
-      // Always yield args as an array (never unwrap a single arg).
-      const value = Array.prototype.slice.call(arguments);
-      if (waiters.length) {
-        const w = waiters.shift();
-        w.resolve({ value: value, done: false });
-      } else {
-        queue.push(value);
-        // Do NOT drop events over HWM — pause the source once instead.
-        maybePause();
-      }
-    }
-
-    function onError(err) {
-      if (finished) return;
-      error = err;
-      finished = true;
-      cleanup();
-      paused = false;
-      rejectAll(err);
-    }
-
-    function onClose() {
-      if (finished) return;
-      finished = true;
-      cleanup();
-      paused = false;
-      resolveAllDone();
-    }
-
-    function cleanup() {
-      try {
-        if (typeof emitter.off === "function") emitter.off(event, onData);
-        else if (typeof emitter.removeListener === "function") emitter.removeListener(event, onData);
-      } catch (_) {}
-      try {
-        if (typeof emitter.off === "function") emitter.off("error", onError);
-        else if (typeof emitter.removeListener === "function") emitter.removeListener("error", onError);
-      } catch (_) {}
-      for (let i = 0; i < closes.length; i++) {
-        const ce = closes[i];
-        try {
-          if (typeof emitter.off === "function") emitter.off(ce, onClose);
-          else if (typeof emitter.removeListener === "function") emitter.removeListener(ce, onClose);
-        } catch (_) {}
-      }
-      if (signal && typeof signal.removeEventListener === "function") {
-        try { signal.removeEventListener("abort", onAbort); } catch (_) {}
-      }
-    }
-
-    function makeAbortError() {
-      const err = new Error("The operation was aborted");
-      err.name = "AbortError";
-      if (signal && signal.reason !== undefined) {
-        try { err.cause = signal.reason; } catch (_) {}
-      }
-      return err;
-    }
-
-    function onAbort() {
-      if (finished) return;
-      error = makeAbortError();
-      finished = true;
-      cleanup();
-      paused = false;
-      rejectAll(error);
-    }
-
-    emitter.on(event, onData);
-    if (event !== "error" && typeof emitter.on === "function") {
-      emitter.on("error", onError);
-    }
-    for (let i = 0; i < closes.length; i++) {
-      emitter.on(closes[i], onClose);
-    }
-    if (signal && typeof signal.addEventListener === "function") {
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-
-    return {
-      [Symbol.asyncIterator]() { return this; },
-      [Symbol.for("nodejs.watermarkData")]: {
-        get size() { return queue.length; },
-        get low() { return lowWaterMark; },
-        get high() { return highWaterMark; },
-        get isPaused() { return paused; },
-      },
-      next() {
-        if (error) return Promise.reject(error);
-        if (queue.length) {
-          const value = queue.shift();
-          maybeResume();
-          return Promise.resolve({ value: value, done: false });
-        }
-        if (finished) return Promise.resolve({ value: undefined, done: true });
-        return new Promise(function (resolve, reject) {
-          waiters.push({ resolve: resolve, reject: reject });
-        });
-      },
-      return() {
-        if (!finished) {
-          finished = true;
-          cleanup();
-          paused = false;
-          resolveAllDone();
-        }
-        return Promise.resolve({ value: undefined, done: true });
-      },
-      throw(err) {
-        if (!finished) {
-          finished = true;
-          cleanup();
-          paused = false;
-        }
-        error = err;
-        rejectAll(err);
-        return Promise.reject(err);
-      },
-    };
-  };
-})()"#,
-        )?;
+        let factory: Function = ctx.eval(include_str!("on.js"))?;
+        let validators = lexe_utils::error::validators(ctx)?;
+        let on_static: Function = factory.call((validators.clone(),))?;
         ctor.set("on", on_static.clone())?;
 
         // Nodes' module-level helpers. Kept in one eval so they share the
         // AbortError shaping used by `on`.
         let helpers: Function = ctx.eval(
-            r#"(function (EventEmitter) {
+            r#"(function (EventEmitter, validators) {
   function abortError(signal) {
     const err = new Error("The operation was aborted");
     err.name = "AbortError";
@@ -2022,7 +1871,7 @@ impl ModuleDef for EventsModule {
   }
 
   function invalidType(message) {
-    return Object.assign(new TypeError(message), {code: "ERR_INVALID_ARG_TYPE"});
+    return validators.coded(TypeError, "ERR_INVALID_ARG_TYPE", message);
   }
 
   async function once(emitter, name, options = {}) {
@@ -2162,7 +2011,7 @@ impl ModuleDef for EventsModule {
   };
 })"#,
         )?;
-        let helpers: Object = helpers.call((ctor.clone(),))?;
+        let helpers: Object = helpers.call((ctor.clone(), validators))?;
 
         // Node hangs these helpers off the EventEmitter constructor too, because
         // the module's default export *is* that constructor.
@@ -2241,6 +2090,33 @@ pub fn install_event_handlers<'js>(
     install.call((proto.clone(), names.to_vec()))
 }
 
+/// The opt-in diagnostic module shares the public constructors, including
+/// MessagePort's actual parent. The listener index is derived on demand.
+pub fn event_target_internals<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    let install: Function = ctx.eval(include_str!("event_handlers.js"))?;
+    let factory: Function = ctx.eval(r#"install => {
+        const NodeEventTarget = Object.getPrototypeOf(require("node:worker_threads").MessagePort);
+        const kWeakHandler = Symbol.for("lexe.event.weakHandler");
+        const kEvents = Symbol("kEvents");
+        const names = EventTarget.prototype[Symbol.for("lexe.event.names")];
+        const listeners = EventTarget.prototype[Symbol.for("lexe.event.listeners")];
+        Object.defineProperty(EventTarget.prototype, kEvents, {
+            configurable: true,
+            get() {
+                const index = new Map();
+                for (const name of names.call(this)) {
+                    const callbacks = listeners.call(this, name);
+                    index.set(name, { size: callbacks.length, [Symbol.iterator]: callbacks.values.bind(callbacks) });
+                }
+                return index;
+            },
+        });
+        function defineEventHandler(target, name, type = name) { install(target, [name], type); }
+        return { Event, CustomEvent, EventTarget, NodeEventTarget, kWeakHandler, kEvents, defineEventHandler };
+    }"#)?;
+    factory.call((install,))
+}
+
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     let globals = ctx.globals();
 
@@ -2298,7 +2174,11 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     }
 
     let install: Function = ctx.eval(include_str!("event.js"))?;
-    install.call::<_, ()>((Func::from(event::reinitialize), Func::from(event_now_ms)))?;
+    install.call::<_, ()>((
+        Func::from(event::reinitialize),
+        Func::from(event_now_ms),
+        Func::from(event::is_event),
+    ))?;
 
     EventTarget::add_event_target_prototype(ctx)?;
 

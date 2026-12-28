@@ -182,8 +182,14 @@ fn temp_prefix<'js>(ctx: &Ctx<'js>, prefix: Value<'js>) -> Result<String> {
         let emit: Function = process.get("emitWarning")?;
         emit.call::<_, ()>((This(process), "mkdtemp() templates ending with X are not portable. For details see: https://nodejs.org/api/fs.html"))?;
     }
-    ensure_fs_write(ctx, &prefix)?;
     Ok(prefix)
+}
+
+fn authorize_temp(ctx: &Ctx<'_>, prefix: &str) -> Result<()> {
+    if lexe_utils::permissions::is_enabled() {
+        ensure_fs_write(ctx, &format!("{prefix}XXXXXX"))?;
+    }
+    Ok(())
 }
 
 async fn temp_async<'js>(
@@ -191,6 +197,7 @@ async fn temp_async<'js>(
     prefix: String,
     opts: realpath::RealpathOptions,
 ) -> Result<Value<'js>> {
+    authorize_temp(&ctx, &prefix)?;
     let _event = crate::trace::request("mkdtemp");
     let base = prefix.clone();
     let path = tokio::task::spawn_blocking(move || create_temp(&base))
@@ -228,6 +235,7 @@ pub fn mkdtemp_sync<'js>(
     let _event = crate::trace::sync("fs.sync.mkdtemp");
     let prefix = temp_prefix(&ctx, prefix)?;
     let opts = realpath::parse_options(&ctx, options.0)?;
+    authorize_temp(&ctx, &prefix)?;
     let path = create_temp(&prefix).map_err(|e| throw_fs_error(&ctx, e, "mkdtemp", &prefix))?;
     realpath::encode_realpath_result(&ctx, path, &opts)
 }

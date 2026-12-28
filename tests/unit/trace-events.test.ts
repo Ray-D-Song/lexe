@@ -4,6 +4,36 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnCapture } from "./test-utils";
 
+it("traces balanced environment phases for real timers, immediates and shutdown", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "lexe-trace-env-"));
+  try {
+    const file = join(dir, "events.json");
+    const result = await spawnCapture(process.execPath, [
+      "--trace-event-categories=node.environment", "--trace-event-file-pattern", file,
+      "-e", "setTimeout(() => {}, 2); setImmediate(() => {});",
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    const events = JSON.parse(readFileSync(file, "utf8")).traceEvents
+      .filter(e => e.cat.split(",").includes("node.environment"));
+    const names = new Set<string>();
+    const pending = new Map();
+    for (const event of events) {
+      names.add(event.name);
+      if (event.ph === "b") pending.set(event.id, event.name);
+      else {
+        assert.equal(event.ph, "e");
+        assert.equal(pending.get(event.id), event.name);
+        pending.delete(event.id);
+      }
+    }
+    assert.equal(pending.size, 0);
+    assert.deepEqual(names, new Set(["Environment", "RunAndClearNativeImmediates", "CheckImmediate",
+      "RunTimers", "BeforeExit", "RunCleanup", "AtExit"]));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("shares trace categories across owners and closes the stream at explicit exit", async () => {
   const dir = mkdtempSync(join(tmpdir(), "lexe-trace-"));
   try {

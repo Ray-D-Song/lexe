@@ -437,12 +437,6 @@ impl<'js> Socket<'js> {
     }
 
     pub fn end(this: This<Class<'js, Self>>, ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
-        if Self::blocks_transport_writes(&this.borrow()) {
-            return Err(Exception::throw_message(
-                &ctx,
-                "Socket transport is not available for writes",
-            ));
-        }
         let mut args = args.0.into_iter();
         let first = args.next();
         let (value, callback) = match first {
@@ -453,6 +447,20 @@ impl<'js> Socket<'js> {
             ),
             None => (None, None),
         };
+        if Self::blocks_transport_writes(&this.borrow()) {
+            // A protocol that took ownership of the transport handles its
+            // own shutdown. Finish the JS wrapper without a second FIN.
+            if value.is_some() {
+                return Err(Exception::throw_message(
+                    &ctx,
+                    "Socket transport is not available for writes",
+                ));
+            }
+            if let Some(callback) = callback {
+                callback.defer(())?;
+            }
+            return Ok(());
+        }
         if let Some(value) = value {
             WritableStream::write_flushed(This(this.0.clone()), ctx.clone(), value, Opt(None))?;
         }

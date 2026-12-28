@@ -85,6 +85,7 @@ const COMPRESSION_STREAM_JS: &str = r#"(function () {
 
   // A chunk as bytes: Buffers, typed arrays and array buffers (including cross-realm) all arrive here.
   const toBytes = (chunk) => {
+    if (typeof chunk === "string") return new TextEncoder().encode(chunk);
     if (chunk instanceof Uint8Array) return chunk;
     if (ArrayBuffer.isView(chunk)) {
       return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
@@ -92,8 +93,9 @@ const COMPRESSION_STREAM_JS: &str = r#"(function () {
     if (isArrayBufferLike(chunk)) {
       return new Uint8Array(chunk);
     }
-    // A string or non-BufferSource value is not a valid chunk for these streams.
-    throw new TypeError("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'");
+    const error = new TypeError('The "chunk" argument must be of type string or an instance of Buffer, TypedArray, or DataView.');
+    error.code = "ERR_INVALID_ARG_TYPE";
+    throw error;
   };
 
   const makeClass = (name, kind) => {
@@ -110,21 +112,13 @@ const COMPRESSION_STREAM_JS: &str = r#"(function () {
       #transform;
 
       constructor(format) {
-        if (arguments.length < 1) {
-          throw new TypeError(
-            "Failed to construct '" +
-              name +
-              "': 1 argument required, but only 0 present."
-          );
-        }
         const fmt = `${format}`;
         if (!FORMATS.has(fmt)) {
-          // Node reports a TypeError for an unsupported format rather than
-          // silently doing nothing.
-          throw new TypeError(
-            'The "format" argument must be one of "deflate", "deflate-raw", or "gzip". Received ' +
-              JSON.stringify(fmt)
+          const error = new TypeError(
+            `Failed to construct '${name}': 1st argument value '${fmt}' is not a valid enum value of type CompressionFormat.`
           );
+          error.code = "ERR_INVALID_ARG_VALUE";
+          throw error;
         }
 
         const handle = factoryFor(kind, fmt);
@@ -334,6 +328,19 @@ const COMPRESSION_STREAM_JS: &str = r#"(function () {
             cleanup(cancelError);
           },
         });
+      }
+
+      [Symbol.for("nodejs.util.inspect.custom")](depth, options, inspect) {
+        if (!this || typeof this !== "object" || !(#transform in this)) {
+          throw Object.assign(new TypeError('Value of "this" must be of type ' + name), {
+            code: "ERR_INVALID_THIS",
+          });
+        }
+        if (depth < 0) return undefined;
+        const { readable, writable } = this.#transform;
+        const format = inspect ?? require("node:util").inspect;
+        const nested = depth === null ? null : depth - 1;
+        return name + " " + format({ readable, writable }, { ...options, depth: nested });
       }
 
       get readable() {

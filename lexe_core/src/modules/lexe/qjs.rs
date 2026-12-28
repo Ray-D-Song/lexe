@@ -67,6 +67,8 @@ impl ModuleDef for LexeQjsModule {
     fn declare(declare: &Declarations) -> Result<()> {
         declare.declare("ComputeMemoryUsage")?;
         declare.declare("createRegExpScope")?;
+        #[cfg(feature = "process")]
+        declare.declare("failedModuleFilename")?;
         declare.declare("default")?;
         Ok(())
     }
@@ -75,6 +77,11 @@ impl ModuleDef for LexeQjsModule {
         export_default(ctx, exports, |default| {
             default.set("ComputeMemoryUsage", Func::from(compute_memory_usage))?;
             default.set("createRegExpScope", Func::from(regexp_scope))?;
+            #[cfg(feature = "process")]
+            default.set(
+                "failedModuleFilename",
+                Func::from(crate::modules::process::failed_module),
+            )?;
             Ok(())
         })
     }

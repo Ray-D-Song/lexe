@@ -558,6 +558,12 @@ where
         self.inner.current_max_send_streams()
     }
 
+    /// Limit reserved pushes separately from active streams. Excess promises
+    /// are cancelled. Call before polling the connection for the first time.
+    pub fn set_max_reserved_remote_streams(&self, limit: usize) {
+        self.inner.set_max_reserved_remote_streams(limit);
+    }
+
     /// Returns the current max recv streams
     pub fn current_max_recv_streams(&self) -> usize {
         self.inner.current_max_recv_streams()

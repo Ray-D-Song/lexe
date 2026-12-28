@@ -1,6 +1,7 @@
 import dgram from "dgram";
 import { BlockList } from "node:net";
 import defaultImport from "node:dgram";
+import { spawnCapture } from "./test-utils";
 
 describe("dgram module", () => {
   it("node:dgram should be the same as dgram", () => {
@@ -309,6 +310,42 @@ describe("dgram module", () => {
     await peerB[Symbol.asyncDispose]();
   });
 
+  it("validates buffer options separately from setters and leaves zero sizes at OS defaults", async () => {
+    for (const size of [-1, 1.5, Infinity, 2 ** 32]) {
+      expect(() => dgram.createSocket({ type: "udp4", recvBufferSize: size })).toThrow(RangeError);
+    }
+    expect(() => dgram.createSocket({ type: "udp4", sendBufferSize: "1" as any })).toThrow(TypeError);
+    const defaults = dgram.createSocket("udp4");
+    const zero = dgram.createSocket({ type: "udp4", recvBufferSize: 0, sendBufferSize: 0 });
+    try {
+      for (const socket of [defaults, zero]) {
+        await new Promise<void>((resolve, reject) => {
+          socket.once("error", reject);
+          socket.bind(0, "127.0.0.1", resolve);
+        });
+      }
+      expect(zero.getRecvBufferSize()).toBe(defaults.getRecvBufferSize());
+      expect(zero.getSendBufferSize()).toBe(defaults.getSendBufferSize());
+    } finally {
+      defaults.close();
+      zero.close();
+    }
+  });
+
+  it("reports a buffer size overflow after binding without emitting listening or a bind error", async () => {
+    const child = await spawnCapture(process.execPath, ["-e", `
+      const socket = require("node:dgram").createSocket({ type: "udp4", recvBufferSize: 2 ** 31 });
+      process.once("uncaughtException", (err) => {
+        console.log(err.code, err.info.code, err.info.syscall, socket.address().address);
+        socket.close();
+      });
+      socket.once("error", () => process.exit(2));
+      socket.bind(0, "127.0.0.1", () => process.exit(3));
+    `]);
+    expect(child.code).toBe(0);
+    expect(child.stdout.trim()).toBe("ERR_SOCKET_BUFFER_SIZE EINVAL uv_recv_buffer_size 127.0.0.1");
+  });
+
   it("supports broadcast, TTL, multicast, buffer size controls, options, and AbortSignal", async () => {
     const unbound = dgram.createSocket("udp4");
     for (const fn of [
@@ -321,7 +358,12 @@ describe("dgram module", () => {
         fn();
         throw new Error("expected ERR_SOCKET_BUFFER_SIZE");
       } catch (e: unknown) {
-        expect((e as { code?: string }).code).toBe("ERR_SOCKET_BUFFER_SIZE");
+        const err = e as NodeJS.ErrnoException & { info: NodeJS.ErrnoException };
+        expect(err.name).toBe("SystemError");
+        expect(err.code).toBe("ERR_SOCKET_BUFFER_SIZE");
+        expect(err.info.code).toBe(process.platform === "win32" ? "ENOTSOCK" : "EBADF");
+        expect(err.errno).toBe(err.info.errno);
+        expect(err.syscall).toBe(err.info.syscall);
       }
     }
     for (const fn of [() => unbound.setBroadcast(true), () => unbound.setTTL(64)]) {
@@ -369,6 +411,13 @@ describe("dgram module", () => {
     sock.addSourceSpecificMembership("127.0.0.1", "232.0.0.1", "127.0.0.1");
     sock.dropSourceSpecificMembership("127.0.0.1", "232.0.0.1", "127.0.0.1");
 
+    const initial = sock.getRecvBufferSize();
+    for (const invalid of [1.5, -1, 2 ** 32, NaN, Infinity, "8192", undefined]) {
+      expect(() => sock.setRecvBufferSize(invalid as any)).toThrow(TypeError);
+    }
+    expect(() => sock.setSendBufferSize(2 ** 31)).toThrow(/uv_send_buffer_size returned EINVAL/);
+    sock.setRecvBufferSize(0);
+    expect(sock.getRecvBufferSize()).toBe(initial);
     sock.setRecvBufferSize(131072);
     sock.setSendBufferSize(131072);
     expect(sock.getRecvBufferSize()).toBeGreaterThan(0);

@@ -353,9 +353,17 @@
     class Brotli extends Zlib {}
     class Zstd extends ZlibBase {}
 
+    let warnedConstructor = false;
     function makeTransform(encoding, decompress) {
       function Engine(options, state, consumed) {
-        if (!(this instanceof Engine)) return new Engine(options);
+        if (!(this instanceof Engine)) {
+          if (!warnedConstructor && encoding !== "zstd") {
+            warnedConstructor = true;
+            process.emitWarning(`Instantiating ${Engine.name} without the 'new' keyword has been deprecated.`,
+              "DeprecationWarning", "DEP0184");
+          }
+          return new Engine(options);
+        }
         const opts = normalize(encoding, decompress, options);
         Transform.call(this, {
           ...opts,

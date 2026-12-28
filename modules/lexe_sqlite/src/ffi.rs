@@ -164,6 +164,7 @@ extern "C" {
     pub fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int;
     pub fn sqlite3_clear_bindings(stmt: *mut sqlite3_stmt) -> c_int;
     pub fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int;
+    pub fn sqlite3_db_handle(stmt: *mut sqlite3_stmt) -> *mut sqlite3;
     pub fn sqlite3_bind_parameter_count(stmt: *mut sqlite3_stmt) -> c_int;
     pub fn sqlite3_bind_parameter_name(stmt: *mut sqlite3_stmt, i: c_int) -> *const c_char;
     pub fn sqlite3_bind_parameter_index(stmt: *mut sqlite3_stmt, name: *const c_char) -> c_int;

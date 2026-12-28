@@ -1,4 +1,4 @@
-(function install(proc, enqueue, init, fatalExit, savedErrorStack, takeThrowTrace, traceUncaught, bin) {
+(function install(proc, enqueue, init, fatalExit, savedErrorStack, takeThrowTrace, traceUncaught, bin, failedModule) {
   const apply = Reflect.apply;
   const globals = globalThis;
   const capture = Symbol.for("lexe.invokeUncaughtCapture");
@@ -146,7 +146,7 @@
           try {
             const entry = proc.argv?.[1];
             if (file === entry || (typeof entry === "string" && file === require("node:path").resolve(entry)) ||
-                Object.hasOwn(require.cache, file)) {
+                Object.hasOwn(require.cache, file) || failedModule(error) === file) {
               const fs = require("node:fs");
               const stat = fs.statSync(file);
               if (stat.isFile() && stat.size <= 4 * 1024 * 1024)

@@ -14,6 +14,35 @@ import {
   executionAsyncResource,
 } from "node:async_hooks";
 
+import { readFile } from "node:fs";
+
+it("destroys completed readFile requests before entering the close callback", async () => {
+  const requests: number[] = [];
+  const destroyed = new Set<number>();
+  const hook = createHook({
+    init(id, type) {
+      if (type === "FSREQCALLBACK") requests.push(id);
+    },
+    destroy(id) { destroyed.add(id); },
+  }).enable();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      readFile("package.json", error => {
+        if (error) return reject(error);
+        try {
+          expect(requests.length).toBeGreaterThanOrEqual(4);
+          expect(requests.at(-1)).toBe(executionAsyncId());
+          expect(requests.map(id => destroyed.has(id)))
+            .toEqual(requests.map((_, i) => i + 1 < requests.length));
+          resolve();
+        } catch (err) { reject(err); }
+      });
+    });
+  } finally {
+    hook.disable();
+  }
+});
+
 // Drain all microtasks (queueMicrotask + process.nextTick) and one macrotask
 // tick so every scheduled callback has run before assertions.
 async function drain(tickMs = 20) {
@@ -305,6 +334,45 @@ describe("interval self-clear lifecycle", () => {
 });
 
 describe("async provider identity", () => {
+  it("keeps the spawn context through pipe closure without dispatching PROCESSWRAP twice", async () => {
+    const { spawn } = await import("node:child_process");
+    const als = new AsyncLocalStorage<string>();
+    const events: string[] = [];
+    const calls = new Map<number, number>();
+    let processId = -1;
+    const hook = createHook({
+      init(id, type) {
+        if (type === "PROCESSWRAP") processId = id;
+        if (type === "PIPEWRAP") calls.set(id, 0);
+      },
+      before(id) {
+        if (id === processId) events.push("before");
+        if (calls.has(id)) calls.set(id, calls.get(id)! + 1);
+      },
+      after(id) { if (id === processId) events.push("after"); },
+    }).enable();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        als.run("spawn", () => {
+          const child = spawn(process.execPath, ["--version"]);
+          child.once("error", reject);
+          child.once("exit", () => events.push("exit:" + als.getStore()));
+          child.once("close", () => {
+            events.push("close:" + als.getStore());
+            resolve();
+          });
+        });
+      });
+    } finally {
+      hook.disable();
+    }
+    expect(events).toEqual(["before", "exit:spawn", "after", "close:spawn"]);
+    const [input, output, error] = [...calls.values()];
+    expect(input).toBe(1);
+    expect(output).toBeGreaterThanOrEqual(3);
+    expect(error).toBe(2);
+  });
+
   it("reports the same handle in init and the callback, including a cancelled immediate", async () => {
     const resources = new Map<number, object>();
     const destroyed: number[] = [];

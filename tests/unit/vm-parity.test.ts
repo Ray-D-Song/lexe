@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { inspect } from "node:util";
 import vm, {
   Module,
   Script,
@@ -19,6 +20,15 @@ import vm, {
   runInNewContext,
   runInThisContext,
 } from "node:vm";
+
+it("inspects linked namespaces without reading an uninitialized export", async () => {
+  const mod = new SourceTextModule("export const a = 1; export var b = 2;");
+  await mod.link(() => { throw Error("unexpected dependency"); });
+  expect(inspect(mod.namespace)).toBe("[Module: null prototype] { a: <uninitialized>, b: undefined }");
+  assert.throws(() => (mod.namespace as any).a, ReferenceError);
+  await mod.evaluate();
+  expect(inspect(mod.namespace)).toBe("[Module: null prototype] { a: 1, b: 2 }");
+});
 
 it("exports the complete node:vm API surface on both ESM and CJS", () => {
   const cjsVm = require("node:vm");
@@ -453,11 +463,68 @@ it("keeps the loader with the compiled code across same-name scripts, caches and
   await expect(runInThisContext(`Function('return ${expr}')()`, allow)).rejects.toMatchObject(missing);
 });
 
+it("collects unused synthetic modules and preserves namespaces and linked dependencies", () => {
+  const child = spawnSync(process.execPath, ["--expose-gc", "--experimental-vm-modules", "-e", `
+    const vm = require("node:vm");
+    const assert = require("node:assert/strict");
+    async function create() {
+      const unused = new vm.SyntheticModule([], () => unused);
+      const mod = new vm.SyntheticModule(["value"], () => mod.setExport("value", { self: mod }));
+      await mod.link(() => {});
+      await mod.evaluate();
+      return [unused, mod, mod.namespace.value].map(value => new WeakRef(value));
+    }
+    async function retainNamespace() {
+      const mod = new vm.SyntheticModule(["value"], function () { this.setExport("value", 41); });
+      await mod.link(() => {});
+      await mod.evaluate();
+      return mod.namespace;
+    }
+    (async () => {
+      const refs = await create();
+      const ns = await retainNamespace();
+      const context = vm.createContext({});
+      const parent = new vm.SourceTextModule('export { value } from "dep"', { context });
+      await parent.link(() => new vm.SyntheticModule(["value"], function () {
+        this.setExport("value", 42);
+      }, { context }));
+      await new Promise(resolve => setImmediate(resolve));
+      gc();
+      gc();
+      for (const ref of refs) assert.equal(ref.deref(), undefined);
+      assert.equal(ns.value, 41);
+      await parent.evaluate();
+      assert.equal(parent.namespace.value, 42);
+      console.log("ok");
+    })().catch(error => { console.error(error); process.exitCode = 1; });
+  `], { encoding: "utf8" });
+  assert.equal(child.status, 0, child.stderr);
+  expect(child.stdout.trim()).toBe("ok");
+});
+
+it("accepts valid VM module caches across identifiers and rejects mismatched or corrupt data", async () => {
+  const code = "export const answer = 42";
+  const original = new SourceTextModule(code);
+  const cachedData = original.createCachedData();
+  const cached = new SourceTextModule(code, { cachedData });
+  expect(cached.identifier).not.toBe(original.identifier);
+  await cached.link(() => { throw new Error("unexpected dependency"); });
+  await cached.evaluate();
+  expect((cached.namespace as any).answer).toBe(42);
+  assert.throws(() => new SourceTextModule("export default 42", { cachedData }),
+    { code: "ERR_VM_MODULE_CACHED_DATA_REJECTED" });
+  const corrupt = Buffer.from(cachedData);
+  corrupt[corrupt.length - 1] ^= 1;
+  assert.throws(() => new SourceTextModule(code, { cachedData: corrupt }),
+    { code: "ERR_VM_MODULE_CACHED_DATA_REJECTED" });
+});
+
 it("uses each linked module's own dynamic import callback and referrer", async () => {
   const refs: unknown[] = [];
   const child = new SourceTextModule('export const load = () => import("value");', {
     async importModuleDynamically(_specifier, ref) {
       refs.push(ref);
+      expect(arguments[3]).toBe("evaluation");
       const value = new SourceTextModule("export default 42");
       await value.link(() => { throw new Error("unexpected dependency"); });
       await value.evaluate();
@@ -512,6 +579,8 @@ it("implements importModuleDynamically on Script and SourceTextModule", async ()
       if (process.execArgv.includes("--experimental-vm-modules")) {
         assert.strictEqual((await script.runInContext(context)).answer, 42);
         assert.strictEqual((await fn()).answer, 42);
+        const invalid = new Script(source, { importModuleDynamically: async () => ({ default: 42 }) });
+        await assert.rejects(invalid.runInThisContext(), { code: "ERR_VM_MODULE_NOT_MODULE" });
         assert.deepStrictEqual(calls, [
           ["dyn-dep", script, null, "custom"],
           ["dyn-dep", fn, null, "custom"],
@@ -602,7 +671,8 @@ it("implements Module, SourceTextModule, SyntheticModule, cyclic links, TLA, imp
      export const total = sumCycle() + awaited;`,
     { identifier: "entry.mjs", context: ctx, cachedData: modCacheBuf }
   );
-  expect((cachedEntry as { cachedDataRejected?: boolean }).cachedDataRejected).toBe(false);
+  expect("cachedDataRejected" in cachedEntry).toBe(false);
+  expect(cachedEntry.dependencySpecifiers).toEqual(entry.dependencySpecifiers);
 
   const bySpec: Record<string, Module> = {
     "mod-a": depA,
@@ -729,7 +799,7 @@ it("checks wrapper boundaries, integer offsets and displayed script locations", 
   expect(script.sourceMapURL).toBeUndefined();
   assert.throws(() => script.runInContext(ctx), (e: Error) => {
     assert.match(e.stack!, /^source\.js:5\n  throw.*\n  \^/);
-    assert.match(e.stack!, /source\.js:5:16/);
+    assert.match(e.stack!, /^\s*at source\.js:5:16$/m);
     return true;
   });
   assert.throws(() => script.runInContext(ctx, { displayErrors: false }),

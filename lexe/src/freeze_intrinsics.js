@@ -11,7 +11,7 @@
     }
     Object.freeze(root);
   }
-  for (const root of [
+  const roots = [
     Object,
     Function,
     Array,
@@ -51,6 +51,32 @@
     JSON,
     Reflect,
     Promise,
-  ])
-    freeze(root);
+    Object.getPrototypeOf(Uint8Array),
+  ];
+  // A non-writable inherited data property blocks assignment even on a
+  // mutable child. Freeze the prototype, but permit an own override there.
+  const inheritedValues = [];
+  for (const ctor of roots) {
+    const proto = ctor.prototype;
+    if (proto == null) continue;
+    for (const key of Reflect.ownKeys(proto)) {
+      const descriptor = Object.getOwnPropertyDescriptor(proto, key);
+      if (!descriptor.configurable || !descriptor.writable) continue;
+      const inherited = descriptor.value;
+      inheritedValues.push(inherited);
+      Object.defineProperty(proto, key, {
+        enumerable: descriptor.enumerable,
+        configurable: true,
+        get() { return inherited; },
+        set(value) {
+          if (this === proto) throw new TypeError("Cannot assign to read only property " + String(key));
+          Object.defineProperty(this, key, { value, writable: true, enumerable: true, configurable: true });
+        },
+      });
+    }
+  }
+  for (const root of roots) freeze(root);
+  for (const value of inheritedValues) freeze(value);
+  if (globalThis.console) Object.freeze(globalThis.console);
+  Object.defineProperty(globalThis, "globalThis", { value: globalThis, configurable: false, writable: false });
 })();

@@ -18,6 +18,14 @@ describe("lexe:hex", () => {
 });
 
 describe("TextDecoder", () => {
+  it("resolves web labels separately from Buffer encodings", () => {
+    expect(new TextDecoder("  Ucs-2\t").encoding).toBe("utf-16le");
+    for (const label of ["ucs2", "utf16le", "hex", "base64", "\vutf8", "iso-2022-kr"]) {
+      expect(() => new TextDecoder(label)).toThrow(RangeError);
+    }
+    expect(Buffer.from("a", "ucs2").toString("utf16le")).toBe("a");
+  });
+
   it("should be able to decode UTF-16LE labels", () => {
     const ary_u8 = new Uint8Array([
       0x48, 0x00, 0xac, 0x20, 0x6c, 0x00, 0x6c, 0x00, 0x6f, 0x00, 0x20, 0x00,

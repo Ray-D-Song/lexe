@@ -124,6 +124,12 @@ fn esm_error<T>(ctx: &Ctx<'_>, code: &str, message: String, url: Option<&str>) -
 }
 
 fn import_hint(ctx: &Ctx<'_>, specifier: &str, base: &str) -> String {
+    // A package-private import already has an exact target. Trying the
+    // require condition again here can repeat DEP0166 and suggest a file
+    // that the import condition deliberately hides.
+    if specifier.starts_with('#') {
+        return String::new();
+    }
     let hint = match require_resolve(ctx, specifier, base, None, false) {
         Ok(hint)
             if Path::new(hint.as_ref()).is_file()
@@ -361,7 +367,10 @@ impl Resolver for PackageResolver {
             return esm_error(
                 ctx,
                 "ERR_MODULE_NOT_FOUND",
-                format!("Cannot find module '{target}' imported from {base_fs}"),
+                format!(
+                    "Cannot find module '{target}' imported from {base_fs}{}",
+                    import_hint(ctx, name, &base_fs)
+                ),
                 Some(&url),
             );
         }
@@ -496,12 +505,12 @@ pub fn require_resolve_with_options<'a>(
     // 4. If X begins with '#'
     if x.starts_with('#') {
         // a. LOAD_PACKAGE_IMPORTS(X, dirname(Y))
-        return load_package_imports(ctx, x, &dirname_y, is_esm).map(Cow::Owned);
+        return load_package_imports(ctx, x, &dirname_y, y, is_esm).map(Cow::Owned);
     }
 
     // 5. LOAD_PACKAGE_SELF(X, dirname(Y))
     if let Some(path) =
-        continue_on_unresolved_option(load_package_self(ctx, x, &dirname_y, is_esm))?
+        continue_on_unresolved_option(load_package_self(ctx, x, &dirname_y, is_esm.then_some(y)))?
     {
         trace!("+- Resolved by `LOAD_PACKAGE_SELF`: {}", path);
         return Ok(path.into());
@@ -516,7 +525,7 @@ pub fn require_resolve_with_options<'a>(
         if !is_esm && !paths.is_empty() {
             search_paths.extend(global_paths(ctx).iter().cloned());
         }
-        if let Some(path) = load_from_search_paths(ctx, x, &search_paths, is_esm)? {
+        if let Some(path) = load_from_search_paths(ctx, x, &search_paths, is_esm.then_some(y))? {
             trace!("+- Resolved by `LOAD_FROM_SEARCH_PATHS`: {}", path);
             return if path.starts_with(CJS_LOADER_PREFIX) {
                 Ok(path)
@@ -524,7 +533,7 @@ pub fn require_resolve_with_options<'a>(
                 to_abs_path(path)
             };
         }
-    } else if let Some(path) = load_node_modules(ctx, x, dirname_y, is_esm)? {
+    } else if let Some(path) = load_node_modules(ctx, x, dirname_y, is_esm.then_some(y))? {
         return if path.starts_with(CJS_LOADER_PREFIX) {
             Ok(path)
         } else {
@@ -920,13 +929,13 @@ fn search_node_modules_dir<'a>(
     ctx: &Ctx<'_>,
     dir: &str,
     x: &str,
-    is_esm: bool,
+    esm_parent: Option<&str>,
 ) -> Result<Option<Cow<'a, str>>> {
-    if let Some(path) = continue_on_unresolved(load_package_exports(ctx, x, dir, is_esm))? {
+    if let Some(path) = continue_on_unresolved(load_package_exports(ctx, x, dir, esm_parent))? {
         trace!("|  load_node_modules(2.a): {}", path);
         return Ok(Some(path));
     }
-    if is_esm {
+    if esm_parent.is_some() {
         let (name, subpath) = split_package(x);
         let root = Path::new(dir).join(name);
         if !root.is_dir() {
@@ -943,21 +952,20 @@ fn search_node_modules_dir<'a>(
             let file = url
                 .to_file_path()
                 .map_err(|_| Error::new_resolving(dir, x))?;
-            if !file.is_file() {
-                return Err(Error::new_resolving(dir, x));
-            }
+            // Validate the target when importing, as for a mapped export.
+            // import.meta.resolve can return the URL even when it is absent.
             return to_abs_path(Cow::Owned(file.to_string_lossy().into_owned())).map(Some);
         }
     }
     let dir_slash_x = Rc::new([dir, "/", x].concat());
     if let Some(path) =
-        continue_on_unresolved_option(load_as_file(ctx, dir_slash_x.clone(), is_esm))?
+        continue_on_unresolved_option(load_as_file(ctx, dir_slash_x.clone(), false))?
     {
         trace!("|  load_node_modules(2.b): {}", path);
         return Ok(Some(path));
     }
     if let Some(path) =
-        continue_on_unresolved_option(load_as_directory(ctx, dir_slash_x, is_esm, x))?
+        continue_on_unresolved_option(load_as_directory(ctx, dir_slash_x, false, x))?
     {
         trace!("|  load_node_modules(2.c): {}", path);
         return Ok(Some(path));
@@ -970,20 +978,20 @@ fn load_node_modules<'a>(
     ctx: &Ctx<'_>,
     x: &str,
     start: String,
-    is_esm: bool,
+    esm_parent: Option<&str>,
 ) -> Result<Option<Cow<'a, str>>> {
     trace!("|  load_node_modules(x, start): ({}, {})", x, start);
 
     let results = collect_node_modules_paths(&start);
 
     for dir in results.0.borrow().iter() {
-        if let Some(path) = search_node_modules_dir(ctx, dir, x, is_esm)? {
+        if let Some(path) = search_node_modules_dir(ctx, dir, x, esm_parent)? {
             return Ok(Some(path));
         }
     }
 
-    if !is_esm {
-        return load_from_search_paths(ctx, x, &global_paths(ctx), false);
+    if esm_parent.is_none() {
+        return load_from_search_paths(ctx, x, &global_paths(ctx), None);
     }
 
     Ok(None)
@@ -993,10 +1001,10 @@ fn load_from_search_paths<'a>(
     ctx: &Ctx<'_>,
     x: &str,
     search_paths: &[String],
-    is_esm: bool,
+    esm_parent: Option<&str>,
 ) -> Result<Option<Cow<'a, str>>> {
     for dir in search_paths {
-        if let Some(path) = search_node_modules_dir(ctx, dir, x, is_esm)? {
+        if let Some(path) = search_node_modules_dir(ctx, dir, x, esm_parent)? {
             return Ok(Some(path));
         }
     }
@@ -1005,9 +1013,80 @@ fn load_from_search_paths<'a>(
 
 // simd-json's tape visits members in their original order. Conditional
 // exports depend on that order even for objects large enough to be hashed.
+// Validate the template and the captured subpath separately. Replacing
+// the star first can hide a leading slash, or a target can omit it entirely.
+#[derive(Debug, Default)]
+struct MapWarnings<'a> {
+    target: bool,
+    capture: bool,
+    pattern: Option<&'a str>,
+}
+
+fn empty_segment(path: &str) -> bool {
+    path.split(['/', '\\']).any(|s| s.is_empty())
+}
+
+fn map_warning(ctx: &Ctx<'_>, message: String, code: &str) -> Result<()> {
+    if let Some(process) = ctx
+        .globals()
+        .get::<_, Option<rquickjs::Object>>("process")?
+    {
+        let warn: Function = process.get("emitWarning")?;
+        warn.call::<_, ()>((
+            rquickjs::function::This(process),
+            message,
+            "DeprecationWarning",
+            code,
+        ))?;
+    }
+    Ok(())
+}
+
+impl MapWarnings<'_> {
+    fn emit(
+        &self,
+        ctx: &Ctx<'_>,
+        config: &str,
+        key: &str,
+        target: &str,
+        parent: Option<&str>,
+    ) -> Result<()> {
+        if !self.target && !self.capture || key.ends_with('/') {
+            return Ok(());
+        }
+        let field = if key.starts_with('#') {
+            "imports"
+        } else {
+            "exports"
+        };
+        let matched = self
+            .pattern
+            .map(|p| format!("matched to \"{p}\" "))
+            .unwrap_or_default();
+        let from = parent
+            .map(|p| format!(" imported from {p}"))
+            .unwrap_or_default();
+        for (warn, path) in [(self.target, target), (self.capture, key)] {
+            if warn {
+                let double = path
+                    .as_bytes()
+                    .windows(2)
+                    .any(|pair| pair.iter().all(|c| matches!(c, b'/' | b'\\')));
+                let why = if double {
+                    "double slash"
+                } else {
+                    "leading or trailing slash matching"
+                };
+                map_warning(ctx, format!("Use of deprecated {why} resolving \"{target}\" for module request \"{key}\" {matched}in the \"{field}\" field module resolution of the package at {config}{from}."), "DEP0166")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 enum Target<'a> {
-    Path(Cow<'a, str>),
+    Path(Cow<'a, str>, MapWarnings<'a>),
     Unmatched,
     Blocked,
     Invalid,
@@ -1021,7 +1100,7 @@ fn package_error<T>(ctx: &Ctx<'_>, code: &str, message: String) -> Result<T> {
     Err(ctx.throw(error.into_value()))
 }
 
-fn split_package(spec: &str) -> (&str, &str) {
+pub(crate) fn split_package(spec: &str) -> (&str, &str) {
     let index = usize::from(spec.starts_with('@'));
     match spec.match_indices('/').nth(index) {
         Some((i, _)) => (&spec[..i], &spec[i..]),
@@ -1048,10 +1127,46 @@ fn node_addons_enabled() -> bool {
     if lexe_process::has_exec_flag("--no-addons") {
         return false;
     }
-    LEXE_PLATFORM.as_str() == "node"
+    LEXE_PLATFORM.as_str() == "node" && lexe_utils::permissions::has("addon", None)
 }
 
-fn matches_condition(condition: &str) -> bool {
+thread_local! {
+    // The package walker is synchronous. Scope overrides to a single next()
+    // call, restoring the outer selection on nested calls and errors.
+    static HOOK_CONDITIONS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn with_hook_conditions<T>(
+    conditions: Option<Vec<String>>,
+    resolve: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<Vec<String>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HOOK_CONDITIONS.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(HOOK_CONDITIONS.replace(conditions));
+    resolve()
+}
+
+fn matches_condition(condition: &str, is_esm: bool) -> bool {
+    if condition == "default" {
+        return true;
+    }
+    if let Some(found) = HOOK_CONDITIONS.with_borrow(|active| {
+        active
+            .as_ref()
+            .map(|names| names.iter().any(|name| name == condition))
+    }) {
+        return found;
+    }
+    if condition == LEXE_PLATFORM.as_str()
+        || condition == if is_esm { "import" } else { "require" }
+        || (condition == "node-addons" && node_addons_enabled())
+    {
+        return true;
+    }
     #[cfg(feature = "process")]
     {
         let mut matches = false;
@@ -1081,6 +1196,7 @@ fn resolve_target<'a>(
         return Target::Invalid;
     }
     if let Some(path) = value.into_string() {
+        let template = path;
         let path = match capture {
             Some(star) => Cow::Owned(path.replace('*', star)),
             None => Cow::Borrowed(path),
@@ -1090,7 +1206,14 @@ fn resolve_target<'a>(
             && !path.starts_with(['.', '/', '\\'])
             && (!path.contains(':') || path.starts_with("node:"));
         return if external || valid_package_path(&path) {
-            Target::Path(path)
+            Target::Path(
+                path,
+                MapWarnings {
+                    target: template.strip_prefix("./").is_some_and(empty_segment),
+                    capture: !external && capture.is_some_and(empty_segment),
+                    pattern: None,
+                },
+            )
         } else {
             Target::Invalid
         };
@@ -1102,7 +1225,7 @@ fn resolve_target<'a>(
         let mut fallback = Target::Blocked;
         for item in items.iter() {
             match resolve_target(item, is_esm, imports, capture, depth + 1) {
-                path @ Target::Path(_) => return path,
+                path @ Target::Path(..) => return path,
                 Target::Unmatched => {},
                 other => fallback = other,
             }
@@ -1116,16 +1239,10 @@ fn resolve_target<'a>(
         }) {
             return Target::InvalidConfig;
         }
-        let mode = if is_esm { "import" } else { "require" };
         // JSON.parse keeps the position of the first occurrence and
         // replaces the value when a key is repeated. The tape retains both.
         for (index, (condition, mut child)) in conditions.iter().enumerate() {
-            if condition == LEXE_PLATFORM.as_str()
-                || condition == mode
-                || (condition == "node-addons" && node_addons_enabled())
-                || condition == "default"
-                || matches_condition(condition)
-            {
+            if matches_condition(condition, is_esm) {
                 if let Some(last) = conditions
                     .iter()
                     .skip(index + 1)
@@ -1181,18 +1298,35 @@ fn match_package_map<'a>(
                 return None;
             }
             let captured = key.strip_prefix(prefix)?.strip_suffix(suffix)?;
-            (!captured.is_empty()).then_some(((prefix.len(), suffix.len()), target, captured))
+            (!captured.is_empty()).then_some((
+                (prefix.len(), suffix.len()),
+                pattern,
+                target,
+                captured,
+            ))
         })
-        .max_by_key(|(specificity, _, _)| *specificity);
+        .max_by_key(|(specificity, ..)| *specificity);
     match best {
-        Some((_, _, capture)) if !valid_segments(capture) => Target::InvalidMatch,
-        Some((_, target, capture)) => resolve_target(target, is_esm, imports, Some(capture), 0),
+        Some((_, _, _, capture)) if !valid_segments(capture) => Target::InvalidMatch,
+        Some((_, pattern, target, capture)) => {
+            let mut result = resolve_target(target, is_esm, imports, Some(capture), 0);
+            if let Target::Path(_, warnings) = &mut result {
+                warnings.pattern = Some(pattern);
+            }
+            result
+        },
         None => Target::Unmatched,
     }
 }
 
-fn load_package_imports(ctx: &Ctx<'_>, x: &str, dir: &str, is_esm: bool) -> Result<String> {
-    if x == "#" || x.starts_with("#/") {
+fn load_package_imports(
+    ctx: &Ctx<'_>,
+    x: &str,
+    dir: &str,
+    parent: &str,
+    is_esm: bool,
+) -> Result<String> {
+    if x == "#" || x.starts_with("#/") || x.ends_with('/') {
         return package_error(
             ctx,
             "ERR_INVALID_MODULE_SPECIFIER",
@@ -1208,13 +1342,14 @@ fn load_package_imports(ctx: &Ctx<'_>, x: &str, dir: &str, is_esm: bool) -> Resu
             let mut seen = std::collections::HashSet::new();
             while seen.insert(key.clone()) {
                 match match_package_map(imports, &key, is_esm, true) {
-                    Target::Path(target) if target.starts_with("./") => {
+                    Target::Path(target, warnings) if target.starts_with("./") => {
+                        warnings.emit(ctx, &path, &key, &target, Some(parent))?;
                         let cjs =
                             is_cjs_for_target(&target, json.get_str("type") != Some("module"));
                         return package_file(ctx, &path, &target, is_esm, cjs, true);
                     },
-                    Target::Path(target) if target.starts_with('#') => key = target.into_owned(),
-                    Target::Path(target) => {
+                    Target::Path(target, _) if target.starts_with('#') => key = target.into_owned(),
+                    Target::Path(target, _) => {
                         if let Some(name) = ctx
                             .userdata::<crate::module::ModuleNames>()
                             .and_then(|names| names.resolve_builtin(&target))
@@ -1239,7 +1374,7 @@ fn load_package_imports(ctx: &Ctx<'_>, x: &str, dir: &str, is_esm: bool) -> Resu
         }
     }
     if !is_esm && find_the_closest_package_scope(dir).is_none() {
-        if let Some(file) = load_node_modules(ctx, x, dir.into(), false)? {
+        if let Some(file) = load_node_modules(ctx, x, dir.into(), None)? {
             return Ok(to_abs_path(file)?.into_owned());
         }
     }
@@ -1262,7 +1397,8 @@ fn package_exports_resolve<'a>(
     package: &Tape<'a>,
     key: &str,
     is_esm: bool,
-) -> std::result::Result<(Cow<'a, str>, bool), &'static str> {
+) -> std::result::Result<(Cow<'a, str>, bool, MapWarnings<'a>), &'static str> {
+    let mut warnings = MapWarnings::default();
     let json = package.as_value();
     let target = if let Some(exports) = json.get("exports").filter(|v| v.as_null().is_none()) {
         if let Some(object) = exports.as_object() {
@@ -1273,7 +1409,10 @@ fn package_exports_resolve<'a>(
             }
         }
         match match_package_map(exports, key, is_esm, false) {
-            Target::Path(path) => path,
+            Target::Path(path, w) => {
+                warnings = w;
+                path
+            },
             Target::InvalidMatch => return Err("ERR_INVALID_MODULE_SPECIFIER"),
             Target::InvalidConfig => return Err("ERR_INVALID_PACKAGE_CONFIG"),
             Target::Invalid => return Err("ERR_INVALID_PACKAGE_TARGET"),
@@ -1293,7 +1432,7 @@ fn package_exports_resolve<'a>(
         )
     };
     let cjs = is_cjs_for_target(&target, json.get_str("type") != Some("module"));
-    Ok((target, cjs))
+    Ok((target, cjs, warnings))
 }
 
 fn package_file(
@@ -1354,11 +1493,39 @@ fn resolve_package_entry(
     package: &Tape<'_>,
     config: &str,
     subpath: &str,
-    is_esm: bool,
+    esm_parent: Option<&str>,
 ) -> Result<String> {
+    let is_esm = esm_parent.is_some();
     let key = format!(".{subpath}");
+    if key.ends_with('/')
+        && package
+            .as_value()
+            .get("exports")
+            .and_then(|e| e.as_object())
+            .is_some_and(|map| {
+                map.keys().any(|p| {
+                    p.split_once('*')
+                        .is_some_and(|(prefix, _)| key.starts_with(prefix))
+                })
+            })
+    {
+        let fresh = ctx
+            .userdata::<RefCell<crate::module::RequireState>>()
+            .is_none_or(|state| {
+                state
+                    .borrow_mut()
+                    .warned_trailing_maps
+                    .insert((config.into(), key.as_str().into()))
+            });
+        if fresh {
+            let from = esm_parent
+                .map(|p| format!(" imported from {p}"))
+                .unwrap_or_default();
+            map_warning(ctx, format!("Use of deprecated trailing slash pattern mapping \"{key}\" in the \"exports\" field module resolution of the package at {config}{from}. Mapping specifiers ending in \"/\" is no longer supported."), "DEP0155")?;
+        }
+    }
     match package_exports_resolve(package, &key, is_esm) {
-        Ok((target,cjs)) if is_esm && !has_exports_field(package)=>{
+        Ok((target,cjs,_)) if is_esm && !has_exports_field(package)=>{
             let json=package.as_value();
             let main=json.get_str("main").filter(|s|!s.is_empty());
             let dir=Path::new(config).parent().unwrap_or_else(||Path::new("."));
@@ -1386,14 +1553,10 @@ fn resolve_package_entry(
             }
             package_file(ctx,config,&file,true,cjs,false)
         },
-        Ok((target, cjs)) => package_file(
-            ctx,
-            config,
-            &target,
-            is_esm,
-            cjs,
-            has_exports_field(package),
-        ),
+        Ok((target, cjs, warnings)) => {
+            warnings.emit(ctx, config, &key, &target, esm_parent)?;
+            package_file(ctx, config, &target, is_esm, cjs, has_exports_field(package))
+        },
         Err(code) => package_error(
             ctx,
             code,
@@ -1414,7 +1577,7 @@ fn load_package_exports<'a>(
     ctx: &Ctx<'_>,
     x: &str,
     dir: &str,
-    is_esm: bool,
+    esm_parent: Option<&str>,
 ) -> Result<Cow<'a, str>> {
     let (name, subpath) = split_package(x);
     let config = format!("{dir}/{name}/package.json");
@@ -1427,10 +1590,15 @@ fn load_package_exports<'a>(
         // Only packages without exports use the legacy file/directory search.
         return Err(Error::new_resolving(dir, x));
     }
-    resolve_package_entry(ctx, &package, &config, subpath, is_esm).map(Cow::Owned)
+    resolve_package_entry(ctx, &package, &config, subpath, esm_parent).map(Cow::Owned)
 }
 
-fn load_package_self(ctx: &Ctx<'_>, x: &str, dir: &str, is_esm: bool) -> Result<Option<String>> {
+fn load_package_self(
+    ctx: &Ctx<'_>,
+    x: &str,
+    dir: &str,
+    esm_parent: Option<&str>,
+) -> Result<Option<String>> {
     let Some(config) = find_the_closest_package_scope(dir) else {
         return Ok(None);
     };
@@ -1440,7 +1608,7 @@ fn load_package_self(ctx: &Ctx<'_>, x: &str, dir: &str, is_esm: bool) -> Result<
     if package.as_value().get_str("name") != Some(name) || !has_exports_field(&package) {
         return Ok(None);
     }
-    resolve_package_entry(ctx, &package, &config, subpath, is_esm).map(Some)
+    resolve_package_entry(ctx, &package, &config, subpath, esm_parent).map(Some)
 }
 
 /// Find the closest `package.json` scope for `start`, matching Node's
@@ -1934,11 +2102,11 @@ mod tests {
         }"#
         .to_vec();
         let pkg = simd_json::to_tape(&mut raw).unwrap();
-        let (esm_path, esm_is_cjs) = super::package_exports_resolve(&pkg, ".", true).unwrap();
+        let (esm_path, esm_is_cjs, _) = super::package_exports_resolve(&pkg, ".", true).unwrap();
         assert_eq!(esm_path, "./wrapper.mjs");
         assert!(!esm_is_cjs, ".mjs target should not be marked as CJS");
 
-        let (cjs_path, cjs_is_cjs) = super::package_exports_resolve(&pkg, ".", false).unwrap();
+        let (cjs_path, cjs_is_cjs, _) = super::package_exports_resolve(&pkg, ".", false).unwrap();
         assert_eq!(cjs_path, "./index.js");
         assert!(cjs_is_cjs);
     }
@@ -1959,11 +2127,11 @@ mod tests {
         }"#
         .to_vec();
         let pkg = simd_json::to_tape(&mut raw).unwrap();
-        let (esm_path, esm_is_cjs) = super::package_exports_resolve(&pkg, ".", true).unwrap();
+        let (esm_path, esm_is_cjs, _) = super::package_exports_resolve(&pkg, ".", true).unwrap();
         assert_eq!(esm_path, "./dist/node.mjs");
         assert!(!esm_is_cjs);
 
-        let (cjs_path, cjs_is_cjs) = super::package_exports_resolve(&pkg, ".", false).unwrap();
+        let (cjs_path, cjs_is_cjs, _) = super::package_exports_resolve(&pkg, ".", false).unwrap();
         assert_eq!(cjs_path, "./dist/node.cjs");
         assert!(cjs_is_cjs);
     }

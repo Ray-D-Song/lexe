@@ -13,15 +13,19 @@
 
     // QuickJS uses a single allocator. Expose only the counters available at
     // a collection boundary, without attributing bytes to V8 generations.
-    function sample(bytes) {
-      const available = Math.max(0, limit - bytes);
+    let peak = 0;
+    function sample([bytes, used, externalMemory, totalHeapSizeExecutable]) {
+      peak = Math.max(peak, bytes);
+      const available = Math.max(0, limit - used);
       return {
         heapStatistics: {
-          totalHeapSize: bytes, usedHeapSize: bytes, totalPhysicalSize: bytes,
+          totalHeapSize: bytes, usedHeapSize: used, totalPhysicalSize: bytes,
+          externalMemory, totalHeapSizeExecutable, peakMallocedMemory: peak,
+          totalGlobalHandlesSize: 0, usedGlobalHandlesSize: 0,
           mallocedMemory: bytes, heapSizeLimit: limit, totalAvailableSize: available,
         },
         heapSpaceStatistics: [{
-          spaceName: "quickjs", spaceSize: bytes, spaceUsedSize: bytes,
+          spaceName: "quickjs", spaceSize: bytes, spaceUsedSize: used,
           spaceAvailableSize: available, physicalSpaceSize: bytes,
         }],
       };

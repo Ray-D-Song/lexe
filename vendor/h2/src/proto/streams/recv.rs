@@ -137,6 +137,8 @@ impl Recv {
         mode: Open,
         counts: &mut Counts,
     ) -> Result<Option<StreamId>, Error> {
+        let separate_reservation = matches!(mode, Open::PushPromise)
+            && counts.max_reserved_remote.is_some();
         counts.peer().ensure_can_open(id, mode)?;
 
         let next_id = self.next_stream_id()?;
@@ -147,7 +149,7 @@ impl Recv {
 
         self.next_stream_id = id.next_id();
 
-        if !counts.can_inc_num_recv_streams() {
+        if !separate_reservation && !counts.can_inc_num_recv_streams() {
             return Ok(None);
         }
 
@@ -174,7 +176,13 @@ impl Recv {
                 self.last_processed_id = frame.stream_id();
             }
 
-            if !stream.is_counted {
+            if stream.counted_as_reserved && !frame.is_informational() {
+                counts.release_remote_reservation(stream);
+                if !counts.can_inc_num_recv_streams() {
+                    return Err(Error::library_reset(stream.id, Reason::REFUSED_STREAM).into());
+                }
+            }
+            if !stream.is_counted && !stream.counted_as_reserved {
                 // Increment the number of concurrent streams
                 counts.inc_num_recv_streams(stream);
             }

@@ -6,7 +6,9 @@ use std::{collections::HashMap, env, process::exit};
 #[derive(Default)]
 pub struct Options {
     #[cfg(all(feature = "base", not(target_family = "wasm")))]
-    pub inspect: Option<u16>,
+    pub inspect: bool,
+    #[cfg(all(feature = "base", not(target_family = "wasm")))]
+    pub inspect_port: Option<u16>,
     pub imports: Vec<String>,
     pub loaders: Vec<String>,
     pub requires: Vec<String>,
@@ -20,8 +22,6 @@ pub struct Options {
     pub input_type: Option<String>,
     pub entry_url: bool,
     pub stack: Option<usize>,
-    pub expose_internals: bool,
-    pub expose_gc: bool,
     pub title: Option<String>,
     pub heap_limit: Option<usize>,
     secure_heap: Option<usize>,
@@ -61,10 +61,68 @@ pub struct NodeCliFlags {
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn initialize_isolate(ctx: &rquickjs::Ctx<'_>, thread: u64) -> rquickjs::Result<()> {
+    lexe_process::configure_proto(ctx)?;
+    // Engine flags belong to the process. The main isolate is initialized
+    // before any Worker and even a Worker with execArgv: [] inherits them.
+    struct Diagnostics {
+        expose_gc: bool,
+        trace_gc: bool,
+        natives: bool,
+    }
+    static DIAGNOSTICS: std::sync::OnceLock<Diagnostics> = std::sync::OnceLock::new();
+    let diagnostics = DIAGNOSTICS.get_or_init(|| Diagnostics {
+        expose_gc: lexe_process::has_exec_flag("--expose-gc"),
+        trace_gc: lexe_process::has_exec_flag("--trace-gc"),
+        natives: lexe_process::has_exec_flag("--allow-natives-syntax"),
+    });
+    if diagnostics.expose_gc {
+        crate::internals::expose_gc(ctx)?;
+    }
+    lexe_utils::perf::set_gc_tracing(ctx, diagnostics.trace_gc);
+    #[cfg(feature = "base")]
+    {
+        use lexe_core::modules::{dns, net};
+        use rquickjs::IntoJs;
+        let mut auto = true;
+        let mut timeout = None;
+        let mut order = None;
+        let mut websocket = true;
+        let mut event_source = false;
+        let mut context_frames = true;
+        lexe_process::visit_exec_options(|name, value| match name {
+            "--network-family-autoselection" | "--enable-network-family-autoselection" => {
+                auto = true
+            },
+            "--no-network-family-autoselection" => auto = false,
+            "--network-family-autoselection-attempt-timeout" => {
+                timeout = value.and_then(|v| v.parse().ok())
+            },
+            "--dns-result-order" => order = value.map(str::to_owned),
+            "--async-context-frame" => context_frames = true,
+            "--no-async-context-frame" => context_frames = false,
+            "--experimental-eventsource" => event_source = true,
+            "--no-experimental-eventsource" => event_source = false,
+            "--experimental-websocket" => websocket = true,
+            "--no-experimental-websocket" => websocket = false,
+            _ => {},
+        });
+        net::configure_auto_select_family(auto, timeout);
+        if let Some(order) = order {
+            dns::set_default_result_order(ctx.clone(), order.into_js(ctx)?)?;
+        }
+        lexe_core::modules::async_hooks::configure_context_frames(ctx, context_frames)?;
+        if event_source {
+            lexe_core::modules::fetch::install_event_source(ctx)?;
+        }
+        if !websocket {
+            ctx.globals().remove("WebSocket")?;
+            ctx.globals().remove("CloseEvent")?;
+        }
+    }
     if lexe_process::has_exec_flag("--harmony-struct") {
         lexe_utils::shared_array::install(ctx)?;
     }
-    if lexe_process::has_exec_flag("--allow-natives-syntax") {
+    if diagnostics.natives {
         unsafe {
             rquickjs::qjs::JS_AllowNativesSyntax(
                 rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()),
@@ -278,6 +336,19 @@ pub fn parse(raw: Vec<String>) -> NodeCliFlags {
         eprintln!("--permission is required when using --allow-fs-read or --allow-fs-write");
         exit(1)
     }
+    if cli.permission_enabled {
+        let files = &mut cli.permission_config.entry_files;
+        if let Some(main) = cli.argv.get(1).filter(|s| !eval(s) && s.as_str() != "-") {
+            files.push(main.clone());
+        }
+        files.extend(
+            cli.options
+                .requires
+                .iter()
+                .filter(|s| std::path::Path::new(s).is_absolute() || s.starts_with('.'))
+                .cloned(),
+        );
+    }
     cli
 }
 
@@ -304,20 +375,36 @@ impl NodeCliFlags {
                 break;
             }
             #[cfg(all(feature = "base", not(target_family = "wasm")))]
-            if matches!(flag, "--inspect" | "--no-inspect") {
-                self.options.inspect = if flag == "--no-inspect" {
-                    None
-                } else {
-                    let arg = inline.unwrap_or("9229");
-                    let port = arg
-                        .strip_prefix("127.0.0.1:")
-                        .or_else(|| arg.strip_prefix("localhost:"))
-                        .unwrap_or(arg);
-                    Some(port.parse().unwrap_or_else(|_| {
-                        usage_error("--inspect requires a loopback address and port")
-                    }))
+            if matches!(
+                flag,
+                "--inspect" | "--no-inspect" | "--inspect-port" | "--debug-port"
+            ) {
+                let endpoint = match flag {
+                    "--no-inspect" => {
+                        self.options.inspect = false;
+                        None
+                    },
+                    "--inspect" => {
+                        self.options.inspect = true;
+                        inline
+                    },
+                    _ => Some(inline.unwrap_or_else(|| {
+                        index += 1;
+                        args.get(index - 1)
+                            .map(String::as_str)
+                            .unwrap_or_else(|| usage_error(format!("{flag} requires an argument")))
+                    })),
                 };
-                self.exec_argv.push(arg.to_string());
+                if let Some(endpoint) = endpoint {
+                    let port = endpoint
+                        .strip_prefix("127.0.0.1:")
+                        .or_else(|| endpoint.strip_prefix("localhost:"))
+                        .unwrap_or(endpoint);
+                    self.options.inspect_port = Some(port.parse::<u16>()
+                        .ok().filter(|port| *port == 0 || *port >= 1024)
+                        .unwrap_or_else(|| usage_error(format!("{flag} requires a loopback address and port 0 or 1024 to 65535"))));
+                }
+                self.exec_argv.extend_from_slice(&args[start..index]);
                 continue;
             }
             if eval(flag) {
@@ -381,131 +468,270 @@ impl NodeCliFlags {
             };
             let opts = &mut self.options;
             match flag {
-                "--env-file"|"--env-file-if-exists"=>{
-                    #[cfg(not(target_family="wasm"))]
+                "--env-file" | "--env-file-if-exists" => {
+                    #[cfg(not(target_family = "wasm"))]
                     self.watch.env_files.push(value.into());
                 },
-                #[cfg(not(target_family="wasm"))]
-                "--watch-path"=>{self.watch.enabled=true; self.watch.paths.push(value.into());continue},
-                #[cfg(not(target_family="wasm"))]
-                "--watch-preserve-output"|"--no-watch-preserve-output"=>{
-                    self.watch.preserve = flag=="--watch-preserve-output"; continue
+                #[cfg(not(target_family = "wasm"))]
+                "--watch-path" => {
+                    self.watch.enabled = true;
+                    self.watch.paths.push(value.into());
+                    continue;
                 },
-                "--import"=>opts.imports.push(value.to_string()),
-                "--loader"|"--experimental-loader"=>opts.loaders.push(value.to_string()),
-                "-r"|"--require"=>opts.requires.push(value.to_string()),
-                "-c"|"--check"=>{
-                    if self.argv.get(1).is_some_and(|a|eval(a)){usage_error("either --check or --eval can be used, not both")}
-                    opts.check=true;
+                #[cfg(not(target_family = "wasm"))]
+                "--watch-preserve-output" | "--no-watch-preserve-output" => {
+                    self.watch.preserve = flag == "--watch-preserve-output";
+                    continue;
                 },
-                "-i"|"--interactive"=>opts.interactive=true,
-                "--input-type"=>{
-                    if !matches!(value,"module"|"commonjs"|"module-typescript"|"commonjs-typescript"){
+                #[cfg(feature = "base")]
+                "--experimental-eventsource"
+                | "--no-experimental-eventsource"
+                | "--experimental-websocket"
+                | "--no-experimental-websocket"
+                | "--network-family-autoselection"
+                | "--enable-network-family-autoselection"
+                | "--no-network-family-autoselection" => {},
+                #[cfg(feature = "base")]
+                "--network-family-autoselection-attempt-timeout" => {
+                    if value.parse::<u32>().is_err() {
+                        usage_error(format!("invalid value for {flag}"))
+                    }
+                },
+                #[cfg(feature = "base")]
+                "--dns-result-order" => {
+                    if !matches!(value, "verbatim" | "ipv4first" | "ipv6first") {
+                        usage_error(format!("invalid value for {flag}"))
+                    }
+                },
+                "--disable-proto" => {
+                    if !matches!(value, "throw" | "delete") {
+                        usage_error("invalid mode passed to --disable-proto")
+                    }
+                },
+                "--import" => opts.imports.push(value.to_string()),
+                "--loader" | "--experimental-loader" => opts.loaders.push(value.to_string()),
+                "-r" | "--require" => opts.requires.push(value.to_string()),
+                "-c" | "--check" => {
+                    if self.argv.get(1).is_some_and(|a| eval(a)) {
+                        usage_error("either --check or --eval can be used, not both")
+                    }
+                    opts.check = true;
+                },
+                "-i" | "--interactive" => opts.interactive = true,
+                "--input-type" => {
+                    if !matches!(
+                        value,
+                        "module" | "commonjs" | "module-typescript" | "commonjs-typescript"
+                    ) {
                         usage_error("--input-type must be 'module', 'commonjs', 'module-typescript' or 'commonjs-typescript'")
                     }
-                    opts.input_type=Some(value.to_string());
-                }
+                    opts.input_type = Some(value.to_string());
+                },
                 "--completion-bash" => completion(),
                 #[cfg(not(target_family = "wasm"))]
-                "--experimental-sea-config"=>opts.sea_config=Some(value.to_string()),
-                "--entry-url"=>opts.entry_url=true,
-                "--tls-cipher-list"=>{},
-                "--tls-min-v1.2"|"--no-tls-min-v1.2"=>opts.tls_min_12=flag=="--tls-min-v1.2",
-                "--tls-min-v1.3"|"--no-tls-min-v1.3"=>opts.tls_min_13=flag=="--tls-min-v1.3",
-                "--tls-max-v1.2"|"--no-tls-max-v1.2"=>opts.tls_max_12=flag=="--tls-max-v1.2",
-                "--tls-max-v1.3"|"--no-tls-max-v1.3"=>opts.tls_max_13=flag=="--tls-max-v1.3",
-                "--use-bundled-ca"|"--no-use-bundled-ca"=>opts.bundled_ca=flag=="--use-bundled-ca",
-                "--use-openssl-ca"|"--no-use-openssl-ca"=>opts.openssl_ca=flag=="--use-openssl-ca",
-                "--use-system-ca"|"--no-use-system-ca"|"--trace-sync-io"|"--no-trace-sync-io"|
-                "--trace-tls"|"--no-trace-tls"|
-                "--trace-uncaught"|"--no-trace-uncaught"|
-                "--disallow-code-generation-from-strings"|"--no-disallow-code-generation-from-strings"=>{},
+                "--experimental-sea-config" => opts.sea_config = Some(value.to_string()),
+                "--entry-url" => opts.entry_url = true,
+                "--tls-cipher-list" => {},
+                "--tls-min-v1.2" | "--no-tls-min-v1.2" => {
+                    opts.tls_min_12 = flag == "--tls-min-v1.2"
+                },
+                "--tls-min-v1.3" | "--no-tls-min-v1.3" => {
+                    opts.tls_min_13 = flag == "--tls-min-v1.3"
+                },
+                "--tls-max-v1.2" | "--no-tls-max-v1.2" => {
+                    opts.tls_max_12 = flag == "--tls-max-v1.2"
+                },
+                "--tls-max-v1.3" | "--no-tls-max-v1.3" => {
+                    opts.tls_max_13 = flag == "--tls-max-v1.3"
+                },
+                "--use-bundled-ca" | "--no-use-bundled-ca" => {
+                    opts.bundled_ca = flag == "--use-bundled-ca"
+                },
+                "--use-openssl-ca" | "--no-use-openssl-ca" => {
+                    opts.openssl_ca = flag == "--use-openssl-ca"
+                },
+                "--use-system-ca"
+                | "--no-use-system-ca"
+                | "--trace-sync-io"
+                | "--no-trace-sync-io"
+                | "--trace-tls"
+                | "--no-trace-tls"
+                | "--trace-uncaught"
+                | "--no-trace-uncaught"
+                | "--disallow-code-generation-from-strings"
+                | "--no-disallow-code-generation-from-strings" => {},
                 "--stack-trace-limit" => {
-                    value.parse::<i32>().unwrap_or_else(|_|usage_error(format!("invalid value for {flag}")));
+                    value
+                        .parse::<i32>()
+                        .unwrap_or_else(|_| usage_error(format!("invalid value for {flag}")));
                 },
-                "--heapsnapshot-near-heap-limit"=>{
-                    value.parse::<u32>().unwrap_or_else(|_|usage_error(format!("invalid value for {flag}")));
+                "--heapsnapshot-near-heap-limit" => {
+                    value
+                        .parse::<u32>()
+                        .unwrap_or_else(|_| usage_error(format!("invalid value for {flag}")));
                 },
-                "--secure-heap"|"--secure-heap-min"=>{
-                    let size = value.parse().unwrap_or_else(|_|usage_error(format!("invalid value for {flag}")));
-                    if flag=="--secure-heap" {opts.secure_heap=Some(size)} else {opts.secure_heap_min=Some(size)}
+                "--secure-heap" | "--secure-heap-min" => {
+                    let size = value
+                        .parse()
+                        .unwrap_or_else(|_| usage_error(format!("invalid value for {flag}")));
+                    if flag == "--secure-heap" {
+                        opts.secure_heap = Some(size)
+                    } else {
+                        opts.secure_heap_min = Some(size)
+                    }
                 },
-                "--max-old-space-size"|"--max-semi-space-size"|"--v8-pool-size"=>{
-                    let n = value.parse::<usize>().unwrap_or_else(|_|usage_error(format!("invalid value for {flag}")));
+                "--max-old-space-size" | "--max-semi-space-size" | "--v8-pool-size" => {
+                    let n = value
+                        .parse::<usize>()
+                        .unwrap_or_else(|_| usage_error(format!("invalid value for {flag}")));
                     if flag == "--max-old-space-size" {
-                        opts.heap_limit = if n==0 {None} else {
-                            Some(n.checked_mul(1024*1024).unwrap_or_else(||usage_error("heap limit too large")))
+                        opts.heap_limit = if n == 0 {
+                            None
+                        } else {
+                            Some(
+                                n.checked_mul(1024 * 1024)
+                                    .unwrap_or_else(|| usage_error("heap limit too large")),
+                            )
                         };
                     }
                 },
                 // QuickJS is an interpreter with zero-initialized buffers,
                 // a single heap, and no V8 native frames or JIT code map.
-                "--zero-fill-buffers"|"--no-zero-fill-buffers"|"--jitless"|"--interpreted-frames-native-stack"|
-                "--perf-basic-prof-path"|"--perf-basic-prof"|"--perf-basic-prof-only-functions"|
-                "--perf-prof"|"--perf-prof-unwinding-info"|"--no-extra-info-on-fatal-exception"|
-                "--extra-info-on-fatal-exception"|"--track-heap-objects"|"--no-track-heap-objects"|
-                "--trace-env"|"--trace-env-js-stack"|"--trace-env-native-stack"|
-                "--no-trace-env"|"--no-trace-env-js-stack"|"--no-trace-env-native-stack"|
-                "--trace-events-enabled"|"--trace-event-categories"|"--trace-event-file-pattern"=>{},
-                #[cfg(not(target_family="wasm"))]
-                "--prof"|"--no-prof"|"--prof-process"|"--prof-sampling-interval"|
-                "--harmony-struct"|"--predictable"|"--node-snapshot"|"--no-node-snapshot"|"--build-snapshot"|"--build-snapshot-config"|"--snapshot-blob"=>{},
-                #[cfg(not(target_family="wasm"))]
-                "--random-seed"=>{value.parse::<i64>().unwrap_or_else(|_|usage_error("invalid --random-seed"));},
-                #[cfg(not(target_family="wasm"))]
-                "--preprocess" if self.exec_argv.iter().any(|arg|arg=="--prof-process")=>{},
-                "--expose-internals"=>opts.expose_internals=true,
-                "--expose-gc"|"--no-expose-gc"=>opts.expose_gc=flag=="--expose-gc",
-                "--title"=>opts.title=Some(value.to_string()),
-                "--stack-size"=>{
-                    let n=value.parse::<usize>().ok().and_then(|v|v.checked_mul(1024)).filter(|v|*v>=64*1024)
-                        .unwrap_or_else(||usage_error("invalid value for --stack-size"));
-                    opts.stack=Some(n);
+                "--zero-fill-buffers"
+                | "--no-zero-fill-buffers"
+                | "--jitless"
+                | "--interpreted-frames-native-stack"
+                | "--perf-basic-prof-path"
+                | "--perf-basic-prof"
+                | "--perf-basic-prof-only-functions"
+                | "--perf-prof"
+                | "--perf-prof-unwinding-info"
+                | "--no-extra-info-on-fatal-exception"
+                | "--extra-info-on-fatal-exception"
+                | "--track-heap-objects"
+                | "--no-track-heap-objects"
+                | "--trace-env"
+                | "--trace-env-js-stack"
+                | "--trace-env-native-stack"
+                | "--no-trace-env"
+                | "--no-trace-env-js-stack"
+                | "--no-trace-env-native-stack"
+                | "--trace-events-enabled"
+                | "--trace-event-categories"
+                | "--trace-event-file-pattern" => {},
+                #[cfg(not(target_family = "wasm"))]
+                "--prof"
+                | "--no-prof"
+                | "--prof-process"
+                | "--prof-sampling-interval"
+                | "--harmony-import-attributes"
+                | "--harmony-struct"
+                | "--predictable"
+                | "--node-snapshot"
+                | "--no-node-snapshot"
+                | "--build-snapshot"
+                | "--build-snapshot-config"
+                | "--snapshot-blob" => {},
+                #[cfg(not(target_family = "wasm"))]
+                "--random-seed" => {
+                    value
+                        .parse::<i64>()
+                        .unwrap_or_else(|_| usage_error("invalid --random-seed"));
                 },
-                "--trace-require-module"=>{
-                    if !matches!(value,"all"|"no-node-modules") {
+                #[cfg(not(target_family = "wasm"))]
+                "--preprocess" if self.exec_argv.iter().any(|arg| arg == "--prof-process") => {},
+                "--expose-internals" | "--no-expose-internals" => {},
+                "--expose-gc" | "--no-expose-gc" => {},
+                "--title" => opts.title = Some(value.to_string()),
+                "--stack-size" => {
+                    let n = value
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|v| v.checked_mul(1024))
+                        .filter(|v| *v >= 64 * 1024)
+                        .unwrap_or_else(|| usage_error("invalid value for --stack-size"));
+                    opts.stack = Some(n);
+                },
+                "--trace-require-module" => {
+                    if !matches!(value, "all" | "no-node-modules") {
                         usage_error("invalid value for --trace-require-module")
                     }
                 },
-                "--unhandled-rejections"=>{
-                    if !matches!(value,"strict"|"throw"|"warn"|"none"|"warn-with-error-code"){
+                "--unhandled-rejections" => {
+                    if !matches!(
+                        value,
+                        "strict" | "throw" | "warn" | "none" | "warn-with-error-code"
+                    ) {
                         usage_error("invalid value for --unhandled-rejections")
                     }
                 },
                 #[cfg(feature = "sqlite")]
-                "--experimental-webstorage"|"--no-experimental-webstorage"|"--localstorage-file"=>{},
-                "--no-experimental-sqlite"|"--experimental-sqlite"=>self.sqlite_enabled=flag=="--experimental-sqlite",
-                "--warnings"|"--no-warnings"=>self.no_warnings=flag=="--no-warnings",
-                "--trace-warnings"|"--no-trace-warnings"=>self.trace_warnings=flag=="--trace-warnings",
-                "--enable-source-maps"|"--no-enable-source-maps"=>self.source_maps_enabled=flag=="--enable-source-maps",
-                "--permission"|"--no-permission"=>self.permission_enabled=flag=="--permission",
-                "--allow-child-process"|"--no-allow-child-process"=>self.permission_config.allow_child=flag=="--allow-child-process",
-                "--allow-worker"|"--no-allow-worker"=>self.permission_config.allow_worker=flag=="--allow-worker",
-                "--allow-addons"|"--no-allow-addons"=>self.permission_config.allow_addon=flag=="--allow-addons",
-                "--allow-wasi"|"--no-allow-wasi"=>self.permission_config.allow_wasi=flag=="--allow-wasi",
-                "--allow-fs-read"|"--allow-fs-write"=>{
+                "--experimental-webstorage"
+                | "--no-experimental-webstorage"
+                | "--localstorage-file" => {},
+                "--no-experimental-sqlite" | "--experimental-sqlite" => {
+                    self.sqlite_enabled = flag == "--experimental-sqlite"
+                },
+                "--warnings" | "--no-warnings" => self.no_warnings = flag == "--no-warnings",
+                "--trace-warnings" | "--no-trace-warnings" => {
+                    self.trace_warnings = flag == "--trace-warnings"
+                },
+                "--enable-source-maps" | "--no-enable-source-maps" => {
+                    self.source_maps_enabled = flag == "--enable-source-maps"
+                },
+                "--permission" | "--no-permission" => {
+                    self.permission_enabled = flag == "--permission"
+                },
+                "--allow-child-process" | "--no-allow-child-process" => {
+                    self.permission_config.allow_child = flag == "--allow-child-process"
+                },
+                "--allow-worker" | "--no-allow-worker" => {
+                    self.permission_config.allow_worker = flag == "--allow-worker"
+                },
+                "--allow-addons" | "--no-allow-addons" => {
+                    self.permission_config.allow_addon = flag == "--allow-addons"
+                },
+                "--allow-wasi" | "--no-allow-wasi" => {
+                    self.permission_config.allow_wasi = flag == "--allow-wasi"
+                },
+                "--allow-fs-read" | "--allow-fs-write" => {
                     if value.contains(',') && !self.no_warnings {
-                        eprintln!("Warning: The {flag} CLI flag has changed. Use one flag per path.");
+                        eprintln!(
+                            "Warning: The {flag} CLI flag has changed. Use one flag per path."
+                        );
                     }
-                    let list=if flag=="--allow-fs-read"{&mut self.permission_config.fs_read}else{&mut self.permission_config.fs_write};
+                    let list = if flag == "--allow-fs-read" {
+                        &mut self.permission_config.fs_read
+                    } else {
+                        &mut self.permission_config.fs_write
+                    };
                     list.push(value.to_string());
-                }
-                #[cfg(any(feature="base",feature="http"))]
-                "--max-http-header-size"=>{
-                    let size=value.parse::<u32>().unwrap_or_else(|_|usage_error("invalid value for --max-http-header-size"));
+                },
+                #[cfg(any(feature = "base", feature = "http"))]
+                "--max-http-header-size" => {
+                    let size = value.parse::<u32>().unwrap_or_else(|_| {
+                        usage_error("invalid value for --max-http-header-size")
+                    });
                     lexe_http::set_default_max_header_size(size);
-                }
-                "--security-revert"=>{
-                    eprintln!("{}: Error: Attempt to revert an unknown CVE [{value}]",self.argv[0]);
+                },
+                "--security-revert" => {
+                    eprintln!(
+                        "{}: Error: Attempt to revert an unknown CVE [{value}]",
+                        self.argv[0]
+                    );
                     exit(12)
-                }
-                "--experimental-transform-types"|"--no-experimental-transform-types"=>self.source_maps_enabled=flag=="--experimental-transform-types",
-                "--allow-natives-syntax" => {},
+                },
+                "--experimental-transform-types" | "--no-experimental-transform-types" => {
+                    self.source_maps_enabled = flag == "--experimental-transform-types"
+                },
+                "--allow-natives-syntax" | "--trace-gc" | "--no-trace-gc" => {},
                 "--use-largepages" => match value {
                     "off" => {},
                     "silent" | "on" => {
                         if let Err(error) = advise_large_pages() {
-                            if value == "on" { eprintln!("Warning: could not enable large pages: {error}"); }
+                            if value == "on" {
+                                eprintln!("Warning: could not enable large pages: {error}");
+                            }
                         }
                     },
                     _ => usage_error("invalid value for --use-largepages"),
@@ -522,21 +748,58 @@ impl NodeCliFlags {
                         usage_error(format!("invalid value for {flag}"));
                     }
                 },
-                "--experimental-strip-types"|"--no-experimental-strip-types"|
-                "--experimental-detect-module"|"--no-experimental-detect-module"|
-                "--experimental-import-meta-resolve"|"--use-strict"|"--no-use-strict"|"--conditions"|"-C"|"--disable-warning"|"--experimental-print-required-tla"|"--frozen-intrinsics"|"--trace-exit"|"--experimental-require-module"|
-                "--no-experimental-require-module"|"--preserve-symlinks-main"|"--preserve-symlinks"|
-                "--redirect-warnings"|"--pending-deprecation"|"--no-addons"|"--experimental-vm-modules"|"--experimental-wasm-modules"|"--no-experimental-wasm-modules"|"--experimental-shadow-realm"|"--no-experimental-shadow-realm"|
-                // ALS uses async IDs and the hook stack even without AsyncContextFrame.
-                "--test-force-exit"|"--experimental-test-module-mocks"|"--no-experimental-test-module-mocks"=>{},
+                "--experimental-strip-types"
+                | "--no-experimental-strip-types"
+                | "--experimental-detect-module"
+                | "--no-experimental-detect-module"
+                | "--experimental-import-meta-resolve"
+                | "--use-strict"
+                | "--no-use-strict"
+                | "--conditions"
+                | "-C"
+                | "--disable-warning"
+                | "--experimental-print-required-tla"
+                | "--frozen-intrinsics"
+                | "--trace-exit"
+                | "--experimental-require-module"
+                | "--no-experimental-require-module"
+                | "--preserve-symlinks-main"
+                | "--preserve-symlinks"
+                | "--redirect-warnings"
+                | "--pending-deprecation"
+                | "--no-addons"
+                | "--experimental-vm-modules"
+                | "--experimental-wasm-modules"
+                | "--no-experimental-wasm-modules"
+                | "--experimental-shadow-realm"
+                | "--no-experimental-shadow-realm"
+                | "--test-force-exit"
+                | "--experimental-test-module-mocks"
+                | "--no-experimental-test-module-mocks" => {},
                 // node:test reads these from execArgv when a plan is registered.
-                "--test-only"|"--test-name-pattern"|"--test-skip-pattern"|"--test-shard"|"--test-global-setup"|
-                "--test-reporter"|"--test-reporter-destination"|"--test-update-snapshots"=>{},
-                "--no-async-context-frame"|"--abort-on-uncaught-exception"|"--no-deprecation"|"--trace-deprecation"|"--throw-deprecation"=>{},
-                _ if flag.strip_prefix("--no-").is_some_and(|positive|needs_value(&format!("--{positive}")))=>{
-                    usage_error(format!("{flag} is an invalid negation because it is not a boolean option"))
-                }
-                _=>usage_error(format!("bad option: {arg}")),
+                "--test-only"
+                | "--test-name-pattern"
+                | "--test-skip-pattern"
+                | "--test-shard"
+                | "--test-global-setup"
+                | "--test-reporter"
+                | "--test-reporter-destination"
+                | "--test-update-snapshots" => {},
+                #[cfg(feature = "base")]
+                "--async-context-frame" | "--no-async-context-frame" => {},
+                "--abort-on-uncaught-exception"
+                | "--no-deprecation"
+                | "--trace-deprecation"
+                | "--throw-deprecation" => {},
+                _ if flag
+                    .strip_prefix("--no-")
+                    .is_some_and(|positive| needs_value(&format!("--{positive}"))) =>
+                {
+                    usage_error(format!(
+                        "{flag} is an invalid negation because it is not a boolean option"
+                    ))
+                },
+                _ => usage_error(format!("bad option: {arg}")),
             }
             if from_env {
                 self.env_flags.extend_from_slice(&args[start..index]);
@@ -581,12 +844,12 @@ fn completion() -> ! {
     );
     flags.sort();
     flags.dedup();
-    println!(
+    crate::print_cli(format_args!(
         "{}",
         include_str!("completion.bash")
             .replace("@OPTIONS@", &flags.join(" "))
             .trim_end()
-    );
+    ));
     exit(0)
 }
 

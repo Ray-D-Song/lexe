@@ -139,6 +139,12 @@ it("getSystemErrorMap is a Map of errno to [code, message]", () => {
   const map = util.getSystemErrorMap();
   expect(map instanceof Map).toBe(true);
   expect(map.get(-2)).toEqual(["ENOENT", "no such file or directory"]);
+  map.get(-2)![0] = "changed";
+  map.clear();
+  expect(util.getSystemErrorName(-2)).toBe("ENOENT");
+  expect(util.getSystemErrorMap().get(-2)?.[0]).toBe("ENOENT");
+  expect(process.binding("uv").UV_ENOENT).toBe(-2);
+  expect(process.binding("util").isPromise).toBe(util.types.isPromise);
 });
 
 it("getSystemErrorName and getSystemErrorMessage", () => {
@@ -196,28 +202,23 @@ it("getCallSites returns call-site records", () => {
   }
 });
 
-it("aborted resolves with a cleanup function", async () => {
+it("aborted waits for abort, resists stopImmediatePropagation and never destroys the resource", async () => {
   const controller = new AbortController();
-  const pending = util.aborted(controller.signal, {});
-  expect(typeof pending.then).toBe("function");
-
-  // Node's `aborted()` resolves with a cleanup function even when the signal
-  // later aborts; it is not a rejection.
-  const cleanup = await pending;
-  expect(typeof cleanup).toBe("function");
-  expect(() => cleanup()).not.toThrow();
-
-  controller.abort();
+  const { signal } = controller;
+  signal.addEventListener("abort", event => event.stopImmediatePropagation());
+  const resource = { destroy() { throw new Error("unexpected destroy"); } };
+  const pending = util.aborted(signal, resource);
+  await Promise.resolve();
+  expect(util.inspect(pending)).toContain("<pending>");
+  controller.abort(new Error("reason"));
+  expect(await pending).toMatchObject({ type: "abort" });
+  expect(await util.aborted(signal, resource)).toBeUndefined();
 });
 
-it("aborted rejects when the signal is already aborted", async () => {
-  const controller = new AbortController();
-  controller.abort();
-  const settled = await util.aborted(controller.signal, {}).then(
-    () => "resolved",
-    () => "rejected"
-  );
-  expect(settled).toBe("rejected");
+it("aborted rejects invalid arguments before checking for an already aborted signal", async () => {
+  const error = { code: "ERR_INVALID_ARG_TYPE" };
+  await expect(util.aborted({ aborted: true } as AbortSignal, {})).rejects.toMatchObject(error);
+  await expect(util.aborted(AbortSignal.abort(), null as any)).rejects.toMatchObject(error);
 });
 
 it("callbackify turns a promise function into a callback function", async () => {

@@ -92,15 +92,6 @@
       if (!server.emit("timeout", session)) session.destroy();
     });
     core.on("stream", (...args) => server.emit("stream", ...args));
-    function accept(socket) {
-      if (socket.destroyed) return;
-      if (socket.writableEnded) {
-        socket.resume();
-        return;
-      }
-      core.timeout = server.timeout;
-      core.emit("connection", socket);
-    }
     function connected(socket) {
       if (secure && socket.alpnProtocol !== "h2") {
         if (fallback && (!socket.alpnProtocol || socket.alpnProtocol === "http/1.1")) {
@@ -123,10 +114,16 @@
         }
         return;
       }
-      // A connection listener can still reject or end this socket in the
-      // current call stack. Pause input until the session takes ownership.
+      if (socket.destroyed) return;
+      if (socket.writableEnded) {
+        socket.resume();
+        return;
+      }
+      // Publish the session in the server's own connection listener. The
+      // transport handoff waits for the other listeners to finish.
       socket.pause();
-      process.nextTick(accept, socket);
+      core.timeout = server.timeout;
+      core.emit("connection", socket);
     }
     server.on(secure ? "secureConnection" : "connection", connected);
     return server;

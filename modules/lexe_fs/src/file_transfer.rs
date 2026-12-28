@@ -18,6 +18,28 @@ struct TransferredFile(Mutex<Option<FileHandle>>);
 #[derive(rquickjs::JsLifetime)]
 struct TransferHook<'js>(Function<'js>);
 
+#[derive(rquickjs::JsLifetime)]
+pub(super) struct FileTracker<'js>(pub(super) Function<'js>);
+
+fn track<'js>(
+    ctx: &Ctx<'js>,
+    source: Option<&Class<'js, FileHandle>>,
+    target: Option<&Class<'js, FileHandle>>,
+    fd: i32,
+) -> Result<()> {
+    if let Some(track) = ctx.userdata::<FileTracker>().map(|t| t.0.clone()) {
+        track.call::<_, ()>((source.cloned(), target.cloned(), fd))?;
+    }
+    Ok(())
+}
+
+pub(super) fn wrap<'js>(ctx: &Ctx<'js>, file: FileHandle) -> Result<Class<'js, FileHandle>> {
+    let fd = file.fd()?;
+    let handle = Class::instance(ctx.clone(), file)?;
+    track(ctx, None, Some(&handle), fd)?;
+    Ok(handle)
+}
+
 /// Only the built-in operation can convey a real descriptor. In particular,
 /// never import a module or call a constructor named in JS transfer metadata.
 #[rquickjs::class]
@@ -115,6 +137,8 @@ fn commit<'js>(ctx: &Ctx<'js>, source: &Value<'js>, target: &Value<'js>) -> Resu
     let source = Class::<FileHandle>::from_value(source)?;
     let target = Class::<FileHandle>::from_value(target)?;
     ensure_idle(ctx, &source)?;
+    let fd = source.try_borrow()?.fd()?;
+    track(ctx, Some(&source), Some(&target), fd)?;
     *target.try_borrow_mut()? = std::mem::take(&mut *source.try_borrow_mut()?);
     Ok(())
 }
@@ -139,6 +163,7 @@ fn extract<'js>(
     // The first pass only checks the transfer list. The wire pass consumes
     // the temporary clone created in the sender's isolate.
     let file = if for_wire {
+        track(ctx, Some(&handle), None, -1)?;
         Some(std::mem::take(&mut *handle.try_borrow_mut()?))
     } else {
         None
@@ -178,5 +203,5 @@ fn rebuild<'js>(ctx: &Ctx<'js>, handle: &Arc<dyn Any + Send + Sync>) -> Result<O
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .ok_or_else(|| throw_data_clone_error(ctx, "FileHandle has already been transferred"))?;
-    Ok(Some(Class::instance(ctx.clone(), file)?.into_value()))
+    Ok(Some(wrap(ctx, file)?.into_value()))
 }

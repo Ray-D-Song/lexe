@@ -370,6 +370,34 @@ where
         self.indices.is_none()
     }
 
+    /// Unlink an entry without waiting for the head to become runnable.
+    /// Used when a peer cancels a promised stream before it can open.
+    pub fn remove_queued(&mut self, stream: &mut store::Ptr) {
+        debug_assert!(N::is_queued(stream));
+        let key = stream.key();
+        let mut idxs = self.indices.expect("queued stream must have a queue");
+        let next = N::take_next(stream);
+        if idxs.head == key {
+            self.indices = next.map(|head| store::Indices { head, tail: idxs.tail });
+        } else {
+            let mut prev = idxs.head;
+            loop {
+                let mut entry = stream.resolve(prev);
+                let following = N::next(&entry).expect("queued stream must be reachable");
+                if following == key {
+                    N::set_next(&mut entry, next);
+                    break;
+                }
+                prev = following;
+            }
+            if idxs.tail == key {
+                idxs.tail = prev;
+            }
+            self.indices = Some(idxs);
+        }
+        N::set_queued(stream, false);
+    }
+
     pub fn pop_if<'a, R, F>(&mut self, store: &'a mut R, f: F) -> Option<store::Ptr<'a>>
     where
         R: Resolve,
@@ -479,5 +507,39 @@ impl<'a> VacantEntry<'a> {
         self.ids.insert(index);
 
         Key { index, stream_id }
+    }
+}
+
+#[cfg(test)]
+mod lexe_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_promises_leave_the_open_queue_in_order() {
+        let mut store = Store::new();
+        let mut queue = Queue::<stream::NextOpen>::new();
+        for n in [2, 4, 6, 8, 10] {
+            let id = StreamId::from(n);
+            queue.push(&mut store.insert(id, Stream::new(id, 65535, 65535)));
+        }
+        for n in [6, 2, 10] {
+            let mut entry = store.find_mut(&StreamId::from(n)).unwrap();
+            queue.remove_queued(&mut entry);
+            assert!(!entry.is_pending_open);
+            assert!(entry.next_open.is_none());
+        }
+        let id = StreamId::from(12);
+        queue.push(&mut store.insert(id, Stream::new(id, 65535, 65535)));
+        for n in [4, 8] {
+            assert_eq!(queue.pop(&mut store).unwrap().id, StreamId::from(n));
+        }
+        queue.remove_queued(&mut store.find_mut(&id).unwrap());
+        assert!(queue.is_empty());
+        for n in [2, 4, 6, 8, 10, 12] {
+            let mut entry = store.find_mut(&StreamId::from(n)).unwrap();
+            assert!(!entry.is_pending_open);
+            entry.unlink();
+            entry.remove();
+        }
     }
 }

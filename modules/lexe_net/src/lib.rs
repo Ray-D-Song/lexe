@@ -355,6 +355,12 @@ thread_local! {
     static AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT: std::cell::Cell<u32> = const { std::cell::Cell::new(250) };
 }
 
+/// Apply CLI defaults to this isolate before any connections are started.
+pub fn configure_auto_select_family(enabled: bool, timeout_ms: Option<u32>) {
+    AUTO_SELECT_FAMILY.set(enabled);
+    AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT.set(timeout_ms.unwrap_or(250));
+}
+
 pub fn get_default_auto_select_family() -> bool {
     AUTO_SELECT_FAMILY.get()
 }

@@ -202,7 +202,7 @@ describe("module.findSourceMap", () => {
 
   it("does not look at a file while support is disabled", () => {
     requireHere(generated);
-    expect(findSourceMap(generated)).toBeUndefined();
+    expect(findSourceMap(requireHere.resolve(generated))).toBeUndefined();
   });
 
   it("finds the map of a loaded file once support is enabled", () => {
@@ -214,10 +214,12 @@ describe("module.findSourceMap", () => {
       ).toString("base64")}\n`
     );
     requireHere(loaded);
-    const map = findSourceMap(loaded);
+    // macOS tmpdir can be a symlink. Source maps use the module's resolved filename.
+    const resolved = requireHere.resolve(loaded);
+    const map = findSourceMap(resolved);
     expect(map).toBeInstanceOf(SourceMap);
-    expect(map!.findOrigin(1, 1).fileName).toBe(pathToFileURL(path.join(root, "maps/a.ts")).href);
-    expect(findSourceMap(pathToFileURL(loaded).href)).toBe(map);
+    expect(map!.findOrigin(1, 1).fileName).toBe(new URL("a.ts", pathToFileURL(resolved)).href);
+    expect(findSourceMap(pathToFileURL(resolved).href)).toBe(map);
   });
 
   it("ignores files under node_modules unless asked", () => {
@@ -229,7 +231,7 @@ describe("module.findSourceMap", () => {
       ).toString("base64")}\n`
     );
     requireHere(inside);
-    expect(findSourceMap(inside)).toBeUndefined();
+    expect(findSourceMap(requireHere.resolve(inside))).toBeUndefined();
     setSourceMapsSupport(true, { nodeModules: true });
     const insideLater = write(
       "pkg/node_modules/dep/lib/mapped-later.js",
@@ -238,7 +240,7 @@ describe("module.findSourceMap", () => {
       ).toString("base64")}\n`
     );
     requireHere(insideLater);
-    expect(findSourceMap(insideLater)).toBeInstanceOf(SourceMap);
+    expect(findSourceMap(requireHere.resolve(insideLater))).toBeInstanceOf(SourceMap);
   });
 
   it("validates setSourceMapsSupport arguments and freezes the result", () => {

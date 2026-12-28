@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { Transform } from "node:stream";
+import { inspect, types } from "node:util";
 
 type Event = { type: string; data: Record<string, any> };
 type Source = AsyncIterable<Event>;
@@ -13,8 +14,12 @@ function result(type: string) {
 }
 
 function failureText(data: Event["data"]) {
-  const error = data.details.error;
-  return "✖ " + data.name + "\n" + (error?.stack ?? error?.message ?? "") + "\n";
+  const failure = data.details.error;
+  const error = failure?.code === "ERR_TEST_FAILURE" && failure.cause ? failure.cause : failure;
+  const detail = types.isNativeError(error) && Object.keys(error).length
+    ? inspect(error, { customInspect: false, getters: false })
+    : error?.stack ?? error?.message ?? "";
+  return "✖ " + data.name + "\n" + detail + "\n";
 }
 
 export async function* dot(source: Source) {

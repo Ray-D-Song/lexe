@@ -112,7 +112,11 @@
     const detached = () => {
       // Before a successful handoff the connect task still owns the
       // socket and must propagate the original lookup or TLS error.
-      if (session[control].connected && !session.destroyed) session.destroy();
+      if (!session[control].connected || session.destroyed) return;
+      // This listener is installed before the application's connection
+      // listeners. Finish dispatching socket close before session close.
+      if (session[control].isServer) process.nextTick(() => session.destroy());
+      else session.destroy();
     };
     const track = !synthetic && socket._handle && typeof socket.once === "function";
     if (track) socket.once("close", detached);
@@ -129,7 +133,11 @@
       attached = false;
       if (track) socket.removeListener("close", detached);
       bound.delete(socket);
-      if (!synthetic && !socket.destroyed) socket.destroy?.();
+      if (!synthetic && !socket.destroyed) {
+        if (session[control].isServer && socket.writableEnded && !socket.writableFinished &&
+            typeof socket.destroySoon === "function") socket.destroySoon();
+        else socket.destroy?.();
+      }
       socket = undefined;
     });
   }

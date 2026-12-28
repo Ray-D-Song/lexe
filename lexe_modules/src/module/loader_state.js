@@ -1,4 +1,4 @@
-(Module, nativeStat) => {
+(Module, nativeStat, pendingDeprecation) => {
   let stat = nativeStat;
   Object.defineProperty(Module, "_stat", {
     configurable: true,
@@ -29,9 +29,15 @@
   const parents = new WeakMap();
   const getParent = parents.get.bind(parents);
   const setParent = parents.set.bind(parents);
+  function warnParent() {
+    if (!pendingDeprecation) return;
+    pendingDeprecation = false;
+    process.emitWarning("module.parent is deprecated due to accuracy issues. Please use " +
+      "require.main to find program entry point instead.", "DeprecationWarning", "DEP0144");
+  }
   Object.defineProperty(Module.prototype, "parent", {
-    get() { return getParent(this); },
-    set(value) { setParent(this, value); },
+    get() { warnParent(); return getParent(this); },
+    set(value) { warnParent(); setParent(this, value); },
   });
 
   // During a cycle the initially exported object is shared by identity.
@@ -58,7 +64,7 @@
   const active = new WeakSet();
   const add = active.add.bind(active);
   const remove = active.delete.bind(active);
-  return function circularExports(exports, begin) {
+  function circularExports(exports, begin) {
     if (begin) {
       if (getPrototypeOf(exports) !== objectPrototype || exports.__esModule || !isExtensible(exports)) return;
       setPrototypeOf(exports, prototype);
@@ -66,5 +72,6 @@
     } else if (remove(exports) && getPrototypeOf(exports) === prototype) {
       setPrototypeOf(exports, objectPrototype);
     }
-  };
+  }
+  return { circularExports, getParent, setParent };
 };

@@ -103,7 +103,9 @@ pub(super) fn context<'js>(ctx: &Ctx<'js>, require: bool) -> Result<Object<'js>>
     ];
     #[cfg(feature = "process")]
     {
-        if !lexe_process::has_exec_flag("--no-addons") {
+        if !lexe_process::has_exec_flag("--no-addons")
+            && lexe_utils::permissions::has("addon", None)
+        {
             conditions.push("node-addons".to_owned())
         }
         if !lexe_process::has_exec_flag("--no-experimental-require-module") {

@@ -387,6 +387,10 @@ where
         me.counts.max_send_streams()
     }
 
+    pub fn set_max_reserved_remote_streams(&self, limit: usize) {
+        self.inner.lock().unwrap().counts.max_reserved_remote = Some(limit);
+    }
+
     pub fn current_max_recv_streams(&self) -> usize {
         let me = self.inner.lock().unwrap();
         me.counts.max_recv_streams()
@@ -731,7 +735,10 @@ impl Inner {
             }
         };
 
-        if stream.is_pending_open {
+        // A promised stream is reserved as soon as PUSH_PROMISE goes
+        // on the wire. Its response HEADERS may still be waiting in the
+        // open queue. The peer can cancel it during that interval.
+        if stream.is_pending_push || (stream.is_pending_open && !self.counts.peer().is_server()) {
             proto_err!(conn: "recv_reset: received frame on idle stream {:?}", id);
             return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
         }
@@ -768,7 +775,7 @@ impl Inner {
             // The remote may send window updates for streams that the local now
             // considers closed. It's ok...
             if let Some(mut stream) = self.store.find_mut(&id) {
-                if stream.is_pending_open {
+                if stream.is_pending_push || (stream.is_pending_open && !self.counts.peer().is_server()) {
                     proto_err!(conn: "recv_window_update: received frame on idle stream {:?}", id);
                     return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
                 }
@@ -919,13 +926,11 @@ impl Inner {
             let actions = &mut self.actions;
 
             self.counts.transition(stream, |counts, stream| {
-                // RFC 9113 excludes reserved streams from the concurrent stream
-                // count. Still, account reserved remote streams against the local
-                // receive limit so a peer cannot create an unbounded number of
-                // them by withholding the response HEADERS. `recv_headers` will
-                // see `is_counted` and avoid counting the stream a second time.
-                counts.inc_num_recv_streams(stream);
-                let stream_valid = actions.recv.recv_push_promise(frame, stream);
+                // Validate the promise even when the reservation budget is
+                // exhausted. Use the normal bounded reset queue so racing
+                // response frames cannot turn a cancellation into GOAWAY.
+                let stream_valid = actions.recv.recv_push_promise(frame, stream)
+                    .and_then(|()| counts.reserve_remote(stream));
 
                 match stream_valid {
                     Ok(()) => Ok(Some(stream.key())),

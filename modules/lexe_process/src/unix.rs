@@ -170,7 +170,7 @@ pub(super) fn execve(
             "ERR_WORKER_UNSUPPORTED_OPERATION",
         ));
     }
-    lexe_utils::permissions::ensure_child_process(&ctx)?;
+    lexe_utils::permissions::ensure_child_process(&ctx, &path)?;
     let path = as_c_string(&ctx, path)?;
     let strings = |v: Vec<String>| {
         v.into_iter()

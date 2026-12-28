@@ -45,7 +45,7 @@ fn truncate_shared_secret(
         return Err(super::dom_error(
             ctx,
             "OperationError",
-            "The derived bit length is too small",
+            "derived bit length is too small",
         ));
     }
     if bits == 0 {
@@ -316,17 +316,17 @@ pub async fn subtle_derive_key<'js>(
         key_usages,
     )?;
 
+    derived_key_algorithm.check_extractable(&ctx, &name, extractable)?;
     let length = match &derived_key_algorithm {
-        KeyAlgorithm::Aes { length } => *length as u32,
-        KeyAlgorithm::Hmac { length, .. } => *length as u32,
-        KeyAlgorithm::ChaCha20Poly1305 => 256,
-        KeyAlgorithm::Derive { .. } => 0,
-        _ => {
-            return algorithm_not_supported_error(&ctx);
-        },
+        KeyAlgorithm::Aes { length } => Some(*length as u32),
+        KeyAlgorithm::Hmac { length, .. } => Some(*length),
+        KeyAlgorithm::ChaCha20Poly1305 => Some(256),
+        // A KDF base key uses the full output of a key agreement.
+        KeyAlgorithm::HkdfImport | KeyAlgorithm::Pbkdf2Import => None,
+        _ => return algorithm_not_supported_error(&ctx),
     };
 
-    let bytes = derive_bits(&ctx, &algorithm, base_key, Some(length))?;
+    let bytes = derive_bits(&ctx, &algorithm, base_key, length)?;
 
     let key = CryptoKey::new(
         KeyKind::Secret,

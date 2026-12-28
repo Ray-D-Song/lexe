@@ -103,6 +103,7 @@ struct Target {
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 struct Server {
+    port: u16,
     target: Arc<Target>,
     inbox: Rc<Inbox>,
     stop: Option<oneshot::Sender<()>>,
@@ -140,8 +141,15 @@ impl Transport for Controller {
         let server = listen(port).map_err(|err| err.to_string())?;
         server.inbox.attach(ctx, server.target.wake.clone());
         eprintln!("Debugger listening on {}", server.target.url);
+        let port = server.port;
         *slot = Some(server);
-        Ok(())
+        drop(slot);
+        // With port zero the OS chooses the actual endpoint. Do not hold
+        // the controller borrow across a potentially reentrant JS setter.
+        ctx.globals()
+            .get::<_, rquickjs::Object>("process")
+            .and_then(|process| process.set("debugPort", port))
+            .map_err(|err| err.to_string())
     }
 
     fn close(&self) {
@@ -171,13 +179,19 @@ impl Transport for Controller {
     }
 }
 
-pub async fn install(vm: &Vm, port: Option<u16>) -> Result<(), Error> {
+pub async fn install(vm: &Vm, enabled: bool, port: Option<u16>) -> Result<(), Error> {
     vm.ctx
         .with(|ctx| {
             let controller = Controller {
                 server: RefCell::new(None),
             };
             if let Some(port) = port {
+                ctx.globals()
+                    .get::<_, rquickjs::Object>("process")?
+                    .set("debugPort", port)?;
+            }
+            if enabled {
+                let port = port.unwrap_or(9229);
                 if let Err(err) = controller.open(&ctx, port) {
                     eprintln!("Starting inspector on 127.0.0.1:{port} failed: {err}");
                 }
@@ -188,7 +202,30 @@ pub async fn install(vm: &Vm, port: Option<u16>) -> Result<(), Error> {
                     .get::<_, rquickjs::Object>("features")?
                     .set("inspector", true)?;
             }
-            inspector::install(&ctx, controller)
+            inspector::install(&ctx, controller)?;
+            #[cfg(unix)]
+            {
+                use lexe_core::modules::events::EventEmitter;
+                use rquickjs::{Class, Function};
+                let process = Class::<EventEmitter>::from_value(&ctx.globals().get("process")?)?;
+                process
+                    .borrow_mut()
+                    .observe_event_names(&ctx, |ctx, name, added| {
+                        if added && name == "SIGPROF" && inspector::url(ctx.clone()).is_some() {
+                            // The event emitter is borrowed until registration returns.
+                            // Schedule the warning outside of that borrow.
+                            if let Ok(emit) = ctx
+                                .globals()
+                                .get::<_, rquickjs::Object>("process")
+                                .and_then(|p| p.get::<_, Function>("emitWarning"))
+                            {
+                                let _ = emit
+                                    .defer(("process.on(SIGPROF) is reserved while debugging",));
+                            }
+                        }
+                    });
+            }
+            Ok::<(), rquickjs::Error>(())
         })
         .await?;
     Ok(())
@@ -197,7 +234,8 @@ pub async fn install(vm: &Vm, port: Option<u16>) -> Result<(), Error> {
 fn listen(port: u16) -> Result<Server, Error> {
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     listener.set_nonblocking(true)?;
-    let address = listener.local_addr()?.to_string();
+    let bound = listener.local_addr()?;
+    let address = bound.to_string();
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(|e| e.to_string())?;
     let id = format!("{:032x}", u128::from_le_bytes(random));
@@ -244,6 +282,7 @@ fn listen(port: u16) -> Result<Server, Error> {
             });
         })?;
     let server = Server {
+        port: bound.port(),
         target,
         inbox: Rc::new(Inbox {
             commands: receiver,

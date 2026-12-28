@@ -14,7 +14,7 @@ import { decode, compare, pair } from "./compare.mjs";
 import { execute, pool } from "./process.mjs";
 import { digest, loadResults, parseRun, selection, origin, mergeAttempt, tally } from "./results.mjs";
 import { metadata, cases as languageCases, run as runLanguage } from "./test262.mjs";
-import { headers, statuses, result, counts, inventory, privateDependency, usesCryptoGate, relaunchesWithCrypto, runUpstream } from "./upstream.mjs";
+import { headers, statuses, result, counts, inventory, privateDependency, rejectedFlag, usesCryptoGate, relaunchesWithCrypto, runUpstream } from "./upstream.mjs";
 
 const ok = { code: 0, signal: null, stdout: "", stderr: "" };
 const cli = promisify(execFile);
@@ -82,7 +82,7 @@ test("Node control failures and missing flags cannot be counted as Lexe passes",
   for (const [src, expected] of [
     ['console.log("1..0 # Skipped: unavailable")', "baseline-skip"],
     ["process.exitCode=2", "baseline-failed"],
-    ['// Flags: --no-warnings\nconsole.log("ok")', "unsupported-flag"],
+    ['// Flags: --no-warnings --expose-gc -C one -C two\nif (typeof gc !== "function" || process.execArgv.join(" ") !== "--no-warnings --expose-gc -C one -C two") throw Error()', "pass"],
     ["// Env: TEST_KEY=xyz\nif(process.env.TEST_KEY!=='xyz')throw Error()", "pass"],
   ]) {
     await writeFile(path.join(tree, id), src);
@@ -90,6 +90,38 @@ test("Node control failures and missing flags cannot be counted as Lexe passes",
     assert.equal(r.status, expected);
     if (expected.startsWith("baseline-")) assert.equal(r.lexe, undefined);
   }
+});
+
+test("the audit does not replace a loader's entry point or preload into a permission-restricted child", async (t) => {
+  const tree = await scratch(t);
+  const id = "test/sample.cjs";
+  await mkdir(path.join(tree, "test"));
+  const loader = path.join(tree, "test", "entry.mjs");
+  await writeFile(loader, `
+    export function resolve(spec, context, next) {
+      if (!context.parentURL && !spec.endsWith("sample.cjs")) throw Error("unexpected entry " + spec);
+      return next(spec);
+    }
+  `);
+  for (const source of [
+    `// Flags: --no-warnings --experimental-loader ${loader}\nconsole.log("ok")`,
+    `// Flags: --permission --allow-fs-read=*
+     // common.hasCrypto, child_process, __filename
+     if (process.env.NODE_OPTIONS?.includes("assume-tls.cjs")) throw Error("unexpected preload");`,
+  ]) {
+    await writeFile(path.join(tree, id), source);
+    const r = await runUpstream({ id, tags: [] }, { tree, lexe: process.execPath, timeout: 3500 });
+    assert.equal(r.status, "pass", JSON.stringify(r));
+  }
+});
+
+test("an unsupported flag requires a CLI rejection of the exact switch", () => {
+  const cli = { status: "failed", code: 9, stderr: "/bin/lexe: bad option: --unknown=1" };
+  assert(rejectedFlag(["--unknown=1"], cli));
+  assert(!rejectedFlag(["--unknown"], cli));
+  assert(!rejectedFlag(["--unknown=1"], { ...cli, code: 1 }));
+  assert(!rejectedFlag(["--unknown=1"], { ...cli, stdout: "started" }));
+  assert(!rejectedFlag(["--unknown=1"], { ...cli, status: "timeout" }));
 });
 
 test("the TLS capability override is restricted to tests with crypto gates", () => {

@@ -574,9 +574,9 @@ fn clear_timeout_interval<'js>(ctx: Ctx<'js>, id: Opt<Value<'js>>, immediate: bo
 /// `util.promisify.custom` on `setImmediate`.
 const INSTALL_TIMER_WRAPPERS_JS: &str = include_str!("timers.js");
 
-const TIMERS_PROMISES_FACTORY_JS: &str = r#"(function () {
+const TIMERS_PROMISES_FACTORY_JS: &str = r#"(function (validators) {
   function invalidType(message) {
-    return Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
+    return validators.coded(TypeError, "ERR_INVALID_ARG_TYPE", message);
   }
 
   function validateOptions(options) {
@@ -602,6 +602,8 @@ const TIMERS_PROMISES_FACTORY_JS: &str = r#"(function () {
 
   function schedule(immediate, delay, value, options) {
     return new Promise((resolve, reject) => {
+      if (!immediate && typeof delay !== "number")
+        throw validators.invalidType("delay", "of type number", delay);
       const { signal, ref } = validateOptions(options);
       if (signal?.aborted) return reject(abortError(signal));
       function onAbort() {
@@ -615,7 +617,7 @@ const TIMERS_PROMISES_FACTORY_JS: &str = r#"(function () {
       }
       const id = immediate ? globalThis.setImmediate(done) : globalThis.setTimeout(done, delay);
       if (ref === false) id.unref();
-      signal?.addEventListener("abort", onAbort, { once: true });
+      signal?.addEventListener("abort", onAbort, { once: true, [Symbol.for("lexe.event.resistStop")]: true });
     });
   }
 
@@ -628,6 +630,7 @@ const TIMERS_PROMISES_FACTORY_JS: &str = r#"(function () {
   }
 
   async function* setInterval(delay = 1, value, options) {
+    if (typeof delay !== "number") throw validators.invalidType("delay", "of type number", delay);
     const { signal, ref } = validateOptions(options);
     if (signal?.aborted) throw abortError(signal);
     let ticks = 0;
@@ -638,19 +641,26 @@ const TIMERS_PROMISES_FACTORY_JS: &str = r#"(function () {
       resolve?.();
     }
     const id = globalThis.setInterval(() => { ticks++; notify(); }, delay);
+    function cancel() {
+      globalThis.clearInterval(id);
+      notify();
+    }
     try {
       if (ref === false) id.unref();
-      signal?.addEventListener("abort", notify, { once: true });
-      for (;;) {
-        if (signal?.aborted) throw abortError(signal);
+      signal?.addEventListener("abort", cancel, { once: true, [Symbol.for("lexe.event.resistStop")]: true });
+      while (!signal?.aborted) {
         if (!ticks) await new Promise(resolve => { wake = resolve; });
-        if (signal?.aborted) throw abortError(signal);
-        ticks--;
-        yield value;
+        // An abort stops the underlying timer immediately. Already queued
+        // ticks still belong to the consumer, even while it is suspended.
+        while (ticks > 0) {
+          ticks--;
+          yield value;
+        }
       }
+      throw abortError(signal);
     } finally {
       globalThis.clearInterval(id);
-      signal?.removeEventListener("abort", notify);
+      signal?.removeEventListener("abort", cancel);
     }
   }
 
@@ -693,7 +703,7 @@ fn get_or_create_timers_promises<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         return Ok(existing);
     }
     let factory: Function = ctx.eval(TIMERS_PROMISES_FACTORY_JS)?;
-    let api: Object = factory.call(())?;
+    let api: Object = factory.call((lexe_utils::error::validators(ctx)?,))?;
     globals.set(key, api.clone())?;
     Ok(api)
 }
@@ -1068,7 +1078,14 @@ pub fn poll_timers(
         let callback = callback.restore(&ctx)?;
         lexe_utils::perf::add_events(rt_key, 1);
         invoke_async_hook(&ctx, HookType::Before, ProviderType::None, hook_id)?;
-        let result = callback.call::<_, ()>(()).catch(&ctx);
+        let result = {
+            let _span = lexe_utils::trace_events::environment(if immediate {
+                "CheckImmediate"
+            } else {
+                "RunTimers"
+            });
+            callback.call::<_, ()>(()).catch(&ctx)
+        };
         let mut completed = !repeating;
         if !repeating {
             let mut timers = RT_TIMER_STATE.lock().unwrap();

@@ -1,7 +1,10 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 use lexe_utils::{error::invalid_arg, string::usv_string};
-use rquickjs::{function::Opt, qjs, Ctx, Object, Result, TypedArray, Value};
+use rquickjs::{
+    function::{Opt, This},
+    qjs, Ctx, Object, Result, TypedArray, Value,
+};
 
 #[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
 #[rquickjs::class]
@@ -21,11 +24,17 @@ impl TextEncoder {
     }
 
     #[qjs(get, configurable, enumerable)]
-    fn encoding(&self) -> &str {
-        "utf-8"
+    fn encoding<'js>(ctx: Ctx<'js>, this: This<Value<'js>>) -> Result<&'static str> {
+        super::text_receiver::<Self>(&ctx, &this.0)?;
+        Ok("utf-8")
     }
 
-    pub fn encode<'js>(&self, ctx: Ctx<'js>, string: Opt<Value<'js>>) -> Result<Value<'js>> {
+    pub fn encode<'js>(
+        this: This<Value<'js>>,
+        ctx: Ctx<'js>,
+        string: Opt<Value<'js>>,
+    ) -> Result<Value<'js>> {
+        super::text_receiver::<Self>(&ctx, &this.0)?;
         let text = match string.0 {
             Some(v) if !v.is_undefined() => usv_string(&ctx, &v)?,
             _ => String::new(),
@@ -34,11 +43,12 @@ impl TextEncoder {
     }
 
     pub fn encode_into<'js>(
-        &self,
+        this: This<Value<'js>>,
         ctx: Ctx<'js>,
         src: Value<'js>,
         dst: Value<'js>,
     ) -> Result<Object<'js>> {
+        super::text_receiver::<Self>(&ctx, &this.0)?;
         if !src.is_string() {
             return Err(invalid_arg(&ctx, "src", "string", Some(&src)));
         }

@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -51,6 +52,7 @@ use crate::{
 #[rquickjs::class]
 pub struct ServerHttp2Session<'js> {
     pub(crate) limits: Option<crate::session::Limits>,
+    pending_accept: Option<crate::session::PendingAccept>,
     idle: IdleTimeout,
     emitter: EventEmitter<'js>,
     socket: Value<'js>,
@@ -103,6 +105,7 @@ impl<'js> ServerHttp2Session<'js> {
                 emitter: EventEmitter::new(),
                 socket,
                 limits: None,
+                pending_accept: None,
                 encrypted,
                 alpn_protocol,
                 closed: Arc::new(AtomicBool::new(false)),
@@ -200,16 +203,39 @@ impl<'js> ServerHttp2Session<'js> {
             }
             prev
         };
-        if let Some(err_val) = err.0 {
-            if !err_val.is_undefined()
-                && !err_val.is_null()
-                && this.borrow().has_listener_str("error")
-            {
-                let _ = Self::emit_str(this.0.clone(), &ctx, "error", vec![err_val], false);
-            }
+        if already {
+            return Ok(this.0);
         }
-        if !already {
-            let _ = Self::emit_str(this.0.clone(), &ctx, "close", vec![], false);
+        let pending = this.borrow_mut().pending_accept.take();
+        let session = this.0.clone();
+        let notify = move |ctx: Ctx<'js>| {
+            if let Some(error) = err.0 {
+                if !error.is_undefined()
+                    && !error.is_null()
+                    && session.borrow().has_listener_str("error")
+                {
+                    Self::emit_str(session.clone(), &ctx, "error", vec![error], false)?;
+                }
+            }
+            Self::emit_str(session, &ctx, "close", vec![], false)
+        };
+        if let Some(pending) = pending {
+            let socket = this.borrow().socket.clone();
+            if let Some(socket) = socket.as_object() {
+                if !socket.get::<_, bool>("destroyed")?
+                    && !socket.get::<_, bool>("writableEnded")?
+                {
+                    if let Some(frames) = pending.rejection() {
+                        let end: Function = socket.get("end")?;
+                        end.call::<_, ()>((This(socket.clone()), frames))?;
+                    }
+                }
+            }
+            let callback = Function::new(ctx.clone(), rquickjs::function::OnceFn::new(notify))?;
+            lexe_utils::ctx::next_tick(&ctx, callback.into_value(), ())?;
+        } else {
+            // Active streams must become unusable before destroy() returns.
+            notify(ctx)?;
         }
         Ok(this.0)
     }
@@ -776,7 +802,8 @@ async fn serve_connection<'js>(
         )?;
         let idle = session.borrow().idle.clone();
         let control = Control::new(&ctx, &session, Some(&options), true, idle)?;
-        serve_h2_io(ctx, Some(server), session, tls_stream, close_rx, control).await
+        let owner = publish_session(&ctx, server, &session, &control)?;
+        serve_h2_io(ctx, Some(owner), session, tls_stream, close_rx, control).await
     } else {
         let session = ServerHttp2Session::alloc(
             ctx.clone(),
@@ -788,13 +815,72 @@ async fn serve_connection<'js>(
         )?;
         let idle = session.borrow().idle.clone();
         let control = Control::new(&ctx, &session, Some(&options), true, idle)?;
-        serve_h2_io(ctx, Some(server), session, tcp, close_rx, control).await
+        let owner = publish_session(&ctx, server, &session, &control)?;
+        serve_h2_io(ctx, Some(owner), session, tcp, close_rx, control).await
     }
+}
+
+struct SessionServer<'js> {
+    server: Class<'js, Http2Server<'js>>,
+    closing: broadcast::Receiver<()>,
+}
+
+// Node installs its connection listener first. Publish the session before
+// later socket listeners run, even if the peer has sent no preface yet.
+fn publish_session<'js>(
+    ctx: &Ctx<'js>,
+    server: Class<'js, Http2Server<'js>>,
+    session: &Class<'js, ServerHttp2Session<'js>>,
+    control: &Control<'js>,
+) -> Result<SessionServer<'js>> {
+    // A session listener may synchronously call server.close().
+    let closing = server.borrow().close_tx.subscribe();
+    session.borrow_mut().limits = Some(control.limits.clone());
+    control.connected()?;
+    let timeout = server.borrow().timeout.clone();
+    let timeout = if let Some(big) = timeout.as_big_int() {
+        big.clone().to_i64()?.max(0) as u64
+    } else {
+        timeout.as_number().unwrap_or(0.0) as u64
+    }
+    .min(i32::MAX as u64);
+    if timeout > 0 {
+        let target = session.clone();
+        let listener = server.clone();
+        let context = ctx.clone();
+        let progress = crate::timeout::session_progress(session.borrow().limits.as_ref());
+        session
+            .borrow()
+            .idle
+            .arm_with_progress(ctx, timeout, progress, move || {
+                if target.borrow().has_listener_str("timeout") {
+                    ServerHttp2Session::emit_str(target, &context, "timeout", vec![], false)
+                } else if listener.borrow().has_listener_str("timeout") {
+                    Http2Server::emit_str(
+                        listener,
+                        &context,
+                        "timeout",
+                        vec![target.into_value()],
+                        false,
+                    )
+                } else {
+                    ServerHttp2Session::destroy(This(target), context, Opt(None)).map(|_| ())
+                }
+            });
+    }
+    Http2Server::emit_str(
+        server.clone(),
+        ctx,
+        "session",
+        vec![session.clone().into_value()],
+        false,
+    )?;
+    Ok(SessionServer { server, closing })
 }
 
 async fn serve_h2_io<'js, IO>(
     ctx: Ctx<'js>,
-    server: Option<Class<'js, Http2Server<'js>>>,
+    owner: Option<SessionServer<'js>>,
     session: Class<'js, ServerHttp2Session<'js>>,
     io: IO,
     mut close_rx: mpsc::UnboundedReceiver<bool>,
@@ -804,53 +890,18 @@ where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let builder = control.server_builder();
-    session.borrow_mut().limits = Some(control.limits.clone());
     let mut transport = control.wrap(io);
     transport.split_frames =
         session.borrow().activity.is_duplex() && control.padding != h2::ext::Padding::None;
-    // Subscribe before a session listener can synchronously close the server.
-    let mut srv_close_rx = server.as_ref().map(|s| s.borrow().close_tx.subscribe());
-    control.connected()?;
-    if let Some(ref srv) = server {
-        let timeout = srv.borrow().timeout.clone();
-        let timeout = if let Some(big) = timeout.as_big_int() {
-            big.clone().to_i64()?.max(0) as u64
-        } else {
-            timeout.as_number().unwrap_or(0.0) as u64
-        }
-        .min(i32::MAX as u64);
-        if timeout > 0 {
-            let target = session.clone();
-            let listener = srv.clone();
-            let context = ctx.clone();
-            let progress = crate::timeout::session_progress(session.borrow().limits.as_ref());
-            session
-                .borrow()
-                .idle
-                .arm_with_progress(&ctx, timeout, progress, move || {
-                    if target.borrow().has_listener_str("timeout") {
-                        ServerHttp2Session::emit_str(target, &context, "timeout", vec![], false)
-                    } else if listener.borrow().has_listener_str("timeout") {
-                        Http2Server::emit_str(
-                            listener,
-                            &context,
-                            "timeout",
-                            vec![target.into_value()],
-                            false,
-                        )
-                    } else {
-                        ServerHttp2Session::destroy(This(target), context, Opt(None)).map(|_| ())
-                    }
-                });
-        }
-        let _ = Http2Server::emit_str(
-            srv.clone(),
-            &ctx,
-            "session",
-            vec![session.clone().into_value()],
-            false,
-        );
-    }
+    let (server, mut srv_close_rx) = if let Some(owner) = owner {
+        (Some(owner.server), Some(owner.closing))
+    } else {
+        // performServerHandshake() has no server and can be called on a
+        // socket whose connect event is still pending.
+        session.borrow_mut().limits = Some(control.limits.clone());
+        control.connected()?;
+        (None, None)
+    };
 
     // Until the peer sends a preface there is no h2 connection to poll.
     // Still honor session timeouts, close() and an early server shutdown.
@@ -904,6 +955,20 @@ where
         },
     };
 
+    // Duplex adapters already receive their own JS 'end'. Only the native
+    // transport handoff bypasses the socket's usual EOF notification.
+    let socket = session.borrow().socket.clone();
+    let on_eof = if !activity.is_duplex() {
+        socket
+            .as_object()
+            .and_then(|s| s.get::<_, Function>("_onEof").ok())
+    } else {
+        None
+    };
+    if on_eof.is_some() {
+        control.watch_peer_end();
+    }
+    let mut flushing_peer_end = false;
     connection.set_padding(control.padding);
     let mut graceful_closing = false;
     let mut sent_goaway = false;
@@ -952,8 +1017,30 @@ where
                     }
                 }
             }
-            accepted = connection.accept() => {
+            accepted = std::future::poll_fn(|cx| match connection.poll_accept(cx) {
+                Poll::Ready(result) => Poll::Ready(Some(result)),
+                Poll::Pending if control.peer_end_pending() => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            }) => {
                 control.deliver()?;
+                let Some(accepted) = accepted else {
+                    if !flushing_peer_end {
+                        // All complete requests have been dispatched. Queue a
+                        // marker behind their writers on the JS runtime. The
+                        // next poll_accept flushes synchronous responses before
+                        // h2 sees EOF, without waiting on unfinished handlers.
+                        flushing_peer_end = true;
+                        let (tx, rx) = oneshot::channel();
+                        ctx.spawn(async move { let _ = tx.send(()); });
+                        let _ = rx.await;
+                    } else {
+                        control.resume_peer_end();
+                        if let Some(on_eof) = &on_eof {
+                            on_eof.call::<_, ()>((This(socket.clone()),))?;
+                        }
+                    }
+                    continue;
+                };
                 match accepted {
                     Some(Ok((request, respond))) => {
                         if session.borrow().destroyed.load(Ordering::Acquire) { continue; }
@@ -1000,7 +1087,19 @@ where
     }
 
     control.report(&ctx)?;
-    finish_server_session(&ctx, &session);
+    if flushing_peer_end {
+        // _onEof queued the JS end and socket close notifications. Let
+        // those jobs run before publishing the normal session close.
+        let finish = Function::new(
+            ctx.clone(),
+            rquickjs::function::OnceFn::new(move |ctx: Ctx<'js>| {
+                finish_server_session(&ctx, &session)
+            }),
+        )?;
+        lexe_utils::ctx::enqueue_host_job(ctx, finish, true)?;
+    } else {
+        finish_server_session(&ctx, &session);
+    }
     Ok(())
 }
 
@@ -1375,9 +1474,37 @@ fn start_handshake<'js>(
         )?;
     }
 
+    let server = server
+        .map(|srv| {
+            session.borrow_mut().pending_accept = Some(control.pending_accept());
+            publish_session(&ctx, srv, &session, &control)
+        })
+        .transpose()?;
     let session_out = session.clone();
     let ctx2 = ctx.clone();
-    ctx.spawn_exit_simple(async move {
+    let accepted = server.is_some();
+    let handoff = async move {
+        if accepted {
+            if session.borrow().destroyed() {
+                return Ok(());
+            }
+            // A later connection listener can still reject the socket.
+            // Preserve an in-flight end(data) and let socket close retire the
+            // session instead of stealing the transport from the writer.
+            let socket = session.borrow().socket.clone();
+            if let Some(socket) = socket.as_object() {
+                if socket.get::<_, bool>("destroyed")? {
+                    finish_server_session(&ctx2, &session);
+                    return Ok(());
+                }
+                if socket.get::<_, bool>("writableEnded")? {
+                    let resume: Function = socket.get("resume")?;
+                    resume.call::<_, ()>((This(socket.clone()),))?;
+                    return Ok(());
+                }
+            }
+            session.borrow_mut().pending_accept = None;
+        }
         if let Some(rx) = ready_rx {
             match rx.await {
                 Ok(Ok(())) => {},
@@ -1417,7 +1544,19 @@ fn start_handshake<'js>(
                 serve_h2_io(ctx2, server, session, io, close_rx, control).await
             },
         }
-    });
+    };
+    if accepted {
+        // A connection listener may call end() or destroy() on nextTick.
+        // Check for those changes after the JS callback and its tick queue,
+        // before requesting a flush barrier from either native driver.
+        let begin = Function::new(
+            ctx.clone(),
+            rquickjs::function::OnceFn::new(move |ctx: Ctx<'js>| ctx.spawn_exit_simple(handoff)),
+        )?;
+        lexe_utils::ctx::enqueue_host_job(ctx, begin, true)?;
+    } else {
+        ctx.spawn_exit_simple(handoff);
+    }
 
     Ok(session_out)
 }

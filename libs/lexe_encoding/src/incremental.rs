@@ -20,6 +20,12 @@ impl IncrementalDecoder {
         Self::default()
     }
 
+    pub fn converter_label(&self) -> Option<&'static str> {
+        self.whatwg
+            .as_ref()
+            .map(|decoder| crate::whatwg_canonical_label(decoder.encoding()))
+    }
+
     pub fn reset(&mut self) {
         self.pending.clear();
         self.bom_resolved = false;

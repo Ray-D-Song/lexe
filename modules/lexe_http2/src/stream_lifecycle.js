@@ -147,7 +147,7 @@
     [Symbol.for("lexe.http2.init")]: {
       value(session, id, server, signal) {
         Object.setPrototypeOf(this, server ? ServerHttp2Stream.prototype : ClientHttp2Stream.prototype);
-        if (Duplex) Duplex.call(this, { autoDestroy: false, highWaterMark: this.writableHighWaterMark });
+        if (Duplex) Duplex.call(this, { autoDestroy: false, decodeStrings: false, highWaterMark: this.writableHighWaterMark });
         if (Duplex && server) this.once("finish", onResponseFinish);
         this.session = session;
         this.id = id;

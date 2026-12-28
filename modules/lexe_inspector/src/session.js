@@ -7,7 +7,7 @@
     if (!wait()) throw failure("ERR_INSPECTOR_NOT_ACTIVE", "Inspector is not active");
   }
 
-  function open(port = 9229, host = "127.0.0.1", shouldWait = false) {
+  function open(port = process.debugPort, host = "127.0.0.1", shouldWait = false) {
     if (url()) throw failure("ERR_INSPECTOR_ALREADY_ACTIVATED", "Inspector is already activated");
     if (!Number.isInteger(port) || port < 0 || port > 65535) {
       throw Object.assign(new RangeError("Inspector port must be between 0 and 65535"), {

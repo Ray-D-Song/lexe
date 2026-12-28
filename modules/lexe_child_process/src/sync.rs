@@ -209,7 +209,6 @@ fn run_sync<'js>(
     opts: ParsedOptions<'js>,
     mode: SyncMode,
 ) -> Result<SyncResult<'js>> {
-    lexe_utils::permissions::ensure_child_process(ctx)?;
     let is_exec_variant = matches!(mode, SyncMode::Exec | SyncMode::ExecFile);
     let capture_implicit_stderr = is_exec_variant && !opts.stdio_explicit;
     let stdin_spec = opts.stdio.first().unwrap_or(&StdioSpec::Pipe);
@@ -217,6 +216,7 @@ fn run_sync<'js>(
     let stderr_spec = opts.stdio.get(2).unwrap_or(&StdioSpec::Pipe);
 
     let (mut command, exec_cmd, spawnargs) = build_command(raw_cmd.clone(), raw_args, &opts);
+    lexe_utils::permissions::ensure_child_process(ctx, &exec_cmd)?;
 
     if opts.input.is_some() || matches!(stdin_spec, StdioSpec::Pipe | StdioSpec::Ipc) {
         command.stdin(Stdio::piped());

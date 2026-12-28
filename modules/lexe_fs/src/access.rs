@@ -6,7 +6,7 @@ use std::io;
 
 use lexe_async_hooks::NativeRequest;
 use lexe_context::CtxExtension;
-use rquickjs::{function::Rest, prelude::Opt, Ctx, Exception, FromJs, Function, Result, Value};
+use rquickjs::{function::Rest, prelude::Opt, Ctx, Result, Value};
 use tokio::task;
 
 use crate::errors::{create_fs_error, throw_fs_error};
@@ -70,16 +70,17 @@ fn parse_mode_value(ctx: &Ctx<'_>, value: Option<Value<'_>>) -> Result<u32> {
 pub async fn access<'js>(ctx: Ctx<'js>, path: Value<'js>, mode: Opt<Value<'js>>) -> Result<()> {
     let path = crate::realpath::validated_path(&ctx, path)?;
     let mode = parse_mode_value(&ctx, mode.0)?;
-    match access_impl(&path, mode).await {
-        Ok(()) => Ok(()),
-        Err(err) => Err(throw_fs_error(&ctx, err, SYSCALL, &path)),
-    }
+    lexe_utils::permissions::ensure_fs_read(&ctx, &path)?;
+    access_impl(&path, mode)
+        .await
+        .map_err(|err| crate::errors::promise_error(&ctx, err, SYSCALL, &path, "access"))
 }
 
 pub fn access_sync<'js>(ctx: Ctx<'js>, path: Value<'js>, mode: Opt<Value<'js>>) -> Result<()> {
     let _event = crate::trace::sync("fs.sync.access");
     let path = crate::realpath::validated_path(&ctx, path)?;
     let mode = parse_mode_value(&ctx, mode.0)?;
+    lexe_utils::permissions::ensure_fs_read(&ctx, &path)?;
     match access_impl_sync(&path, mode) {
         Ok(()) => Ok(()),
         Err(err) => Err(throw_fs_error(&ctx, err, SYSCALL, &path)),
@@ -88,48 +89,32 @@ pub fn access_sync<'js>(ctx: Ctx<'js>, path: Value<'js>, mode: Opt<Value<'js>>) 
 
 /// Callback-style `fs.access(path[, mode], callback)`.
 pub fn access_callback<'js>(ctx: Ctx<'js>, path: Value<'js>, args: Rest<Value<'js>>) -> Result<()> {
-    let path = crate::realpath::validated_path(&ctx, path)?;
-    let mut args = args.0;
-    let (mode, callback) = match args.len() {
-        0 => {
-            return Err(Exception::throw_type(
-                &ctx,
-                "The \"cb\" argument must be of type function",
-            ));
-        },
-        1 => {
-            let only = args.remove(0);
-            if only.as_function().is_some() {
-                (CONSTANT_F_OK, Function::from_js(&ctx, only)?)
-            } else {
-                return Err(Exception::throw_type(
-                    &ctx,
-                    "The \"cb\" argument must be of type function",
-                ));
-            }
-        },
-        _ => {
-            let mode_or_cb = args.remove(0);
-            if mode_or_cb.as_function().is_some() {
-                (CONSTANT_F_OK, Function::from_js(&ctx, mode_or_cb)?)
-            } else {
-                let mode = parse_mode_value(&ctx, Some(mode_or_cb))?;
-                let callback = Function::from_js(&ctx, args.remove(0)).map_err(|_| {
-                    Exception::throw_type(&ctx, "The \"cb\" argument must be of type function")
-                })?;
-                (mode, callback)
-            }
-        },
+    let mut args = args.0.into_iter();
+    let mode = args.next();
+    let (mode, callback) = if mode.as_ref().is_some_and(Value::is_function) {
+        (None, mode)
+    } else {
+        (mode, args.next())
     };
+    let callback = callback
+        .as_ref()
+        .and_then(Value::as_function)
+        .cloned()
+        .ok_or_else(|| lexe_utils::error::invalid_arg(&ctx, "cb", "function", callback.as_ref()))?;
+    let path = crate::realpath::validated_path(&ctx, path)?;
+    let mode = parse_mode_value(&ctx, mode)?;
 
     let request = NativeRequest::new(&ctx, "FSREQCALLBACK")?;
     ctx.clone().spawn_exit_simple(async move {
-        let result = access_impl(&path, mode).await;
-        let _scope = request.enter()?;
-        let error = match result {
-            Ok(()) => Value::new_null(ctx.clone()),
-            Err(err) => create_fs_error(&ctx, err, SYSCALL, &path)?.into_value(),
+        let error = if let Some(err) = lexe_utils::permissions::read_denial(&ctx, &path)? {
+            err.into_value()
+        } else {
+            match access_impl(&path, mode).await {
+                Ok(()) => Value::new_null(ctx.clone()),
+                Err(err) => create_fs_error(&ctx, err, SYSCALL, &path)?.into_value(),
+            }
         };
+        let _scope = request.enter()?;
         if let Err(err) = callback.call::<_, ()>((error,)) {
             lexe_context::report_callback_error(&ctx, rquickjs::CaughtError::from_error(&ctx, err));
         }

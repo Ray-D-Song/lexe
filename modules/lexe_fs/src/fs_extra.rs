@@ -7,24 +7,9 @@
 use lexe_utils::result::ResultExt;
 use rquickjs::{function::Opt, Ctx, Result, Value};
 
-use crate::errors::throw_fs_error;
+use crate::errors::{throw_fs_dest_error, throw_fs_error};
 
-fn throw_copyfile_error(
-    ctx: &Ctx<'_>,
-    err: std::io::Error,
-    src: &str,
-    dest: &str,
-) -> rquickjs::Error {
-    match crate::errors::create_fs_error(ctx, err, "copyfile", src) {
-        Ok(exc) => {
-            let _ = exc.as_object().set("dest", dest);
-            exc.throw()
-        },
-        Err(e) => e,
-    }
-}
-
-fn validate_copyfile_mode(ctx: &Ctx<'_>, mode: Opt<rquickjs::Value<'_>>) -> Result<i32> {
+pub(crate) fn validate_copyfile_mode(ctx: &Ctx<'_>, mode: Opt<rquickjs::Value<'_>>) -> Result<i32> {
     match mode.0 {
         None => Ok(0),
         Some(v) if v.is_null() || v.is_undefined() => Ok(0),
@@ -146,7 +131,7 @@ pub fn copy_file_sync<'js, const REPLACE: bool>(
     lexe_utils::permissions::ensure_fs_read(&ctx, &src)?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &dest)?;
     copy_file_impl::<REPLACE>(&src, &dest, validate_copyfile_mode(&ctx, mode)?)
-        .map_err(|err| throw_copyfile_error(&ctx, err, &src, &dest))
+        .map_err(|err| throw_fs_dest_error(&ctx, err, "copyfile", &src, &dest))
 }
 
 pub async fn copy_file<'js, const REPLACE: bool>(
@@ -167,7 +152,7 @@ pub async fn copy_file<'js, const REPLACE: bool>(
     })
     .await
     .or_throw(&ctx)?;
-    result.map_err(|err| throw_copyfile_error(&ctx, err, &src, &dest))
+    result.map_err(|err| throw_fs_dest_error(&ctx, err, "copyfile", &src, &dest))
 }
 
 #[cfg(unix)]
@@ -246,10 +231,11 @@ pub async fn link<'js>(ctx: Ctx<'js>, existing: Value<'js>, new_path: Value<'js>
     let existing = crate::realpath::named_path(&ctx, existing, "existingPath")?;
     let new_path = crate::realpath::named_path(&ctx, new_path, "newPath")?;
     lexe_utils::permissions::ensure_fs_read(&ctx, &existing)?;
+    lexe_utils::permissions::ensure_fs_write(&ctx, &existing)?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &new_path)?;
     tokio::fs::hard_link(&existing, &new_path)
         .await
-        .or_throw_msg(&ctx, &format!("link {existing} -> {new_path}"))?;
+        .map_err(|e| throw_fs_dest_error(&ctx, e, "link", &existing, &new_path))?;
     Ok(())
 }
 
@@ -258,9 +244,10 @@ pub fn link_sync<'js>(ctx: Ctx<'js>, existing: Value<'js>, new_path: Value<'js>)
     let existing = crate::realpath::named_path(&ctx, existing, "existingPath")?;
     let new_path = crate::realpath::named_path(&ctx, new_path, "newPath")?;
     lexe_utils::permissions::ensure_fs_read(&ctx, &existing)?;
+    lexe_utils::permissions::ensure_fs_write(&ctx, &existing)?;
     lexe_utils::permissions::ensure_fs_write(&ctx, &new_path)?;
     std::fs::hard_link(&existing, &new_path)
-        .or_throw_msg(&ctx, &format!("link {existing} -> {new_path}"))?;
+        .map_err(|e| throw_fs_dest_error(&ctx, e, "link", &existing, &new_path))?;
     Ok(())
 }
 
@@ -401,7 +388,7 @@ fn utimes_impl(ctx: &Ctx<'_>, path: &str, atime: f64, mtime: f64, follow: bool) 
     lexe_utils::permissions::ensure_fs_write(ctx, path)?;
     #[cfg(unix)]
     {
-        let syscall = if follow { "utimes" } else { "lutimes" };
+        let syscall = if follow { "utime" } else { "lutime" };
         let c_path = std::ffi::CString::new(path)
             .or_throw_msg(ctx, &format!("{syscall}: path contains a NUL byte"))?;
         let to_ts = |secs| {
@@ -427,8 +414,8 @@ fn utimes_impl(ctx: &Ctx<'_>, path: &str, atime: f64, mtime: f64, follow: bool) 
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(path)
-            .map_err(|err| throw_fs_error(ctx, err, "utimes", path))?;
+            .map_err(|err| throw_fs_error(ctx, err, "utime", path))?;
         crate::fd_sync::set_file_times_fd(&file, atime, mtime)
-            .map_err(|err| throw_fs_error(ctx, err, "utimes", path))
+            .map_err(|err| throw_fs_error(ctx, err, "utime", path))
     }
 }

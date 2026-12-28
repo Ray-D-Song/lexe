@@ -83,6 +83,7 @@ pub fn import_key<'js>(
         key_usages,
     )?;
 
+    key_algorithm.check_extractable(&ctx, &name, extractable)?;
     let usages = match kind {
         KeyKind::Public | KeyKind::Secret => public_usages,
         KeyKind::Private => private_usages,

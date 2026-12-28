@@ -49,12 +49,15 @@ struct InternalHook<'js> {
 struct AsyncHookState<'js> {
     hooks: Vec<Hook<'js>>,
     internal_hooks: Vec<InternalHook<'js>>,
+    context_frames: bool,
+    frame_constructor: Option<Function<'js>>,
     /// Number of enabled AsyncLocalStorage (or other internal) consumers.
     internal_consumer_count: usize,
     // Changes during a hook take effect after the outermost dispatch, including
     // any async resources created recursively by the hook itself.
     dispatch_depth: usize,
     pending_hooks: Option<Vec<Hook<'js>>>,
+    pending_destroy: Vec<AsyncId>,
 }
 
 impl Default for AsyncHookState<'_> {
@@ -68,9 +71,12 @@ impl AsyncHookState<'_> {
         Self {
             hooks: Vec::new(),
             internal_hooks: Vec::new(),
+            context_frames: true,
+            frame_constructor: None,
             internal_consumer_count: 0,
             dispatch_depth: 0,
             pending_hooks: None,
+            pending_destroy: Vec::new(),
         }
     }
 }
@@ -226,11 +232,16 @@ fn dispatch_user<'js, A: rquickjs::function::IntoArgs<'js>>(
     if callbacks.is_empty() {
         return Ok(());
     }
-    let binding = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(ctx)?;
-    binding.borrow_mut().dispatch_depth += 1;
+    // Drop the userdata guard before invoking JS. A hook may require a
+    // builtin for the first time and install its per-context constructors.
+    ctx.userdata::<RefCell<AsyncHookState>>()
+        .or_throw(ctx)?
+        .borrow_mut()
+        .dispatch_depth += 1;
     let result = callbacks
         .into_iter()
         .try_for_each(|func| func.call::<_, ()>(args()));
+    let binding = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(ctx)?;
     let mut state = binding.borrow_mut();
     state.dispatch_depth -= 1;
     if state.dispatch_depth == 0 {
@@ -902,7 +913,8 @@ const ASYNC_RESOURCE_FACTORY_JS: &str = r#"(function (
 const ASYNC_LOCAL_STORAGE_FACTORY_JS: &str = r#"(function (
   executionAsyncId,
   registerInternalHook,
-  setInternalConsumerCount
+  setInternalConsumerCount,
+  invalidType
 ) {
   const activeSet = new Set();
   let hookRegistered = false;
@@ -967,15 +979,13 @@ const ASYNC_LOCAL_STORAGE_FACTORY_JS: &str = r#"(function (
 
   class AsyncLocalStorage {
     constructor(options) {
-      if (options !== undefined && (options === null || typeof options !== "object")) {
-        throw new TypeError(
-          'The "options" argument must be of type object. Received type ' + typeof options
-        );
+      if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {
+        throw invalidType("options", "of type object", options);
       }
       this.enabled = false;
       this._defaultValue = options !== undefined ? options.defaultValue : undefined;
       this._name =
-        options !== undefined && options.name !== undefined ? String(options.name) : "";
+        options !== undefined && options.name !== undefined ? `${options.name}` : "";
       // Register the callback boundary now. Do not retain this instance
       // or begin propagating stores until run() or enterWith().
       ensureInternalHook();
@@ -1146,12 +1156,55 @@ fn create_async_resource_constructor<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> 
     ))
 }
 
-fn create_async_local_storage_constructor<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
+pub fn configure_context_frames(ctx: &Ctx<'_>, enabled: bool) -> Result<()> {
+    let state = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(ctx)?;
+    state.borrow_mut().context_frames = enabled;
+    Ok(())
+}
+
+/// The internal diagnostics module and public AsyncLocalStorage share the
+/// same frame constructor. No global JS property is needed to communicate it.
+pub fn context_frame<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
+    let state = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(ctx)?;
+    if let Some(frame) = state.borrow().frame_constructor.clone() {
+        return Ok(frame);
+    }
+    let enabled = state.borrow().context_frames;
+    let factory: Function = ctx.eval(include_str!("async_context_frame.js"))?;
+    let frame: Function = factory.call((
+        enabled,
+        Func::from(execution_async_id),
+        Func::from(register_internal_hook),
+        Func::from(set_internal_consumer_count),
+    ))?;
+    state.borrow_mut().frame_constructor = Some(frame.clone());
+    Ok(frame)
+}
+
+fn create_async_local_storage_constructor<'js>(
+    ctx: &Ctx<'js>,
+    resource: &Value<'js>,
+) -> Result<Value<'js>> {
+    if ctx
+        .userdata::<RefCell<AsyncHookState>>()
+        .or_throw(ctx)?
+        .borrow()
+        .context_frames
+    {
+        let factory: Function = ctx.eval(include_str!("async_local_storage.js"))?;
+        return factory.call((
+            context_frame(ctx)?,
+            resource.clone(),
+            lexe_utils::error::validators(ctx)?,
+        ));
+    }
+    // Explicit --no-async-context-frame keeps the per-store hook path.
     let factory: Function = ctx.eval(ASYNC_LOCAL_STORAGE_FACTORY_JS)?;
     let execution_fn = Function::new(ctx.clone(), execution_async_id)?;
     let register_fn = Function::new(ctx.clone(), register_internal_hook)?;
     let consumer_fn = Function::new(ctx.clone(), set_internal_consumer_count)?;
-    factory.call((execution_fn, register_fn, consumer_fn))
+    let invalid: Function = lexe_utils::error::validators(ctx)?.get("invalidType")?;
+    factory.call((execution_fn, register_fn, consumer_fn, invalid))
 }
 
 const ASYNC_WRAP_PROVIDERS: &[(&str, i32)] = &[
@@ -1252,7 +1305,7 @@ impl ModuleDef for AsyncHooksModule {
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
         let async_resource = create_async_resource_constructor(ctx)?;
-        let async_local_storage = create_async_local_storage_constructor(ctx)?;
+        let async_local_storage = create_async_local_storage_constructor(ctx, &async_resource)?;
         let wrap_providers = create_async_wrap_providers(ctx)?;
 
         export_default(ctx, exports, |default| {
@@ -1531,6 +1584,7 @@ fn invoke_async_hook<'js>(
         PromiseHookType::Resolve => {
             let state = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(ctx)?;
             let hooks = collect_enabled_user_hooks(&state.borrow(), HookKind::PromiseResolve);
+            drop(state);
             dispatch_user(ctx, hooks, || (id.0,))?;
         },
     }
@@ -1609,20 +1663,52 @@ pub(crate) fn dispatch_destroy_hooks(ctx: &Ctx<'_>, async_id: AsyncId) -> Result
             events::emit(ASYNC_GROUP, &name, 'e', Some(async_id), || json!({}));
         }
     }
-    let (internal_fns, user_fns) = {
+    let (internal_fns, queued) = {
         let bind_state = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(ctx)?;
-        let state = bind_state.borrow();
+        let mut state = bind_state.borrow_mut();
         let internal = collect_internal_hooks(&state, HookKind::Destroy);
-        let user = if !state.hooks.is_empty() {
-            collect_enabled_user_hooks(&state, HookKind::Destroy)
+        let queued = if state.hooks.iter().any(|h| h.destroy.is_some()) {
+            state.pending_destroy.push(async_id);
+            state.pending_destroy.len()
         } else {
-            Vec::new()
+            0
         };
-        (internal, user)
+        (internal, queued)
     };
     for func in internal_fns {
         let _ = func.call::<_, ()>((async_id,));
     }
-    dispatch_user(ctx, user_fns, || (async_id,))?;
+    // Public destroy hooks run after ticks and microtasks, never inside the
+    // resource destructor. Bound the queue even in a long chain of promises.
+    if queued == 1 {
+        let flush = Function::new(ctx.clone(), flush_destroy_hooks)?;
+        lexe_utils::ctx::enqueue_host_job(ctx.clone(), flush, true)?;
+    } else if queued == 16_385 {
+        Function::new(ctx.clone(), flush_destroy_hooks)?.defer(())?;
+    }
+    Ok(())
+}
+
+/// A follow-up I/O callback can finish synchronously in the same Rust poll.
+/// Preserve the intervening host checkpoint when JS can observe destruction.
+pub fn has_pending_destroy_hooks(ctx: &Ctx<'_>) -> bool {
+    ctx.userdata::<RefCell<AsyncHookState>>()
+        .is_some_and(|state| !state.borrow().pending_destroy.is_empty())
+}
+
+fn flush_destroy_hooks(ctx: Ctx<'_>) -> Result<()> {
+    let bind_state = ctx.userdata::<RefCell<AsyncHookState>>().or_throw(&ctx)?;
+    let pending = std::mem::take(&mut bind_state.borrow_mut().pending_destroy);
+    drop(bind_state);
+    for id in pending {
+        // A hook may disable itself or create more resources as it runs.
+        let callbacks = collect_enabled_user_hooks(
+            &ctx.userdata::<RefCell<AsyncHookState>>()
+                .or_throw(&ctx)?
+                .borrow(),
+            HookKind::Destroy,
+        );
+        dispatch_user(&ctx, callbacks, || (id,))?;
+    }
     Ok(())
 }

@@ -1,4 +1,4 @@
-(function install(proc, validators, parseSignal, debug, setId, openStdio, isTTY, environmentFlags) {
+(function install(proc, validators, parseSignal, debug, setId, openStdio, isTTY, environmentFlags, pendingDeprecation) {
   "use strict";
   const { coded, invalidType, outOfRange } = validators;
   // Preserve the native EventEmitter instance while giving process its own
@@ -73,9 +73,15 @@
   // between an unavailable private binding and a missing method.
   const bindings = new Map();
   const restricted = !!proc.permission;
+  let bindingWarned = false;
   proc.binding = function binding(name) {
     if (restricted) {
       throw coded(Error, "ERR_ACCESS_DENIED", "process.binding() is unsupported in permission mode.");
+    }
+    if (pendingDeprecation && !bindingWarned) {
+      bindingWarned = true;
+      proc.emitWarning("process.binding() is deprecated. Please use public APIs instead.",
+        "DeprecationWarning", "DEP0111");
     }
     if (!bindings.has(name)) {
       let value;
@@ -85,6 +91,29 @@
           const mod = proc.getBuiltinModule(id);
           if (mod) value[id] = mod.constants;
         }
+      } else if (name === "util") {
+        const { types } = proc.getBuiltinModule("util");
+        value = {};
+        for (const key of ["isAnyArrayBuffer", "isArrayBuffer", "isArrayBufferView", "isAsyncFunction",
+          "isDataView", "isDate", "isExternal", "isMap", "isMapIterator", "isNativeError", "isPromise",
+          "isRegExp", "isSet", "isSetIterator", "isTypedArray", "isUint8Array"]) value[key] = types[key];
+      } else if (name === "uv") {
+        const { getSystemErrorName, getSystemErrorMap, getSystemErrorMessage } = proc.getBuiltinModule("util");
+        let warned = false;
+        value = {
+          errname(errno) {
+            if (pendingDeprecation && !warned) {
+              warned = true;
+              proc.emitWarning("Directly calling process.binding('uv').errname(<val>) is being " +
+                "deprecated. Please make sure to use util.getSystemErrorName() instead.",
+                "DeprecationWarning", "DEP0119");
+            }
+            return getSystemErrorName(errno);
+          },
+          getErrorMap: getSystemErrorMap,
+          getErrorMessage: getSystemErrorMessage,
+        };
+        for (const [errno, [code]] of getSystemErrorMap()) value["UV_" + code] = errno;
       } else if (name === "config") {
         value = { hasOpenSSL: false, hasIntl: Boolean(globalThis.Intl), hasInspector: proc.features.inspector };
       } else {

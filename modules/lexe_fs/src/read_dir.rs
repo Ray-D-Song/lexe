@@ -14,8 +14,8 @@ use crate::realpath::RealpathOptions;
 use lexe_context::CtxExtension;
 use lexe_path::join_path;
 use rquickjs::{
-    atom::PredefinedAtom, function::Rest, prelude::Opt, Array, Class, Ctx, Exception, FromJs,
-    Function, IntoJs, Result, Value,
+    atom::PredefinedAtom, function::Rest, prelude::Opt, Array, CatchResultExt, Class, Coerced, Ctx,
+    Exception, FromJs, Function, IntoJs, Result, ThrowResultExt, Value,
 };
 
 use crate::errors::{throw_fs_error, FsCallback};
@@ -216,12 +216,34 @@ impl<'js> IntoJs<'js> for ReadDir<'js> {
     }
 }
 
+// Async native functions normally start on the first poll. Read the caller's
+// options now, including getters, but deliver any exception through the promise.
+pub(crate) fn readdir_promise<'js>(
+    ctx: Ctx<'js>,
+    path: Opt<Value<'js>>,
+    options: Opt<Value<'js>>,
+) -> impl std::future::Future<Output = Result<ReadDir<'js>>> {
+    let request = (|| {
+        let path = DirectoryPath::from_js(
+            &ctx,
+            path.0.unwrap_or_else(|| Value::new_undefined(ctx.clone())),
+        )?;
+        let options = directory_options(&ctx, &path, options, Api::Promise)?;
+        Ok((path, options))
+    })()
+    .catch(&ctx);
+    async move {
+        let (path, options) = request.throw(&ctx)?;
+        read_entries(&ctx, path, options, Api::Promise).await
+    }
+}
+
 pub(crate) async fn read_dir<'js>(
     ctx: Ctx<'js>,
     path: DirectoryPath<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<ReadDir<'js>> {
-    let opts = directory_options(&ctx, &path, options)?;
+    let opts = directory_options(&ctx, &path, options, Api::Promise)?;
     read_entries(&ctx, path, opts, Api::Promise).await
 }
 
@@ -361,7 +383,7 @@ pub(crate) fn readdir_callback<'js>(
         },
     };
 
-    let opts = directory_options(&ctx, &path, Opt(options))?;
+    let opts = directory_options(&ctx, &path, Opt(options), Api::Callback)?;
     let callback = FsCallback::new(&ctx, callback)?;
     ctx.clone().spawn_exit_simple(async move {
         let result = read_entries(&ctx, path, opts, Api::Callback)
@@ -384,7 +406,7 @@ pub(crate) fn read_dir_sync<'js>(
     options: Opt<Value<'js>>,
 ) -> Result<ReadDir<'js>> {
     let _event = crate::trace::sync("fs.sync.readdir");
-    let opts = directory_options(&ctx, &path, options)?;
+    let opts = directory_options(&ctx, &path, options, Api::Sync)?;
     crate::realpath::authorize(&ctx, &path.native, false)?;
     let items = opts.scan(&path.native, Api::Sync).map_err(|err| {
         crate::errors::sync_error(
@@ -409,20 +431,35 @@ fn directory_options<'js>(
     ctx: &Ctx<'js>,
     path: &DirectoryPath<'js>,
     options: Opt<Value<'js>>,
+    api: Api,
 ) -> Result<DirectoryOptions> {
-    let mut with_file_types = false;
-    let mut is_recursive = false;
-    if let Some(obj) = options.0.as_ref().and_then(Value::as_object) {
-        with_file_types = obj
-            .get::<_, Value>("withFileTypes")?
-            .as_bool()
-            .unwrap_or_default();
-        is_recursive = obj
-            .get::<_, Value>("recursive")?
-            .as_bool()
-            .unwrap_or_default();
-    }
-    let encoding = crate::realpath::parse_options(ctx, options.0)?;
+    let options = options.0.filter(|v| !v.is_function());
+    let encoding = crate::realpath::parse_options(ctx, options.clone())?;
+    let (with_file_types, is_recursive) =
+        if let Some(object) = options.as_ref().and_then(Value::as_object) {
+            crate::read_file::signal_from_options(ctx, object.as_value())?;
+            // Only the promise form tests recursive for truthiness. The
+            // synchronous and callback APIs require a boolean when supplied.
+            let recursive: Value = object.get("recursive")?;
+            if api != Api::Promise
+                && !recursive.is_null()
+                && !recursive.is_undefined()
+                && !recursive.is_bool()
+            {
+                return Err(lexe_utils::error::invalid_arg(
+                    ctx,
+                    "options.recursive",
+                    "boolean",
+                    Some(&recursive),
+                ));
+            }
+            (
+                object.get::<_, Coerced<bool>>("withFileTypes")?.0,
+                Coerced::<bool>::from_js(ctx, recursive)?.0,
+            )
+        } else {
+            (false, false)
+        };
 
     // Check the directory itself first, so ENOENT and an empty listing
     // take precedence over the string-only path.join used for recursion.

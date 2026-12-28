@@ -122,6 +122,10 @@
         }
         opts.execArgv = inherited;
       }
+      // Append the cluster override only after filtering inherited eval
+      // flags. The caller's array must remain intact for the next worker.
+      const port = opts[Symbol.for("lexe.cluster.inspectPort")];
+      if (port !== undefined) opts.execArgv.push("--inspect-port=" + port);
       return fork(command(file, "modulePath"), argv, opts);
     };
   proto.spawn = function (options) {

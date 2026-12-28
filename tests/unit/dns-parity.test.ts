@@ -2,6 +2,7 @@ import dns from "node:dns";
 import dnsp from "node:dns/promises";
 import dgram from "node:dgram";
 import net from "node:net";
+import { createHook, executionAsyncId } from "node:async_hooks";
 
 const D: any = dns;
 const DP: any = dnsp;
@@ -506,13 +507,33 @@ describe("dns and dns/promises Node.js parity", () => {
         { type: "CAA", critical: 0, iodef: "mailto:a@b" },
       ]);
 
-      // Callback resolver + top-level default dns.* sanity
-      const [cbA] = await cbCall<any>((cb) => rc.resolve4("example.test", cb));
-      expect(cbA).toEqual(["10.20.30.40"]);
-      const [cbMx] = await cbCall<any>((cb) => rc.resolve("example.test", "MX", cb));
-      expect(cbMx).toEqual([{ priority: 10, exchange: "mail.mock.test" }]);
-      const [cbRev] = await cbCall<any>((cb) => rc.reverse("1.2.3.4", cb));
-      expect(cbRev).toEqual(["host.mock.test"]);
+      // One QUERYWRAP per native query, including reverse lookups.
+      const queries = new Map<number, string[]>();
+      const hook = createHook({
+        init(id, type) { if (type === "QUERYWRAP") queries.set(id, ["init"]); },
+        before(id) { queries.get(id)?.push("before"); },
+        after(id) { queries.get(id)?.push("after"); },
+        destroy(id) { queries.get(id)?.push("destroy"); },
+      }).enable();
+      const record = (cb: (...args: any[]) => void) => (...args: any[]) => {
+        queries.get(executionAsyncId())?.push("callback");
+        cb(...args);
+      };
+      try {
+        const [cbA] = await cbCall<any>((cb) => rc.resolve4("example.test", record(cb)));
+        expect(cbA).toEqual(["10.20.30.40"]);
+        const [cbMx] = await cbCall<any>((cb) => rc.resolve("example.test", "MX", record(cb)));
+        expect(cbMx).toEqual([{ priority: 10, exchange: "mail.mock.test" }]);
+        const [cbRev] = await cbCall<any>((cb) => rc.reverse("1.2.3.4", record(cb)));
+        expect(cbRev).toEqual(["host.mock.test"]);
+        await new Promise<void>(resolve => setImmediate(resolve));
+      } finally {
+        hook.disable();
+      }
+      expect(queries.size).toBe(3);
+      for (const stages of queries.values()) {
+        expect(stages).toEqual(["init", "before", "callback", "after", "destroy"]);
+      }
 
       // Validation errors
       expect(() => rc.resolve("example.test", "BADTYPE", () => {})).toThrow();

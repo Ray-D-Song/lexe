@@ -4,7 +4,7 @@
 (function (enqueue, isUnsettledImport, inContext, traceRejections) {
   const arrayFrom = Array.from;
   const pending = new Map();
-  const reported = new WeakSet();
+  const reported = new WeakMap();
   const proc = globalThis.process;
   const fatal = Symbol.for("lexe.fatalException");
   const domainError = Symbol.for("lexe.domain.error");
@@ -36,9 +36,9 @@
       const promise = batch[i][0];
       const { reason, domain } = batch[i][1];
       if (!pending.delete(promise)) continue;
-      reported.add(promise);
       inContext(promise, () => {
         const id = ++rejectionId;
+        reported.set(promise, id);
         traceRejections(id, handledAfter);
         if (mode === "strict") fail(asError(reason), "unhandledRejection");
         let handled;
@@ -55,7 +55,12 @@
           let message;
           try { message = reason?.stack || String(reason); } catch { message = "<unprintable>"; }
           proc?.emitWarning(message, "UnhandledPromiseRejectionWarning");
-          proc?.emitWarning("Unhandled promise rejection. (rejection id: " + id + ")", "UnhandledPromiseRejectionWarning");
+          proc?.emitWarning("Unhandled promise rejection. This error originated either by throwing " +
+            "inside of an async function without a catch block, or by rejecting a promise which was " +
+            "not handled with .catch(). To terminate the node process on unhandled promise rejection, " +
+            "use the CLI flag `--unhandled-rejections=strict` (see " +
+            "https://nodejs.org/api/cli.html#cli_unhandled_rejections_mode). " +
+            "(rejection id: " + id + ")", "UnhandledPromiseRejectionWarning");
         }
       });
     }
@@ -73,9 +78,14 @@
     track(promise, reason, handled) {
       if (handled) {
         pending.delete(promise);
+        const id = reported.get(promise);
         if (reported.delete(promise)) {
           traceRejections(rejectionId, ++handledAfter);
-          enqueue(() => proc?.emit("rejectionHandled", promise));
+          enqueue(() => {
+            if (!proc?.emit("rejectionHandled", promise)) {
+              proc?.emitWarning("Promise rejection was handled asynchronously (rejection id: " + id + ")", "PromiseRejectionHandledWarning");
+            }
+          });
         }
         return;
       }

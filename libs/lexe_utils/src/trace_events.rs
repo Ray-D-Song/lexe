@@ -260,6 +260,12 @@ impl Drop for Span {
     }
 }
 
+/// Lifetime of the environment or a phase of its actual event loop.
+#[inline]
+pub fn environment(name: &'static str) -> Option<Span> {
+    Span::begin("node,node.environment", name, || json!({}))
+}
+
 /// Chrome's existing script event vocabulary, with the actual engine
 /// recorded explicitly. Never include script contents in the trace.
 pub fn script(name: &'static str, file: &str, bytes: usize) -> Option<Span> {

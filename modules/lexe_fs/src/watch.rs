@@ -66,14 +66,21 @@ impl<'js> FSWatcher<'js> {
     pub fn close(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> Result<()> {
         let should_emit = Self::close_inner(&this);
         if should_emit {
-            Self::emit_str(this.0, &ctx, "close", vec![], false)?;
+            // Release the handle synchronously, but resolve the listeners on
+            // the next tick so a caller may subscribe just after close().
+            let emit = Function::new(ctx.clone(), |ctx: Ctx<'js>, watcher: Class<'js, Self>| {
+                Self::emit_str(watcher, &ctx, "close", vec![], false)
+            })?;
+            lexe_utils::ctx::next_tick(&ctx, emit.into_value(), (this.0,))?;
         }
         Ok(())
     }
 
     #[qjs(rename = "ref")]
     pub fn r#ref(this: This<Class<'js, Self>>) -> Result<Class<'js, Self>> {
-        this.borrow().loop_ref.reference();
+        if !this.borrow().closed.load(Ordering::SeqCst) {
+            this.borrow().loop_ref.reference();
+        }
         Ok(this.0)
     }
 
@@ -90,9 +97,20 @@ impl<'js> FSWatcher<'js> {
         options: WatchOptions,
         listener: Option<Function<'js>>,
     ) -> Result<Class<'js, Self>> {
-        let watch_path = std::path::absolute(path)?;
         let encoding = crate::realpath::RealpathOptions::new(&ctx, options.encoding)?;
-        let base_path = base_path(&watch_path);
+        // Keep the caller's spelling for errors, including when the backend
+        // reports a failure between this lookup and watcher registration.
+        let fail = |err| watch_error(&ctx, &path, err);
+        let metadata = std::fs::metadata(&path).map_err(fail)?;
+        let watch_path = std::path::absolute(&path).map_err(fail)?;
+        let base_path = if metadata.is_dir() {
+            watch_path.clone()
+        } else {
+            watch_path
+                .parent()
+                .unwrap_or_else(|| Path::new(""))
+                .to_path_buf()
+        };
         let closed = Arc::new(AtomicBool::new(false));
         let closed_callback = closed.clone();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -115,7 +133,7 @@ impl<'js> FSWatcher<'js> {
             },
             Config::default().with_follow_symlinks(!recursive),
         )
-        .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+        .map_err(|err| watch_backend_error(&ctx, &path, err))?;
 
         watcher
             .watch(
@@ -126,7 +144,7 @@ impl<'js> FSWatcher<'js> {
                     RecursiveMode::NonRecursive
                 },
             )
-            .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+            .map_err(|err| watch_backend_error(&ctx, &path, err))?;
 
         let rt_ptr = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
         let rt_key = event_loop::rt_key_from_ptr(rt_ptr as *mut std::ffi::c_void);
@@ -273,6 +291,7 @@ pub fn watch<'js>(
     listener: Opt<Function<'js>>,
 ) -> Result<Class<'js, FSWatcher<'js>>> {
     let path = crate::realpath::validated_path(&ctx, path)?;
+    lexe_utils::permissions::ensure_fs_read(&ctx, &path)?;
     let mut options = WatchOptions::default();
     let mut listener = listener.0;
     let mut signal: Option<rquickjs::Object<'js>> = None;
@@ -300,9 +319,7 @@ pub fn watch<'js>(
             if let Ok(Some(enc)) = object.get::<_, Option<String>>("encoding") {
                 options.encoding = Some(enc);
             }
-            if let Ok(Some(sig)) = object.get::<_, Option<rquickjs::Object>>("signal") {
-                signal = Some(sig);
-            }
+            signal = crate::read_file::signal_from_options(&ctx, &value)?;
         } else if !value.is_undefined() && !value.is_null() {
             return Err(Exception::throw_type(
                 &ctx,
@@ -315,43 +332,43 @@ pub fn watch<'js>(
     if let Some(sig) = signal {
         let wire: Function<'js> = ctx.eval(
             r#"(function(watcher, signal) {
-  function abortErr() {
-    const err = new Error("The operation was aborted", { cause: signal.reason });
-    err.name = "AbortError";
-    err.code = "ABORT_ERR";
-    return err;
-  }
+  const close = () => watcher.close();
   if (signal.aborted) {
-    queueMicrotask(() => {
-      watcher.emit("error", abortErr());
-      watcher.close();
-    });
+    const schedule = globalThis[Symbol.for("lexe.process")]?.nextTick ?? queueMicrotask;
+    schedule(close);
     return;
   }
-  const onAbort = () => {
-    watcher.emit("error", abortErr());
-    watcher.close();
-  };
-  if (typeof signal.addEventListener === "function") {
-    signal.addEventListener("abort", onAbort, { once: true });
-    watcher.once("close", () => {
-      if (typeof signal.removeEventListener === "function") {
-        signal.removeEventListener("abort", onAbort);
-      }
-    });
-  }
+  signal.addEventListener("abort", close, { [Symbol.for("lexe.event.resistStop")]: true });
+  watcher.once("close", () => signal.removeEventListener("abort", close));
 })"#,
         )?;
-        wire.call::<_, ()>((watcher.clone(), sig))?;
+        if let Err(error) = wire.call::<_, ()>((watcher.clone(), sig)) {
+            FSWatcher::close_inner(&This(watcher));
+            return Err(error);
+        }
     }
     Ok(watcher)
 }
 
-fn base_path(path: &Path) -> PathBuf {
-    if path.is_dir() {
-        path.to_path_buf()
-    } else {
-        path.parent().unwrap_or_else(|| Path::new("")).to_path_buf()
+fn watch_error(ctx: &Ctx<'_>, path: &str, err: std::io::Error) -> rquickjs::Error {
+    match crate::errors::create_fs_error(ctx, err, "watch", path) {
+        Ok(error) => {
+            if let Err(err) = error.as_object().set("filename", path) {
+                return err;
+            }
+            error.throw()
+        },
+        Err(err) => err,
+    }
+}
+
+fn watch_backend_error(ctx: &Ctx<'_>, path: &str, err: notify::Error) -> rquickjs::Error {
+    match err.kind {
+        notify::ErrorKind::Io(io) => watch_error(ctx, path, io),
+        notify::ErrorKind::PathNotFound => {
+            watch_error(ctx, path, std::io::Error::from_raw_os_error(libc::ENOENT))
+        },
+        _ => Exception::throw_message(ctx, &err.to_string()),
     }
 }
 

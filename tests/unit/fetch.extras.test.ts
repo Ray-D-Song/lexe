@@ -8,6 +8,56 @@ import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { spawnCapture } from "./test-utils";
 
+it("keeps the scheme, binary bytes and MIME parameters of data URLs", async () => {
+  const raw = await fetch("data:application/octet-stream,%00%ff%80#ignored");
+  expect(raw.url).toBe("data:application/octet-stream,%00%ff%80");
+  expect(Array.from(new Uint8Array(await raw.arrayBuffer()))).toEqual([0, 255, 128]);
+  const encoded = await fetch('data:text/PLAIN;key="a;b";X=Y;x=Z;BASE64,QQ%3d%3d');
+  expect(encoded.headers.get("content-type")).toBe('text/plain;key="a;b";x=Y');
+  expect(await encoded.text()).toBe("A");
+  expect((await fetch("data:,abc", { method: "HEAD" })).body).toBeNull();
+  await expect(fetch("data:;base64,_w==")).rejects.toThrow(TypeError);
+  const reason = new Error("cancelled before local loading");
+  await expect(fetch("data:,abc", { signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
+});
+
+it("checks file URL grants for GET and HEAD before reading or exposing metadata", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-fetch-grants-"));
+  try {
+    const allowed = path.join(root, "allowed");
+    fs.mkdirSync(allowed);
+    fs.writeFileSync(path.join(allowed, "ok"), "permitted");
+    const secret = path.join(root, "outside space");
+    fs.writeFileSync(secret, "private");
+    if (process.platform !== "win32") fs.symlinkSync(secret, path.join(allowed, "link"));
+    const result = await spawnCapture(process.execPath, [
+      "--permission", "--allow-fs-read=" + allowed, "--input-type=module", "-e", `
+        import assert from "node:assert/strict";
+        import { pathToFileURL } from "node:url";
+        import { join } from "node:path";
+        const [allowed, outside] = process.argv.slice(1);
+        const denied = [outside, outside + "-missing"];
+        if (process.platform !== "win32") denied.push(join(allowed, "link"));
+        for (const file of denied) {
+          for (const method of ["GET", "HEAD"]) {
+            await assert.rejects(fetch(pathToFileURL(file), { method }), {
+              code: "ERR_ACCESS_DENIED", permission: "FileSystemRead"
+            });
+          }
+        }
+        const url = pathToFileURL(join(allowed, "ok"));
+        assert.equal(await (await fetch(url)).text(), "permitted");
+        assert.equal((await fetch(url, { method: "HEAD" })).headers.get("content-length"), "9");
+        assert.equal((await fetch(pathToFileURL(join(allowed, "missing")))).status, 404);
+        console.log("checked");
+      `, allowed, secret,
+    ]);
+    expect(result).toEqual({ code: 0, stdout: "checked\n", stderr: "" });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 const ROOT_CA = `-----BEGIN CERTIFICATE-----
 MIIEqjCCApICCQDXbtzmd5Xr1jANBgkqhkiG9w0BAQsFADAXMRUwEwYDVQQDDAxU
 ZXN0IFJvb3QgQ0EwHhcNMjYwNzI5MDY1NTA4WhcNMzYwNzI2MDY1NTA4WjAXMRUw

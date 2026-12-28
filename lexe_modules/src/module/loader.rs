@@ -69,9 +69,17 @@ impl ModuleLoader {
 pub(crate) fn install_source_imports(ctx: &Ctx<'_>) -> Result<()> {
     fn load_source<'js>(ctx: Ctx<'js>, name: String) -> Result<rquickjs::Value<'js>> {
         let url = super::resolver::path_or_url_to_file_url(&name);
-        let path = file_url_to_path_and_query(&url).map(|(p, _)| p);
+        let builtin = ctx
+            .userdata::<super::ModuleNames>()
+            .is_some_and(|names| names.is_builtin(&name));
+        let path = file_url_to_path_and_query(&url)
+            .filter(|_| !builtin)
+            .map(|(p, _)| p);
         match path {
-            Some(path) if path.ends_with(".wasm") => {
+            Some(path)
+                if path.ends_with(".wasm")
+                    || crate::package::loader::extensionless_wasm(&ctx, &path)? =>
+            {
                 crate::webassembly::esm::source(&ctx, &url, &path)
             },
             _ => Err(Exception::throw_syntax(
@@ -154,6 +162,13 @@ impl Loader for ModuleLoader {
             return Ok(module);
         };
 
+        if name.starts_with("node:")
+            && !ctx
+                .userdata::<super::ModuleNames>()
+                .is_some_and(|names| names.resolve_builtin(name).is_some())
+        {
+            super::facade::unknown_builtin_module(ctx, name)?;
+        }
         let load = self
             .modules
             .remove(name)

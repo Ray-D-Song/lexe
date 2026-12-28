@@ -272,6 +272,45 @@ it("keeps session captures across host matches and resets recoverable input", ()
   expect(child.status).toBe(0);
 });
 
+it("hides the top-level REPL frame without swallowing the next result", () => {
+  const output = new PassThrough();
+  let text = "";
+  output.on("data", chunk => { text += chunk; });
+  const r = start({ input: new PassThrough(), output, terminal: false, prompt: "" });
+  try {
+    r.write("throw new Error('first')\nthrow { second: true }\n");
+    expect(text).toBe("Uncaught Error: first\nUncaught { second: true }\n");
+    r.write("function userCode() { throw new Error('inner') }; userCode()\n");
+    expect(text).toContain("at userCode (");
+    r.write("(() => {throw new Error('anonymous')})()\n");
+    expect(text).toMatch(/Uncaught Error: anonymous\n    at REPL\d+:\d+:\d+/);
+  } finally {
+    r.close();
+  }
+});
+
+it("prints a failed module's syntax line and ignores a forged stack location", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-repl-module-"));
+  const file = path.join(dir, "bad.cjs");
+  const output = new PassThrough();
+  let text = "";
+  output.on("data", chunk => { text += chunk; });
+  const session = start({ input: new PassThrough(), output, terminal: false, prompt: "" });
+  try {
+    fs.writeFileSync(file, "var first second;\n");
+    session.write("require(" + JSON.stringify(file) + ")\n");
+    expect(text).toContain("var first second;");
+    text = "";
+    session.write("throw Object.assign(new SyntaxError('fake'), {stack:" +
+      JSON.stringify("    at " + file + ":1:1") + "})\n");
+    expect(text).toContain("SyntaxError: fake");
+    expect(text).not.toContain("var first second;");
+  } finally {
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("only switches off implicit result assignment in the active context", () => {
   const input = new PassThrough();
   const output = new PassThrough();

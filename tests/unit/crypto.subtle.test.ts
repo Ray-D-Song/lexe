@@ -561,6 +561,32 @@ fullCrypto("SubtleCrypto generateKey/encrypt/decrypt", () => {
 });
 
 fullCrypto("SubtleCrypto deriveBits/deriveKey", () => {
+  it("uses default HMAC lengths and keeps derived KDF keys non-extractable", async () => {
+    const subtle = crypto.subtle;
+    const { privateKey, publicKey } = await subtle.generateKey(
+      { name: "ECDH", namedCurve: "P-521" }, false, ["deriveKey"]
+    ) as webcrypto.CryptoKeyPair;
+    const agreement = { name: "ECDH", public: publicKey };
+    for (const algorithm of ["HKDF", { name: "PBKDF2" }]) {
+      const key = await subtle.deriveKey(agreement, privateKey, algorithm, false, ["deriveBits"]);
+      expect(key.extractable).toBe(false);
+      expect(key.type).toBe("secret");
+      expect(key.usages).toEqual(["deriveBits"]);
+      await expect(subtle.exportKey("raw", key)).rejects.toMatchObject({ name: "InvalidAccessException" });
+      await expect(subtle.deriveKey(agreement, privateKey, algorithm, true, ["deriveKey"]))
+        .rejects.toMatchObject({ name: "SyntaxError" });
+      await expect(subtle.importKey("raw", new Uint8Array(32), algorithm, true, ["deriveBits"]))
+        .rejects.toMatchObject({ name: "SyntaxError" });
+    }
+    const hmac = { name: "HMAC", hash: "SHA-256" };
+    const key = await subtle.deriveKey(agreement, privateKey, hmac, false, ["sign"]);
+    expect((key.algorithm as webcrypto.HmacKeyAlgorithm).length).toBe(512);
+    for (const [length, name] of [[0, "DataError"], [129, "NotSupportedError"]] as const) {
+      await expect(subtle.deriveKey(agreement, privateKey, { ...hmac, length }, false, ["sign"]))
+        .rejects.toMatchObject({ name });
+    }
+  });
+
   it("should be processing ECDH algorithm", async () => {
     const keyLengths = [128, 192, 256];
     const algorithms = ["AES-CBC", "AES-CTR", "AES-GCM"];

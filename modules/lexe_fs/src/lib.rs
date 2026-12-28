@@ -495,24 +495,10 @@ const FS_PROMISES_WATCH_JS: &str = r#"(function (watchFn) {
     const signal = opts.signal || null;
 
     // A watch is one iterator. Re-entering after break cannot start a new handle.
+    let started = false;
     let current;
     function start() {
-        if (signal && signal.aborted) {
-          let rejectedOnce = false;
-          return {
-            next() {
-              if (!rejectedOnce) {
-                rejectedOnce = true;
-                return Promise.reject(makeAbortError(signal));
-              }
-              return Promise.resolve({ value: undefined, done: true });
-            },
-            return() {
-              return Promise.resolve({ value: undefined, done: true });
-            },
-          };
-        }
-
+        if (signal?.aborted) throw makeAbortError(signal);
         const queue = [];
         const waiters = [];
         let closed = false;
@@ -556,6 +542,9 @@ const FS_PROMISES_WATCH_JS: &str = r#"(function (watchFn) {
 
         watcher.on("close", () => {
           if (closed) return;
+          // The callback API closes quietly. Only the promise iterator
+          // reports an abort, once, to its first pending or subsequent read.
+          if (signal?.aborted) return flushError(makeAbortError(signal));
           closed = true;
           while (waiters.length > 0) {
             waiters.shift().resolve({ value: undefined, done: true });
@@ -564,6 +553,7 @@ const FS_PROMISES_WATCH_JS: &str = r#"(function (watchFn) {
 
         return {
           next() {
+            if (!closed && signal?.aborted) flushError(makeAbortError(signal));
             if (pendingError !== null) {
               const err = pendingError;
               pendingError = null;
@@ -579,29 +569,42 @@ const FS_PROMISES_WATCH_JS: &str = r#"(function (watchFn) {
               waiters.push({ resolve, reject });
             });
           },
-          return() {
-            if (!closed) {
-              closed = true;
-              queue.length = 0;
-              try { watcher.close(); } catch (_) {}
-              while (waiters.length > 0) {
-                waiters.shift().resolve({ value: undefined, done: true });
-              }
+          close() {
+            if (closed) return;
+            closed = true;
+            queue.length = 0;
+            try { watcher.close(); } catch (_) {}
+            while (waiters.length > 0) {
+              waiters.shift().resolve({ value: undefined, done: true });
             }
-            return Promise.resolve({ value: undefined, done: true });
           },
         };
     }
+    function stop() {
+      started = true;
+      const active = current;
+      current = undefined;
+      active?.close();
+    }
     return {
       [Symbol.asyncIterator]() { return this; },
-      async next() { return (current ??= start()).next(); },
-      async return() {
-        if (!current) current = {
-          next: () => ({ done: true }),
-          return: () => ({ done: true }),
-        };
-        return current.return();
-      }
+      async next() {
+        // A registration error terminates the iterator, just as a throw
+        // from the body of an async generator would.
+        if (!started) {
+          started = true;
+          current = start();
+        }
+        return current ? current.next() : { value: undefined, done: true };
+      },
+      async return(value) {
+        stop();
+        return { value: await value, done: true };
+      },
+      async throw(error) {
+        stop();
+        throw error;
+      },
     };
   };
 })"#;
@@ -805,6 +808,39 @@ fn promises_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     export_promises(ctx, &promises)?;
     let _ = ctx.store_userdata(FsPromises(promises.clone()));
     Ok(promises)
+}
+
+/// Exposed only under --expose-internals. Share the same validators and
+/// platform constants with fs, fs/promises and their callback entry points.
+pub struct FsUtilsModule;
+
+impl ModuleDef for FsUtilsModule {
+    fn declare(declare: &Declarations) -> Result<()> {
+        declare
+            .declare("stringToFlags")?
+            .declare("validateRmdirOptions")?
+            .declare("validateRmOptionsSync")?
+            .declare("default")?;
+        Ok(())
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+        lexe_utils::module::export_default(ctx, exports, |api| {
+            api.set(
+                "stringToFlags",
+                Func::from(|ctx: Ctx, flags: Opt<Value>| open::string_to_flags(&ctx, flags)),
+            )?;
+            api.set(
+                "validateRmdirOptions",
+                Func::from(rm::validate_rmdir_options),
+            )?;
+            api.set(
+                "validateRmOptionsSync",
+                Func::from(rm::validate_rm_options_sync),
+            )?;
+            Ok(())
+        })
+    }
 }
 
 pub struct FsPromisesModule;
@@ -1072,7 +1108,7 @@ impl ModuleDef for FsModule {
             default.set("renameSync", Func::from(rename_sync))?;
             default.set("symlinkSync", Func::from(symlink_sync))?;
             default.set("existsSync", Func::from(exists_sync))?;
-            default.set("openAsBlob", Func::from(Async(open_as_blob)))?;
+            default.set("openAsBlob", Func::from(open_as_blob))?;
 
             default.set("linkSync", Func::from(fs_extra::link_sync))?;
             default.set("readlinkSync", Func::from(readlink_sync_call))?;
@@ -1190,7 +1226,12 @@ impl ModuleDef for FsModule {
     }
     validateCallback(callback);
     const cb = onceCallback(callback);
-    checked.open(path, flags, mode).then((fd) => cb(null, fd), (error) => cb(error));
+    try {
+      checked.open(path, flags, mode).then((fd) => cb(null, fd), (error) => cb(error));
+    } catch (error) {
+      if (error?.code !== "ERR_ACCESS_DENIED") throw error;
+      queueMicrotask(() => cb(error));
+    }
   }
 
   function close(fd, callback) {
@@ -1292,11 +1333,11 @@ impl ModuleDef for FsModule {
     writeFile: wrap((path, data, opts) => checked.write(false, path, data, opts)),
     appendFile: wrap((path, data, opts) => checked.write(true, path, data, opts)),
     unlink: wrap((path) => fsp.unlink(checked.path(path, "path"))),
-    chmod: wrap((path, mode) => fsp.chmod(checked.path(path), checked.mode(mode))),
+    chmod: wrap((path, mode) => fsp.chmod(checked.writePath(path), checked.mode(mode))),
     lchmod: wrap((path, mode) => fsp.lchmod(checked.path(path), checked.mode(mode))),
     chown: wrap((path, uid, gid) => fsp.chown(checked.path(path), ...checked.owner(uid, gid))),
     lchown: wrap((path, uid, gid) => fsp.lchown(checked.path(path), ...checked.owner(uid, gid))),
-    copyFile: wrap((src, dest, mode) => fsp.copyFile(checked.path(src, "src"), checked.path(dest, "dest"), mode)),
+    copyFile: wrap((src, dest, mode) => fsp.copyFile(checked.path(src, "src"), checked.path(dest, "dest"), checked.copyMode(mode))),
     cp: wrap((src, dest, opts) => fsp.cp(src, dest, checked.cp(opts))),
     link: wrap((existing, target) => fsp.link(checked.path(existing, "existingPath"), checked.path(target, "newPath"))),
     lutimes: wrap((path, a, m) => checked.times(false, path, a, m)),
@@ -1340,11 +1381,25 @@ impl ModuleDef for FsModule {
                 "fd",
                 Func::from(|ctx: Ctx, fd: Value| validate::fd(&ctx, &fd)),
             )?;
+            checked.set(
+                "writePath",
+                Func::from(|ctx: Ctx<'js>, path: Value<'js>| -> Result<String> {
+                    let path = realpath::validated_path(&ctx, path)?;
+                    lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
+                    Ok(path)
+                }),
+            )?;
             checked.set("opendir", Func::from(opendir_callback))?;
             checked.set("readlink", Func::from(readlink_callback))?;
             checked.set("mkdir", Func::from(mkdir::mkdir_callback))?;
             checked.set("mkdtemp", Func::from(mkdir::mkdtemp_callback))?;
             checked.set("read", Func::from(read_file::read_callback))?;
+            checked.set(
+                "copyMode",
+                Func::from(|ctx: Ctx, mode: Opt<Value>| {
+                    fs_extra::validate_copyfile_mode(&ctx, mode)
+                }),
+            )?;
             checked.set("symlinkType", Func::from(symlink::symlink_type))?;
             checked.set("rename", Func::from(rename::rename_callback))?;
             checked.set("path", Func::from(path_argument))?;
@@ -1441,19 +1496,18 @@ fn path_argument<'js>(ctx: Ctx<'js>, path: Value<'js>, name: Opt<String>) -> Res
     realpath::named_path(&ctx, path, name.0.as_deref().unwrap_or("path"))
 }
 
-fn exists_sync<'js>(ctx: Ctx<'js>, path: Value<'js>) -> bool {
-    match realpath::file_path(&ctx, path).and_then(|p| {
-        realpath::authorize(&ctx, &p, false)?;
-        Ok(p)
-    }) {
-        Ok(resolved) => std::fs::metadata(resolved).is_ok(),
+fn exists_sync<'js>(ctx: Ctx<'js>, path: Value<'js>) -> Result<bool> {
+    let resolved = match realpath::file_path(&ctx, path) {
+        Ok(path) => path,
         Err(err) => {
             if err.is_exception() {
                 ctx.catch();
             }
-            false
+            return Ok(false);
         },
-    }
+    };
+    realpath::authorize(&ctx, &resolved, false)?;
+    Ok(std::fs::metadata(resolved).is_ok())
 }
 
 fn export_promises<'js>(ctx: &Ctx<'js>, exports: &Object<'js>) -> Result<()> {
@@ -1473,14 +1527,15 @@ fn export_promises<'js>(ctx: &Ctx<'js>, exports: &Object<'js>) -> Result<()> {
             proto.set_prototype(Some(&events))?;
         }
         let install: Function = ctx.eval(include_str!("file_handle.js"))?;
-        install.call::<_, ()>((
+        let track: Function = install.call((
             proto,
             exports.clone(),
             Func::from(write_file::validate_write_options),
         ))?;
+        let _ = ctx.store_userdata(file_transfer::FileTracker(track));
     }
     exports.set("rename", Func::from(Async(rename)))?;
-    exports.set("readdir", Func::from(Async(read_dir)))?;
+    exports.set("readdir", Func::from(Async(read_dir::readdir_promise)))?;
     exports.set("mkdir", Func::from(Async(mkdir)))?;
     exports.set("mkdtemp", Func::from(Async(mkdtemp)))?;
     exports.set("rm", Func::from(Async(rm::remove::<false>)))?;
@@ -1531,28 +1586,31 @@ fn export_promises<'js>(ctx: &Ctx<'js>, exports: &Object<'js>) -> Result<()> {
 }
 
 /// `fs.openAsBlob(path[, options])` -> `Promise<Blob>`.
-async fn open_as_blob<'js>(
+fn open_as_blob<'js>(
     ctx: Ctx<'js>,
     path: Value<'js>,
     options: Opt<Option<Object<'js>>>,
-) -> Result<Value<'js>> {
-    let resolved = path_from_value(&ctx, path)?;
+) -> Result<rquickjs::Promise<'js>> {
+    let resolved = realpath::validated_path(&ctx, path)?;
     lexe_utils::permissions::ensure_fs_read(&ctx, &resolved)?;
-    let file = tokio::fs::File::open(&resolved)
-        .await
-        .map_err(|err| crate::errors::throw_fs_error(&ctx, err, "open", &resolved))?;
-    let mime_type = options
-        .0
-        .flatten()
-        .and_then(|o| o.get::<_, Option<String>>("type").ok().flatten())
-        .unwrap_or_default();
+    rquickjs::Promise::wrap_future(&ctx.clone(), async move {
+        let file = tokio::fs::File::open(&resolved)
+            .await
+            .map_err(|err| crate::errors::throw_fs_error(&ctx, err, "open", &resolved))?;
+        let mime_type = options
+            .0
+            .flatten()
+            .and_then(|o| o.get::<_, Option<String>>("type").ok().flatten())
+            .unwrap_or_default();
 
-    let blob = lexe_buffer::Blob::from_file(file.into_std().await, mime_type)
-        .map_err(|err| crate::errors::throw_fs_error(&ctx, err, "fstat", &resolved))?;
-    blob.into_js(&ctx)
+        let blob = lexe_buffer::Blob::from_file(file.into_std().await, mime_type)
+            .map_err(|err| crate::errors::throw_fs_error(&ctx, err, "fstat", &resolved))?;
+        blob.into_js(&ctx)
+    })
 }
 
 fn statfs_impl<'js>(ctx: &Ctx<'js>, path: &str, bigint: bool) -> Result<Object<'js>> {
+    lexe_utils::permissions::ensure_fs_read(ctx, path)?;
     #[cfg(unix)]
     {
         let c_path =
@@ -1715,6 +1773,7 @@ fn utimes_callback<'js>(
     let path = realpath::validated_path(&ctx, path)?;
     let a = fd_sync::utimes_value_to_secs(&ctx, atime)?;
     let m = fd_sync::utimes_value_to_secs(&ctx, mtime)?;
+    lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
     if follow {
         rquickjs::Promise::wrap_future(&ctx, fs_extra::utimes(ctx.clone(), path, a, m))
     } else {

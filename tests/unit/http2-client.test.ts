@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import http2 from "node:http2";
 import net from "node:net";
+import tls from "node:tls";
 
 it("http2.connect accepts URL authority, createConnection handoff, and streaming body", async () => {
   const server = http2.createServer((req, res) => {
@@ -30,7 +31,8 @@ it("http2.connect accepts URL authority, createConnection handoff, and streaming
         },
         { endStream: false }
       );
-      req.write("hello-");
+      expect((req as any)._writableState.decodeStrings).toBe(false);
+      req.write("68656c6c6f2d", "hex");
       req.end("h2");
       const out: Buffer[] = [];
       let status: unknown;
@@ -283,6 +285,48 @@ it("pipelines SETTINGS before the request and unbinds its socket before the peer
   }
 });
 
+it("cancels a reserved push before its HEADERS can open and keeps the session usable", async () => {
+  const server = http2.createServer();
+  const events: string[] = [];
+  server.on("stream", (stream, headers) => {
+    if (headers[":path"] === "/next") {
+      stream.end("still open");
+      return;
+    }
+    stream.pushStream({ ":path": "/pushed" }, (err, push) => {
+      assert.ifError(err);
+      push.once("aborted", () => events.push("aborted"));
+      push.once("error", (error: NodeJS.ErrnoException) => events.push(error.code!));
+      push.once("close", () => {
+        events.push("reset:" + push.rstCode);
+        stream.end("original");
+      });
+      push.respond();
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  // A zero active limit holds the response in the queue even on a fast
+  // connection. The reservation limit independently rejects the promise.
+  const client = http2.connect("http://127.0.0.1:" + (server.address() as { port: number }).port, {
+    settings: { maxConcurrentStreams: 0 },
+    maxReservedRemoteStreams: 0,
+  });
+  client.on("stream", () => events.push("unexpected push"));
+  try {
+    for (const [path, expected] of [["/", "original"], ["/next", "still open"]]) {
+      const req = client.request({ ":path": path });
+      req.end();
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      expect(body).toBe(expected);
+    }
+    expect(events).toEqual(["aborted", "reset:" + http2.constants.NGHTTP2_CANCEL]);
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
 it("delivers a peer reset before a session error received in the same read", async () => {
   for (const code of [http2.constants.NGHTTP2_NO_ERROR, http2.constants.NGHTTP2_CANCEL]) {
     const server = net.createServer();
@@ -431,6 +475,29 @@ it("keeps an explicitly paused request readable after the response finishes", as
   }
 });
 
+it("closes both compatibility wrappers after a peer disconnects mid-response", async () => {
+  const server = http2.createServer();
+  const closed = new Promise<void>((resolve, reject) => {
+    server.once("request", (req, res) => {
+      Promise.all([once(req, "close"), once(res, "close")]).then(() => resolve(), reject);
+      res.writeHead(200);
+      res.write("partial");
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const client = http2.connect(`http://127.0.0.1:${(server.address() as { port: number }).port}`);
+  try {
+    const request = client.request();
+    const [chunk] = await once(request, "data");
+    client.destroy();
+    expect(chunk.toString()).toBe("partial");
+    await closed;
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
 it("closes the upload stream before the session when the response ends first", async () => {
   const upload = Buffer.alloc(139837, 0x61);
   const reply = Buffer.alloc(8191, 0xa5);
@@ -475,6 +542,115 @@ it("closes the upload stream before the session when the response ends first", a
   } finally {
     client.destroy();
     if (server.listening) server.close();
+  }
+});
+
+it("sends the initial SETTINGS and an error GOAWAY when the session listener rejects a peer", async () => {
+  const settings = { maxConcurrentStreams: 123 };
+  const server = http2.createServer({ settings });
+  const events: string[] = [];
+  server.on("session", session => {
+    session.once("error", error => events.push(error.message));
+    session.once("close", () => events.push("closed"));
+    session.destroy(new Error("rejected"));
+    events.push("returned");
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const client = net.connect((server.address() as net.AddressInfo).port, "127.0.0.1");
+  try {
+    const chunks: Buffer[] = [];
+    client.on("data", chunk => chunks.push(chunk));
+    await once(client, "close");
+    const reply = Buffer.concat(chunks);
+    expect(events).toEqual(["returned", "rejected", "closed"]);
+    expect(reply.subarray(0, 9).toString("hex")).toBe("000006040000000000");
+    expect(reply.subarray(9, 15).equals(http2.getPackedSettings(settings))).toBe(true);
+    // GOAWAY with last stream 0 and INTERNAL_ERROR (2).
+    expect(reply.subarray(15).toString("hex")).toBe("0000080700000000000000000000000002");
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
+it("lets a connection listener end the socket before the HTTP/2 transport takes over", async () => {
+  const server = http2.createServer({ allowHalfOpen: true });
+  const events: string[] = [];
+  const sessionClosed = new Promise<void>(resolve => {
+    server.on("session", session => {
+      events.push("session");
+      session.once("close", () => {
+        events.push("session.close");
+        resolve();
+      });
+    });
+  });
+  server.on("connection", socket => {
+    events.push("connection");
+    socket.once("close", () => events.push("socket.close"));
+    process.nextTick(() => socket.end("denied"));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const client = net.connect((server.address() as net.AddressInfo).port, "127.0.0.1");
+  try {
+    const data: Buffer[] = [];
+    client.on("data", chunk => data.push(chunk));
+    await Promise.all([once(client, "close"), sessionClosed]);
+    expect(Buffer.concat(data).toString()).toBe("denied");
+    expect(events).toEqual(["session", "connection", "socket.close", "session.close"]);
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
+it("sends the response to a complete HTTP/2 request received with TLS EOF", async () => {
+  const fixture = (file: string) => readFileSync(`libs/lexe_test_tls/data/${file}`);
+  const server = http2.createSecureServer({ key: fixture("server.key"), cert: fixture("server.pem") });
+  const events: string[] = [];
+  const sessionClosed = new Promise<void>(resolve => {
+    server.on("session", session => {
+      events.push("session");
+      session.once("close", () => {
+        events.push("session.close");
+        resolve();
+      });
+    });
+  });
+  server.on("secureConnection", socket => {
+    events.push("secureConnection");
+    socket.on("end", () => events.push("end"));
+    socket.on("close", () => events.push("socket.close"));
+  });
+  server.on("stream", stream => {
+    events.push("stream");
+    stream.end("ok");
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const client = tls.connect({
+    host: "127.0.0.1", port: (server.address() as { port: number }).port,
+    servername: "localhost", ca: fixture("root.pem"), ALPNProtocols: ["h2"],
+  });
+  try {
+    const data: Buffer[] = [];
+    client.on("data", chunk => data.push(chunk));
+    const closed = once(client, "close");
+    await once(client, "secureConnect");
+    // Preface, empty SETTINGS, HEADERS (GET https://localhost/) with END_STREAM.
+    client.end(Buffer.concat([
+      Buffer.from("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
+      Buffer.from([0, 0, 0, 4, 0, 0, 0, 0, 0]),
+      Buffer.from([0, 0, 14, 1, 5, 0, 0, 0, 1, 0x82, 0x87, 0x84, 1, 9]),
+      Buffer.from("localhost"),
+    ]));
+    await Promise.all([closed, sessionClosed]);
+    expect(events).toEqual(["session", "secureConnection", "stream", "end", "socket.close", "session.close"]);
+    const reply = Buffer.concat(data);
+    // DATA on stream 1 with END_STREAM, length 2, payload "ok".
+    expect(reply.includes(Buffer.from("0000020001000000016f6b", "hex"))).toBe(true);
+  } finally {
+    client.destroy();
+    server.close();
   }
 });
 

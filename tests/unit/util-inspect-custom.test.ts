@@ -1,6 +1,6 @@
 import util from "node:util";
 
-// `util.inspect.custom` on the five built-ins that define one in Node 24.21.
+// `util.inspect.custom` on selected Node built-ins.
 //
 // Not every built-in has it: Error, Promise, Map, Set, Date, RegExp, the
 // TypedArray family and plain objects all report `undefined` in Node. That was
@@ -105,6 +105,41 @@ describe("util.inspect.custom output", () => {
     );
     // Node prints no inner space when there are no entries.
     expect(invoke(new URLSearchParams())).toBe("URLSearchParams {}");
+  });
+
+  it("validates encoding receivers and permits decoder access inside option getters", () => {
+    for (const obj of [new TextEncoder(), new TextDecoder()]) {
+      const proto = Object.getPrototypeOf(obj);
+      const getter = Object.getOwnPropertyDescriptor(proto, "encoding")!.get!;
+      for (const method of [proto[util.inspect.custom], getter, proto.encode ?? proto.decode]) {
+        let error: any;
+        try { method.call(Object.create(proto)); } catch (e) { error = e; }
+        expect(error?.code).toBe("ERR_INVALID_THIS");
+      }
+    }
+    const decoder = new TextDecoder();
+    let encoding = "";
+    const text = decoder.decode(Uint8Array.of(65), {
+      get stream() { encoding = decoder.encoding; return false; },
+    });
+    expect(text).toBe("A");
+    expect(encoding).toBe("utf-8");
+    expect(util.inspect(new TextEncoder())).toBe("{ encoding: 'utf-8' }");
+    expect(util.inspect(decoder, { depth: -1 })).toBe("[TextDecoder]");
+    const hidden = util.inspect(new TextDecoder("utf8", { fatal: true, ignoreBOM: true }),
+                                { showHidden: true });
+    expect(hidden).toContain("Symbol(flags): 6");
+    expect(hidden).toContain("Symbol(handle): undefined");
+  });
+
+  it("inspects both ends of compression streams", () => {
+    for (const ctor of [CompressionStream, DecompressionStream]) {
+      const stream = new ctor("gzip");
+      const output = util.inspect(stream);
+      expect(output).toContain(ctor.name);
+      expect(output).toContain("readable: ReadableStream");
+      expect(output).toContain("writable: WritableStream");
+    }
   });
 
   it("renders TextDecoder with encoding/fatal/ignoreBOM in order", () => {

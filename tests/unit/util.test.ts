@@ -10,6 +10,20 @@ it("node:util should be the same as util", () => {
 const { inherits, promisify, inspect, formatWithOptions, debuglog, toUSVString, types } =
   defaultImport;
 
+it("inspects error metadata, non-enumerable causes and cycles without running getters", () => {
+  const error = Object.assign(new Error("probe", { cause: "root" }), { code: "CUSTOM" });
+  Object.defineProperty(error, "secret", {
+    enumerable: true, get() { throw Error("getter invoked"); },
+  });
+  Object.assign(error, { self: error });
+  const text = inspect(error);
+  expect(text).toContain("Error: probe");
+  expect(text).toContain("[cause]: 'root'");
+  expect(text).toContain("code: 'CUSTOM'");
+  expect(text).toContain("secret: [Getter]");
+  expect(text).toContain("self: [Circular *1]");
+});
+
 it("format does not append trailing newlines", () => {
   expect(defaultImport.format("a", "b")).toBe("a b");
   expect(defaultImport.format("a", "b")).not.toContain("\n");
@@ -104,6 +118,28 @@ describe("promisify", () => {
     expect(typeof promisify).toBe("function");
     expect(named.promisify).toBe(promisify);
     expect(named.default.promisify).toBe(promisify);
+  });
+
+  it("preserves descriptors and wrapper identity, including custom implementations", () => {
+    function read(callback: (error: null, result: number) => void) { callback(null, 1); }
+    Object.defineProperty(read, "label", { get() { throw Error("getter called"); } });
+    const wrapped = promisify(read);
+    expect(promisify(wrapped)).toBe(wrapped);
+    expect(wrapped.name).toBe(read.name);
+    expect(wrapped.length).toBe(read.length);
+    expect(Object.getOwnPropertyDescriptor(wrapped, "label")?.get)
+      .toBe(Object.getOwnPropertyDescriptor(read, "label")?.get);
+    const custom = async () => 42;
+    Object.assign(read, { [promisify.custom]: custom });
+    expect(promisify(read)).toBe(custom);
+    expect(promisify(promisify(read))).toBe(custom);
+    expect(Object.getOwnPropertyDescriptor(custom, promisify.custom)?.enumerable).toBe(false);
+  });
+
+  it("keeps named DNS results while preserving the single all-addresses array", async () => {
+    const lookup = promisify(require("node:dns").lookup);
+    expect(await lookup("127.0.0.1")).toEqual({ address: "127.0.0.1", family: 4 });
+    expect(await lookup("127.0.0.1", { all: true })).toEqual([{ address: "127.0.0.1", family: 4 }]);
   });
 
   it("should resolve on callback success", async () => {
@@ -235,6 +271,20 @@ describe("parseArgs", () => {
 });
 
 describe("util.inspect options parity", () => {
+  it("formats proxies without probing traps and preserves the custom inspect receiver", () => {
+    const handler = { get() { throw new Error("unexpected trap"); } };
+    const proxy = new Proxy({
+      [inspect.custom]() { return this === proxy ? "proxy" : "target"; },
+    }, handler);
+    expect(defaultImport.format("%s", proxy)).toBe("proxy");
+    expect(inspect(proxy)).toBe("proxy");
+    expect(defaultImport.format("%s", new Proxy({ x: 1 }, handler))).toBe("{ x: 1 }");
+    const revoked = Proxy.revocable({}, {});
+    revoked.revoke();
+    expect(defaultImport.format("%s", revoked.proxy)).toBe("<Revoked Proxy>");
+    expect(defaultImport.format("%s", new Proxy({ toString: () => "custom" }, {}))).toBe("custom");
+  });
+
   it("supports showProxy", () => {
     const target = { a: 1 };
     const handler = { get: () => 2 };

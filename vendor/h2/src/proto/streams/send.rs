@@ -497,6 +497,12 @@ impl Send {
         stream: &mut store::Ptr,
         counts: &mut Counts,
     ) {
+        // A client may reset a promised stream while its response is
+        // waiting for a slot. The limit may stay zero for the entire
+        // connection, so release the queued reference on cancellation.
+        if stream.is_pending_open && counts.peer().is_server() {
+            self.prioritize.cancel_open(stream);
+        }
         // Clear all pending outbound frames
         self.prioritize.clear_queue(buffer, stream);
         self.prioritize.reclaim_all_capacity(stream, counts);

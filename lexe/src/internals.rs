@@ -3,12 +3,29 @@ use lexe_core::modules::module_builder::ModuleBuilder;
 use lexe_utils::module::{export_default, ModuleInfo};
 use rquickjs::{
     module::{Declarations, Exports, ModuleDef},
-    prelude::Func,
-    Ctx, Result,
+    Ctx, Function, Result,
 };
 
 pub fn expose(builder: ModuleBuilder) -> ModuleBuilder {
+    #[cfg(feature = "base")]
+    let builder = builder
+        .with_module(ModuleInfo {
+            name: "internal/encoding",
+            module: InternalEncoding,
+        })
+        .with_module(ModuleInfo {
+            name: "internal/event_target",
+            module: EventTargetInternals,
+        })
+        .with_module(ModuleInfo {
+            name: "internal/fs/utils",
+            module: lexe_core::modules::fs::FsUtilsModule,
+        });
     builder
+        .with_module(ModuleInfo {
+            name: "internal/options",
+            module: InternalOptions,
+        })
         .with_module(ModuleInfo {
             name: "internal/async_context_frame",
             module: AsyncContextFrame,
@@ -21,6 +38,65 @@ pub fn expose(builder: ModuleBuilder) -> ModuleBuilder {
             name: "internal/test/binding",
             module: TestBinding,
         })
+}
+
+#[cfg(feature = "base")]
+struct InternalEncoding;
+
+#[cfg(feature = "base")]
+impl ModuleDef for InternalEncoding {
+    fn declare(declare: &Declarations) -> Result<()> {
+        for name in [
+            "TextDecoder",
+            "TextEncoder",
+            "getEncodingFromLabel",
+            "default",
+        ] {
+            declare.declare(name)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+        use lexe_core::modules::util::text_decoder::get_encoding_from_label;
+        export_default(ctx, exports, |default| {
+            for name in ["TextDecoder", "TextEncoder"] {
+                default.set(name, ctx.globals().get::<_, Function>(name)?)?;
+            }
+            default.set(
+                "getEncodingFromLabel",
+                rquickjs::function::Func::from(get_encoding_from_label),
+            )
+        })
+    }
+}
+
+#[cfg(feature = "base")]
+struct EventTargetInternals;
+
+#[cfg(feature = "base")]
+impl ModuleDef for EventTargetInternals {
+    fn declare(declare: &Declarations) -> Result<()> {
+        for name in [
+            "Event",
+            "CustomEvent",
+            "EventTarget",
+            "NodeEventTarget",
+            "kWeakHandler",
+            "kEvents",
+            "defineEventHandler",
+            "default",
+        ] {
+            declare.declare(name)?;
+        }
+        Ok(())
+    }
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+        lexe_utils::module::export_object(
+            exports,
+            lexe_core::modules::events::event_target_internals(ctx)?,
+        )
+    }
 }
 
 struct TestBinding;
@@ -80,9 +156,91 @@ impl ModuleDef for TestBinding {
     }
 }
 
+struct InternalOptions;
+
+// Read the same parsed CLI and NODE_OPTIONS values as the isolate startup
+// path. Unknown options stay undefined, including engine-specific flags.
+fn get_option_value<'js>(ctx: Ctx<'js>, key: String) -> Result<rquickjs::Value<'js>> {
+    use lexe_process::{exec_option, has_exec_flag, visit_exec_options};
+    use rquickjs::IntoJs;
+    let (name, negate) = match key.strip_prefix("--no-") {
+        Some(suffix) => (format!("--{suffix}"), true),
+        None => (key, false),
+    };
+    let value = match name.as_str() {
+        "--expose-internals"
+        | "--trace-warnings"
+        | "--throw-deprecation"
+        | "--trace-deprecation"
+        | "--experimental-vm-modules"
+        | "--experimental-eventsource"
+        | "--preserve-symlinks"
+        | "--preserve-symlinks-main"
+        | "--frozen-intrinsics"
+        | "--experimental-transform-types"
+        | "--trace-exit" => has_exec_flag(&name),
+        "--async-context-frame"
+        | "--experimental-sqlite"
+        | "--experimental-websocket"
+        | "--experimental-require-module"
+        | "--experimental-strip-types"
+        | "--addons"
+        | "--deprecation" => !has_exec_flag(&format!("--no-{}", &name[2..])),
+        "--warnings" => !has_exec_flag("--no-warnings"),
+        "--pending-deprecation" => lexe_process::pending_deprecation(&ctx),
+        "--enable-source-maps" => lexe_process::source_maps_default(),
+        "--permission" => lexe_utils::permissions::is_enabled(),
+        "--test-isolation" if !negate => {
+            let mut isolation = "process".to_owned();
+            visit_exec_options(|flag, value| {
+                if matches!(flag, "--test-isolation" | "--experimental-test-isolation") {
+                    if let Some(value) = value {
+                        isolation = value.to_owned();
+                    }
+                }
+            });
+            return isolation.into_js(&ctx);
+        },
+        "--dns-result-order" | "--disable-proto" | "--redirect-warnings" if !negate => {
+            return exec_option(&name).unwrap_or_default().into_js(&ctx);
+        },
+        "--import" | "--require" if !negate => {
+            let mut values = Vec::new();
+            visit_exec_options(|flag, value| {
+                if flag == name || (flag == "-r" && name == "--require") {
+                    if let Some(value) = value {
+                        values.push(value.to_owned());
+                    }
+                }
+            });
+            return values.into_js(&ctx);
+        },
+        _ => return Ok(rquickjs::Value::new_undefined(ctx)),
+    };
+    (value != negate).into_js(&ctx)
+}
+
+impl ModuleDef for InternalOptions {
+    fn declare(declare: &Declarations) -> Result<()> {
+        declare.declare("getOptionValue")?.declare("default")?;
+        Ok(())
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+        export_default(ctx, exports, |default| {
+            default.set(
+                "getOptionValue",
+                rquickjs::function::Func::from(get_option_value),
+            )
+        })
+    }
+}
+
 struct InternalUtil;
 
-const UTIL_EXPORTS: [&str; 4] = [
+const UTIL_EXPORTS: [&str; 6] = [
+    "customInspectSymbol",
+    "customPromisifyArgs",
     "WeakReference",
     "SideEffectFreeRegExpPrototypeExec",
     "SideEffectFreeRegExpPrototypeSymbolReplace",
@@ -99,6 +257,7 @@ impl ModuleDef for InternalUtil {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+        use lexe_utils::primordials::{BasePrimordials, Primordial};
         // These operations execute as builtin bytecode. QuickJS leaves the
         // caller's legacy RegExp properties intact across builtin matches.
         let api: rquickjs::Object = ctx.eval(r#"(() => {
@@ -106,6 +265,7 @@ impl ModuleDef for InternalUtil {
           const proto = RegExp.prototype;
           const exec = proto.exec, replace = proto[Symbol.replace], split = proto[Symbol.split];
           return {
+            customInspectSymbol: require("node:util").inspect.custom,
             WeakReference: class WeakReference extends WeakRef {
               get() { return this.deref(); }
             },
@@ -114,9 +274,13 @@ impl ModuleDef for InternalUtil {
             SideEffectFreeRegExpPrototypeSymbolSplit(re, text, limit) { return call(split, re, text, limit); },
           };
         })()"#)?;
+        api.set(
+            "customPromisifyArgs",
+            BasePrimordials::get(ctx)?.custom_promisify_args.clone(),
+        )?;
         export_default(ctx, exports, |default| {
             for name in UTIL_EXPORTS {
-                default.set(name, api.get::<_, rquickjs::Function>(name)?)?;
+                default.set(name, api.get::<_, rquickjs::Value>(name)?)?;
             }
             Ok(())
         })
@@ -132,17 +296,34 @@ impl ModuleDef for AsyncContextFrame {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-        // Lexe propagates AsyncLocalStorage via async IDs, without V8 frames.
+        #[cfg(feature = "base")]
+        {
+            let frame = lexe_core::modules::async_hooks::context_frame(ctx)?;
+            exports.export("enabled", frame.get::<_, bool>("enabled")?)?;
+            exports.export("default", frame)?;
+            Ok(())
+        }
+        #[cfg(not(feature = "base"))]
         export_default(ctx, exports, |default| default.set("enabled", false))
     }
 }
 
 pub fn expose_gc(ctx: &Ctx<'_>) -> Result<()> {
-    ctx.globals().set(
-        "gc",
-        Func::from(|ctx: Ctx<'_>| {
-            ctx.run_gc();
-            lexe_utils::perf::flush_pending_gc(&ctx);
-        }),
-    )
+    let collect: Function = ctx.globals().get("__gc")?;
+    // Async GC must cross a job boundary so WeakRef targets kept alive by
+    // the current job are eligible for collection when the GC actually runs.
+    let factory: Function = ctx.eval(
+        r#"(collect => {
+        const schedule = setImmediate;
+        const PromiseCtor = Promise;
+        return function gc(...args) {
+            if (args[0]?.execution !== "async") return collect();
+            return new PromiseCtor((resolve, reject) => schedule(() => {
+                try { resolve(collect()); } catch (error) { reject(error); }
+            }));
+        };
+    })"#,
+    )?;
+    ctx.globals()
+        .set("gc", factory.call::<_, Function>((collect,))?)
 }

@@ -165,14 +165,53 @@ fn get_random_bytes<'js>(
     Ok(result)
 }
 
-fn get_random_int(first: i64, second: Opt<i64>) -> Result<i64> {
-    let mut rng = rand::rng();
-    let random_number = match second.0 {
-        Some(max) => rng.random_range(first..max),
-        None => rng.random_range(0..first),
+fn get_random_int<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    const MAX_RANGE: i64 = 0xffff_ffff_ffff;
+    let first = args.0.first();
+    let second = args.0.get(1);
+    let implicit_min = second.is_none_or(|v| v.is_undefined() || v.is_function());
+    let callback = if implicit_min { second } else { args.0.get(2) }
+        .filter(|v| !v.is_undefined())
+        .map(|v| {
+            v.as_function()
+                .ok_or_else(|| invalid_arg(&ctx, "callback", "function", Some(v)))
+        })
+        .transpose()?;
+    let integer = |name, arg: Option<&Value<'js>>| {
+        arg.and_then(Value::as_number)
+            .filter(|n| n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0)
+            .map(|n| n as i64)
+            .ok_or_else(|| {
+                lexe_utils::error::invalid_arg_with_expectation(&ctx, name, "a safe integer", arg)
+            })
     };
-
-    Ok(random_number)
+    let (min, max) = if implicit_min {
+        (0, integer("max", first)?)
+    } else {
+        (integer("min", first)?, integer("max", second)?)
+    };
+    if max <= min {
+        return Err(out_of_range(&ctx, &format!("The value of \"max\" is out of range. It must be greater than the value of \"min\" ({min}). Received {max}")));
+    }
+    if max - min > MAX_RANGE {
+        let name = if implicit_min { "max" } else { "max - min" };
+        let mut range = (max - min).to_string();
+        for pos in (1..=range.len() - 3).rev().step_by(3) {
+            range.insert(pos, '_');
+        }
+        return Err(out_of_range(&ctx, &format!("The value of \"{name}\" is out of range. It must be <= {MAX_RANGE}. Received {range}")));
+    }
+    let result = rand::rng().random_range(min..max);
+    if let Some(callback) = callback {
+        if let Some(process) = ctx.globals().get::<_, Option<Object>>("process")? {
+            let tick: rquickjs::Function = process.get("nextTick")?;
+            tick.call::<_, ()>((callback.clone(), Null, result))?;
+        } else {
+            callback.defer((Null, result))?;
+        }
+        return Ok(Value::new_undefined(ctx));
+    }
+    result.into_js(&ctx)
 }
 
 struct RandomFill<'js> {
@@ -208,14 +247,21 @@ impl<'js> RandomFill<'js> {
             if !(0.0..=max as f64).contains(&n) {
                 return Err(out_of_range(ctx, &format!("The value of \"{name}\" is out of range. It must be >= 0 && <= {max}. Received {n}")));
             }
-            Ok(n as usize)
+            Ok(n)
         };
         let start = match offset.filter(|v| !v.is_undefined()) {
-            Some(v) => count("offset", v, length)?,
+            Some(v) => count("offset", v, length)? as usize,
             None => 0,
         };
         let end = match size.filter(|v| !v.is_undefined()) {
-            Some(v) => start + count("size", v, length - start)?,
+            Some(v) => {
+                let n = count("size", v, i32::MAX as usize)?;
+                let end = start as f64 + n;
+                if end > length as f64 {
+                    return Err(out_of_range(ctx, &format!("The value of \"size + offset\" is out of range. It must be <= {length}. Received {end}")));
+                }
+                start + n as usize
+            },
             None => length,
         };
         Ok(Self {

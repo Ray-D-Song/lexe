@@ -75,7 +75,6 @@ const cases = {
           COMPAT_SCENARIO: scenario,
         },
         successMarker: `better-sqlite3 isolation OK: ${scenario}`,
-        skipNodeBaseline: true,
       })),
     ],
   },

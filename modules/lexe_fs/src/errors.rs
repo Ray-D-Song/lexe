@@ -6,7 +6,9 @@ use lexe_async_hooks::NativeRequest;
 
 use rquickjs::{function::Args, Ctx, Exception, Function, Null, Result, Value};
 
-pub use lexe_utils::fs_error::{create_fs_error, io_error_code, throw_fs_error};
+pub use lexe_utils::fs_error::{
+    create_fs_error, io_error_code, throw_fs_dest_error, throw_fs_error,
+};
 
 /// rquickjs callbacks have no JS stack frame of their own. Preserve
 /// the public synchronous API at the boundary where a syscall failed.
@@ -16,6 +18,34 @@ pub(crate) fn sync_error(
     syscall: &str,
     path: &str,
     api: &str,
+) -> rquickjs::Error {
+    api_error(ctx, err, syscall, path, &format!("Object.{api} (node:fs)"))
+}
+
+/// An async Rust function that fails after yielding has no active JS
+/// frame. Retain the API boundary when constructing its rejection.
+pub(crate) fn promise_error(
+    ctx: &Ctx<'_>,
+    err: io::Error,
+    syscall: &str,
+    path: &str,
+    api: &str,
+) -> rquickjs::Error {
+    api_error(
+        ctx,
+        err,
+        syscall,
+        path,
+        &format!("async Object.{api} (node:internal/fs/promises)"),
+    )
+}
+
+fn api_error(
+    ctx: &Ctx<'_>,
+    err: io::Error,
+    syscall: &str,
+    path: &str,
+    frame: &str,
 ) -> rquickjs::Error {
     let error = match create_fs_error(ctx, err, syscall, path) {
         Ok(error) => error,
@@ -30,13 +60,17 @@ pub(crate) fn sync_error(
             } else {
                 ""
             };
-            let mut text = format!("Error: {message}\n    at Object.{api} (node:fs)");
+            let mut text = format!("Error: {message}\n    at {frame}");
             if !rest.is_empty() {
                 text.push('\n');
                 text.push_str(rest);
             }
             if let Err(e) = object.set("stack", text) {
                 return e;
+            }
+            if frame.starts_with("async ") && rest.is_empty() {
+                // The first JS awaiter can add its own frame to this boundary.
+                unsafe { rquickjs::qjs::JS_RecordHostErrorStack(object.as_raw()) };
             }
         }
     }

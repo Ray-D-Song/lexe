@@ -23,7 +23,7 @@ use rquickjs::{
     class::{OwnedBorrowMut, Trace, Tracer},
     methods,
     prelude::{Opt, This},
-    Class, Ctx, Exception, IntoJs, JsLifetime, Object, Promise, Result, Value,
+    Class, Ctx, IntoJs, JsLifetime, Object, Promise, Result, Value,
 };
 use std::collections::VecDeque;
 
@@ -98,10 +98,7 @@ impl<'js> ReadableStreamDefaultReader<'js> {
     ) -> Result<(ReadableStreamOwned<'js>, Class<'js, Self>)> {
         // If ! IsReadableStreamLocked(stream) is true, throw a TypeError exception.
         if stream.is_readable_stream_locked() {
-            return Err(Exception::throw_type(
-                ctx,
-                "This stream has already been locked for exclusive reading by another reader",
-            ));
+            return Err(crate::locked_stream_error(ctx, "Readable"));
         }
 
         // Perform ! ReadableStreamReaderGenericInitialize(reader, stream).

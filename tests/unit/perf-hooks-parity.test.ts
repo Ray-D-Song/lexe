@@ -209,6 +209,19 @@ describe("node:perf_hooks parity", () => {
     expect(performance.getEntriesByType("gc")).toHaveLength(0);
   });
 
+  it("installs performance listeners on the native EventTarget without changing plain objects", () => {
+    expect(Object.getPrototypeOf(performance)).toBe(Performance.prototype);
+    expect(Object.getPrototypeOf(Performance.prototype)).toBe(EventTarget.prototype);
+    expect(Object.getPrototypeOf(Performance)).toBe(EventTarget);
+    expect(Object.getOwnPropertyDescriptor(Object.prototype, Symbol.toStringTag)).toBeUndefined();
+    expect(Object.prototype.toString.call(performance)).toBe("[object Performance]");
+    let calls = 0;
+    EventTarget.prototype.addEventListener.call(performance, "custom", () => calls++, { once: true });
+    performance.dispatchEvent(new Event("custom"));
+    performance.dispatchEvent(new Event("custom"));
+    expect(calls).toBe(1);
+  });
+
   it("automatically records fetch resource timings and enforces buffer limits", async () => {
     const srv = http.createServer((req, res) => {
       res.writeHead(200, { "content-type": "text/plain" });

@@ -69,14 +69,6 @@ pub enum DynamicImportSpec<'js> {
     },
 }
 
-struct SyntheticEntry {
-    callback: qjs::JSValue,
-    module_js: qjs::JSValue,
-    cb_ctx: *mut qjs::JSContext,
-}
-
-unsafe impl Send for SyntheticEntry {}
-
 pub struct RuntimeVmState {
     main_ctx: SendCtxPtr,
     weak_map: qjs::JSValue,
@@ -92,8 +84,8 @@ pub struct RuntimeVmState {
     warned_loader: bool,
     next_module_id: u64,
     child_contexts: HashMap<u64, ContextMeta>,
-    child_ctx_ptrs: HashMap<usize, bool>,
-    synthetic_callbacks: HashMap<usize, SyntheticEntry>,
+    // Each context numbers its anonymous vm modules independently.
+    child_ctx_ptrs: HashMap<usize, u64>,
 }
 
 unsafe impl Send for RuntimeVmState {}
@@ -116,10 +108,6 @@ fn cleanup_runtime_vm_state(rt_ptr: *mut c_void) {
     };
 
     unsafe {
-        for (_, syn) in state.synthetic_callbacks.drain() {
-            qjs::JS_FreeValueRT(rt, syn.callback);
-            qjs::JS_FreeValueRT(rt, syn.module_js);
-        }
         if let Some(unwrap_fn) = state.module_unwrap_fn.take() {
             qjs::JS_FreeValueRT(rt, unwrap_fn);
         }
@@ -218,18 +206,21 @@ pub fn ensure_runtime_state(ctx: &Ctx<'_>) -> Result<*mut qjs::JSRuntime> {
             next_module_id: 0,
             child_contexts: HashMap::new(),
             child_ctx_ptrs: HashMap::new(),
-            synthetic_callbacks: HashMap::new(),
         },
     );
     Ok(rt)
 }
 
-pub fn alloc_module_id(ctx: &Ctx<'_>) -> Result<u64> {
+pub fn alloc_module_id(ctx: &Ctx<'_>, target: *mut qjs::JSContext) -> Result<u64> {
     let rt = ensure_runtime_state(ctx)?;
     let mut states = runtime_states().lock().unwrap();
     let state = states.get_mut(&(rt as usize)).ok_or(Error::Unknown)?;
-    let id = state.next_module_id;
-    state.next_module_id += 1;
+    let next = state
+        .child_ctx_ptrs
+        .get_mut(&(target as usize))
+        .unwrap_or(&mut state.next_module_id);
+    let id = *next;
+    *next += 1;
     Ok(id)
 }
 
@@ -715,7 +706,7 @@ pub fn create_context_with_prefix<'js>(
             _is_dont_contextify: is_dont_contextify,
         };
         state.child_contexts.insert(id, meta);
-        state.child_ctx_ptrs.insert(child_raw as usize, true);
+        state.child_ctx_ptrs.insert(child_raw as usize, 0);
         id
     };
 
@@ -736,6 +727,7 @@ pub fn create_context_with_prefix<'js>(
 }
 
 pub(crate) fn install_child_globals(child_ctx: &Ctx<'_>, codegen_wasm: bool) -> Result<()> {
+    lexe_process::configure_proto(child_ctx)?;
     lexe_utils::atomics::install(child_ctx)?;
     #[cfg(feature = "lexe_intl")]
     lexe_intl::init(child_ctx)?;
@@ -1305,70 +1297,6 @@ pub fn import_binding<'js>(
     }
 }
 
-pub fn register_synthetic_module(
-    ctx: &Ctx<'_>,
-    module_ptr: *mut qjs::JSModuleDef,
-    callback: Function<'_>,
-    module_js: Value<'_>,
-) -> Result<()> {
-    let rt = ensure_runtime_state(ctx)?;
-    let cb_ctx = ctx.as_raw().as_ptr();
-    let cb_raw = unsafe { qjs::JS_DupValue(cb_ctx, callback.as_raw()) };
-    let mod_raw = unsafe { qjs::JS_DupValue(cb_ctx, module_js.as_raw()) };
-    let mut states = runtime_states().lock().unwrap();
-    let state = states.get_mut(&(rt as usize)).ok_or(Error::Unknown)?;
-    if let Some(prev) = state.synthetic_callbacks.insert(
-        module_ptr as usize,
-        SyntheticEntry {
-            callback: cb_raw,
-            module_js: mod_raw,
-            cb_ctx,
-        },
-    ) {
-        unsafe {
-            qjs::JS_FreeValueRT(rt, prev.callback);
-            qjs::JS_FreeValueRT(rt, prev.module_js);
-        }
-    }
-    Ok(())
-}
-
-pub unsafe extern "C" fn synthetic_module_init(
-    ctx: *mut qjs::JSContext,
-    m: *mut qjs::JSModuleDef,
-) -> std::ffi::c_int {
-    let rt = qjs::JS_GetRuntime(ctx);
-    let entry_dup = {
-        let states = runtime_states().lock().unwrap();
-        let Some(state) = states.get(&(rt as usize)) else {
-            return 0;
-        };
-        let Some(entry) = state.synthetic_callbacks.get(&(m as usize)) else {
-            return 0;
-        };
-        (
-            qjs::JS_DupValue(entry.cb_ctx, entry.callback),
-            qjs::JS_DupValue(entry.cb_ctx, entry.module_js),
-            entry.cb_ctx,
-        )
-    };
-
-    let (cb_raw, mod_raw, cb_ctx) = entry_dup;
-    let ret = qjs::JS_Call(cb_ctx, cb_raw, mod_raw, 0, ptr::null_mut());
-    qjs::JS_FreeValue(cb_ctx, cb_raw);
-    qjs::JS_FreeValue(cb_ctx, mod_raw);
-    if qjs::JS_VALUE_GET_NORM_TAG(ret) == qjs::JS_TAG_EXCEPTION {
-        qjs::JS_FreeValue(cb_ctx, ret);
-        if cb_ctx != ctx {
-            let exc = qjs::JS_GetException(cb_ctx);
-            qjs::JS_Throw(ctx, exc);
-        }
-        return -1;
-    }
-    qjs::JS_FreeValue(cb_ctx, ret);
-    0
-}
-
 enum ResolvedHookAction {
     NotHandled,
     Missing,
@@ -1468,8 +1396,23 @@ unsafe extern "C" fn vm_dynamic_import_hook(
                 qjs::JS_DupValue(cb_ctx, attributes)
             };
             let spec_dup = qjs::JS_DupValue(cb_ctx, specifier);
-            let mut args = [spec_dup, referencing, attrs_arg];
-            let res = qjs::JS_Call(cb_ctx, callback, qjs::JS_UNDEFINED, 3, args.as_mut_ptr());
+            let phase = if source_phase {
+                c"source"
+            } else {
+                c"evaluation"
+            };
+            let phase = qjs::JS_NewStringLen(
+                cb_ctx,
+                phase.as_ptr(),
+                phase.to_bytes().len() as qjs::size_t,
+            );
+            let mut args = [spec_dup, referencing, attrs_arg, phase];
+            let res = if qjs::JS_IsException(phase) || qjs::JS_IsException(attrs_arg) {
+                qjs::JS_EXCEPTION
+            } else {
+                qjs::JS_Call(cb_ctx, callback, qjs::JS_UNDEFINED, 4, args.as_mut_ptr())
+            };
+            qjs::JS_FreeValue(cb_ctx, phase);
             qjs::JS_FreeValue(cb_ctx, callback);
             qjs::JS_FreeValue(cb_ctx, spec_dup);
             qjs::JS_FreeValue(cb_ctx, referencing);

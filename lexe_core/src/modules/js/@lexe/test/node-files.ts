@@ -47,7 +47,21 @@ export function send(type: string, data: EventData) {
 }
 
 export function failure(error: any, failureType = "testCodeFailure") {
+  // Child test reports travel over JSON. Preserve scalar diagnostics (code,
+  // errno, path, permission, etc.) without invoking accessors or toJSON,
+  // or trying to serialize an arbitrary graph attached to a thrown error.
+  const causeFields = Object.create(null);
+  if (Error.isError(error)) {
+    for (const key of Object.keys(error)) {
+      const desc = Object.getOwnPropertyDescriptor(error, key);
+      if (!desc || !("value" in desc) || key === "stack" || key === "message") continue;
+      const value = desc.value;
+      if (value === null || ["string", "number", "boolean"].includes(typeof value))
+        causeFields[key] = value;
+    }
+  }
   return {
+    causeFields,
     message: error?.message ?? String(error),
     stack:
       typeof error?.stack === "string"
@@ -336,10 +350,11 @@ export function runFiles(options: RunOptions, runLocal: LocalRunner, cli = false
       if (!data.nesting) data.testNumber = ++counts.topLevel;
       const err = data.details.error;
       if (err) {
-        const cause = Object.assign(new Error(err.message), {
-          stack: err.stack,
-        });
-        data.details.error = Object.assign(new Error(err.message, { cause }), err);
+        const { causeFields, ...failure } = err;
+        const cause = new Error(err.message);
+        cause.stack = err.stack;
+        if (causeFields) Object.defineProperties(cause, Object.getOwnPropertyDescriptors(causeFields));
+        data.details.error = Object.assign(new Error(err.message, { cause }), failure);
       }
       if (type === "test:fail" && !data.todo) success = false;
       if (data.details.type === "suite") counts.suites++;

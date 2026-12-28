@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::{cell::RefCell, ffi::CString, rc::Rc};
 
-use lexe_hooking::{invoke_async_hook, register_finalization_registry, HookType};
-use lexe_utils::{provider::ProviderType, result::ResultExt};
+use lexe_utils::result::ResultExt;
 use rquickjs::{atom::PredefinedAtom, qjs, Ctx, Module, Object, Result, Value};
 use tracing::trace;
 
@@ -58,9 +57,9 @@ fn collect_imported_exports<'js>(
         return Ok(exports);
     }
 
-    // Keep the real namespace, including its live bindings, when CommonJS
-    // interop needs no additional __esModule export.
-    if !builtin && !host_exports && (!has_default || imported_object.contains_key("__esModule")?) {
+    // QuickJS adds the CommonJS marker on a separate live namespace when
+    // needed. Never copy ES exports to a plain object or mutate import().
+    if !builtin && !host_exports {
         let value = imported_object.into_value();
         record.set("exports", value.clone())?;
         return Ok(value);
@@ -70,10 +69,6 @@ fn collect_imported_exports<'js>(
     // object as module.exports. Merge missing named exports onto that object,
     // but never attach a synthetic self-referential `default` property — that
     // would fail on frozen defaults and is not how Node surfaces those builtins.
-    //
-    // User ESM files instead use namespace-style interop: keep `default` and
-    // named exports on a fresh exports object so `require("./x.mjs").default`
-    // remains available (Babel/TS interop) without mutating a frozen default export.
     if builtin {
         if let Some(default_export) = default_export {
             if let Some(default_object) = default_export.as_object() {
@@ -93,9 +88,7 @@ fn collect_imported_exports<'js>(
         }
     }
 
-    // Namespace-style CJS interop for user ESM (and non-object builtin defaults).
-    // Match Node: only synthesize `__esModule: true` when the module has a default
-    // export and did not export `__esModule` itself. Named-only ESM must not gain it.
+    // Host modules may combine native and JavaScript exports.
     for prop in props {
         let (key, value) = prop?;
         progress.set(key, value)?;
@@ -110,20 +103,35 @@ fn collect_imported_exports<'js>(
 }
 
 pub(super) fn importer(record: &Object<'_>) -> Option<String> {
-    record
-        .get::<_, Object>("parent")
+    super::facade::module_parent(record)
         .and_then(|p| p.get("filename"))
         .ok()
 }
 
-pub(crate) fn cycle_error(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
-    let Ok(err) = rquickjs::Exception::from_message(ctx.clone(), message) else {
-        return rquickjs::Error::Exception;
-    };
-    if let Err(err) = err.as_object().set("code", "ERR_REQUIRE_CYCLE_MODULE") {
-        return err;
+fn require_error<'js>(
+    ctx: &Ctx<'js>,
+    code: &str,
+    message: &str,
+) -> Result<rquickjs::Exception<'js>> {
+    let error = rquickjs::Exception::from_message(ctx.clone(), message)?;
+    let object = error.as_object();
+    lexe_utils::error::set_code(object, code)?;
+    // Native exceptions can start with bare frames. Preserve the code in
+    // the heading as well as toString(), without changing error.name.
+    if let Some(frames) = object.get::<_, Value>("stack")?.as_string() {
+        let frames = frames.to_string()?;
+        if frames.starts_with("    at ") {
+            object.set("stack", format!("Error [{code}]: {message}\n{frames}"))?;
+        }
     }
-    err.throw()
+    Ok(error)
+}
+
+pub(crate) fn cycle_error(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
+    match require_error(ctx, "ERR_REQUIRE_CYCLE_MODULE", message) {
+        Ok(error) => error.throw(),
+        Err(error) => error,
+    }
 }
 
 pub(super) fn require_cycle(ctx: &Ctx<'_>, filename: &str, parent: &str) -> rquickjs::Error {
@@ -137,6 +145,7 @@ fn require_namespace<'js>(
     ctx: &Ctx<'js>,
     specifier: &str,
     meta: Option<Object<'js>>,
+    interop: bool,
     record: &Object<'js>,
 ) -> Result<Object<'js>> {
     let name = CString::new(specifier)?;
@@ -157,6 +166,7 @@ fn require_namespace<'js>(
             base.as_ptr(),
             name.as_ptr(),
             meta.as_raw(),
+            interop,
         );
         if qjs::JS_IsException(raw) {
             return Err(rquickjs::Error::Exception);
@@ -179,9 +189,8 @@ fn require_namespace<'js>(
         return Err(require_cycle(ctx, specifier, &from));
     }
     let code = "ERR_REQUIRE_ASYNC_MODULE";
-    let error=rquickjs::Exception::from_message(ctx.clone(),&format!(
+    let error = require_error(ctx, code, &format!(
         "require() cannot be used on an ESM graph with top-level await. Use import() instead.\n  From {from}\n  Requiring {specifier}"))?;
-    error.as_object().set("code", code)?;
     Err(error.throw())
 }
 
@@ -229,9 +238,6 @@ pub fn load_source_via_import<'js>(
     let _current_module_guard = CurrentModuleGuard::push(ctx.clone(), record.clone())?;
 
     let progress = Object::new(ctx.clone())?;
-    let uid = unsafe { qjs::JS_VALUE_GET_PTR(progress.as_object().unwrap().as_raw()) } as usize;
-    register_finalization_registry(&ctx, progress.clone().into_value(), uid, None)?;
-    invoke_async_hook(&ctx, HookType::Init, ProviderType::TimerWrap, uid)?;
 
     // A direct new Module(...)._compile(source, path) can supply different
     // source for a path already in the ESM cache. Only the record currently
@@ -311,7 +317,13 @@ pub fn load_source_via_import<'js>(
             .requiring_esm
             .insert(import_name.clone());
     }
-    let result = require_namespace(&ctx, filename, Some(meta), &record);
+    let result = require_namespace(
+        &ctx,
+        filename,
+        Some(meta),
+        !is_builtin_import_name(&ctx, &import_name),
+        &record,
+    );
     if from_require {
         ctx.userdata::<RefCell<RequireState>>()
             .or_throw(&ctx)?
@@ -380,11 +392,14 @@ pub fn load_file_via_import<'js>(
     let _current_module_guard = CurrentModuleGuard::push(ctx.clone(), record.clone())?;
 
     let progress = Object::new(ctx.clone())?;
-    let uid = unsafe { qjs::JS_VALUE_GET_PTR(progress.as_object().unwrap().as_raw()) } as usize;
-    register_finalization_registry(&ctx, progress.clone().into_value(), uid, None)?;
-    invoke_async_hook(&ctx, HookType::Init, ProviderType::TimerWrap, uid)?;
 
-    let imported_object = require_namespace(&ctx, &import_specifier, None, &record)?;
+    let imported_object = require_namespace(
+        &ctx,
+        &import_specifier,
+        None,
+        !is_builtin_import_name(&ctx, &import_name),
+        &record,
+    )?;
     collect_imported_exports(&ctx, &import_name, &record, &progress, imported_object)
 }
 

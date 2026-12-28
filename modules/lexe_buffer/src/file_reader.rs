@@ -419,28 +419,12 @@ impl<'js> FileReader<'js> {
     }
 
     pub fn install_prototype(ctx: &Ctx<'js>, globals: &Object<'js>) -> Result<()> {
-        Self::add_event_target_prototype(ctx)?;
-
-        if let Some(proto) = Class::<Self>::prototype(ctx)? {
-            for (name, val) in [("EMPTY", EMPTY), ("LOADING", LOADING), ("DONE", DONE)] {
-                proto.prop(name, Property::from(val).enumerable())?;
-            }
-            if let Some(et_proto) = globals
-                .get::<_, Option<Object>>("EventTarget")?
-                .and_then(|ctor| ctor.get::<_, Option<Object>>("prototype").ok().flatten())
-            {
-                let _ = proto.set_prototype(Some(&et_proto));
-            }
+        let ctor: Object = globals.get("FileReader")?;
+        let proto = Self::inherit_event_target(ctx, &ctor)?;
+        for (name, val) in [("EMPTY", EMPTY), ("LOADING", LOADING), ("DONE", DONE)] {
+            proto.prop(name, Property::from(val).enumerable())?;
+            ctor.prop(name, Property::from(val).enumerable())?;
         }
-        if let Some(ctor) = globals.get::<_, Option<Object>>("FileReader")? {
-            for (name, val) in [("EMPTY", EMPTY), ("LOADING", LOADING), ("DONE", DONE)] {
-                ctor.prop(name, Property::from(val).enumerable())?;
-            }
-            if let Some(et_ctor) = globals.get::<_, Option<Object>>("EventTarget")? {
-                let _ = ctor.set_prototype(Some(&et_ctor));
-            }
-        }
-
         Ok(())
     }
 }

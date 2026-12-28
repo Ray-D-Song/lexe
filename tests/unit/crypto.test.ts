@@ -1,4 +1,5 @@
 import defaultImport from "node:crypto";
+import assert from "node:assert/strict";
 import legacyImport from "crypto";
 
 it("node:crypto should be the same as crypto", () => {
@@ -273,6 +274,29 @@ mwIDAQAB
 });
 
 describe("random", () => {
+  it("validates randomInt before sampling and schedules callbacks asynchronously", async () => {
+    for (const [min, max] of [[0, 0], [3, 2], [-5, -5], [0, 2 ** 48]]) {
+      assert.throws(() => randomInt(min, max), { code: "ERR_OUT_OF_RANGE" });
+      assert.throws(() => randomInt(min, max, () => {}), { code: "ERR_OUT_OF_RANGE" });
+    }
+    for (const value of [NaN, 1.5, Number.MAX_SAFE_INTEGER + 1, "2"]) {
+      assert.throws(() => (randomInt as any)(value), { code: "ERR_INVALID_ARG_TYPE" });
+    }
+    let synchronous = true;
+    const result = new Promise<number>((resolve, reject) => {
+      const returned = randomInt(-3, -2, (err, n) => {
+        if (err || synchronous) return reject(err || Error("synchronous callback"));
+        resolve(n);
+      });
+      expect(returned).toBeUndefined();
+    });
+    synchronous = false;
+    expect(await result).toBe(-3);
+    assert.throws(() => randomFillSync(Buffer.alloc(10), 1, 10), {
+      code: "ERR_OUT_OF_RANGE", message: /size \+ offset.*<= 10.*Received 11/,
+    });
+  });
+
   it("fills only the selected view range and validates it before scheduling", async () => {
     const backing = new ArrayBuffer(48);
     const bytes = new Uint8Array(backing).fill(0x5a);

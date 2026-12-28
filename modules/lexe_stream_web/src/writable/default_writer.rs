@@ -188,10 +188,7 @@ impl<'js> WritableStreamDefaultWriter<'js> {
     ) -> Result<(WritableStreamOwned<'js>, Class<'js, Self>)> {
         // If ! IsWritableStreamLocked(stream) is true, throw a TypeError exception.
         if stream.is_writable_stream_locked() {
-            return Err(Exception::throw_type(
-                ctx,
-                "This stream has already been locked for exclusive writing by another writer",
-            ));
+            return Err(crate::locked_stream_error(ctx, "Writable"));
         }
 
         let promise_primordials = stream.promise_primordials.clone();

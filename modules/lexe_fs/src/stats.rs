@@ -419,6 +419,7 @@ pub async fn stat_fn<'js>(
     let _event = crate::trace::request("stat");
     let path = crate::realpath::validated_path(&ctx, path)?;
     let opts = parse_stat_options(options.0);
+    lexe_utils::permissions::ensure_fs_read(&ctx, &path)?;
     match metadata_impl(&path, true).await {
         Ok(metadata) => metadata_to_stats(&ctx, metadata, opts.bigint),
         Err(err) => Err(throw_fs_error(&ctx, err, "stat", &path)),
@@ -433,6 +434,7 @@ pub fn stat_fn_sync<'js>(
     let _event = crate::trace::sync("fs.sync.stat");
     let path = crate::realpath::validated_path(&ctx, path)?;
     let opts = parse_stat_options(options.0);
+    lexe_utils::permissions::ensure_fs_read(&ctx, &path)?;
     match metadata_impl_sync(&path, true) {
         Ok(metadata) => metadata_to_stats(&ctx, metadata, opts.bigint),
         Err(err) => {
@@ -459,6 +461,7 @@ pub async fn lstat_fn<'js>(
     let _event = crate::trace::request("lstat");
     let path = crate::realpath::validated_path(&ctx, path)?;
     let opts = parse_stat_options(options.0);
+    lexe_utils::permissions::ensure_fs_read(&ctx, &path)?;
     match metadata_impl(&path, false).await {
         Ok(metadata) => metadata_to_stats(&ctx, metadata, opts.bigint),
         Err(err) => Err(throw_fs_error(&ctx, err, "lstat", &path)),
@@ -473,6 +476,7 @@ pub fn lstat_fn_sync<'js>(
     let _event = crate::trace::sync("fs.sync.lstat");
     let path = crate::realpath::validated_path(&ctx, path)?;
     let opts = parse_stat_options(options.0);
+    lexe_utils::permissions::ensure_fs_read(&ctx, &path)?;
     match metadata_impl_sync(&path, false) {
         Ok(metadata) => metadata_to_stats(&ctx, metadata, opts.bigint),
         Err(err) => {
@@ -541,6 +545,9 @@ pub fn stat_callback<'js>(ctx: Ctx<'js>, path: Value<'js>, args: Rest<Value<'js>
 
     let callback = FsCallback::new(&ctx, callback)?;
     ctx.clone().spawn_exit_simple(async move {
+        if let Some(error) = lexe_utils::permissions::read_denial(&ctx, &path)? {
+            return callback.finish(&ctx, Err(error));
+        }
         let _event = crate::trace::request("stat");
         match metadata_impl(&path, true).await {
             Ok(metadata) => {
@@ -566,6 +573,9 @@ pub fn lstat_callback<'js>(ctx: Ctx<'js>, path: Value<'js>, args: Rest<Value<'js
 
     let callback = FsCallback::new(&ctx, callback)?;
     ctx.clone().spawn_exit_simple(async move {
+        if let Some(error) = lexe_utils::permissions::read_denial(&ctx, &path)? {
+            return callback.finish(&ctx, Err(error));
+        }
         let _event = crate::trace::request("lstat");
         match metadata_impl(&path, false).await {
             Ok(metadata) => {

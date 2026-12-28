@@ -488,8 +488,19 @@ pub fn build_formatted_string<'js>(
                             if value.is_object() {
                                 let coerce =
                                     BasePrimordials::get(ctx)?.function_format_primitive.clone();
+                                // Determine whether string conversion is custom
+                                // on the target. A probe on the proxy would run
+                                // its get trap even for ordinary objects.
+                                let target = match lexe_utils::object::proxy_target(&value) {
+                                    Ok(target) => target,
+                                    Err(_) => {
+                                        ctx.catch();
+                                        result.push_str("<Revoked Proxy>");
+                                        continue;
+                                    },
+                                };
                                 if let Some(text) =
-                                    coerce.call::<_, Option<String>>((value.clone(),))?
+                                    coerce.call::<_, Option<String>>((value.clone(), target))?
                                 {
                                     result.push_str(&text);
                                     continue;
@@ -624,6 +635,7 @@ fn format_checked<'js>(
     // Inspecting a proxy must not invoke get, ownKeys, or descriptor traps.
     // The receiver of a trap is often the proxy itself, so a trap that
     // logs its arguments would otherwise recursively re-enter inspect().
+    let mut receiver = None;
     let mut value = value;
     while unsafe { qjs::JS_IsProxy(value.as_raw()) } {
         let ctx = value.ctx();
@@ -645,6 +657,7 @@ fn format_checked<'js>(
                 color_enabled,
             );
         }
+        receiver.get_or_insert(value);
         value = target;
     }
     let value_type = value.type_of();
@@ -913,7 +926,8 @@ fn format_checked<'js>(
                         // value being inspected and `(depth, options, inspect)` as
                         // arguments — the receiver is not an argument.
                         let mut call = rquickjs::function::Args::new(ctx.clone(), 3);
-                        call.this(obj.clone().into_value())?;
+                        let receiver = receiver.as_ref().unwrap_or(&value);
+                        call.this(receiver.clone())?;
                         if let Some(rem) = remaining_depth {
                             call.push_arg(rem)?;
                         } else {
@@ -937,7 +951,7 @@ fn format_checked<'js>(
                             }
                             return Ok(());
                         }
-                        if inspected != value {
+                        if inspected != value && &inspected != receiver {
                             return format_raw_inner(result, inspected, options, visited, depth);
                         }
                     }
@@ -945,36 +959,34 @@ fn format_checked<'js>(
             }
 
             if value.is_error() {
-                let name: String = obj.get(PredefinedAtom::Name)?;
-                let message: String = obj.get(PredefinedAtom::Message)?;
-                let code = obj.get::<_, String>("code").ok();
                 let stack = obj
                     .get::<_, String>(PredefinedAtom::Stack)
                     .catch(obj.ctx())
                     .ok();
-                if let Some(stack) = stack.as_deref().filter(|stack| {
-                    !stack.trim().is_empty()
-                        && !stack.starts_with("    at ")
-                        && (code.is_none() || stack.starts_with(&format!("{name} [")))
-                }) {
+                if let Some(stack) = stack
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty() && !s.starts_with("    at "))
+                {
                     result.push_str(stack);
-                    return Ok(());
-                }
-                result.push_str(&name);
-                if let Some(code) = code {
-                    if !code.is_empty() && !name.contains(&format!("[{code}]")) {
-                        result.push_str(&format!(" [{code}]"));
+                } else {
+                    let name: String = obj.get(PredefinedAtom::Name)?;
+                    let message: String = obj.get(PredefinedAtom::Message)?;
+                    result.push_str(&name);
+                    if !message.is_empty() {
+                        result.push_str(": ");
+                        result.push_str(&message);
+                    }
+                    if let Some(stack) = stack {
+                        for line in stack.lines().filter(|s| s.starts_with("    at ")) {
+                            result.push(NEWLINE);
+                            result.push_str(line);
+                        }
                     }
                 }
-                if !message.is_empty() {
-                    result.push_str(": ");
-                    result.push_str(&message);
-                }
-                if let Some(stack) = stack {
-                    for line in stack.lines().filter(|s| s.starts_with("    at ")) {
-                        result.push(NEWLINE);
-                        result.push_str(line);
-                    }
+                // Use the same descriptor, depth and circular-reference
+                // handling as ordinary objects for custom error fields.
+                if within_depth {
+                    write_object(result, obj, options, visited, depth, color_enabled, false)?;
                 }
                 return Ok(());
             }
@@ -1198,10 +1210,23 @@ fn format_checked<'js>(
                 }
                 if !is_object && obj.get::<_, usize>("length").ok() == Some(0) {
                     result.push_str("[]");
-                } else if is_object && class_name.is_none() && obj.keys::<String>().len() == 0 {
+                } else if !is_object {
+                    result.push_str("[Array]");
+                } else if obj.keys::<String>().len() == 0 {
+                    if let Some(name) = class_name {
+                        result.push_str(&name);
+                        result.push(' ');
+                    } else if obj.get_prototype().is_none() {
+                        result.push_str("[Object: null prototype] ");
+                    }
                     result.push_str("{}");
                 } else {
-                    result.push_str(if is_object { "[Object]" } else { "[Array]" });
+                    result.push('[');
+                    result.push_str(class_name.as_deref().unwrap_or("Object"));
+                    if obj.get_prototype().is_none() {
+                        result.push_str(": null prototype");
+                    }
+                    result.push(']');
                 }
                 if color_enabled {
                     Color::reset(result);
@@ -1335,6 +1360,7 @@ fn format_symbol_label(sym: &Symbol<'_>) -> String {
 }
 
 enum EntryKind<'js> {
+    Uninitialized,
     Data(Value<'js>),
     Accessor {
         tag: &'static str,
@@ -1387,15 +1413,46 @@ fn collect_object_entries<'js>(
             if !seen.insert(key.clone()) {
                 continue;
             }
-            let Some(desc) = options
+            let desc = match options
                 .get_own_property_desc_fn
-                .call::<_, Option<Object>>((current.clone(), key.clone()))?
-            else {
-                continue;
+                .call::<_, Option<Object>>((current.clone(), key.clone()))
+            {
+                Ok(Some(desc)) => desc,
+                Ok(None) => continue,
+                Err(e)
+                    if e.is_exception()
+                        && key.is_string()
+                        && lexe_utils::class::internal_tag_for_value(current.as_value())
+                            == "Module" =>
+                {
+                    // Namespace exports in the temporal dead zone have a key
+                    // but reading their descriptor throws until evaluation.
+                    let err = ctx.catch();
+                    if !err.as_object().is_some_and(|e| {
+                        e.get::<_, String>("name")
+                            .is_ok_and(|name| name == "ReferenceError")
+                    }) {
+                        return Err(ctx.throw(err));
+                    }
+                    let name = get_lossy_string(key)?;
+                    entries.push((name.clone(), name, EntryKind::Uninitialized));
+                    continue;
+                },
+                Err(e) => return Err(e),
             };
             let enumerable: bool = desc.get(PredefinedAtom::Enumerable)?;
             if !enumerable && !options.show_hidden {
-                continue;
+                // Error causes and AggregateError members are normally
+                // non-enumerable, but are part of the diagnostic.
+                if !obj.is_error()
+                    || level != 0
+                    || !matches!(
+                        key.as_string().and_then(|k| k.to_string().ok()).as_deref(),
+                        Some("cause" | "errors")
+                    )
+                {
+                    continue;
+                }
             }
             let (name, label) = if let Some(symbol) = key.as_symbol() {
                 let name = format_symbol_label(symbol);
@@ -1520,6 +1577,16 @@ fn format_entry_kind<'js>(
     depth: usize,
 ) -> Result<()> {
     match entry {
+        EntryKind::Uninitialized => {
+            if options.color {
+                Color::CYAN.push(out);
+            }
+            out.push_str("<uninitialized>");
+            if options.color {
+                Color::reset(out);
+            }
+            Ok(())
+        },
         EntryKind::Data(val) => format_raw_inner(out, val, options, visited, depth),
         EntryKind::Accessor { tag, evaluated } => match evaluated {
             None => {
@@ -1715,6 +1782,12 @@ fn write_object<'js>(
 
     if !is_array {
         let entries = collect_object_entries(obj.ctx(), obj, options)?;
+        if obj.is_error() {
+            if entries.is_empty() {
+                return Ok(());
+            }
+            result.push(SPACING);
+        }
         let mut rendered = Vec::with_capacity(entries.len());
         for (_sort_key, label, entry) in entries {
             let numeric_key = label.parse::<f64>().is_ok();

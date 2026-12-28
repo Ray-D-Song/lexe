@@ -258,6 +258,18 @@ pub(crate) fn clone_graph<'js>(
     Ok(result)
 }
 
+/// Only the engine can distinguish a wrapper from an ordinary object with
+/// that prototype. Reading its payload must not call valueOf or any getter.
+pub(crate) fn boxed_primitive<'js>(value: &Value<'js>) -> Option<Value<'js>> {
+    // SAFETY: the engine returns an owned duplicate or the undefined sentinel.
+    let raw = unsafe { qjs::JS_GetBoxedPrimitive(value.as_raw()) };
+    if unsafe { qjs::JS_IsUndefined(raw) } {
+        None
+    } else {
+        Some(unsafe { Value::from_raw(value.ctx().clone(), raw) })
+    }
+}
+
 impl<'js> CloneGraph<'_, 'js> {
     /// Allocate a shell before following any outgoing edges, including Map keys.
     fn copy(&mut self, value: Value<'js>) -> Result<Value<'js>> {
@@ -297,11 +309,18 @@ impl<'js> CloneGraph<'_, 'js> {
                     &format!("Symbol({text}) could not be cloned."),
                 ));
             },
-            Type::Function | Type::Constructor | Type::Promise => {
+            Type::Function | Type::Constructor => {
+                let text: String = self.primordials.function_to_string.call((This(value),))?;
                 return Err(throw_data_clone_error(
                     self.ctx,
-                    "The value could not be cloned.",
-                ))
+                    &format!("{text} could not be cloned."),
+                ));
+            },
+            Type::Promise => {
+                return Err(throw_data_clone_error(
+                    self.ctx,
+                    "#<Promise> could not be cloned.",
+                ));
             },
             Type::Object | Type::Array | Type::Exception => {},
             _ => return Ok(value),
@@ -329,32 +348,43 @@ impl<'js> CloneGraph<'_, 'js> {
         let ctx = self.ctx;
         let p = self.primordials;
         let raw = source.as_value().as_raw();
-        if unsafe { qjs::JS_IsWeakMap(raw) || qjs::JS_IsWeakSet(raw) } {
+        // SAFETY: a non-null name points to a static ASCII literal owned by
+        // QuickJS. Internal class checks cannot run JavaScript.
+        let name = unsafe { qjs::JS_UncloneableName(raw) };
+        if !name.is_null() {
+            let label = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
             return Err(throw_data_clone_error(
                 ctx,
-                "Weak collections cannot be cloned",
+                &format!("{label} could not be cloned."),
             ));
         }
-        if let Some(array) = source.as_array() {
+        if let Some(inner) = boxed_primitive(source.as_value()) {
+            return p.constructor_object.construct((inner,));
+        }
+        if source.is_array() {
             let target = Array::new(ctx.clone())?.into_object();
-            target.set("length", array.len())?;
+            target.set("length", source.get::<_, u32>("length")?)?;
             self.pending
                 .push(Pending::Properties(source.clone(), target.clone()));
             return Ok(target.into_value());
         }
-        if source.is_instance_of(&p.constructor_date) {
-            return p.constructor_date.construct((source.clone(),));
+        if unsafe { qjs::JS_IsDate(raw) } {
+            let time: f64 = p.function_date_get_time.call((This(source.clone()),))?;
+            return p.constructor_date.construct((time,));
         }
-        if source.is_instance_of(&p.constructor_regexp) {
-            return p.constructor_regexp.construct((source.clone(),));
+        if unsafe { qjs::JS_IsRegExp(raw) } {
+            let parts: Array = p.function_regexp_parts.call((source.clone(),))?;
+            return p
+                .constructor_regexp
+                .construct((parts.get::<Value>(0)?, parts.get::<Value>(1)?));
         }
-        if source.is_instance_of(&p.constructor_map) {
+        if unsafe { qjs::JS_IsMap(raw) } {
             let target: Object = p.constructor_map.construct(())?;
             self.pending
                 .push(Pending::Map(source.clone(), target.clone()));
             return Ok(target.into_value());
         }
-        if source.is_instance_of(&p.constructor_set) {
+        if unsafe { qjs::JS_IsSet(raw) } {
             let target: Object = p.constructor_set.construct(())?;
             self.pending
                 .push(Pending::Set(source.clone(), target.clone()));
@@ -450,8 +480,9 @@ impl<'js> CloneGraph<'_, 'js> {
                     }
                 },
                 Pending::Map(source, target) => {
-                    let entries: Array = p.function_array_from.call((source,))?;
-                    let set: Function = p.prototype_map.get("set")?;
+                    let iter: Value = p.function_map_entries.call((This(source),))?;
+                    let entries: Array = p.function_array_from.call((iter,))?;
+                    let set = &p.function_map_set;
                     for entry in entries.iter::<Array>() {
                         let entry = entry?;
                         let key = self.copy(entry.get(0)?)?;
@@ -460,8 +491,9 @@ impl<'js> CloneGraph<'_, 'js> {
                     }
                 },
                 Pending::Set(source, target) => {
-                    let entries: Array = p.function_array_from.call((source,))?;
-                    let add: Function = p.prototype_set.get("add")?;
+                    let iter: Value = p.function_set_values.call((This(source),))?;
+                    let entries: Array = p.function_array_from.call((iter,))?;
+                    let add = &p.function_set_add;
                     for entry in entries.iter::<Value>() {
                         let value = self.copy(entry?)?;
                         add.call::<_, ()>((This(target.clone()), value))?;

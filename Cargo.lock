@@ -2706,7 +2706,6 @@ dependencies = [
  "lexe_fetch",
  "lexe_ffi",
  "lexe_fs",
- "lexe_hooking",
  "lexe_http",
  "lexe_http2",
  "lexe_inspector",

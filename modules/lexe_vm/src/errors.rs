@@ -124,7 +124,16 @@ pub fn describe_received(val: &Value<'_>) -> String {
             Err(_) => "type string".to_string(),
         }
     } else if val.is_function() {
-        "type function".to_string()
+        let name = val
+            .as_object()
+            .and_then(|object| {
+                lexe_utils::object::own_property_value(object, rquickjs::atom::PredefinedAtom::Name)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|value| value.as_string()?.to_string().ok())
+            .unwrap_or_default();
+        format!("function {name}")
     } else if val.is_symbol() {
         val.as_symbol()
             .and_then(|symbol| symbol.description().ok())

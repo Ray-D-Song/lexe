@@ -10,11 +10,10 @@ use lexe_url::{file_path_from_url, url_class::URL};
 use lexe_utils::{bytes::ObjectBytes, object::ObjectExt};
 use rquickjs::{
     function::{Opt, Rest},
-    Class, Ctx, Exception, FromJs, Function, IntoJs, Result, Value,
+    Class, Ctx, Exception, IntoJs, Result, Value,
 };
-use tokio::fs as tokio_fs;
 
-use crate::errors::{create_fs_error, throw_fs_error, FsCallback};
+use crate::errors::{create_fs_error, FsCallback};
 
 const SYSCALL: &str = "realpath";
 
@@ -274,9 +273,66 @@ fn finish_canonicalize<const NATIVE: bool>(
     result.map(normalize_canonical_path)
 }
 
-async fn do_canonicalize_async<const NATIVE: bool>(path: &str) -> io::Result<String> {
+struct ResolutionError {
+    error: io::Error,
+    syscall: &'static str,
+    path: String,
+}
+
+fn prepare_path<const NATIVE: bool>(path: String) -> Result<String> {
+    if NATIVE {
+        Ok(path)
+    } else {
+        lexe_path::resolve_path([path])
+    }
+}
+
+// Keep a single canonicalization on the successful hot path. If it fails,
+// JS realpath reports the first missing component (lstat) or broken link
+// (stat). Native realpath and fs/promises report the original OS operation.
+fn resolve<const NATIVE: bool>(path: String) -> std::result::Result<String, ResolutionError> {
+    finish_canonicalize::<NATIVE>(&path, std::fs::canonicalize(&path)).map_err(|error| {
+        if !NATIVE && !lexe_utils::permissions::is_enabled() {
+            let mut prefix = PathBuf::new();
+            for part in std::path::Path::new(&path).components() {
+                prefix.push(part);
+                let failure = match std::fs::symlink_metadata(&prefix) {
+                    Err(e) => Some(("lstat", e)),
+                    Ok(meta) if meta.is_symlink() => {
+                        std::fs::metadata(&prefix).err().map(|e| ("stat", e))
+                    },
+                    _ => None,
+                };
+                if let Some((syscall, error)) = failure {
+                    return ResolutionError {
+                        error,
+                        syscall,
+                        path: prefix.to_string_lossy().into_owned(),
+                    };
+                }
+            }
+        }
+        ResolutionError {
+            error,
+            path,
+            syscall: if NATIVE { SYSCALL } else { "lstat" },
+        }
+    })
+}
+
+async fn do_canonicalize_async<const NATIVE: bool>(
+    path: String,
+) -> std::result::Result<String, ResolutionError> {
     let _event = crate::trace::request("realpath");
-    finish_canonicalize::<NATIVE>(path, tokio_fs::canonicalize(path).await)
+    tokio::task::spawn_blocking(move || resolve::<NATIVE>(path))
+        .await
+        .unwrap_or_else(|e| {
+            Err(ResolutionError {
+                error: io::Error::other(e),
+                syscall: SYSCALL,
+                path: String::new(),
+            })
+        })
 }
 
 /// `fs.realpathSync(path[, options])`
@@ -287,10 +343,16 @@ pub fn realpath_sync<'js, const NATIVE: bool>(
 ) -> Result<Value<'js>> {
     let _event = crate::trace::sync("fs.sync.realpath");
     let options = parse_options(&ctx, options.0)?;
-    let path = path_from_value(&ctx, path)?;
-    match finish_canonicalize::<NATIVE>(&path, std::fs::canonicalize(&path)) {
+    let path = prepare_path::<NATIVE>(path_from_value(&ctx, path)?)?;
+    match resolve::<NATIVE>(path) {
         Ok(resolved) => encode_realpath_result(&ctx, resolved, &options),
-        Err(err) => Err(throw_fs_error(&ctx, err, SYSCALL, &path)),
+        Err(err) => Err(crate::errors::sync_error(
+            &ctx,
+            err.error,
+            err.syscall,
+            &err.path,
+            "realpathSync",
+        )),
     }
 }
 
@@ -302,9 +364,15 @@ pub async fn realpath_promises<'js>(
 ) -> Result<Value<'js>> {
     let options = parse_options(&ctx, options.0)?;
     let path = path_from_value(&ctx, path)?;
-    match do_canonicalize_async::<true>(&path).await {
+    match do_canonicalize_async::<true>(path).await {
         Ok(resolved) => encode_realpath_result(&ctx, resolved, &options),
-        Err(err) => Err(throw_fs_error(&ctx, err, SYSCALL, &path)),
+        Err(err) => Err(crate::errors::promise_error(
+            &ctx,
+            err.error,
+            err.syscall,
+            &err.path,
+            "realpath",
+        )),
     }
 }
 
@@ -314,52 +382,36 @@ pub fn realpath<'js, const NATIVE: bool>(
     path: Value<'js>,
     args: Rest<Value<'js>>,
 ) -> Result<()> {
-    let mut args = args.0;
-    let (options_value, callback) = match args.len() {
-        0 => {
-            return Err(Exception::throw_type(
-                &ctx,
-                "The \"cb\" argument must be of type function",
-            ));
-        },
-        1 => {
-            let only = args.remove(0);
-            if only.as_function().is_some() {
-                (None, Function::from_js(&ctx, only)?)
-            } else {
-                return Err(Exception::throw_type(
-                    &ctx,
-                    "The \"cb\" argument must be of type function",
-                ));
-            }
-        },
-        _ => {
-            let options_or_cb = args.remove(0);
-            if options_or_cb.as_function().is_some() {
-                // Treat as callback even if extra trailing args exist.
-                (None, Function::from_js(&ctx, options_or_cb)?)
-            } else {
-                let callback = Function::from_js(&ctx, args.remove(0)).map_err(|_| {
-                    Exception::throw_type(&ctx, "The \"cb\" argument must be of type function")
-                })?;
-                (Some(options_or_cb), callback)
-            }
-        },
+    let mut args = args.0.into_iter();
+    let options = args.next();
+    let (options_value, callback) = if options.as_ref().is_some_and(Value::is_function) {
+        (None, options)
+    } else {
+        (options, args.next())
     };
+    let callback = callback
+        .as_ref()
+        .and_then(Value::as_function)
+        .cloned()
+        .ok_or_else(|| lexe_utils::error::invalid_arg(&ctx, "cb", "function", callback.as_ref()))?;
 
     // Validate options before spawning I/O so illegal encodings throw synchronously.
     let options = parse_options(&ctx, options_value)?;
-    let path = path_from_value(&ctx, path)?;
-
+    let path = prepare_path::<NATIVE>(path_from_value(&ctx, path)?)?;
     let callback = FsCallback::new(&ctx, callback)?;
     ctx.clone().spawn_exit_simple(async move {
-        match do_canonicalize_async::<NATIVE>(&path).await {
+        if !NATIVE {
+            if let Some(denied) = lexe_utils::permissions::read_denial(&ctx, &path)? {
+                return callback.finish(&ctx, Err(denied));
+            }
+        }
+        match do_canonicalize_async::<NATIVE>(path).await {
             Ok(resolved) => {
                 let result = encode_realpath_result(&ctx, resolved, &options)?;
                 callback.finish(&ctx, Ok(result))?;
             },
             Err(err) => {
-                let exception = create_fs_error(&ctx, err, SYSCALL, &path)?;
+                let exception = create_fs_error(&ctx, err.error, err.syscall, &err.path)?;
                 callback.finish(&ctx, Err(exception))?;
             },
         }

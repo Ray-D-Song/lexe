@@ -58,6 +58,42 @@ describe("node:cluster parity", () => {
   });
 
   if (process.platform !== "win32") {
+    it("allocates worker inspector ports without mutating shared execArgv", async () => {
+      const { spawnCapture } = await import("./test-utils");
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-cluster-debug-"));
+      try {
+        const script = path.join(dir, "worker.cjs");
+        fs.writeFileSync(script, `
+          const assert = require("node:assert/strict");
+          const cluster = require("node:cluster");
+          if (cluster.isWorker) {
+            assert.equal(require("node:inspector").url(), undefined);
+            process.send(process.debugPort, () => process.exit(0));
+          } else {
+            const execArgv = ["--inspect-port=0"];
+            cluster.setupPrimary({ execArgv });
+            function check(port) {
+              const worker = cluster.fork();
+              worker.once("message", p => assert.equal(p, port));
+              worker.once("exit", code => assert.equal(code, 0));
+              assert.ok(worker.process.spawnargs.includes("--inspect-port=" + port));
+            }
+            check(65535);
+            check(1024);
+            cluster.setupPrimary({ inspectPort: () => 9876 });
+            check(9876);
+            cluster.setupPrimary({ inspectPort: null });
+            assert.throws(() => cluster.fork(), { code: "ERR_SOCKET_BAD_PORT" });
+            assert.deepEqual(execArgv, ["--inspect-port=0"]);
+          }
+        `);
+        const child = await spawnCapture(process.execPath, ["--inspect-port=65534", script]);
+        expect(child).toEqual({ code: 0, stdout: "", stderr: "" });
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it("forks worker processes with IPC messaging, worker lifecycle events, and shared TCP port", async () => {
       const workerFile = path.join(
         os.tmpdir(),

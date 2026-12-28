@@ -205,17 +205,20 @@ it("decompressing with the wrong format raises", async () => {
   await expect(decompress(gzip, "deflate")).rejects.toThrow();
 });
 
-it("compressing non-byte input raises", async () => {
-  const source = new ReadableStream({
-    start(controller: any) {
-      controller.enqueue("a string, not bytes");
-      controller.close();
-    },
+it("compresses strings as UTF-8 and rejects non-BufferSource objects", async () => {
+  const string = "héllo 👋";
+  const gzip = new CompressionStream("gzip");
+  const result = drain(gzip.readable);
+  const writer = gzip.writable.getWriter();
+  await writer.write(string as any);
+  await writer.close();
+  expect(new TextDecoder().decode(await decompress(await result, "gzip"))).toBe(string);
+  const invalid = new ReadableStream({
+    start(controller: any) { controller.enqueue({}); controller.close(); },
   });
-  // The transform refuses a string and errors the stream, so reading rejects
-  // rather than hanging.
-  await expect(drain(source.pipeThrough(new CompressionStream("gzip")))).rejects.toThrow();
-}, 20000);
+  await expect(drain(invalid.pipeThrough(new CompressionStream("gzip"))))
+    .rejects.toMatchObject({ code: "ERR_INVALID_ARG_TYPE" });
+});
 
 // --- composition ---------------------------------------------------------
 

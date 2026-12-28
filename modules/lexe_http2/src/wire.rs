@@ -35,8 +35,20 @@ const ACK: u8 = 1;
 const END_HEADERS: u8 = 4;
 const END_STREAM: u8 = 1;
 
+// On a handed-off server socket h2 may parse several complete requests and
+// see EOF in one poll. Let the accept loop drain its queue before h2 tears
+// down the connection and discards those streams.
+#[derive(Default, Clone, Copy, PartialEq)]
+pub(super) enum PeerEnd {
+    #[default]
+    PassThrough,
+    Watching,
+    Pending,
+}
+
 #[derive(Default)]
 pub struct Link {
+    pub(super) peer_end: Cell<PeerEnd>,
     pub ready: Notify,
     pub events: RefCell<VecDeque<(&'static str, Vec<u8>)>>,
     pub settings: RefCell<VecDeque<Vec<u8>>>,
@@ -70,13 +82,26 @@ impl Link {
     }
 
     pub fn send_frame(&self, kind: u8, id: u32, payload: &[u8]) {
-        let mut queue = self.frames.borrow_mut();
         self.frame_count.set(self.frame_count.get() + 1);
-        queue.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
-        queue.extend_from_slice(&[kind, 0]);
-        queue.extend_from_slice(&id.to_be_bytes());
-        queue.extend_from_slice(payload);
+        Self::append_frame(&mut self.frames.borrow_mut(), kind, id, payload);
         self.ready.notify_one();
+    }
+
+    fn append_frame(out: &mut BytesMut, kind: u8, id: u32, payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+        out.extend_from_slice(&[kind, 0]);
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(payload);
+    }
+
+    // A session listener can reject a connection before h2 owns the socket.
+    // A server's first frame must still be SETTINGS, even on this path.
+    pub(super) fn reject_before_handoff(&self, settings: &[u8]) -> Option<Vec<u8>> {
+        let goaway = self.goaway.take()?;
+        let mut frames = BytesMut::with_capacity(2 * HEADER + settings.len() + goaway.len());
+        Self::append_frame(&mut frames, SETTINGS, 0, settings);
+        Self::append_frame(&mut frames, GOAWAY, 0, &goaway);
+        Some(frames.into())
     }
 
     fn event(&self, kind: &'static str, data: Vec<u8>) {
@@ -483,8 +508,18 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for SessionIo<T> {
         if let Poll::Ready(result) = io.poll_pending(cx) {
             result?;
         }
+        if io.link.peer_end.get() == PeerEnd::Pending {
+            return Poll::Pending;
+        }
         let start = buf.filled().len();
         ready!(Pin::new(&mut io.inner).poll_read(cx, buf))?;
+        if buf.filled().len() == start
+            && buf.remaining() > 0
+            && io.link.peer_end.get() == PeerEnd::Watching
+        {
+            io.link.peer_end.set(PeerEnd::Pending);
+            return Poll::Pending;
+        }
         io.link
             .bytes_received
             .set(io.link.bytes_received.get() + (buf.filled().len() - start) as u64);

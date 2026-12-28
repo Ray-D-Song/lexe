@@ -31,12 +31,12 @@ beforeAll((done) => {
     socket.on("data", (data) => {
       requestData += data.toString();
 
-      // These raw redirect handlers serve one request per socket. Tell the
-      // HTTP/1.1 pool before it can send another request ahead of the FIN.
+      // A redirect and FIN can arrive together without Connection: close.
+      // The next hop must not reuse this socket or replay a failed POST.
       if (requestData.includes(" /jump/")) {
-        socket.end("HTTP/1.1 302 Found\r\nLocation: ../next\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        socket.end("HTTP/1.1 302 Found\r\nLocation: ../next\r\nContent-Length: 0\r\n\r\n");
       } else if (requestData.includes(" /next ")) {
-        socket.end("HTTP/1.1 307 Temporary Redirect\r\nLocation: /target\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        socket.end("HTTP/1.1 307 Temporary Redirect\r\nLocation: /target\r\nContent-Length: 0\r\n\r\n");
       } else if (requestData.includes(" /target ")) {
         const method = requestData.split(" ")[0];
         const bodyHeaders = requestData.match(/^content-(?:length|type):/gim) ?? [];
@@ -137,6 +137,28 @@ describe("fetch", () => {
     expect(followed.headers.getSetCookie()).toEqual(["a=1", "b=2"]);
     const preserved = await fetch(`${url}/next`, post);
     expect(await preserved.text()).toBe("POST content-length: content-type:");
+  });
+
+  it("does not retry a POST after its body reached a peer that dropped the response", async () => {
+    let received = 0;
+    const peer = net.createServer(socket => {
+      let request = "";
+      socket.on("data", chunk => {
+        request += chunk;
+        if (request.endsWith("\r\n\r\nonce")) {
+          received++;
+          socket.destroy();
+        }
+      });
+    });
+    await new Promise<void>(resolve => peer.listen(0, "127.0.0.1", resolve));
+    try {
+      const port = (peer.address() as { port: number }).port;
+      await expect(fetch(`http://127.0.0.1:${port}/`, { method: "POST", body: "once" })).rejects.toThrow(TypeError);
+      expect(received).toBe(1);
+    } finally {
+      peer.close();
+    }
   });
 
   it("aborts both a pending body read and a whole-body read after headers", async () => {

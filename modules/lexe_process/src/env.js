@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-(function (getFn, setFn, hasFn, delFn, keysFn, log, savedStack) {
+(function (getFn, setFn, hasFn, delFn, keysFn, { log, savedStack, pendingDeprecation }) {
+  function assign(key, value) {
+    if (pendingDeprecation && typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") {
+      pendingDeprecation = false;
+      process.emitWarning("Assigning any value other than a string, number, or boolean to a " +
+        "process.env property is deprecated. Please make sure to convert the value " +
+        "to a string before setting process.env with it.", "DeprecationWarning", "DEP0104");
+    }
+    setFn(key, `${value}`);
+  }
   const { getOwnPropertyDescriptor, defineProperty } = Reflect;
   const { hasOwn } = Object;
   const NativeError = Error;
@@ -30,7 +39,7 @@
     set(_t, p, v) {
       if (typeof p === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
       if (log) trace("set", p);
-      setFn(p, `${v}`);
+      assign(p, v);
       return true;
     },
     has(t, p) {
@@ -65,7 +74,7 @@
         });
       }
       if (log) trace("set", p);
-      setFn(p, `${desc.value}`);
+      assign(p, desc.value);
       return true;
     },
   });

@@ -75,16 +75,21 @@ impl Encoder {
         if let Some(found) = ENCODING_MAP.get(lower.as_str()) {
             return Ok(found.clone());
         }
-        if let Some(enc) = encoding_rs::Encoding::for_label(encoding.as_bytes()) {
-            return Ok(match enc {
-                e if e == encoding_rs::UTF_8 => Self::Utf8,
-                e if e == encoding_rs::UTF_16LE => Self::Utf16le,
-                e if e == encoding_rs::UTF_16BE => Self::Utf16be,
-                e if e == encoding_rs::WINDOWS_1252 => Self::Windows1252,
-                other => Self::Whatwg(other),
-            });
-        }
-        Err(["The \"", encoding, "\" encoding is not supported"].concat())
+        Self::from_label(encoding)
+            .ok_or_else(|| ["The \"", encoding, "\" encoding is not supported"].concat())
+    }
+
+    /// Look up a WHATWG label without accepting Node Buffer aliases such as
+    /// "ucs2" or "utf16le". Web decoders must reject replacement labels.
+    pub fn from_label(label: &str) -> Option<Self> {
+        let encoding = encoding_rs::Encoding::for_label(label.as_bytes())?;
+        Some(match encoding {
+            e if e == encoding_rs::UTF_8 => Self::Utf8,
+            e if e == encoding_rs::UTF_16LE => Self::Utf16le,
+            e if e == encoding_rs::UTF_16BE => Self::Utf16be,
+            e if e == encoding_rs::WINDOWS_1252 => Self::Windows1252,
+            other => Self::Whatwg(other),
+        })
     }
 
     pub fn encode_to_string(&self, bytes: &[u8], lossy: bool) -> Result<String, String> {

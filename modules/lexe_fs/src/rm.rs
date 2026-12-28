@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::errors::throw_fs_error;
 use lexe_utils::{error::invalid_arg, result::ResultExt};
-use rquickjs::{function::Opt, Ctx, Exception, Promise, Result, Value};
+use rquickjs::{function::Opt, Ctx, Exception, Object, Promise, Result, Value};
 use std::{io, time::Duration};
 use tokio::fs;
 
@@ -32,6 +32,8 @@ pub fn unlink_sync<'js>(ctx: Ctx<'js>, path: Value<'js>) -> Result<()> {
 #[derive(rquickjs::JsLifetime)]
 struct WarnedRecursive;
 
+type RemovalResult = std::result::Result<(), (&'static str, io::Error)>;
+
 struct Removal {
     path: String,
     dir_only: bool,
@@ -42,13 +44,12 @@ struct Removal {
 }
 
 impl Removal {
-    fn prepare<'js>(
+    fn parse<'js>(
         ctx: &Ctx<'js>,
-        path: Value<'js>,
+        path: String,
         options: Opt<Value<'js>>,
         dir_only: bool,
     ) -> Result<Self> {
-        let path = crate::realpath::validated_path(ctx, path)?;
         let mut op = Self {
             path,
             dir_only,
@@ -92,6 +93,28 @@ impl Removal {
                 }
             }
         }
+        Ok(op)
+    }
+
+    fn options<'js>(&self, ctx: &Ctx<'js>) -> Result<Object<'js>> {
+        let options = Object::new(ctx.clone())?;
+        options.set("retryDelay", self.retry_delay)?;
+        options.set("maxRetries", self.max_retries)?;
+        options.set("recursive", self.recursive)?;
+        if !self.dir_only {
+            options.set("force", self.force)?;
+        }
+        Ok(options)
+    }
+
+    fn prepare<'js>(
+        ctx: &Ctx<'js>,
+        path: Value<'js>,
+        options: Opt<Value<'js>>,
+        dir_only: bool,
+    ) -> Result<Self> {
+        let path = crate::realpath::validated_path(ctx, path)?;
+        let op = Self::parse(ctx, path, options, dir_only)?;
         if dir_only && op.recursive && ctx.userdata::<WarnedRecursive>().is_none() {
             let _ = ctx.store_userdata(WarnedRecursive);
             let process: rquickjs::Object = ctx.globals().get("process")?;
@@ -102,29 +125,30 @@ impl Removal {
         Ok(op)
     }
 
-    fn attempt(&self) -> io::Result<()> {
-        let meta = std::fs::symlink_metadata(&self.path)?;
+    fn attempt(&self) -> RemovalResult {
+        let stat = if self.dir_only { "rmdir" } else { "lstat" };
+        let meta = std::fs::symlink_metadata(&self.path).map_err(|e| (stat, e))?;
         if !meta.is_dir() {
             if self.dir_only {
-                return std::fs::remove_dir(&self.path);
+                return std::fs::remove_dir(&self.path).map_err(|e| ("rmdir", e));
             }
-            return std::fs::remove_file(&self.path);
+            return std::fs::remove_file(&self.path).map_err(|e| ("unlink", e));
         }
         if self.recursive {
-            std::fs::remove_dir_all(&self.path)
+            std::fs::remove_dir_all(&self.path).map_err(|e| ("rmdir", e))
         } else if self.dir_only {
-            std::fs::remove_dir(&self.path)
+            std::fs::remove_dir(&self.path).map_err(|e| ("rmdir", e))
         } else {
-            Err(io::ErrorKind::IsADirectory.into())
+            Err(("rm", io::ErrorKind::IsADirectory.into()))
         }
     }
 
-    fn run(&self) -> io::Result<()> {
+    fn run(&self) -> RemovalResult {
         let mut retries = 0u32;
         loop {
             match self.attempt() {
-                Err(e) if self.force && e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(e)
+                Err((_, e)) if self.force && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err((_, e))
                     if self.recursive
                         && retries < self.max_retries
                         && matches!(
@@ -142,9 +166,9 @@ impl Removal {
         }
     }
 
-    fn result(&self, ctx: &Ctx<'_>, result: io::Result<()>) -> Result<()> {
+    fn result(&self, ctx: &Ctx<'_>, result: RemovalResult) -> Result<()> {
         match result {
-            Err(e) if !self.dir_only && e.kind() == io::ErrorKind::IsADirectory => {
+            Err(("rm", e)) if e.kind() == io::ErrorKind::IsADirectory => {
                 let err = Exception::from_message(
                     ctx.clone(),
                     &format!(
@@ -155,18 +179,21 @@ impl Removal {
                 let obj = err.as_object();
                 obj.set("name", "SystemError")?;
                 obj.set("code", "ERR_FS_EISDIR")?;
-                obj.set("syscall", "rm")?;
-                obj.set("path", self.path.as_str())?;
+                // Node's SystemError wraps the positive OS errno in .info,
+                // unlike a direct negative libuv error from a failed syscall.
+                let info = Object::new(ctx.clone())?;
+                info.set("code", "EISDIR")?;
+                info.set("message", "is a directory")?;
+                for target in [obj, &info] {
+                    target.set("syscall", "rm")?;
+                    target.set("path", self.path.as_str())?;
+                    #[cfg(any(unix, windows))]
+                    target.set("errno", libc::EISDIR)?;
+                }
+                obj.set("info", info)?;
                 Err(err.throw())
             },
-            other => other.map_err(|e| {
-                throw_fs_error(
-                    ctx,
-                    e,
-                    if self.dir_only { "rmdir" } else { "rm" },
-                    &self.path,
-                )
-            }),
+            other => other.map_err(|(syscall, e)| throw_fs_error(ctx, e, syscall, &self.path)),
         }
     }
 
@@ -180,6 +207,39 @@ impl Removal {
         .or_throw(&ctx)?;
         op.result(&ctx, result)
     }
+}
+
+pub(crate) fn validate_rmdir_options<'js>(
+    ctx: Ctx<'js>,
+    options: Opt<Value<'js>>,
+) -> Result<Object<'js>> {
+    Removal::parse(&ctx, String::new(), options, true)?.options(&ctx)
+}
+
+pub(crate) fn validate_rm_options_sync<'js>(
+    ctx: Ctx<'js>,
+    path: Value<'js>,
+    options: Opt<Value<'js>>,
+    expect_dir: Opt<bool>,
+) -> Result<Value<'js>> {
+    let path = crate::realpath::validated_path(&ctx, path)?;
+    let op = Removal::parse(&ctx, path, options, false)?;
+    let expect_dir = expect_dir.0.unwrap_or(false);
+    if !op.force || expect_dir || !op.recursive {
+        lexe_utils::permissions::ensure_fs_read(&ctx, &op.path)?;
+        let is_dir = match std::fs::symlink_metadata(&op.path) {
+            Ok(meta) => meta.is_dir(),
+            Err(e) if op.force && e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(throw_fs_error(&ctx, e, "lstat", &op.path)),
+        };
+        if expect_dir && !is_dir {
+            return Ok(Value::new_bool(ctx, false));
+        }
+        if is_dir && !op.recursive {
+            op.result(&ctx, Err(("rm", io::ErrorKind::IsADirectory.into())))?;
+        }
+    }
+    Ok(op.options(&ctx)?.into_value())
 }
 
 pub fn remove_sync<'js, const DIR: bool>(

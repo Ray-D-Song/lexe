@@ -129,7 +129,7 @@ describe("async fd family", () => {
   });
 
   it("futimes on a bad descriptor is EBADF", async () => {
-    await expectBadFd("futimes", (cb) => F.futimes(999999, 1, 1, cb));
+    await expectBadFd("futime", (cb) => F.futimes(999999, 1, 1, cb));
   });
 
   it("readv fills each buffer from the shared cursor", async () => {

@@ -1,6 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-import { createRegExpScope } from "lexe:qjs";
+import { createRegExpScope, failedModuleFilename } from "lexe:qjs";
 import fs from "node:fs";
 import { create as createDomain } from "node:domain";
 import path from "node:path";
@@ -14,11 +14,19 @@ import vm from "node:vm";
 let builtinModules: string[] = Module.builtinModules.filter(
   (m: string) => !m.startsWith("node:") && !m.startsWith("_")
 );
-const builtins = {
-  configurable: true,
-  get: () => builtinModules,
-  set(value: string[]) { builtinModules = value; },
-};
+const pendingDeprecation = process.execArgv.includes("--pending-deprecation") ||
+  process.env.NODE_PENDING_DEPRECATION === "1" || /(?:^|\s)--pending-deprecation(?:\s|$)/.test(process.env.NODE_OPTIONS ?? "");
+function deprecatedAlias(get: () => any, set: (value: any) => void, message: string, code: string) {
+  return {
+    configurable: true,
+    get: pendingDeprecation ? util.deprecate(get, message, code) : get,
+    set: pendingDeprecation ? util.deprecate(set, message, code) : set,
+  };
+}
+function builtins(name: string, code: string) {
+  return deprecatedAlias(() => builtinModules, value => { builtinModules = value; },
+    `repl.${name} is deprecated. Check module.builtinModules instead`, code);
+}
 
 export const REPL_MODE_SLOPPY = Symbol("repl-sloppy");
 export const REPL_MODE_STRICT = Symbol("repl-strict");
@@ -198,6 +206,29 @@ function syntaxContext(error: any, source: string) {
   return line + "\n" + line.slice(0, column).replace(/[^\t]/g, " ") + "^\n\n";
 }
 
+// A required file can fail before its cache entry is committed. Only read
+// the filename associated with this exception by the loader. User-supplied
+// Error.stack text alone is never a reason to open a file.
+function moduleSyntaxContext(error: Error, stack: string) {
+  const file = failedModuleFilename(error);
+  if (!file) return "";
+  const frame = stack.trimStart().split("\n", 1)[0];
+  if (!frame.startsWith("at " + file + ":")) return "";
+  const location = /:(\d+):(\d+)$/.exec(frame);
+  if (!location) return "";
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size > 4 * 1024 * 1024) return "";
+    const line = fs.readFileSync(file, "utf8").split(/\r\n?|\n/)[Number(location[1]) - 1];
+    if (!line || line.length > 1024) return "";
+    const column = Math.max(0, Number(location[2]) - 1);
+    return file + ":" + location[1] + "\n" + line + "\n" +
+      line.slice(0, column).replace(/[^\t]/g, " ") + "^\n\n";
+  } catch {
+    return "";
+  }
+}
+
 // Keep the inner script frames, but don't expose the REPL's own evaluation
 // and stream dispatch. Pass real CallSites to an application formatter.
 function prepareReplStack(error: Error, frames: any[]): string {
@@ -358,6 +389,11 @@ export function REPLServer(
     opts = {};
   }
 
+  if (opts.breakEvalOnSigint && opts.eval) {
+    throw Object.assign(new TypeError('Cannot specify both "breakEvalOnSigint" and "eval" for REPL'), {
+      code: "ERR_INVALID_REPL_EVAL_CONFIG",
+    });
+  }
   const input = opts.input ?? opts.stream?.stdin ?? opts.stream ?? process.stdin;
   const output = opts.output ?? opts.stream?.stdout ?? opts.stream ?? process.stdout;
   const initialPrompt = opts.prompt ?? "> ";
@@ -490,8 +526,11 @@ export function REPLServer(
     };
   }
 
-  this.inputStream = input;
-  this.outputStream = output;
+  const streamMessage = "repl.inputStream and repl.outputStream are deprecated. Use repl.input and repl.output instead";
+  Object.defineProperties(this, {
+    inputStream: deprecatedAlias(() => this.input, value => { this.input = value; }, streamMessage, "DEP0141"),
+    outputStream: deprecatedAlias(() => this.output, value => { this.output = value; }, streamMessage, "DEP0141"),
+  });
   this.context = this.createContext();
   this._defineDefaultCommands();
 
@@ -510,7 +549,7 @@ export function REPLServer(
       const paths = [...(error.requireStack?.slice(0, -1) ?? []), "<repl>"];
       const trace = Object.getOwnPropertyDescriptor(error, "stack")?.value;
       const frames = typeof trace === "string"
-        ? trace.split("\n").filter((s) => s.startsWith("    at ") && !s.includes("<eval> (REPL")) : [];
+        ? trace.split("\n").filter((s) => s.startsWith("    at ") && !/^    at (?:<eval> \()?REPL\d+:/.test(s)) : [];
       this._writeOutput(`Uncaught Error: ${message}\nRequire stack:\n- ${paths.join("\n- ")}\n` +
         (frames.length ? frames.join("\n") + " {\n" : "{\n") +
         `  code: 'MODULE_NOT_FOUND',\n  requireStack: ${util.inspect(paths)}\n}\n`);
@@ -521,8 +560,14 @@ export function REPLServer(
       if (source) this._writeOutput(syntaxContext(error, source));
       const title = String(error);
       const stack = Object.getOwnPropertyDescriptor(error, "stack")?.value;
+      if (!source && error.name === "SyntaxError" && typeof stack === "string") {
+        const context = moduleSyntaxContext(error, stack);
+        if (context) this._writeOutput(context);
+      }
       let message = !source && typeof stack === "string" && stack.startsWith(title) ? stack : title;
-      const boundary = /\n    at <eval> \(REPL\d+:/.exec(message);
+      // The context formatter already removed the outer eval frame. An
+      // anonymous user function still has a bare REPL location.
+      const boundary = /\n    at (?:<eval> \(REPL\d+:|REPL\d+:\d+:\d+(?=\n    at runIn(?:This)?Context\b))/.exec(message);
       if (boundary) message = message.slice(0, boundary.index);
       const keys = Object.keys(error).filter((k) => k !== "domainThrown" && k !== "domainEmitter");
       let detail = "";
@@ -1099,7 +1144,11 @@ REPLServer.prototype.defineCommand = function defineCommand(keyword: string, cmd
 };
 
 export function start(options?: string | ReplOptions, ...args: any[]) {
-  return new (REPLServer as any)(options, ...args);
+  const server = new (REPLServer as any)(options, ...args);
+  if (typeof options === "object" && (options as any)?.[Symbol.for("lexe.repl.standalone")]) {
+    (repl as any).repl = server;
+  }
+  return server;
 }
 
 const repl = {
@@ -1110,5 +1159,8 @@ const repl = {
   REPL_MODE_STRICT,
   Recoverable,
 };
-Object.defineProperties(repl, { builtinModules: builtins, _builtinLibs: builtins });
+Object.defineProperties(repl, {
+  builtinModules: builtins("builtinModules", "DEP0191"),
+  _builtinLibs: builtins("_builtinLibs", "DEP0142"),
+});
 export default repl;

@@ -23,8 +23,8 @@ use lexe_utils::{
 use rquickjs::{
     class::{Trace, Tracer},
     prelude::{OnceFn, Opt, Rest, This},
-    CatchResultExt, Class, Ctx, Exception, FromJs, Function, IntoJs, JsLifetime, Object, Result,
-    Value,
+    CatchResultExt, Class, Coerced, Ctx, Exception, FromJs, Function, IntoJs, JsLifetime, Object,
+    Result, Value,
 };
 use tokio::{
     net::UdpSocket,
@@ -33,11 +33,11 @@ use tokio::{
 use tracing::trace;
 
 use crate::sockopts::{
-    address_error, configure_and_bind_socket, disconnect_udp_socket, resolve_socket_addr,
-    sock_get_recv_buffer_size, sock_get_send_buffer_size, sock_membership, sock_set_broadcast,
-    sock_set_multicast_interface, sock_set_multicast_loopback, sock_set_multicast_ttl,
-    sock_set_recv_buffer_size, sock_set_send_buffer_size, sock_set_ttl, sock_source_membership,
-    throw_coded, SocketBindOptions,
+    address_error, apply_buffer_size, configure_and_bind_socket, disconnect_udp_socket,
+    resolve_socket_addr, sock_get_recv_buffer_size, sock_get_send_buffer_size, sock_membership,
+    sock_set_broadcast, sock_set_multicast_interface, sock_set_multicast_loopback,
+    sock_set_multicast_ttl, sock_set_recv_buffer_size, sock_set_send_buffer_size, sock_set_ttl,
+    sock_source_membership, throw_coded, SocketBindOptions,
 };
 
 const CONNECT_DISCONNECTED: u8 = 0;
@@ -418,23 +418,32 @@ impl<'js> Socket<'js> {
             bind_options.reuse_addr = obj.get_optional::<_, bool>("reuseAddr")?.unwrap_or(false);
             bind_options.reuse_port = obj.get_optional::<_, bool>("reusePort")?.unwrap_or(false);
             bind_options.ipv6_only = obj.get_optional::<_, bool>("ipv6Only")?.unwrap_or(false);
-            let buffer_size = |key: &str| -> Result<Option<usize>> {
+            let buffer_size = |key: &str| -> Result<Option<u32>> {
                 let value: Value = obj.get(key)?;
-                if value.is_undefined() {
+                // createSocket ignores falsy options. The setters validate every argument.
+                if !Coerced::<bool>::from_js(&ctx, value.clone())?.0 {
                     return Ok(None);
                 }
                 let size = value.as_number().ok_or_else(|| {
-                    lexe_utils::error::invalid_arg(&ctx, key, "number", Some(&value))
-                })?;
-                if size.fract() != 0.0 || !(0.0..=u32::MAX as f64).contains(&size) {
-                    return Err(throw_coded(
+                    lexe_utils::error::invalid_arg(
                         &ctx,
-                        "RangeError",
-                        "ERR_SOCKET_BAD_BUFFER_SIZE",
-                        format!("{key} should be a positive integer"),
-                    ));
-                }
-                Ok(Some(size as usize))
+                        &format!("options.{key}"),
+                        "number",
+                        Some(&value),
+                    )
+                })?;
+                let range = if size.fract() != 0.0 {
+                    "an integer"
+                } else if !(0.0..=u32::MAX as f64).contains(&size) {
+                    ">= 0 && <= 4294967295"
+                } else {
+                    return Ok(Some(size as u32));
+                };
+                let received = Coerced::<String>::from_js(&ctx, value)?.0;
+                Err(lexe_utils::error::out_of_range(
+                    &ctx,
+                    &format!("The value of \"options.{key}\" is out of range. It must be {range}. Received {received}"),
+                ))
             };
             bind_options.recv_buffer_size = buffer_size("recvBufferSize")?;
             bind_options.send_buffer_size = buffer_size("sendBufferSize")?;
@@ -584,6 +593,7 @@ impl<'js> Socket<'js> {
 
         let socket_class2 = socket_class.clone();
         ctx.clone().spawn_exit(async move {
+            let mut listening_result = Ok(());
             let bind_result = async {
                 let resolved_bind = match lookup_address(&ctx, pending, &bind_host, bind_port, is_ipv6).await {
                     Ok(addr) => addr,
@@ -637,7 +647,18 @@ impl<'js> Socket<'js> {
 
                 ready_latch.decrement();
                 trace!("UDP socket bound to {}", local_addr);
-                Self::emit_str(socket_class.clone(), &ctx, "listening", vec![], false)?;
+                // Buffer options run after binding (including inherited handles). A failure
+                // here leaves the socket bound and propagates outside the bind error event.
+                listening_result = (|| {
+                    if let Some(size) = bind_options.recv_buffer_size {
+                        apply_buffer_size(Some(&socket_arc), &ctx, size, true)?;
+                    }
+                    if let Some(size) = bind_options.send_buffer_size {
+                        apply_buffer_size(Some(&socket_arc), &ctx, size, false)?;
+                    }
+                    Self::emit_str(socket_class.clone(), &ctx, "listening", vec![], false)?;
+                    Ok(())
+                })();
 
                 if Self::receiving(socket_class.clone()) {
                     let recv_socket = socket_arc.clone();
@@ -722,7 +743,7 @@ impl<'js> Socket<'js> {
             } else {
                 bind_result.emit_error("bind", &ctx, socket_class2)?;
             }
-            Ok(())
+            listening_result
         })?;
 
         Ok(())
@@ -1401,9 +1422,9 @@ impl<'js> Socket<'js> {
     pub fn set_recv_buffer_size(
         this: This<Class<'js, Self>>,
         ctx: Ctx<'js>,
-        size: i64,
+        size: Opt<Value<'js>>,
     ) -> Result<()> {
-        sock_set_recv_buffer_size(this.borrow().socket.as_deref(), &ctx, size)
+        sock_set_recv_buffer_size(this.borrow().socket.as_deref(), &ctx, size.0)
     }
 
     pub fn get_send_buffer_size(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> Result<usize> {
@@ -1413,9 +1434,9 @@ impl<'js> Socket<'js> {
     pub fn set_send_buffer_size(
         this: This<Class<'js, Self>>,
         ctx: Ctx<'js>,
-        size: i64,
+        size: Opt<Value<'js>>,
     ) -> Result<()> {
-        sock_set_send_buffer_size(this.borrow().socket.as_deref(), &ctx, size)
+        sock_set_send_buffer_size(this.borrow().socket.as_deref(), &ctx, size.0)
     }
 
     pub fn get_send_queue_size(this: This<Class<'js, Self>>) -> usize {

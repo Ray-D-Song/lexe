@@ -172,6 +172,7 @@ pub struct RequireState<'js> {
     #[cfg(feature = "process")]
     pub(super) warned_typescript: [bool; 2],
     pub(super) warned_typeless: HashSet<Box<str>>,
+    pub(crate) warned_trailing_maps: HashSet<(Box<str>, Box<str>)>,
 }
 
 unsafe impl<'js> JsLifetime<'js> for RequireState<'js> {

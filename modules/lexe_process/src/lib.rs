@@ -229,6 +229,19 @@ fn queue_tick<'js>(ctx: Ctx<'js>, cb: Function<'js>) -> Result<()> {
     lexe_utils::ctx::enqueue_host_job(ctx, cb, false)
 }
 
+/// Private lookup installed by the module loader. A forged stack alone
+/// must never authorize reading source from a file.
+#[derive(rquickjs::JsLifetime)]
+pub struct FailedModuleLookup<'js>(pub Function<'js>);
+
+pub fn failed_module<'js>(ctx: Ctx<'js>, error: Value<'js>) -> Result<Option<String>> {
+    let lookup = ctx.userdata::<FailedModuleLookup>().map(|f| f.0.clone());
+    match lookup {
+        Some(f) => f.call((error,)),
+        None => Ok(None),
+    }
+}
+
 fn saved_error_stack(error: Value<'_>) -> Value<'_> {
     // SAFETY: QuickJS returns an owned string or undefined in the same runtime.
     unsafe {
@@ -335,6 +348,7 @@ fn chdir(ctx: Ctx<'_>, path: Opt<Value<'_>>) -> Result<()> {
     };
     let path = value.to_string()?;
 
+    lexe_utils::permissions::ensure_fs_read(&ctx, &path)?;
     match env::set_current_dir(&path) {
         Ok(()) => {
             CWD_GENERATION.fetch_add(1, Ordering::Release);
@@ -404,6 +418,7 @@ pub(crate) fn emit_exit<'js>(ctx: &Ctx<'js>, process: &Object<'js>, code: i32) -
     if process.get::<_, Option<bool>>("_exiting")?.unwrap_or(false) {
         return Ok(());
     }
+    let _span = lexe_utils::trace_events::environment("AtExit");
     process.set("_exiting", true)?;
     let emit: Function = process.get("emit")?;
     let mut args = Args::new(ctx.clone(), 2);
@@ -536,6 +551,32 @@ fn change_timezone(ctx: &Ctx<'_>, value: Option<&str>) {
     }
 }
 
+/// Install into each realm before preloads, including vm contexts.
+pub fn configure_proto(ctx: &Ctx<'_>) -> Result<()> {
+    match exec_option("--disable-proto").as_deref() {
+        Some("delete") => ctx.eval("delete Object.prototype.__proto__"),
+        Some("throw") => ctx.eval(r#"(() => {
+            const ErrorCtor = Error;
+            const denied = function() {
+                const error = new ErrorCtor("Accessing Object.prototype.__proto__ has been disallowed with --disable-proto=throw");
+                error.code = "ERR_PROTO_ACCESS";
+                throw error;
+            };
+            Object.defineProperty(Object.prototype, "__proto__", { get: denied, set: denied, configurable: true });
+        })()"#),
+        _ => Ok(()),
+    }
+}
+
+pub fn pending_deprecation(ctx: &Ctx<'_>) -> bool {
+    has_exec_flag("--pending-deprecation")
+        || lexe_utils::env_store::current_env_map(ctx)
+            .read()
+            .unwrap()
+            .get("NODE_PENDING_DEPRECATION")
+            .is_some_and(|v| v == "1")
+}
+
 fn build_env_proxy<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let h_get = env_store_handle(ctx);
     let h_set = env_store_handle(ctx);
@@ -626,7 +667,11 @@ fn build_env_proxy<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     } else {
         None
     };
-    factory.call((env_get, env_set, env_has, env_del, env_keys, log, stack))
+    let settings = Object::new(ctx.clone())?;
+    settings.set("log", log)?;
+    settings.set("savedStack", stack)?;
+    settings.set("pendingDeprecation", pending_deprecation(ctx))?;
+    factory.call((env_get, env_set, env_has, env_del, env_keys, settings))
 }
 
 #[cfg(unix)]
@@ -928,10 +973,12 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         process.set("permission", perm_val)?;
     }
 
-    let write_report_fn =
-        Function::new(ctx.clone(), |ctx: Ctx<'_>, path: String, json: String| {
-            stats::write_report_file(&ctx, &path, &json)
-        })?;
+    let write_report_fn = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'_>, path: String, json: String, resource: String| {
+            stats::write_report_file(&ctx, &path, &json, &resource)
+        },
+    )?;
     let iso_start = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as f64 * 1000.0)
@@ -1178,7 +1225,10 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         }),
         set_id,
         rquickjs::function::Flat((Func::from(open_stdio), Func::from(lexe_tty::isatty))),
-        Func::from(stats::build_allowed_env_flags),
+        rquickjs::function::Flat((
+            Func::from(stats::build_allowed_env_flags),
+            pending_deprecation(ctx),
+        )),
     ))?;
 
     let handles: Function = ctx.eval(include_str!("active_handles.js"))?;
@@ -1204,7 +1254,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
         Func::from(fatal_exit),
         Func::from(saved_error_stack),
         Func::from(take_throw_trace),
-        rquickjs::function::Flat((trace_uncaught, command)),
+        rquickjs::function::Flat((trace_uncaught, command, Func::from(failed_module))),
     ))?;
     unsafe {
         rquickjs::qjs::JS_SetDefaultPrepareStackTrace(ctx.as_raw().as_ptr(), prepare.as_raw())
@@ -1456,7 +1506,7 @@ const PROCESS_EXTRAS_JS: &str = r#"(function () {
         data.header.trigger = "WriteReport";
         data.header.filename = fullPath;
         const json = report.compact ? JSON.stringify(data) : JSON.stringify(data, null, 2);
-        writeReportHost(fullPath, json);
+        writeReportHost(fullPath, json, targetName || report.filename || baseDir);
         return fullPath;
       },
     };

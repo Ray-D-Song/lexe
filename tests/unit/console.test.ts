@@ -3,6 +3,24 @@ import legacyImport from "console";
 
 import * as timers from "node:timers";
 import util from "node:util";
+import { spawnCapture } from "./test-utils";
+
+it("keeps CI pipes plain and honors FORCE_COLOR even for redirected output", async () => {
+  const result = await spawnCapture(process.execPath, ["-e", `
+    const { styleText } = require("node:util");
+    process.env.CI = process.env.GITHUB_ACTIONS = "true";
+    delete process.env.NO_COLOR;
+    delete process.env.NODE_DISABLE_COLORS;
+    delete process.env.FORCE_COLOR;
+    console.log(0, false, styleText("red", "ok"));
+    process.env.FORCE_COLOR = "1";
+    console.log(1);
+    process.env.FORCE_COLOR = "0";
+    console.log(null);
+  `]);
+  expect(result.code).toBe(0);
+  expect(result.stdout).toBe("0 false ok\n\u001b[33m1\u001b[39m\nnull\n");
+});
 
 it("node:console should be the same as console", () => {
   expect(defaultImport).toStrictEqual(legacyImport);

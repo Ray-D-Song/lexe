@@ -7,7 +7,7 @@ use lexe_abort::AbortSignal;
 use lexe_buffer::{Blob, File};
 use lexe_context::CtxExtension;
 use lexe_encoding::bytes_from_b64;
-use lexe_http::{Agent, HyperBodyError, HyperClient, FETCH_HTTP_CLIENT};
+use lexe_http::{fetch_request, Agent, HyperBodyError, HyperClient, FETCH_HTTP_CLIENT};
 use lexe_stream_web::ReadableStream;
 use lexe_utils::{
     bytes::{bytes_to_typed_array, ObjectBytes},
@@ -114,8 +114,8 @@ pub fn init(global_client: impl Into<Option<HyperClient>>, globals: &Object) -> 
             let options = get_fetch_options(&ctx, resource, args);
 
             async move {
-                let _lock = connections.acquire().await;
                 let options = options?;
+                let _lock = connections.acquire().await;
 
                 // Resolve the pool only for network requests. Registering fetch
                 // and loading data:, blob: or file: URLs need no TLS root store.
@@ -394,7 +394,7 @@ async fn send_stream<'js>(
     let request = req.body(box_body).or_throw(ctx)?;
 
     // Race request against stream error and abort signal
-    let request_fut = client.request(request);
+    let request_fut = fetch_request(client, request);
     tokio::pin!(request_fut);
     let mut err_rx = std::pin::pin!(err_rx);
     let mut err_done = false;
@@ -486,11 +486,10 @@ async fn send<'js>(
                 select! {
                     biased;
                     reason = abort_receiver.recv() => return Err(ctx.throw(reason)),
-                    res = client.request(req) => res.map_err(|e| Exception::throw_type(ctx, &format!("fetch failed: {e}")))?,
+                    res = fetch_request(client, req) => res.map_err(|e| Exception::throw_type(ctx, &format!("fetch failed: {e}")))?,
                 }
             } else {
-                client
-                    .request(req)
+                fetch_request(client, req)
                     .await
                     .map_err(|e| Exception::throw_type(ctx, &format!("fetch failed: {e}")))?
             };
@@ -586,55 +585,117 @@ fn apply_default_headers(
     }
 }
 
+fn data_content_type(input: &str) -> String {
+    const DEFAULT: &str = "text/plain;charset=US-ASCII";
+    let token = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    };
+    let (essence, mut rest) = input.trim().split_once(';').unwrap_or((input.trim(), ""));
+    let mut out = if essence.is_empty() && !rest.is_empty() {
+        "text/plain".to_string()
+    } else if essence
+        .trim()
+        .split_once('/')
+        .is_some_and(|(a, b)| token(a) && token(b))
+    {
+        essence.trim().to_ascii_lowercase()
+    } else {
+        return DEFAULT.to_string();
+    };
+    let mut seen = HashSet::new();
+    while !rest.is_empty() {
+        let Some(end) = rest.find([';', '=']) else {
+            break;
+        };
+        let key = rest[..end].trim_start().to_ascii_lowercase();
+        let separator = rest.as_bytes()[end];
+        rest = &rest[end + 1..];
+        if separator == b';' {
+            continue;
+        }
+        let mut value = String::new();
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let mut chars = quoted.chars();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '"' => break,
+                    '\\' => value.push(chars.next().unwrap_or('\\')),
+                    _ => value.push(ch),
+                }
+            }
+            rest = chars.as_str().split_once(';').map_or("", |(_, tail)| tail);
+        } else {
+            let (param, tail) = rest.split_once(';').unwrap_or((rest, ""));
+            rest = tail;
+            value.push_str(param.trim_end());
+            if value.is_empty() {
+                continue;
+            }
+        }
+        if !token(&key)
+            || value.chars().any(|ch| ch.is_control() && ch != '\t')
+            || !seen.insert(key.clone())
+        {
+            continue;
+        }
+        out.push(';');
+        out.push_str(&key);
+        out.push('=');
+        if token(&value) {
+            out.push_str(&value);
+        } else {
+            out.push('"');
+            out.push_str(&value.replace('\\', "\\\\").replace('"', "\\\""));
+            out.push('"');
+        }
+    }
+    out
+}
+
 fn parse_data_url<'js>(
     ctx: &Ctx<'js>,
     data_url: &str,
     method: &Method,
     fetch_start_ms: f64,
 ) -> Result<Response<'js>> {
+    let data_url = data_url.split('#').next().unwrap_or_default();
     let (mime_type, data) = data_url
         .split_once(',')
         .ok_or_else(|| Exception::throw_type(ctx, "Invalid data URL format"))?;
-
-    let mut is_base64 = false;
-    let mut content_type = String::with_capacity(10);
-    for (i, part) in mime_type.split(';').enumerate() {
-        let part = part.trim();
-        if i == 1 || i == 2 {
-            if part == "base64" {
-                is_base64 = true;
-                break;
-            }
-            content_type.push(';');
+    let (mime_type, is_base64) = match mime_type.rsplit_once(';') {
+        Some((mime, last)) if last.trim().eq_ignore_ascii_case("base64") => (mime, true),
+        _ => (mime_type, false),
+    };
+    let content_type = data_content_type(mime_type);
+    // A data URL is a sequence of bytes, including for non-UTF-8 payloads.
+    // Percent escapes are resolved before optional forgiving base64 decoding.
+    let raw: std::borrow::Cow<'_, [u8]> = percent_decode_str(data).into();
+    let body = if is_base64 {
+        if raw.iter().any(|c| matches!(c, b'-' | b'_')) {
+            return Err(Exception::throw_type(ctx, "Invalid base64 data URL"));
         }
-        content_type.push_str(part)
-    }
-
-    let content_type = if content_type.starts_with(';') {
-        ["text/plain", &content_type].concat()
-    } else if content_type.is_empty() {
-        "text/plain;charset=US-ASCII".to_string()
+        bytes_from_b64(raw).map_err(|_| Exception::throw_type(ctx, "Invalid base64 data URL"))?
     } else {
-        content_type
+        raw.into_owned()
     };
-
-    let body = if method == Method::HEAD {
-        vec![]
-    } else if is_base64 {
-        bytes_from_b64(data.as_bytes()).or_throw(ctx)?
+    let (blob, body_len) = if method == Method::HEAD {
+        (Value::new_null(ctx.clone()), 0)
     } else {
-        let data = percent_decode_str(data).decode_utf8().or_throw(ctx)?;
-        data.as_bytes().into()
+        let len = body.len() as u64;
+        (
+            Blob::from_bytes(body, Some(content_type.clone())).into_js(ctx)?,
+            len,
+        )
     };
-
-    let body_len = body.len() as u64;
-    let blob = Blob::from_bytes(body, Some(content_type.clone())).into_js(ctx)?;
+    let url = ["data:", data_url].concat();
 
     let headers = Object::new(ctx.clone())?;
     headers.set("content-type", content_type)?;
 
     let options = Object::new(ctx.clone())?;
-    options.set("url", data_url)?;
+    options.set("url", url.as_str())?;
     options.set("headers", headers)?;
 
     let response = Response::from_local_url(ctx.clone(), blob, options)?;
@@ -642,7 +703,7 @@ fn parse_data_url<'js>(
     perf::emit_resource_timing(
         ctx,
         ResourceTimingRecord {
-            name: ["data:", data_url].concat(),
+            name: url,
             initiator_type: "fetch".to_string(),
             next_hop_protocol: String::new(),
             start_time: fetch_start_ms,
@@ -747,14 +808,30 @@ async fn fetch_file_url<'js>(
         ));
     }
 
-    let path = file_url_to_path(ctx, rest)?;
-    let meta_result = if let Some(abort_rx) = abort_receiver {
-        select! {
+    let mut path = file_url_to_path(ctx, rest)?;
+    // Check before metadata (including HEAD and nonexistent paths). Under
+    // a scoped grant, resolve once and use the checked target for the read.
+    let resolved = if lexe_utils::permissions::has("fs.read", None) {
+        Ok(())
+    } else {
+        let original = path.to_string_lossy();
+        lexe_utils::permissions::ensure_fs_read(ctx, &original)?;
+        match tokio::fs::canonicalize(&path).await {
+            Ok(target) => {
+                lexe_utils::permissions::ensure_read_target(ctx, &original, &target)?;
+                path = target;
+                Ok(())
+            },
+            Err(err) => Err(err),
+        }
+    };
+    let meta_result = match (resolved, abort_receiver) {
+        (Err(err), _) => Err(err),
+        (Ok(()), Some(abort_rx)) => select! {
             res = tokio::fs::metadata(&path) => res,
             reason = abort_rx.recv() => return Err(ctx.throw(reason)),
-        }
-    } else {
-        tokio::fs::metadata(&path).await
+        },
+        (Ok(()), None) => tokio::fs::metadata(&path).await,
     };
 
     let (status, status_text, bytes, content_len, content_type): (
@@ -1299,7 +1376,13 @@ fn get_fetch_options<'js>(
         if let Some(signal) =
             get_option::<Class<AbortSignal>>("signal", arg_opts.as_ref(), resource_opts.as_ref())?
         {
-            abort_receiver = Some(signal.borrow().sender.subscribe());
+            let signal = signal.try_borrow()?;
+            if signal.aborted() {
+                if let Some(reason) = signal.reason() {
+                    return Err(ctx.throw(reason));
+                }
+            }
+            abort_receiver = Some(signal.sender.subscribe());
         }
 
         if let Some(redirect_opt) =

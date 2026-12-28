@@ -13,6 +13,7 @@ pub mod coverage;
 pub mod crypto_constants;
 pub mod ctx;
 pub mod diagnostics;
+pub mod dotenv;
 pub mod driver_poll;
 pub mod env_store;
 pub mod error;

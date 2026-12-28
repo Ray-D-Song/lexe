@@ -110,11 +110,12 @@ function details(r, tree) {
   return { ...info, ...counts(r.stdout), status };
 }
 
-// A missing Lexe flag must never turn into a pass. Capture an additional
-// best-effort observation without unsupported options for later reduction.
-function supports(flags) {
-  for (let i = 0; i < flags.length; i += 2) if (flags[i] !== "--import" || !flags[i + 1]) return false;
-  return true;
+// Only a CLI rejection of a supplied switch blocks comparison. An assertion
+// failure, timeout or crash after startup is still a runtime result.
+export function rejectedFlag(flags, actual) {
+  if (actual.code !== 9 || actual.status !== "failed" || actual.stdout) return false;
+  const option = actual.stderr?.match(/^[^\n]+: bad option: (-[^\n]+)$/)?.[1];
+  return option !== undefined && flags.includes(option);
 }
 
 // Upstream tests sometimes assert a private representation before reaching
@@ -180,12 +181,13 @@ export async function runUpstream(test, opts) {
   };
   const node = details(await run(process.execPath, [...flags, file], env), tree);
   if (node.status !== "pass") return { ...row, node, status: "baseline-" + node.status };
-  const equivalent = supports(flags);
-  const args = equivalent ? [...flags] : [];
-  if (!opts.direct) args.push(harness);
-  args.push(file);
-  const collect = node.tests > 0 && !opts.direct && equivalent;
-  const childTLS = !opts.direct && !env.NODE_OPTIONS && relaunchesWithCrypto(source);
+  // A custom loader sees (and can replace) the main module. Running our
+  // harness as main would change which module the very first hook receives.
+  const direct = opts.direct || flags.some(flag => /^--(?:experimental-)?loader(?:=|$)/.test(flag));
+  const args = direct ? [...flags, file] : [...flags, harness, file];
+  const collect = node.tests > 0 && !direct;
+  // Do not inject a preload into permission-restricted child processes.
+  const childTLS = !direct && !flags.includes("--permission") && !env.NODE_OPTIONS && relaunchesWithCrypto(source);
   const marker = path.join(path.dirname(harness), "assume-tls.cjs");
   const actual = details(
     await run(lexe, args, {
@@ -193,12 +195,12 @@ export async function runUpstream(test, opts) {
       ...(childTLS ? { NODE_OPTIONS: "--require " + JSON.stringify(marker) } : {}),
       NODE_SKIP_FLAG_CHECK: "1",
       ...(collect ? { LEXE_AUDIT_TEST_COUNT: "1" } : {}),
-      ...(!opts.direct && !usesCryptoGate(source) ? { LEXE_AUDIT_RUNTIME_VERSIONS: "1" } : {}),
+      ...(!direct && !usesCryptoGate(source) ? { LEXE_AUDIT_RUNTIME_VERSIONS: "1" } : {}),
     }),
     tree
   );
   let status = actual.status;
-  if (!equivalent) status = "unsupported-flag";
+  if (rejectedFlag(flags, actual)) status = "unsupported-flag";
   else if (
     status === "pass" &&
     (node.tests !== actual.tests ||

@@ -37,7 +37,8 @@
       !(result.format === "commonjs" && result.source == null && name.startsWith("file:"))
     ) {
       const source = result.source;
-      if (typeof source !== "string" && !ArrayBuffer.isView(source) && !(source instanceof ArrayBuffer))
+      if (typeof source !== "string" && !ArrayBuffer.isView(source) && !(source instanceof ArrayBuffer) &&
+          !(typeof SharedArrayBuffer === "function" && source instanceof SharedArrayBuffer))
         fail("source", "a string, ArrayBuffer or ArrayBufferView");
     }
     return result;

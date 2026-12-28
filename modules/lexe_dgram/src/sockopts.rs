@@ -13,8 +13,8 @@ pub struct SocketBindOptions {
     pub reuse_addr: bool,
     pub reuse_port: bool,
     pub ipv6_only: bool,
-    pub recv_buffer_size: Option<usize>,
-    pub send_buffer_size: Option<usize>,
+    pub recv_buffer_size: Option<u32>,
+    pub send_buffer_size: Option<u32>,
 }
 
 /// Throw a Node-compatible JS error (`Error`, `TypeError`, `RangeError`) with `.code`.
@@ -108,14 +108,73 @@ pub fn throw_syscall_error<'js>(ctx: &Ctx<'js>, syscall: &str, err: &io::Error) 
     throw_coded(ctx, "Error", code, format!("{syscall} {code}"))
 }
 
-pub fn throw_buffer_size_error<'js>(ctx: &Ctx<'js>, err: &io::Error) -> Error {
-    let code = os_error_code(err);
-    throw_coded(
-        ctx,
-        "Error",
-        "ERR_SOCKET_BUFFER_SIZE",
-        format!("Could not get or set buffer size: {code} ({err})"),
-    )
+// libuv distinguishes an invalid size from a socket without an OS handle.
+// Windows reports a Winsock error with libuv's platform-independent number.
+fn buffer_size_error(ctx: &Ctx<'_>, recv: bool, err: Option<&io::Error>) -> Error {
+    let syscall = if recv {
+        "uv_recv_buffer_size"
+    } else {
+        "uv_send_buffer_size"
+    };
+    let (errno, code, message) = match err {
+        #[cfg(windows)]
+        None => (
+            -4050,
+            "ENOTSOCK",
+            "socket operation on non-socket".to_owned(),
+        ),
+        #[cfg(not(windows))]
+        None => (-libc::EBADF, "EBADF", "bad file descriptor".to_owned()),
+        Some(error) => {
+            let code = os_error_code(error);
+            if code == "EINVAL" {
+                #[cfg(windows)]
+                let errno = -4071;
+                #[cfg(not(windows))]
+                let errno = -libc::EINVAL;
+                (errno, code, "invalid argument".to_owned())
+            } else {
+                let text = error.to_string();
+                let message = text
+                    .split(" (os error ")
+                    .next()
+                    .unwrap_or(&text)
+                    .to_lowercase();
+                (-error.raw_os_error().unwrap_or_default(), code, message)
+            }
+        },
+    };
+    let make = || -> Result<Exception> {
+        let message_text =
+            format!("Could not get or set buffer size: {syscall} returned {code} ({message})");
+        let error = lexe_utils::error::system_error(ctx, &message_text)?;
+        lexe_utils::error::set_code(error.as_object(), "ERR_SOCKET_BUFFER_SIZE")?;
+        let decorate: Function = ctx.eval(r#"(function(error, errno, code, message, syscall) {
+          Object.defineProperty(error, "name", { value: "SystemError", writable: true, configurable: true });
+          const info = error.info = { errno, code, message, syscall };
+          for (const key of ["errno", "syscall"]) {
+            Object.defineProperty(error, key, {
+              get() { return info[key]; }, set(value) { info[key] = value; },
+              configurable: true, enumerable: true,
+            });
+          }
+          Object.defineProperty(error, Symbol.for("nodejs.util.inspect.custom"), {
+            value(depth, options, inspect) {
+              return inspect(this, { ...options, getters: true, customInspect: false });
+            },
+            configurable: true, writable: true,
+          });
+          const frames = error.stack;
+          if (typeof frames === "string" && frames.startsWith("    at "))
+            error.stack = String(error) + "\n" + frames.trimEnd();
+        })"#)?;
+        decorate.call::<_, ()>((error.clone(), errno, code, message, syscall))?;
+        Ok(error)
+    };
+    match make() {
+        Ok(error) => error.throw(),
+        Err(err) => err,
+    }
 }
 
 /// Resolve host and port, fast-pathing IP literals and filtering DNS results by IP family.
@@ -160,12 +219,6 @@ pub fn configure_and_bind_socket(
     }
     sock.set_nonblocking(true)?;
     sock.bind(&SockAddr::from(addr))?;
-    if let Some(size) = opts.recv_buffer_size {
-        sock.set_recv_buffer_size(size)?;
-    }
-    if let Some(size) = opts.send_buffer_size {
-        sock.set_send_buffer_size(size)?;
-    }
     let std_sock: std::net::UdpSocket = sock.into();
     UdpSocket::from_std(std_sock)
 }
@@ -685,10 +738,7 @@ pub fn sock_source_membership(
 
 fn sock_get_buffer_size(socket: Option<&UdpSocket>, ctx: &Ctx<'_>, recv: bool) -> Result<usize> {
     let Some(sock) = socket else {
-        return Err(throw_buffer_size_error(
-            ctx,
-            &io::Error::new(io::ErrorKind::InvalidInput, "bad file descriptor"),
-        ));
+        return Err(buffer_size_error(ctx, recv, None));
     };
     let sock_ref = SockRef::from(sock);
     let res = if recv {
@@ -696,28 +746,50 @@ fn sock_get_buffer_size(socket: Option<&UdpSocket>, ctx: &Ctx<'_>, recv: bool) -
     } else {
         sock_ref.send_buffer_size()
     };
-    res.map_err(|e| throw_buffer_size_error(ctx, &e))
+    res.map_err(|e| buffer_size_error(ctx, recv, Some(&e)))
 }
 
 fn sock_set_buffer_size(
     socket: Option<&UdpSocket>,
     ctx: &Ctx<'_>,
-    size: i64,
+    size: Option<Value<'_>>,
     recv: bool,
 ) -> Result<()> {
-    if size < 0 {
-        return Err(throw_coded(
+    let size = size
+        .as_ref()
+        .and_then(Value::as_number)
+        .filter(|n| n.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(n))
+        .ok_or_else(|| {
+            throw_coded(
+                ctx,
+                "TypeError",
+                "ERR_SOCKET_BAD_BUFFER_SIZE",
+                "Buffer size must be a positive integer",
+            )
+        })? as u32;
+    apply_buffer_size(socket, ctx, size, recv)
+}
+
+pub(super) fn apply_buffer_size(
+    socket: Option<&UdpSocket>,
+    ctx: &Ctx<'_>,
+    size: u32,
+    recv: bool,
+) -> Result<()> {
+    // libuv uses signed ints and treats zero as a query. Never let a
+    // narrowing cast silently apply a different socket option.
+    if size > i32::MAX as u32 {
+        return Err(buffer_size_error(
             ctx,
-            "Error",
-            "ERR_SOCKET_BAD_BUFFER_SIZE",
-            "Buffer size must be a positive integer",
+            recv,
+            Some(&io::ErrorKind::InvalidInput.into()),
         ));
     }
+    if size == 0 {
+        return sock_get_buffer_size(socket, ctx, recv).map(drop);
+    }
     let Some(sock) = socket else {
-        return Err(throw_buffer_size_error(
-            ctx,
-            &io::Error::new(io::ErrorKind::InvalidInput, "bad file descriptor"),
-        ));
+        return Err(buffer_size_error(ctx, recv, None));
     };
     let sock_ref = SockRef::from(sock);
     let res = if recv {
@@ -725,7 +797,7 @@ fn sock_set_buffer_size(
     } else {
         sock_ref.set_send_buffer_size(size as usize)
     };
-    res.map_err(|e| throw_buffer_size_error(ctx, &e))
+    res.map_err(|e| buffer_size_error(ctx, recv, Some(&e)))
 }
 
 pub fn sock_get_recv_buffer_size(socket: Option<&UdpSocket>, ctx: &Ctx<'_>) -> Result<usize> {
@@ -735,7 +807,7 @@ pub fn sock_get_recv_buffer_size(socket: Option<&UdpSocket>, ctx: &Ctx<'_>) -> R
 pub fn sock_set_recv_buffer_size(
     socket: Option<&UdpSocket>,
     ctx: &Ctx<'_>,
-    size: i64,
+    size: Option<Value<'_>>,
 ) -> Result<()> {
     sock_set_buffer_size(socket, ctx, size, true)
 }
@@ -747,7 +819,7 @@ pub fn sock_get_send_buffer_size(socket: Option<&UdpSocket>, ctx: &Ctx<'_>) -> R
 pub fn sock_set_send_buffer_size(
     socket: Option<&UdpSocket>,
     ctx: &Ctx<'_>,
-    size: i64,
+    size: Option<Value<'_>>,
 ) -> Result<()> {
     sock_set_buffer_size(socket, ctx, size, false)
 }

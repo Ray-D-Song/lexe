@@ -1,11 +1,11 @@
 //! QuickJS heap graph export. All pointers stay on the owning runtime thread.
-use rquickjs::{function::Opt, qjs, Ctx, Function, Object, Result};
+use rquickjs::{function::Opt, qjs, ArrayBuffer, Ctx, Function, Object, Result};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::{c_char, c_int, c_void, CStr},
     fs::{self, OpenOptions},
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Seek, Write},
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -254,6 +254,74 @@ fn emit(graph: &Graph, ids: &HashMap<usize, u64>, out: &mut impl Write) -> io::R
     )
 }
 
+// A file-backed snapshot must also work inside a Promise init hook.
+// Keep the descriptor private and read on demand without scheduling fs
+// promises. Dropping the JS function closes even an abandoned stream.
+fn snapshot_reader<'js>(ctx: Ctx<'js>) -> Result<Function<'js>> {
+    let path = std::env::temp_dir().join(format!(
+        "lexe-heap-{}-{}-{}.tmp",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let name = path.to_string_lossy();
+    lexe_utils::permissions::ensure_fs_read(&ctx, &name)?;
+    lexe_utils::permissions::ensure_fs_write(&ctx, &name)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x04000000); // FILE_FLAG_DELETE_ON_CLOSE
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|e| lexe_utils::fs_error::throw_fs_error(&ctx, e, "open", &name))?;
+    #[cfg(not(windows))]
+    fs::remove_file(&path)
+        .map_err(|e| lexe_utils::fs_error::throw_fs_error(&ctx, e, "unlink", &name))?;
+    let mut write = || -> io::Result<()> {
+        let (graph, ids) = capture(&ctx)?;
+        let mut writer = BufWriter::new(&mut file);
+        emit(&graph, &ids, &mut writer)?;
+        writer.flush()?;
+        writer.rewind()
+    };
+    write().map_err(|e| lexe_utils::fs_error::throw_fs_error(&ctx, e, "write", &name))?;
+    let reader = std::cell::RefCell::new(Some(file));
+    Function::new(
+        ctx,
+        move |ctx: Ctx<'js>, close: bool| -> Result<Option<ArrayBuffer<'js>>> {
+            let mut reader = reader.borrow_mut();
+            if close {
+                reader.take();
+                return Ok(None);
+            }
+            let Some(file) = reader.as_mut() else {
+                return Ok(None);
+            };
+            let mut bytes = vec![0; 64 * 1024];
+            let size = file.read(&mut bytes).map_err(|e| {
+                lexe_utils::fs_error::throw_fs_error(&ctx, e, "read", &path.to_string_lossy())
+            })?;
+            if size == 0 {
+                reader.take();
+                return Ok(None);
+            }
+            bytes.truncate(size);
+            ArrayBuffer::new(ctx, bytes).map(Some)
+        },
+    )
+}
+
 pub fn write_heap_snapshot(ctx: Ctx<'_>, filename: Opt<String>) -> Result<String> {
     let filename = filename.0.map(PathBuf::from).unwrap_or_else(|| {
         let stamp = SystemTime::now()
@@ -333,6 +401,7 @@ pub fn install<'js>(ctx: &Ctx<'js>, default: &Object<'js>) -> Result<()> {
         .eval::<Function, _>(include_str!("heap.js"))?
         .call::<_, Object>((
             Function::new(ctx.clone(), write_heap_snapshot)?,
+            Function::new(ctx.clone(), snapshot_reader)?,
             lexe_utils::error::validators(ctx)?,
         ))?;
     for name in ["writeHeapSnapshot", "getHeapSnapshot"] {

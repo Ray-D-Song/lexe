@@ -1,7 +1,13 @@
-((reinitialize, now) => {
+((reinitialize, now, isEvent) => {
+  function check(value) {
+    if (!isEvent(value))
+      throw Object.assign(new TypeError('Value of "this" must be of type Event'), { code: "ERR_INVALID_THIS" });
+  }
   const EventCtor = globalThis.Event;
   if (!EventCtor) return;
   const proto = EventCtor.prototype;
+  for (const ctor of [EventCtor, globalThis.CustomEvent])
+    Object.defineProperty(ctor, "length", { value: 1, configurable: true });
   const targetSym = Symbol.for("lexe.event.target");
   const currentTargetSym = Symbol.for("lexe.event.currentTarget");
   const phaseSym = Symbol.for("lexe.event.eventPhase");
@@ -9,6 +15,18 @@
   const stoppedSym = Symbol.for("lexe.event.stopped");
   const stopImmSym = Symbol.for("lexe.event.stopImmediate");
   const tsSym = Symbol.for("lexe.event.timeStamp");
+
+  Object.defineProperty(proto, Symbol.for("nodejs.util.inspect.custom"), {
+    configurable: true,
+    writable: true,
+    value(depth, options, inspect) {
+      check(this);
+      const name = this.constructor?.name || "Event";
+      if (depth < 0) return name;
+      const { type, defaultPrevented, cancelable, timeStamp } = this;
+      return name + " " + inspect({ type, defaultPrevented, cancelable, timeStamp }, options);
+    },
+  });
 
   const phases = { NONE: 0, CAPTURING_PHASE: 1, AT_TARGET: 2, BUBBLING_PHASE: 3 };
   for (const [k, v] of Object.entries(phases)) {
@@ -19,48 +37,44 @@
     target: {
       configurable: true,
       enumerable: true,
-      get() { return targetSym in this ? this[targetSym] : null; },
+      get() { check(this); return targetSym in this ? this[targetSym] : null; },
     },
     srcElement: {
       configurable: true,
       enumerable: true,
-      get() { return this.target; },
+      get() { check(this); return this.target; },
     },
     currentTarget: {
       configurable: true,
       enumerable: true,
-      get() { return currentTargetSym in this ? this[currentTargetSym] : null; },
+      get() { check(this); return currentTargetSym in this ? this[currentTargetSym] : null; },
     },
     eventPhase: {
       configurable: true,
       enumerable: true,
-      get() { return phaseSym in this ? this[phaseSym] : 0; },
+      get() { check(this); return phaseSym in this ? this[phaseSym] : 0; },
     },
     defaultPrevented: {
       configurable: true,
       enumerable: true,
-      get() { return Boolean(this[defaultPreventedSym]); },
+      get() { check(this); return Boolean(this[defaultPreventedSym]); },
     },
     returnValue: {
       configurable: true,
       enumerable: true,
-      get() { return !this.cancelable || !this.defaultPrevented; },
+      get() { check(this); return !this.cancelable || !this.defaultPrevented; },
     },
     cancelBubble: {
       configurable: true,
       enumerable: true,
-      get() { return Boolean(this[stoppedSym]); },
-      set(val) { if (val) this[stoppedSym] = true; },
-    },
-    isTrusted: {
-      configurable: false,
-      enumerable: true,
-      get() { return false; },
+      get() { check(this); return Boolean(this[stoppedSym]); },
+      set(val) { check(this); if (val) this[stoppedSym] = true; },
     },
     timeStamp: {
       configurable: true,
       enumerable: true,
       get() {
+        check(this);
         if (!(tsSym in this)) {
           Object.defineProperty(this, tsSym, {
             value: now(),
@@ -97,22 +111,26 @@
 
   if (typeof proto.preventDefault !== "function") {
     proto.preventDefault = function preventDefault() {
+      check(this);
       if (this.cancelable) this[defaultPreventedSym] = true;
     };
   }
   if (typeof proto.stopPropagation !== "function") {
     proto.stopPropagation = function stopPropagation() {
+      check(this);
       this[stoppedSym] = true;
     };
   }
   if (typeof proto.stopImmediatePropagation !== "function") {
     proto.stopImmediatePropagation = function stopImmediatePropagation() {
+      check(this);
       this[stoppedSym] = true;
       this[stopImmSym] = true;
     };
   }
   if (typeof proto.composedPath !== "function") {
     proto.composedPath = function composedPath() {
+      check(this);
       const ct = currentTargetSym in this ? this[currentTargetSym] : null;
       return ct ? [ct] : [];
     };

@@ -69,16 +69,42 @@ pub fn create_fs_error<'js>(
     syscall: &str,
     path: &str,
 ) -> Result<Exception<'js>> {
+    create_path_error(ctx, err, syscall, path, None)
+}
+
+fn create_path_error<'js>(
+    ctx: &Ctx<'js>,
+    err: io::Error,
+    syscall: &str,
+    path: &str,
+    dest: Option<&str>,
+) -> Result<Exception<'js>> {
     let code = io_error_code(&err);
     let description = match code {
         "ENOENT" => "no such file or directory".to_owned(),
         "EISDIR" => "illegal operation on a directory".to_owned(),
         "EEXIST" => "file already exists".to_owned(),
         "EFBIG" => "file too large".to_owned(),
+        "EINVAL" => "invalid argument".to_owned(),
+        "ENOTEMPTY" => "directory not empty".to_owned(),
+        "EACCES" => "permission denied".to_owned(),
+        "EPERM" => "operation not permitted".to_owned(),
+        "EBADF" => "bad file descriptor".to_owned(),
+        "ELOOP" => "too many symbolic links encountered".to_owned(),
+        "EXDEV" => "cross-device link not permitted".to_owned(),
+        "ENOSPC" => "no space left on device".to_owned(),
+        "EBUSY" => "resource busy or locked".to_owned(),
+        "ENAMETOOLONG" => "name too long".to_owned(),
+        "EROFS" => "read-only file system".to_owned(),
         "ENOTDIR" => "not a directory".to_owned(),
         _ => err.to_string(),
     };
-    let message = format!("{code}: {description}, {syscall} '{path}'");
+    let mut message = format!("{code}: {description}, {syscall} '{path}'");
+    if let Some(dest) = dest {
+        message.push_str(" -> '");
+        message.push_str(dest);
+        message.push('\'');
+    }
     let exception = crate::error::system_error(ctx, &message)?;
     if let Some(errno) = err.raw_os_error() {
         exception.as_object().set("errno", -errno)?;
@@ -86,7 +112,23 @@ pub fn create_fs_error<'js>(
     exception.as_object().set("code", code)?;
     exception.as_object().set("syscall", syscall)?;
     exception.as_object().set("path", path)?;
+    if let Some(dest) = dest {
+        exception.as_object().set("dest", dest)?;
+    }
     Ok(exception)
+}
+
+pub fn throw_fs_dest_error(
+    ctx: &Ctx<'_>,
+    err: io::Error,
+    syscall: &str,
+    path: &str,
+    dest: &str,
+) -> rquickjs::Error {
+    match create_path_error(ctx, err, syscall, path, Some(dest)) {
+        Ok(exception) => exception.throw(),
+        Err(error) => error,
+    }
 }
 
 pub fn throw_fs_error(ctx: &Ctx<'_>, err: io::Error, syscall: &str, path: &str) -> rquickjs::Error {

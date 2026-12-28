@@ -14,7 +14,12 @@ pub struct CustomEvent<'js> {
 #[rquickjs::methods]
 impl<'js> CustomEvent<'js> {
     #[qjs(constructor)]
-    pub fn new(event_type: Coerced<String>, options: Opt<Value<'js>>) -> Result<Self> {
+    pub fn new(
+        ctx: Ctx<'js>,
+        name: Opt<Coerced<String>>,
+        options: Opt<Value<'js>>,
+    ) -> Result<Self> {
+        let event_type = super::event::event_type(&ctx, name)?;
         let mut event = super::Event::from_type(event_type.0);
         let mut detail = None;
         if let Some(options) = options.0 {
@@ -27,8 +32,21 @@ impl<'js> CustomEvent<'js> {
     }
 
     #[qjs(get, enumerable, configurable)]
-    pub fn detail(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-        if let Some(detail) = &self.detail {
+    pub fn detail(
+        this: rquickjs::function::This<rquickjs::Object<'js>>,
+        ctx: Ctx<'js>,
+    ) -> Result<Value<'js>> {
+        let event = super::probe_class::<Self>(&ctx, &this).ok_or_else(|| {
+            lexe_utils::error::with_code(
+                &ctx,
+                rquickjs::Exception::throw_type(
+                    &ctx,
+                    "Value of \"this\" must be of type CustomEvent",
+                ),
+                "ERR_INVALID_THIS",
+            )
+        })?;
+        if let Some(detail) = &event.try_borrow()?.detail {
             return Ok(detail.clone());
         }
         Null.into_js(&ctx)

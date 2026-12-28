@@ -39,16 +39,6 @@ impl<'js> Trace<'js> for SQLTagStore<'js> {
     }
 }
 
-impl<'js> Drop for SQLTagStore<'js> {
-    fn drop(&mut self) {
-        for entry in self.cache.borrow_mut().drain(..) {
-            if !entry.stmt.is_iterator_active() {
-                entry.stmt.finalize();
-            }
-        }
-    }
-}
-
 impl<'js> SQLTagStore<'js> {
     pub fn create(
         ctx: &Ctx<'js>,
@@ -95,11 +85,7 @@ impl<'js> SQLTagStore<'js> {
         {
             let mut cache = self.cache.borrow_mut();
             if cache.len() >= self.capacity {
-                if let Some(evicted) = cache.pop_front() {
-                    if !evicted.stmt.is_iterator_active() {
-                        evicted.stmt.finalize();
-                    }
-                }
+                cache.pop_front();
             }
             cache.push_back(CachedStatement {
                 sql: sql.to_string(),
@@ -150,11 +136,7 @@ impl<'js> SQLTagStore<'js> {
     }
 
     pub fn clear(&self) {
-        for entry in self.cache.borrow_mut().drain(..) {
-            if !entry.stmt.is_iterator_active() {
-                entry.stmt.finalize();
-            }
-        }
+        self.cache.borrow_mut().clear();
     }
 
     pub fn get(

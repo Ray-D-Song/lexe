@@ -5,6 +5,16 @@ import defaultImport, {
 } from "node:events";
 import { AsyncLocalStorage } from "node:async_hooks";
 import legacyImport from "events";
+import { spawnCapture } from "./test-utils";
+
+it("keeps the original event name in MaxListenersExceededWarning", async () => {
+  const run = await spawnCapture(process.execPath, ["--no-warnings", "-e", `
+    const ee = new (require("node:events").EventEmitter)().setMaxListeners(1);
+    process.once("warning", w => console.log(w.name, w.type === null, w.emitter === ee, w.count));
+    ee.on(null, () => {}).on(null, () => {});
+  `]);
+  expect(run).toEqual({ code: 0, stdout: "MaxListenersExceededWarning true true 2\n", stderr: "" });
+});
 
 it("keeps the AbortSignal handler slot independent of regular listeners", () => {
   const controller = new AbortController();
@@ -514,7 +524,7 @@ describe("EventEmitter.on async iterator", () => {
     await iter.return();
   });
 
-  it("rejects all waiters on error and subsequent next()", async () => {
+  it("rejects one pending next on error and finishes the others", async () => {
     const ee = new EventEmitter();
     const iter = EventEmitter.on(ee, "data");
     const p1 = iter.next();
@@ -522,8 +532,8 @@ describe("EventEmitter.on async iterator", () => {
     const boom = new Error("fail");
     ee.emit("error", boom);
     await expect(p1).rejects.toBe(boom);
-    await expect(p2).rejects.toBe(boom);
-    await expect(iter.next()).rejects.toBe(boom);
+    expect(await p2).toEqual({ done: true, value: undefined });
+    expect(await iter.next()).toEqual({ done: true, value: undefined });
   });
 
   it("completes waiters with done:true on close events", async () => {
@@ -563,12 +573,25 @@ describe("EventEmitter.on async iterator", () => {
     expect(await iter.next()).toEqual({ value: undefined, done: true });
   });
 
-  it("throw() cleans up then rejects", async () => {
+  it("yields queued events before the terminal error and supports DOM targets", async () => {
+    const target = new EventTarget();
+    const iter = EventEmitter.on(target as any, "data");
+    const ev = new CustomEvent("data", { detail: "value" });
+    target.dispatchEvent(ev);
+    const error = new Error("done");
+    expect(iter.throw(error)).toBeUndefined();
+    expect((await iter.next()).value).toEqual([ev]);
+    await expect(iter.next()).rejects.toBe(error);
+    expect((await iter.next()).done).toBe(true);
+    expect(defaultImport.getEventListeners(target, "data")).toEqual([]);
+  });
+
+  it("throw() cleans up then rejects the first pending next", async () => {
     const ee = new EventEmitter();
     const iter = EventEmitter.on(ee, "data");
     const p = iter.next();
     const err = new Error("iterator throw");
-    await expect(iter.throw(err)).rejects.toBe(err);
+    expect(iter.throw(err)).toBeUndefined();
     await expect(p).rejects.toBe(err);
   });
 
@@ -622,15 +645,9 @@ describe("EventEmitter.on async iterator", () => {
   it("validates options types", () => {
     const ee = new EventEmitter();
     expect(() => EventEmitter.on(ee, "data", "bad" as any)).toThrow(TypeError);
-    expect(() =>
-      EventEmitter.on(ee, "data", { highWaterMark: 0 } as any)
-    ).toThrow(TypeError);
-    expect(() =>
-      EventEmitter.on(ee, "data", { lowWaterMark: -1 } as any)
-    ).toThrow(TypeError);
-    expect(() =>
-      EventEmitter.on(ee, "data", { close: "end" as any })
-    ).toThrow(TypeError);
+    expect(() => EventEmitter.on(ee, "data", { highWaterMark: 0 })).toThrow(RangeError);
+    expect(() => EventEmitter.on(ee, "data", { lowWaterMark: -1 })).toThrow(RangeError);
+    expect(() => EventEmitter.on(ee, "data", null as any)).toThrow(TypeError);
     expect(() =>
       EventEmitter.on(ee, "data", { signal: {} as any })
     ).toThrow(TypeError);

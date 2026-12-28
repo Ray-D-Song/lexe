@@ -20,7 +20,7 @@ use crate::{
     context::{
         alloc_module_id, drain_child_microtasks_if_needed, ensure_runtime_state, import_binding,
         is_non_function_object, lookup_context_meta, parse_dynamic_import_option,
-        register_synthetic_module, set_module_unwrap_fn, synthetic_module_init, DynamicImportSpec,
+        set_module_unwrap_fn, DynamicImportSpec,
     },
     errors::{
         into_raw_value, throw_coded, throw_invalid_arg_type, throw_vm_module_already_linked,
@@ -42,8 +42,7 @@ pub struct VmModuleCore<'js> {
     ctx_alive: Arc<AtomicBool>,
     #[qjs(skip_trace)]
     microtask_mode_after_eval: bool,
-    #[qjs(skip_trace)]
-    is_synthetic: bool,
+    synthetic_owner: Option<Value<'js>>,
     #[qjs(skip_trace)]
     identifier: String,
     context_obj: Value<'js>,
@@ -53,8 +52,6 @@ pub struct VmModuleCore<'js> {
     cached_bytecode: Option<Vec<u8>>,
     #[qjs(skip_trace)]
     meta_key: Vec<u8>,
-    #[qjs(skip_trace)]
-    cached_data_rejected: Option<bool>,
     #[qjs(skip_trace)]
     dep_specifiers: Vec<String>,
     initialize_import_meta: Option<Function<'js>>,
@@ -128,7 +125,7 @@ fn resolve_module_context<'js>(
 fn compile_source_text_module<'js>(
     ctx: &Ctx<'js>,
     code: Value<'js>,
-    options: Option<Value<'js>>,
+    opts_val: Value<'js>,
     referencing: &Value<'js>,
 ) -> Result<VmModuleCore<'js>> {
     ensure_runtime_state(ctx)?;
@@ -137,99 +134,119 @@ fn compile_source_text_module<'js>(
     }
     let code_cstr = JsCString::from_value(ctx, &code)?;
 
-    let id = alloc_module_id(ctx)?;
-    let mut identifier = format!("vm:module({id})");
+    let mut identifier = None;
     let mut line_offset: i32 = 0;
     let mut context_opt = Value::new_undefined(ctx.clone());
     let mut cached_data_bytes: Option<Vec<u8>> = None;
     let mut initialize_import_meta: Option<Function<'js>> = None;
     let mut spec = DynamicImportSpec::Missing;
 
-    if let Some(opts_val) = options {
-        if !opts_val.is_undefined() {
-            if !is_non_function_object(&opts_val) {
-                return Err(throw_invalid_arg_type(
-                    ctx,
-                    "options",
-                    "of type object",
-                    &opts_val,
-                ));
-            }
-            let opts = opts_val.as_object().unwrap();
-
-            let id_val: Value = opts.get("identifier")?;
-            if !id_val.is_undefined() {
-                let s = id_val.as_string().ok_or_else(|| {
-                    throw_invalid_arg_type(ctx, "options.identifier", "of type string", &id_val)
-                })?;
-                identifier = s.to_string()?;
-            }
-
-            let line_val: Value = opts.get("lineOffset")?;
-            if !line_val.is_undefined() {
-                let n = line_val.as_number().ok_or_else(|| {
-                    throw_invalid_arg_type(ctx, "options.lineOffset", "of type number", &line_val)
-                })?;
-                line_offset = n as i32;
-            }
-
-            let col_val: Value = opts.get("columnOffset")?;
-            if !col_val.is_undefined() && col_val.as_number().is_none() {
-                return Err(throw_invalid_arg_type(
-                    ctx,
-                    "options.columnOffset",
-                    "of type number",
-                    &col_val,
-                ));
-            }
-
-            context_opt = opts.get("context")?;
-
-            let cd_val: Value = opts.get("cachedData")?;
-            if !cd_val.is_undefined() {
-                cached_data_bytes = Some(extract_cached_data_bytes(
-                    ctx,
-                    "options.cachedData",
-                    &cd_val,
-                )?);
-            }
-
-            let meta_fn_val: Value = opts.get("initializeImportMeta")?;
-            if !meta_fn_val.is_undefined() {
-                let f = meta_fn_val.clone().into_function().ok_or_else(|| {
-                    throw_invalid_arg_type(
-                        ctx,
-                        "options.initializeImportMeta",
-                        "of type function",
-                        &meta_fn_val,
-                    )
-                })?;
-                initialize_import_meta = Some(f);
-            }
-
-            let dyn_val: Value = opts.get("importModuleDynamically")?;
-            spec = parse_dynamic_import_option(
+    if !opts_val.is_undefined() {
+        if !is_non_function_object(&opts_val) {
+            return Err(throw_invalid_arg_type(
                 ctx,
-                &dyn_val,
-                referencing,
-                "options.importModuleDynamically",
-            )?;
+                "options",
+                "of type object",
+                &opts_val,
+            ));
         }
+        let opts = opts_val.as_object().unwrap();
+
+        let id_val: Value = opts.get("identifier")?;
+        if !id_val.is_undefined() {
+            let s = id_val.as_string().ok_or_else(|| {
+                throw_invalid_arg_type(ctx, "options.identifier", "of type string", &id_val)
+            })?;
+            identifier = Some(s.to_string()?);
+        }
+
+        let line_val: Value = opts.get("lineOffset")?;
+        if !line_val.is_undefined() {
+            let n = line_val.as_number().ok_or_else(|| {
+                throw_invalid_arg_type(ctx, "options.lineOffset", "of type number", &line_val)
+            })?;
+            line_offset = n as i32;
+        }
+
+        let col_val: Value = opts.get("columnOffset")?;
+        if !col_val.is_undefined() && col_val.as_number().is_none() {
+            return Err(throw_invalid_arg_type(
+                ctx,
+                "options.columnOffset",
+                "of type number",
+                &col_val,
+            ));
+        }
+
+        context_opt = opts.get("context")?;
+
+        let cd_val: Value = opts.get("cachedData")?;
+        if !cd_val.is_undefined() {
+            cached_data_bytes = Some(extract_cached_data_bytes(
+                ctx,
+                "options.cachedData",
+                &cd_val,
+            )?);
+        }
+
+        let meta_fn_val: Value = opts.get("initializeImportMeta")?;
+        if !meta_fn_val.is_undefined() {
+            let f = meta_fn_val.clone().into_function().ok_or_else(|| {
+                throw_invalid_arg_type(
+                    ctx,
+                    "options.initializeImportMeta",
+                    "of type function",
+                    &meta_fn_val,
+                )
+            })?;
+            initialize_import_meta = Some(f);
+        }
+
+        let dyn_val: Value = opts.get("importModuleDynamically")?;
+        if !dyn_val.is_undefined() && !dyn_val.is_function() {
+            return Err(throw_invalid_arg_type(
+                ctx,
+                "options.importModuleDynamically",
+                "of type function",
+                &dyn_val,
+            ));
+        }
+        spec = parse_dynamic_import_option(
+            ctx,
+            &dyn_val,
+            referencing,
+            "options.importModuleDynamically",
+        )?;
     }
 
     let binding = import_binding(ctx, spec, false)?;
-    let id_cstr = validated_cstring(ctx, "options.identifier", &identifier)?;
     let (context_obj, target_ctx, ctx_alive, microtask_mode_after_eval) =
         resolve_module_context(ctx, context_opt, "options.context")?;
+    let identifier = match identifier {
+        Some(id) => id,
+        None => format!("vm:module({})", alloc_module_id(ctx, target_ctx)?),
+    };
+    let id_cstr = validated_cstring(ctx, "options.identifier", &identifier)?;
 
     let line_num = 1_i32.saturating_add(line_offset);
-    let meta_key = build_cache_meta("module", code_cstr.as_bytes(), &identifier, line_num, "");
-
-    let mut cached_data_rejected = None;
-    let mut mod_val_opt: Option<qjs::JSValue> = None;
-
+    // The source authenticates the cache. The serialized QuickJS module
+    // also embeds its identifier, which need not match a new anonymous
+    // instance. Recompile in that case to retain the new module's identity.
+    let meta_key = build_cache_meta("module", code_cstr.as_bytes(), "", line_num, "");
+    let mut mod_val_opt = None;
     if let Some(cd) = &cached_data_bytes {
-        if let Some(payload) = decode_cache(CacheKind::Module, &meta_key, cd) {
+        let rejected = || {
+            throw_coded(
+                ctx,
+                ErrorKind::Error,
+                Some("ERR_VM_MODULE_CACHED_DATA_REJECTED"),
+                "cachedData buffer was rejected",
+            )
+        };
+        let data = decode_cache(CacheKind::Module, &meta_key, cd).ok_or_else(rejected)?;
+        let split = data.iter().position(|&b| b == 0).ok_or_else(rejected)?;
+        if &data[..split] == identifier.as_bytes() {
+            let payload = &data[split + 1..];
             let loaded = unsafe {
                 qjs::JS_ReadObject2(
                     target_ctx,
@@ -239,22 +256,17 @@ fn compile_source_text_module<'js>(
                     std::ptr::null_mut(),
                 )
             };
-            if unsafe { qjs::JS_VALUE_GET_NORM_TAG(loaded) == qjs::JS_TAG_EXCEPTION } {
+            if unsafe { qjs::JS_VALUE_GET_NORM_TAG(loaded) != qjs::JS_TAG_MODULE } {
                 unsafe {
-                    qjs::JS_FreeValue(target_ctx, loaded);
-                    let exc = qjs::JS_GetException(target_ctx);
-                    qjs::JS_FreeValue(target_ctx, exc);
+                    if qjs::JS_IsException(loaded) {
+                        qjs::JS_FreeValue(target_ctx, qjs::JS_GetException(target_ctx));
+                    } else {
+                        qjs::JS_FreeValue(target_ctx, loaded);
+                    }
                 }
-                cached_data_rejected = Some(true);
-            } else if unsafe { qjs::JS_VALUE_GET_NORM_TAG(loaded) == qjs::JS_TAG_MODULE } {
-                cached_data_rejected = Some(false);
-                mod_val_opt = Some(loaded);
-            } else {
-                unsafe { qjs::JS_FreeValue(target_ctx, loaded) };
-                cached_data_rejected = Some(true);
+                return Err(rejected());
             }
-        } else {
-            cached_data_rejected = Some(true);
+            mod_val_opt = Some(loaded);
         }
     }
 
@@ -315,13 +327,12 @@ fn compile_source_text_module<'js>(
         target_ctx,
         ctx_alive,
         microtask_mode_after_eval,
-        is_synthetic: false,
+        synthetic_owner: None,
         identifier,
         context_obj,
         linking: Cell::new(false),
         cached_bytecode: Some(bytecode),
         meta_key,
-        cached_data_rejected,
         dep_specifiers,
         initialize_import_meta,
         import_meta_initialized: Cell::new(false),
@@ -330,12 +341,29 @@ fn compile_source_text_module<'js>(
     })
 }
 
+// A synthetic initializer runs once. Release its captured wrapper even
+// when evaluation throws or a dependent module retains the exports.
+unsafe extern "C" fn synthetic_module_init(
+    ctx: *mut qjs::JSContext,
+    module: *mut qjs::JSModuleDef,
+) -> std::ffi::c_int {
+    let init = qjs::JS_GetModulePrivateValue(ctx, module);
+    qjs::JS_SetModulePrivateValue(ctx, module, qjs::JS_UNDEFINED);
+    let result = qjs::JS_Call(ctx, init, qjs::JS_UNDEFINED, 0, std::ptr::null_mut());
+    qjs::JS_FreeValue(ctx, init);
+    if qjs::JS_VALUE_GET_NORM_TAG(result) == qjs::JS_TAG_EXCEPTION {
+        return -1;
+    }
+    qjs::JS_FreeValue(ctx, result);
+    0
+}
+
 fn create_synthetic_module<'js>(
     ctx: &Ctx<'js>,
     export_names_val: Value<'js>,
     evaluate_cb_val: Value<'js>,
-    options: Option<Value<'js>>,
-    mod_js: Value<'js>,
+    opts_val: Value<'js>,
+    initializer: Function<'js>,
 ) -> Result<VmModuleCore<'js>> {
     ensure_runtime_state(ctx)?;
 
@@ -343,57 +371,68 @@ fn create_synthetic_module<'js>(
         throw_invalid_arg_type(
             ctx,
             "exportNames",
-            "an instance of Array",
+            "an Array of unique strings",
             &export_names_val,
         )
     })?;
     let mut export_names = Vec::with_capacity(export_arr.len());
+    let mut seen = std::collections::HashSet::new();
     for item in export_arr.iter::<Value<'js>>() {
         let item = item?;
         let s = item
             .as_string()
             .ok_or_else(|| throw_invalid_arg_type(ctx, "exportNames[]", "of type string", &item))?;
-        export_names.push(s.to_string()?);
+        let name = s.to_string()?;
+        if !seen.insert(name.clone()) {
+            return Err(throw_coded(
+                ctx,
+                ErrorKind::TypeError,
+                Some("ERR_INVALID_ARG_VALUE"),
+                &format!("The property 'exportNames.{name}' is duplicated. Received '{name}'"),
+            ));
+        }
+        export_names.push(name);
     }
 
-    let evaluate_cb = evaluate_cb_val.clone().into_function().ok_or_else(|| {
-        throw_invalid_arg_type(
+    if !evaluate_cb_val.is_function() {
+        return Err(throw_invalid_arg_type(
             ctx,
             "evaluateCallback",
             "of type function",
             &evaluate_cb_val,
-        )
-    })?;
-
-    let id = alloc_module_id(ctx)?;
-    let mut identifier = format!("vm:module({id})");
-    let mut context_opt = Value::new_undefined(ctx.clone());
-
-    if let Some(opts_val) = options {
-        if !opts_val.is_undefined() {
-            if !is_non_function_object(&opts_val) {
-                return Err(throw_invalid_arg_type(
-                    ctx,
-                    "options",
-                    "of type object",
-                    &opts_val,
-                ));
-            }
-            let opts = opts_val.as_object().unwrap();
-            let id_val: Value = opts.get("identifier")?;
-            if !id_val.is_undefined() {
-                let s = id_val.as_string().ok_or_else(|| {
-                    throw_invalid_arg_type(ctx, "options.identifier", "of type string", &id_val)
-                })?;
-                identifier = s.to_string()?;
-            }
-            context_opt = opts.get("context")?;
-        }
+        ));
     }
 
-    let id_cstr = validated_cstring(ctx, "options.identifier", &identifier)?;
+    let mut identifier = None;
+    let mut context_opt = Value::new_undefined(ctx.clone());
+
+    if !opts_val.is_undefined() {
+        if !is_non_function_object(&opts_val) {
+            return Err(throw_invalid_arg_type(
+                ctx,
+                "options",
+                "of type object",
+                &opts_val,
+            ));
+        }
+        let opts = opts_val.as_object().unwrap();
+        let id_val: Value = opts.get("identifier")?;
+        if !id_val.is_undefined() {
+            let s = id_val.as_string().ok_or_else(|| {
+                throw_invalid_arg_type(ctx, "options.identifier", "of type string", &id_val)
+            })?;
+            identifier = Some(s.to_string()?);
+        }
+        context_opt = opts.get("context")?;
+    }
+
     let (context_obj, target_ctx, ctx_alive, microtask_mode_after_eval) =
         resolve_module_context(ctx, context_opt, "options.context")?;
+    let identifier = match identifier {
+        Some(id) => id,
+        None => format!("vm:module({})", alloc_module_id(ctx, target_ctx)?),
+    };
+    let id_cstr = validated_cstring(ctx, "options.identifier", &identifier)?;
 
     let m_ptr =
         unsafe { qjs::JS_NewCModule(target_ctx, id_cstr.as_ptr(), Some(synthetic_module_init)) };
@@ -401,6 +440,13 @@ fn create_synthetic_module<'js>(
         return Err(Error::Allocation);
     }
     unsafe { qjs::JS_SetModuleResolved(m_ptr, true) };
+    let owner = unsafe {
+        let raw = qjs::JS_VmOwnSyntheticModule(target_ctx, m_ptr);
+        if qjs::JS_VALUE_GET_NORM_TAG(raw) == qjs::JS_TAG_EXCEPTION {
+            return Err(transfer_exception(target_ctx, ctx));
+        }
+        Value::from_raw(ctx.clone(), raw)
+    };
 
     for exp in &export_names {
         let exp_cstr = validated_cstring(ctx, "exportNames[]", exp)?;
@@ -410,20 +456,21 @@ fn create_synthetic_module<'js>(
         }
     }
 
-    register_synthetic_module(ctx, m_ptr, evaluate_cb, mod_js)?;
+    unsafe {
+        qjs::JS_SetModulePrivateValue(target_ctx, m_ptr, into_raw_value(initializer.into_value()));
+    }
 
     Ok(VmModuleCore {
         module_ptr: m_ptr,
         target_ctx,
         ctx_alive,
         microtask_mode_after_eval,
-        is_synthetic: true,
+        synthetic_owner: Some(owner),
         identifier,
         context_obj,
         linking: Cell::new(false),
         cached_bytecode: None,
         meta_key: Vec::new(),
-        cached_data_rejected: None,
         dep_specifiers: Vec::new(),
         initialize_import_meta: None,
         import_meta_initialized: Cell::new(false),
@@ -441,22 +488,14 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             |ctx: Ctx<'js>,
              code: Value<'js>,
              referencing: Value<'js>,
-             options: Option<Value<'js>>|
+             options: Value<'js>|
              -> Result<Value<'js>> {
                 let core = compile_source_text_module(&ctx, code, options, &referencing)?;
-                let rejected = core.cached_data_rejected;
-                let id = core.identifier.clone();
                 let deps = core.dep_specifiers.clone();
-                let context_obj = core.context_obj.clone();
                 let core_inst = Class::instance(ctx.clone(), core)?;
                 let res = Object::new(ctx.clone())?;
                 res.set("core", core_inst)?;
-                res.set("identifier", id)?;
                 res.set("depSpecifiers", deps)?;
-                res.set("context", context_obj)?;
-                if let Some(r) = rejected {
-                    res.set("cachedDataRejected", r)?;
-                }
                 Ok(res.into_value())
             },
         ),
@@ -468,18 +507,11 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             |ctx: Ctx<'js>,
              export_names: Value<'js>,
              eval_cb: Value<'js>,
-             options: Option<Value<'js>>,
-             mod_js: Value<'js>|
-             -> Result<Value<'js>> {
-                let core = create_synthetic_module(&ctx, export_names, eval_cb, options, mod_js)?;
-                let id = core.identifier.clone();
-                let context_obj = core.context_obj.clone();
-                let core_inst = Class::instance(ctx.clone(), core)?;
-                let res = Object::new(ctx.clone())?;
-                res.set("core", core_inst)?;
-                res.set("identifier", id)?;
-                res.set("context", context_obj)?;
-                Ok(res.into_value())
+             options: Value<'js>,
+             initializer: Function<'js>| {
+                let core =
+                    create_synthetic_module(&ctx, export_names, eval_cb, options, initializer)?;
+                Class::instance(ctx, core)
             },
         ),
     )?;
@@ -496,7 +528,7 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     natives.set(
         "isSynthetic",
         Func::from(|core: Class<'js, VmModuleCore<'js>>| -> Result<bool> {
-            Ok(core.borrow().is_synthetic)
+            Ok(core.borrow().synthetic_owner.is_some())
         }),
     )?;
 
@@ -581,7 +613,19 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 if b.target_ctx != dep_b.target_ctx {
                     return Err(throw_vm_module_different_context(&ctx));
                 }
-                let rc = unsafe { qjs::JS_SetModuleReqModule(b.module_ptr, idx, dep_b.module_ptr) };
+                let owner = dep_b
+                    .synthetic_owner
+                    .as_ref()
+                    .map_or(qjs::JS_UNDEFINED, Value::as_raw);
+                let rc = unsafe {
+                    qjs::JS_SetModuleReqModule(
+                        b.target_ctx,
+                        b.module_ptr,
+                        idx,
+                        dep_b.module_ptr,
+                        owner,
+                    )
+                };
                 if rc == -2 {
                     return Err(rquickjs::Exception::throw_syntax(
                         &ctx,
@@ -787,7 +831,11 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                     return Err(throw_vm_module_cannot_create_cached_data(&ctx));
                 }
                 let raw = b.cached_bytecode.as_ref().ok_or(Error::Unknown)?;
-                let wrapped = encode_cache(CacheKind::Module, &b.meta_key, raw);
+                let mut data = Vec::with_capacity(b.identifier.len() + 1 + raw.len());
+                data.extend_from_slice(b.identifier.as_bytes());
+                data.push(0);
+                data.extend_from_slice(raw);
+                let wrapped = encode_cache(CacheKind::Module, &b.meta_key, &data);
                 to_buffer(&ctx, wrapped)
             },
         ),
@@ -874,6 +922,10 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     )?;
 
     natives.set(
+        "isNamespace",
+        Func::from(|v: Value| lexe_utils::class::internal_tag_for_value(&v) == "Module"),
+    )?;
+    natives.set(
         "registerUnwrap",
         Func::from(|ctx: Ctx<'js>, f: Function<'js>| -> Result<()> {
             set_module_unwrap_fn(&ctx, f)
@@ -885,47 +937,67 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             const kCore = Symbol("vm_module_core");
             const kChildren = Symbol("vm_module_children");
             const kInit = Symbol("vm_module_init");
+            const linkErrors = new WeakMap();
+            const dependencies = new WeakMap();
+            function checkModule(value) {
+                if (!value || !value[kCore]) {
+                    throw Object.assign(new TypeError('Value of "this" must be of type Module'),
+                                        { code: "ERR_INVALID_THIS" });
+                }
+            }
 
             class Module {
                 constructor(internalToken) {
                     if (new.target === Module || internalToken !== kInit) {
-                        throw new TypeError("Module cannot be constructed directly");
+                        throw new TypeError("Module is not a constructor");
                     }
                     this[kChildren] = [];
                 }
+                [Symbol.for("nodejs.util.inspect.custom")](depth, options, inspect) {
+                    checkModule(this);
+                    const name = this.constructor.name;
+                    if (depth < 0) return "[" + name + "]";
+                    const fields = { status: this.status, identifier: this.identifier, context: this.context };
+                    Object.setPrototypeOf(fields, Object.getPrototypeOf(this));
+                    return inspect(fields, { ...options, customInspect: false });
+                }
                 get status() {
-                    if (!this || !this[kCore]) throw new TypeError("Illegal invocation");
-                    return natives.getStatus(this[kCore]);
+                    checkModule(this);
+                    return linkErrors.has(this) ? "errored" : natives.getStatus(this[kCore]);
                 }
                 get identifier() {
-                    if (!this || !this[kCore]) throw new TypeError("Illegal invocation");
+                    checkModule(this);
                     return natives.getIdentifier(this[kCore]);
                 }
                 get context() {
-                    if (!this || !this[kCore]) throw new TypeError("Illegal invocation");
+                    checkModule(this);
                     return natives.getContext(this[kCore]);
                 }
                 get namespace() {
-                    if (!this || !this[kCore]) throw new TypeError("Illegal invocation");
+                    checkModule(this);
                     return natives.getNamespace(this[kCore]);
                 }
                 get error() {
-                    if (!this || !this[kCore]) throw new TypeError("Illegal invocation");
+                    checkModule(this);
+                    if (linkErrors.has(this)) return linkErrors.get(this);
                     return natives.getError(this[kCore]);
                 }
                 get dependencySpecifiers() {
-                    if (!this || !this[kCore]) throw new TypeError("Illegal invocation");
+                    checkModule(this);
                     if (natives.isSynthetic(this[kCore])) {
                         return undefined;
                     }
-                    return Object.freeze(natives.getDepSpecifiers(this[kCore]));
+                    return dependencies.get(this);
                 }
                 async link(linker) {
-                    if (!this || !this[kCore]) throw new TypeError("Illegal invocation");
+                    checkModule(this);
                     if (typeof linker !== "function") {
                         natives.throwInvalidLinker(linker);
                     }
-                    if (natives.getStatus(this[kCore]) !== "unlinked") {
+                    if (this.status === "linking") {
+                        natives.throwStatusError("Module status must be unlinked");
+                    }
+                    if (this.status !== "unlinked") {
                         natives.throwAlreadyLinked();
                     }
 
@@ -944,12 +1016,18 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                         const resolvedChildren = [];
                         for (let i = 0; i < specs.length; i++) {
                             const attrs = natives.getReqAttributes(mod[kCore], i);
-                            const dep = await linker(specs[i], mod, { attributes: attrs });
+                            const dep = await linker(specs[i], mod, { attributes: attrs, assert: attrs });
                             if (!dep || typeof dep !== "object" || !dep[kCore]) {
                                 natives.throwNotModule();
                             }
                             if (!natives.sameTargetCtx(mod[kCore], dep[kCore])) {
                                 natives.throwDifferentContext();
+                            }
+                            if (dep.status === "errored") {
+                                const error = new Error("request for '" + specs[i] + "' resolved to an errored module",
+                                                        { cause: dep.error });
+                                error.code = "ERR_VM_MODULE_LINK_FAILURE";
+                                throw error;
                             }
                             natives.setReqModule(mod[kCore], i, dep[kCore]);
                             resolvedChildren.push(dep);
@@ -966,18 +1044,20 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                         natives.finishLink(this[kCore]);
                     } catch (err) {
                         for (const m of linkingStarted) {
+                            linkErrors.set(m, err);
                             natives.setLinking(m[kCore], false);
                         }
                         throw err;
                     }
                 }
                 async evaluate(options) {
-                    if (!this || !this[kCore]) throw new TypeError("Illegal invocation");
-                    const st = natives.getStatus(this[kCore]);
-                    if (st !== "linked" && st !== "evaluated" && st !== "errored") {
-                        natives.throwStatusError(
-                            "Module status must be one of linked, evaluated, or errored"
-                        );
+                    checkModule(this);
+                    // The native entry validates options before reporting an
+                    // invalid module status, without evaluating the module.
+                    if (linkErrors.has(this)) throw linkErrors.get(this);
+                    const status = natives.getStatus(this[kCore]);
+                    if (status !== "linked" && status !== "evaluated" && status !== "errored") {
+                        return natives.evaluateModule(this[kCore], options);
                     }
 
                     const metaSeen = new Set();
@@ -1001,18 +1081,11 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 constructor(code, options) {
                     super(kInit);
                     const info = natives.createSourceTextModule(code, this, options);
+                    dependencies.set(this, Object.freeze(info.depSpecifiers));
                     this[kCore] = info.core;
-                    if ("cachedDataRejected" in info) {
-                        Object.defineProperty(this, "cachedDataRejected", {
-                            value: info.cachedDataRejected,
-                            writable: true,
-                            enumerable: true,
-                            configurable: true,
-                        });
-                    }
                 }
                 createCachedData() {
-                    if (!this || !this[kCore]) throw new TypeError("Illegal invocation");
+                    checkModule(this);
                     return natives.createCachedData(this[kCore]);
                 }
             }
@@ -1020,11 +1093,12 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             class SyntheticModule extends Module {
                 constructor(exportNames, evaluateCallback, options) {
                     super(kInit);
-                    const info = natives.createSyntheticModule(exportNames, evaluateCallback, options, this);
-                    this[kCore] = info.core;
+                    this[kCore] = natives.createSyntheticModule(
+                        exportNames, evaluateCallback, options,
+                        () => Reflect.apply(evaluateCallback, this, []));
                 }
                 setExport(name, value) {
-                    if (!this || !this[kCore]) throw new TypeError("Illegal invocation");
+                    checkModule(this);
                     natives.setExport(this[kCore], name, value);
                 }
             }
@@ -1033,6 +1107,7 @@ pub fn install_module_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 if (val && typeof val === "object" && val[kCore]) {
                     return natives.getNamespace(val[kCore]);
                 }
+                if (!natives.isNamespace(val)) natives.throwNotModule();
                 return val;
             });
 

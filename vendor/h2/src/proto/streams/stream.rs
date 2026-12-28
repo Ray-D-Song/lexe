@@ -28,6 +28,9 @@ pub(super) struct Stream {
     /// concurrent streams.
     pub is_counted: bool,
 
+    /// Charged to the peer push budget instead of the active stream limit.
+    pub counted_as_reserved: bool,
+
     /// Number of outstanding handles pointing to this stream
     pub ref_count: usize,
 
@@ -169,6 +172,7 @@ impl Stream {
             state: State::default(),
             ref_count: 0,
             is_counted: false,
+            counted_as_reserved: false,
 
             // ===== Fields related to sending =====
             next_pending_send: None,

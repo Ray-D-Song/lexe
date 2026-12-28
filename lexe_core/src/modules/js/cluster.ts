@@ -313,6 +313,25 @@ function removeWorker(w: ClusterWorker) {
   }
 }
 
+let debugPortOffset = 0;
+function workerInspectPort(): number | undefined {
+  const args: string[] = settings.execArgv;
+  const enabled = args.some(arg => /^--(?:inspect(?:-port|-brk)?|debug-port)(?:=|$)/.test(arg));
+  if (settings.inspectPort !== null && !enabled) return undefined;
+  let port = settings.inspectPort;
+  if (typeof port === "function") port = port();
+  else if (port === undefined) {
+    port = process.debugPort + ++debugPortOffset;
+    if (port > 65535) port = 1024 + (port - 65536) % (65536 - 1024);
+  }
+  if ((typeof port !== "number" && typeof port !== "string") ||
+      String(port).trim() === "" || !Number.isInteger(+port) || +port < 0 || +port > 65535) {
+    throw Object.assign(new RangeError(`Port should be >= 0 and < 65536. Received ${String(port)}.`),
+      { code: "ERR_SOCKET_BAD_PORT" });
+  }
+  return Number(port);
+}
+
 export function fork(env?: Record<string, string>): ClusterWorker {
   if (!isPrimary) throw new Error("cluster.fork() requires a primary process");
   if (!initialized) setupPrimary();
@@ -320,8 +339,10 @@ export function fork(env?: Record<string, string>): ClusterWorker {
   const opts: any = {
     env: { ...process.env, ...settings.env, ...env, NODE_UNIQUE_ID: String(id) },
     silent: Boolean(settings.silent),
+    execArgv: settings.execArgv,
+    [Symbol.for("lexe.cluster.inspectPort")]: workerInspectPort(),
   };
-  for (const key of ["execArgv", "cwd", "stdio", "serialization", "uid", "gid", "windowsHide"]) {
+  for (const key of ["cwd", "stdio", "serialization", "uid", "gid", "windowsHide"]) {
     if (settings[key] !== undefined) opts[key] = settings[key];
   }
   const child = childProcess.fork(settings.exec, settings.args ?? [], opts);

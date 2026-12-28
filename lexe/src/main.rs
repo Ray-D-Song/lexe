@@ -145,6 +145,23 @@ fn cli_stack_limit() -> usize {
     2 * 1024 * 1024
 }
 
+// Main and Worker isolates use the same native modules. Diagnostics are
+// opt-in for the isolate, independently of process-wide engine flags.
+fn cli_module_builder(sqlite_enabled: bool, expose_internals: bool) -> ModuleBuilder {
+    let mut module_builder = ModuleBuilder::with_config(ModuleBuilderConfig { sqlite_enabled })
+        .with_global(lexe_core::modules::embedded::init)
+        .with_global(lexe_core::builtins_inspect::init)
+        .with_global(lexe_worker_threads::init)
+        .with_module(lexe_core::modules::lexe::hex::LexeHexModule)
+        .with_module(lexe_core::modules::lexe::qjs::LexeQjsModule)
+        .with_module(lexe_core::modules::lexe::util::LexeUtilModule)
+        .with_module(lexe_core::modules::lexe::xml::LexeXmlModule);
+    if expose_internals {
+        module_builder = internals::expose(module_builder);
+    }
+    module_builder
+}
+
 fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     #[cfg(feature = "v8-compat")]
     v8_compat::ensure_shim_linked();
@@ -301,20 +318,10 @@ async fn run(
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let mut module_builder = ModuleBuilder::with_config(ModuleBuilderConfig { sqlite_enabled })
-        .with_global(lexe_core::modules::embedded::init)
-        .with_global(lexe_core::builtins_inspect::init)
-        .with_global(lexe_worker_threads::init)
-        .with_module(lexe_core::modules::lexe::hex::LexeHexModule)
-        .with_module(lexe_core::modules::lexe::qjs::LexeQjsModule)
-        .with_module(lexe_core::modules::lexe::util::LexeUtilModule)
-        .with_module(lexe_core::modules::lexe::xml::LexeXmlModule);
-    if options.expose_internals {
-        module_builder = internals::expose(module_builder);
-    }
-    if options.expose_gc {
-        module_builder = module_builder.with_global(internals::expose_gc);
-    }
+    let module_builder = cli_module_builder(
+        sqlite_enabled,
+        lexe_process::has_exec_flag("--expose-internals"),
+    );
     let vm = Vm::from_options(VmOptions {
         #[cfg(unix)]
         max_stack_size: options.stack.unwrap_or(usize::MAX).min(cli_stack_limit()),
@@ -324,13 +331,18 @@ async fn run(
     })
     .await?;
     #[cfg(all(feature = "base", not(target_family = "wasm")))]
-    inspector::install(&vm, options.inspect)
+    inspector::install(&vm, options.inspect, options.inspect_port)
         .await
         .map_err(|err| std::io::Error::other(err.to_string()))?;
     #[cfg(not(target_family = "wasm"))]
     vm.ctx
         .with(|ctx| node_cli::initialize_isolate(&ctx, 0))
         .await?;
+    let _environment = lexe_utils::trace_events::environment("Environment");
+    #[cfg(target_family = "wasm")]
+    if lexe_process::has_exec_flag("--expose-gc") {
+        vm.ctx.with(|ctx| internals::expose_gc(&ctx)).await?;
+    }
     if let Some(bytes) = options.heap_limit {
         vm.runtime.set_memory_limit(bytes).await;
     }
@@ -426,6 +438,7 @@ async fn run(
     }
 
     drain::run_until_process_exit(&vm).await?;
+    let _cleanup = lexe_utils::trace_events::environment("RunCleanup");
     #[cfg(unix)]
     if let Some(ipc) = ipc {
         ipc.finish().await?;
@@ -522,14 +535,25 @@ async fn run(
 
 pub const VERSION_STRING: &str = concat!("lexe v", VERSION, " (", PLATFORM, ", ", ARCH, ")");
 
+// A consumer such as `head` can finish before the CLI has printed the
+// whole message. Rust's println! would panic on that normal pipe close.
+fn print_cli(args: std::fmt::Arguments<'_>) {
+    use std::io::{self, Write};
+    if let Err(error) = writeln!(io::stdout().lock(), "{args}") {
+        if error.kind() != io::ErrorKind::BrokenPipe {
+            let _ = writeln!(io::stderr().lock(), "lexe: {error}");
+            exit(1);
+        }
+    }
+}
+
 fn print_version() {
-    println!("{VERSION_STRING}");
+    print_cli(format_args!("{VERSION_STRING}"));
 }
 
 fn usage() {
-    print_version();
-    println!(
-        r#"
+    print_cli(format_args!(
+        r#"{VERSION_STRING}
 
 Usage:
   lexe <filename>
@@ -591,7 +615,7 @@ Options:
                       -h, --help             Show upgrade options
 
 "#
-    );
+    ));
 }
 
 #[cfg(not(target_family = "wasm"))]

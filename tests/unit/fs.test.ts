@@ -105,7 +105,31 @@ function waitForWatchEvent(
   });
 }
 
+it("preserves the async filesystem operation and its awaiting caller", async () => {
+  async function readFromCaller() {
+    await defaultImport.promises.access(path.join(os.tmpdir(), "lexe-missing-" + process.pid, "file"));
+  }
+  await assert.rejects(readFromCaller(), (error: any) => {
+    assert.equal(error.code, "ENOENT");
+    assert.match(error.stack, /at async Object\.access .*\n    at async readFromCaller/);
+    return true;
+  });
+});
+
 describe("watch", () => {
+  it("reports the caller's path and syscall if registration fails", async () => {
+    const missing = "./missing-watch-" + process.pid + "/file";
+    const error = { code: "ENOENT", path: missing, filename: missing, syscall: "watch" };
+    assert.throws(() => watch(missing), error);
+    const it = defaultImport.promises.watch(missing);
+    await assert.rejects(it.next(), error);
+    expect(await it.next()).toEqual({ value: undefined, done: true });
+    expect(await it.return!("done")).toEqual({ value: "done", done: true });
+    const unopened = defaultImport.promises.watch(missing);
+    await assert.rejects(unopened.throw!(new Error("stop")), /stop/);
+    expect((await unopened.next()).done).toBe(true);
+  });
+
   it("should watch file changes", async () => {
     const dirPath = await mkdtemp(path.join(os.tmpdir(), "watch-"));
     const filePath = path.join(dirPath, "file.txt");
@@ -123,6 +147,35 @@ describe("watch", () => {
       watcher.close();
       await rm(dirPath, { recursive: true, force: true });
     }
+  });
+
+  it("closes once without an error when aborted before or after registration", async () => {
+    for (const preAborted of [false, true]) {
+      const ac = new AbortController();
+      ac.signal.addEventListener("abort", e => e.stopImmediatePropagation());
+      if (preAborted) ac.abort();
+      const watcher = watch(".", { signal: ac.signal, persistent: false });
+      const events: string[] = [];
+      watcher.on("error", () => events.push("error"));
+      watcher.on("close", () => events.push("close"));
+      ac.abort();
+      expect(events).toEqual([]);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(events).toEqual(["close"]);
+      watcher.close();
+    }
+    assert.throws(() => watch(".", { signal: null } as any), { code: "ERR_INVALID_ARG_TYPE" });
+  });
+
+  it("rejects one pending promise watch read with the abort cause", async () => {
+    const ac = new AbortController();
+    const it = defaultImport.promises.watch(".", { signal: ac.signal });
+    const first = it.next();
+    const next = it.next();
+    ac.abort("stop");
+    await expect(first).rejects.toMatchObject({ name: "AbortError", code: "ABORT_ERR", cause: "stop" });
+    expect((await next).done).toBe(true);
+    expect((await it.next()).done).toBe(true);
   });
 
   it("should support listener argument, ref, unref, and close", async () => {
@@ -143,13 +196,13 @@ describe("watch", () => {
       await waitForWatchEvent(watcher, () => writeFile(filePath, "after"));
       expect(eventCount).toBeGreaterThan(0);
 
-      let closed = false;
-      watcher.once("close", () => {
-        closed = true;
-      });
+      let closed = 0;
       watcher.close();
+      watcher.on("close", () => closed++);
       watcher.close();
-      expect(closed).toBeTruthy();
+      expect(closed).toBe(0);
+      await new Promise<void>(resolve => process.nextTick(resolve));
+      expect(closed).toBe(1);
     } finally {
       watcher.close();
       await rm(dirPath, { recursive: true, force: true });
@@ -164,6 +217,47 @@ describe("watch", () => {
 });
 
 describe("readdir", () => {
+  it("distinguishes callback and promise recursion and only reads aborted for cancellable work", async () => {
+    const dir = "fixtures/fs/readdir";
+    const options = { recursive: 1 } as any;
+    const invalid = { code: "ERR_INVALID_ARG_TYPE" };
+    assert.throws(() => readdirSync(dir, options), invalid);
+    assert.throws(() => defaultImport.readdir(dir, options, () => {}), invalid);
+    expect((await promises.readdir(dir, options)).length).toBe(3);
+
+    const signal = { get aborted() { throw new Error("unexpected abort check"); } };
+    expect((await promises.readdir(dir, { signal } as any)).length).toBe(2);
+    await assert.rejects(readFile(path.join(dir, "readdir.js"), { signal: { aborted: 1, reason: "cancel" } } as any), {
+      code: "ABORT_ERR", cause: "cancel",
+    });
+  });
+
+  it("reads promise options before returning and rejects invalid arguments asynchronously", async () => {
+    const dir = "fixtures/fs/readdir";
+    const options = { withFileTypes: true, recursive: true, encoding: "utf8" } as const;
+    const pending = promises.readdir(dir, options);
+    Object.assign(options, { withFileTypes: false, recursive: false, encoding: "buffer" });
+    const entries = await pending;
+    expect(entries.length).toBe(3);
+    expect(entries.every((entry) => entry instanceof defaultImport.Dirent && typeof entry.name === "string")).toBe(true);
+
+    const failure = new Error("accessor failed");
+    let reads = 0;
+    const rejected = promises.readdir(dir, {
+      get withFileTypes(): false {
+        reads++;
+        throw failure;
+      },
+    });
+    expect(reads).toBe(1);
+    await assert.rejects(rejected, (err) => err === failure);
+    await assert.rejects(promises.readdir(null as any), { code: "ERR_INVALID_ARG_TYPE" });
+    await assert.rejects(promises.readdir(dir, { signal: "oops" } as any), {
+      code: "ERR_INVALID_ARG_TYPE",
+      message: /options.signal.*AbortSignal.*Received type string/,
+    });
+  });
+
   it("should read a directory", async () => {
     const dir = await readdir(".cargo");
     expect(dir).toEqual(["config.toml"]);
@@ -723,7 +817,7 @@ describe("rename", () => {
     const newPath = path.join(tmpDir, "new");
 
     await expect(rename(oldPath, newPath)).rejects.toThrow(
-      IS_WINDOWS ? /Can't rename/ : /[Nn]o such file or directory/
+      /ENOENT: no such file or directory, rename .* -> /
     );
 
     await rmdir(tmpDir, { recursive: true });
@@ -759,7 +853,7 @@ describe("renameSync", () => {
     const newPath = path.join(tmpDir, "new");
 
     expect(() => renameSync(oldPath, newPath)).toThrow(
-      IS_WINDOWS ? /Can't rename/ : /[Nn]o such file or directory/
+      /ENOENT: no such file or directory, rename .* -> /
     );
 
     rmdirSync(tmpDir, { recursive: true });
@@ -1005,7 +1099,7 @@ describe("realpath", () => {
     } catch (err: any) {
       expect(err.code).toBe("ENOENT");
       expect(err.path).toBe(missing);
-      expect(err.syscall).toBe("realpath");
+      expect(err.syscall).toBe("lstat");
     }
 
     await expect(realpathPromise(missing)).rejects.toMatchObject({
@@ -1019,7 +1113,11 @@ describe("realpath", () => {
     });
     expect(callbackErr.code).toBe("ENOENT");
     expect(callbackErr.path).toBe(missing);
-    expect(callbackErr.syscall).toBe("realpath");
+    expect(callbackErr.syscall).toBe("lstat");
+    assert.throws(() => realpathSync.native(missing), { code: "ENOENT", syscall: "realpath" });
+    assert.throws(() => realpathSync(path.join(missing, "child")), {
+      code: "ENOENT", syscall: "lstat", path: missing,
+    });
   });
 
   it("should work via fs.promises and fs/promises", async () => {

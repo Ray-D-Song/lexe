@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+pub use lexe_utils::dotenv::parse_env_content;
 use std::env;
 #[cfg(not(unix))]
 use std::sync::atomic::AtomicU32;
@@ -55,6 +55,9 @@ pub fn needs_value(flag: &str) -> bool {
     matches!(
         flag,
         "--disable-warning"
+            | "--disable-proto"
+            | "--dns-result-order"
+            | "--network-family-autoselection-attempt-timeout"
             | "-r"
             | "--require"
             | "--import"
@@ -749,159 +752,53 @@ pub fn build_allowed_env_flags<'js>(ctx: Ctx<'js>) -> Result<Value<'js>> {
     factory.call((include_str!("node_options.txt"),))
 }
 
+fn permission_has<'js>(
+    ctx: Ctx<'js>,
+    scope: Opt<Value<'js>>,
+    reference: Opt<Value<'js>>,
+) -> Result<bool> {
+    use lexe_utils::{bytes::ObjectBytes, error::invalid_arg};
+    let scope = scope
+        .0
+        .as_ref()
+        .and_then(Value::as_string)
+        .ok_or_else(|| invalid_arg(&ctx, "scope", "string", scope.0.as_ref()))?
+        .to_string()?;
+    let path = match reference.0 {
+        None => Some(String::new()),
+        Some(v) if v.is_undefined() || v.is_null() => Some(String::new()),
+        Some(v) if v.is_string() => Some(v.as_string().unwrap().to_string()?),
+        Some(v) => {
+            let invalid = || invalid_arg(&ctx, "reference", "string", Some(&v));
+            let obj = v.as_object().ok_or_else(invalid)?;
+            let Some(ObjectBytes::U8Array(bytes)) = ObjectBytes::from_array_buffer_view(obj)?
+            else {
+                return Err(invalid());
+            };
+            if !obj.is_instance_of(ctx.globals().get::<_, Value>("Buffer")?) {
+                return Err(invalid());
+            }
+            std::str::from_utf8(bytes.as_bytes().ok_or_else(invalid)?)
+                .ok()
+                .map(str::to_owned)
+        },
+    };
+    // Native addons are controlled by a CLI option, not a named JS scope.
+    let path = match path.as_deref() {
+        Some("") => Some("."),
+        other => other,
+    };
+    Ok(scope != "addon" && lexe_utils::permissions::has(&scope, path))
+}
+
 pub fn build_permission_obj<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
     if !lexe_utils::permissions::is_enabled() {
         return Ok(rquickjs::Undefined.into_value(ctx.clone()));
     }
     let perm = Object::new(ctx.clone())?;
-    let has_fn = rquickjs::Function::new(
-        ctx.clone(),
-        |ctx: Ctx<'_>, scope: Value<'_>, reference: Opt<Value<'_>>| -> Result<bool> {
-            let Some(scope_str) = scope.as_string() else {
-                return Err(throw_coded(
-                    &ctx,
-                    true,
-                    "ERR_INVALID_ARG_TYPE",
-                    "The \"scope\" argument must be of type string",
-                ));
-            };
-            let scope = scope_str.to_string()?;
-            let ref_opt = match reference.0 {
-                None => None,
-                Some(v) if v.is_undefined() => None,
-                Some(v) => {
-                    let Some(s) = v.as_string() else {
-                        return Err(throw_coded(
-                            &ctx,
-                            true,
-                            "ERR_INVALID_ARG_TYPE",
-                            "The \"reference\" argument must be of type string",
-                        ));
-                    };
-                    Some(s.to_string()?)
-                },
-            };
-            Ok(lexe_utils::permissions::has(&scope, ref_opt.as_deref()))
-        },
-    )?;
+    let has_fn = Function::new(ctx.clone(), permission_has)?;
     perm.set("has", has_fn)?;
     Ok(perm.into_value())
-}
-
-pub fn parse_env_content(content: &str) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
-    let bytes = content.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-
-    while i < len {
-        // Skip leading horizontal whitespace and blank lines.
-        while i < len && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        if bytes[i] == b'#' {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Parse up to `=` on the current line.
-        let line_start = i;
-        while i < len && !matches!(bytes[i], b'=' | b'\n' | b'\r') {
-            i += 1;
-        }
-        if i >= len || bytes[i] != b'=' {
-            // No `=` on this line, skip it.
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-
-        let mut raw_key = content[line_start..i].trim();
-        if let Some(after_export) = raw_key.strip_prefix("export") {
-            if after_export.starts_with(char::is_whitespace) {
-                raw_key = after_export.trim_start();
-            }
-        }
-        i += 1; // skip `=`
-
-        while i < len && matches!(bytes[i], b' ' | b'\t') {
-            i += 1;
-        }
-
-        let val = if i < len && matches!(bytes[i], b'"' | b'\'' | b'`') {
-            let quote = bytes[i];
-            i += 1;
-            let mut out = String::new();
-            while i < len {
-                let b = bytes[i];
-                if quote == b'"' && b == b'\\' && i + 1 < len {
-                    let next = bytes[i + 1];
-                    match next {
-                        b'n' => {
-                            out.push('\n');
-                            i += 2;
-                            continue;
-                        },
-                        b'r' => {
-                            out.push('\r');
-                            i += 2;
-                            continue;
-                        },
-                        b't' => {
-                            out.push('\t');
-                            i += 2;
-                            continue;
-                        },
-                        b'"' | b'\\' => {
-                            out.push(next as char);
-                            i += 2;
-                            continue;
-                        },
-                        _ => {},
-                    }
-                }
-                if b == quote {
-                    i += 1;
-                    // Skip rest of closing line.
-                    while i < len && bytes[i] != b'\n' {
-                        i += 1;
-                    }
-                    break;
-                }
-                let ch = content[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            out
-        } else {
-            let val_start = i;
-            let mut val_end = len;
-            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
-                if bytes[i] == b'#' && (i == val_start || matches!(bytes[i - 1], b' ' | b'\t')) {
-                    val_end = i;
-                    while i < len && bytes[i] != b'\n' {
-                        i += 1;
-                    }
-                    break;
-                }
-                i += 1;
-                val_end = i;
-            }
-            content[val_start..val_end].trim().to_string()
-        };
-
-        if !raw_key.is_empty() {
-            pairs.push((raw_key.to_string(), val));
-        }
-    }
-
-    pairs
 }
 
 pub fn load_env_file<'js>(ctx: Ctx<'js>, path: Opt<Value<'js>>) -> Result<()> {
@@ -961,12 +858,7 @@ pub fn load_env_file<'js>(ctx: Ctx<'js>, path: Opt<Value<'js>>) -> Result<()> {
     let process: Object = ctx.globals().get("process")?;
     let env_obj: Object = process.get("env")?;
     let has_own: Function = ctx.eval("(obj, k) => Object.prototype.hasOwnProperty.call(obj, k)")?;
-    let mut seen: HashSet<String> = HashSet::new();
     for (k, v) in parse_env_content(&content) {
-        if seen.contains(&k) {
-            continue;
-        }
-        seen.insert(k.clone());
         let exists: bool = has_own.call((env_obj.clone(), k.as_str()))?;
         if !exists {
             env_obj.set(k.as_str(), v)?;
@@ -975,7 +867,15 @@ pub fn load_env_file<'js>(ctx: Ctx<'js>, path: Opt<Value<'js>>) -> Result<()> {
     Ok(())
 }
 
-pub fn write_report_file(ctx: &Ctx<'_>, path: &str, json: &str) -> Result<()> {
+pub fn write_report_file(ctx: &Ctx<'_>, path: &str, json: &str, resource: &str) -> Result<()> {
+    // Authorize the destination, even when report.directory or filename was set.
+    if !lexe_utils::permissions::has("fs.write", Some(path)) {
+        return Err(lexe_utils::permissions::deny_error(
+            ctx,
+            "FileSystemWrite",
+            Some(resource),
+        ));
+    }
     std::fs::write(path, json).map_err(|err| {
         Exception::throw_message(ctx, &format!("Failed to write report to '{path}': {err}"))
     })

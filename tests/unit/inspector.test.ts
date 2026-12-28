@@ -2,6 +2,7 @@ import defaultImport from "node:inspector";
 import legacyImport from "inspector";
 import promisesImport, { Session as PromisesSession } from "node:inspector/promises";
 import Module from "node:module";
+import { spawnCapture } from "./test-utils";
 
 it("node:inspector should be the same as inspector", () => {
   expect(defaultImport).toStrictEqual(legacyImport);
@@ -88,11 +89,29 @@ it("node:inspector/promises exposes promise-based Session and url()", async () =
   });
 });
 
+it("sets the inspector port without implicitly opening a listener", async () => {
+  const child = await spawnCapture(process.execPath, ["--inspect-port", "127.0.0.1:0", "-e", `
+    const assert = require("node:assert/strict");
+    const inspector = require("node:inspector");
+    assert.equal(process.debugPort, 0);
+    assert.equal(inspector.url(), undefined);
+    inspector.open();
+    assert.ok(process.debugPort > 0);
+    assert.equal(process.debugPort, Number(new URL(inspector.url()).port));
+    inspector.close();
+  `]);
+  expect(child.code).toBe(0);
+  const denied = await spawnCapture(process.execPath, ["--inspect-port=0.0.0.0:0", "-e", "process.exit(0)"]);
+  expect(denied.code).toBe(9);
+  expect(denied.stderr).toContain("loopback");
+});
+
 it("serves live heap statistics over an opt-in loopback inspector socket", async () => {
   const { spawnCapture } = await import("./test-utils");
   const result = await spawnCapture(process.execPath, ["--inspect=0", "-e", `
     const assert = require("node:assert/strict");
     const url = require("node:inspector").url();
+    assert.equal(process.debugPort, Number(new URL(url).port));
     const timer = setTimeout(() => process.exit(2), 5000);
     const socket = new (require("node:http").WebSocket)(url);
     socket.onopen = () => socket.send(JSON.stringify({id:1,method:"Runtime.getHeapUsage"}));
@@ -164,3 +183,22 @@ it("services heap requests before and after resuming a blocked Worker", async ()
   if (result.code !== 0) throw new Error(result.stderr || String(result.code));
   expect(result.stdout).toBe("ok\n");
 }, 10000);
+
+it("reserves SIGPROF only while the inspector is listening on Unix", async () => {
+  if (process.platform === "win32") return;
+  const run = await spawnCapture(process.execPath, ["--no-warnings", "-e", `
+    const inspector = require("node:inspector");
+    process.on("warning", w => console.log(w.message));
+    const listen = () => {
+      process.on("SIGPROF", () => {});
+      process.removeAllListeners("SIGPROF");
+    };
+    listen();
+    inspector.open(0);
+    listen();
+    inspector.close();
+    listen();
+  `]);
+  expect(run.code).toBe(0);
+  expect(run.stdout).toBe("process.on(SIGPROF) is reserved while debugging\n");
+});

@@ -303,23 +303,19 @@ pub fn apply_changeset<'js>(
     changeset: Value<'js>,
     options: Opt<Value<'js>>,
 ) -> Result<Value<'js>> {
-    let typed = TypedArray::<u8>::from_value(changeset)
-        .map_err(|_| throw_invalid_arg_type(ctx, "changeset", "Uint8Array", "invalid"))?;
-    let data = typed
-        .as_bytes()
-        .ok_or_else(|| throw_invalid_arg_type(ctx, "changeset", "Uint8Array", "detached"))?;
+    let invalid_changeset = || {
+        throw_type_error_code(
+            ctx,
+            "ERR_INVALID_ARG_TYPE",
+            "The \"changeset\" argument must be a Uint8Array.",
+        )
+    };
+    let typed = TypedArray::<u8>::from_value(changeset).map_err(|_| invalid_changeset())?;
+    let data = typed.as_bytes().ok_or_else(invalid_changeset)?;
 
     let mut filter_fn: Option<Function<'js>> = None;
     let mut on_conflict_fn: Option<Function<'js>> = None;
-
-    if let Some(options) = options.0 {
-        if options.is_null() {
-            return Err(throw_type_error_code(
-                ctx,
-                "ERR_INVALID_ARG_TYPE",
-                "The \"options\" argument must be an object.",
-            ));
-        }
+    if let Some(options) = options.0.filter(|v| !v.is_undefined()) {
         let object = options.as_object().ok_or_else(|| {
             throw_type_error_code(
                 ctx,
@@ -327,32 +323,21 @@ pub fn apply_changeset<'js>(
                 "The \"options\" argument must be an object.",
             )
         })?;
-
-        if has_own_property(ctx, object, "filter")? {
-            let value: Value = object.get("filter")?;
-            if value.is_null() || value.is_undefined() {
-                return Err(throw_invalid_arg_type(
+        let callback = |key: &str| -> Result<Function<'js>> {
+            let value: Value = object.get(key)?;
+            value.into_function().ok_or_else(|| {
+                throw_type_error_code(
                     ctx,
-                    "options.filter",
-                    "function",
-                    if value.is_null() { "null" } else { "undefined" },
-                ));
-            }
-            filter_fn = Some(value.as_function().cloned().ok_or_else(|| {
-                throw_invalid_arg_type(ctx, "options.filter", "function", &js_type_name(&value))
-            })?);
-        }
-
-        let on_conflict_value: Value = object.get("onConflict")?;
-        if !on_conflict_value.is_undefined() {
-            on_conflict_fn = Some(on_conflict_value.as_function().cloned().ok_or_else(|| {
-                throw_invalid_arg_type(
-                    ctx,
-                    "options.onConflict",
-                    "function",
-                    &js_type_name(&on_conflict_value),
+                    "ERR_INVALID_ARG_TYPE",
+                    format!("The \"options.{key}\" argument must be a function."),
                 )
-            })?);
+            })
+        };
+        if has_own_property(ctx, object, "filter")? {
+            filter_fn = Some(callback("filter")?);
+        }
+        if has_own_property(ctx, object, "onConflict")? {
+            on_conflict_fn = Some(callback("onConflict")?);
         }
     }
 

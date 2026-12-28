@@ -244,6 +244,7 @@ fn spawn_worker<'js>(
     options: Object<'js>,
     on_event: Function<'js>,
 ) -> Result<Object<'js>> {
+    lexe_utils::permissions::ensure_worker(&ctx)?;
     let trace_name = if lexe_utils::trace_events::active() {
         Some(
             options

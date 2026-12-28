@@ -29,6 +29,13 @@ Promise:
 reaction). Fulfill and reject reactions share the same resource (separate
 refs).
 
+The interpreter consumes the promise used to execute a synchronous JS module
+body. That promise is marked internal at construction. Synchronous builtin
+`require()` also avoids creating an outer evaluation promise. User promises
+created by module code retain their hooks, including when a hook itself loads
+a builtin. Both synchronous and asynchronous evaluation share the failure
+unwind path for the modules on the evaluation stack.
+
 ### 2. ArrayBuffer detach (quickjs-ng style)
 
 In `JS_DetachArrayBuffer`, after calling `free_func` on the backing store,
@@ -60,7 +67,19 @@ from forced calls via `flags`), used by `node:perf_hooks` GC observers.
 - `JS_SetDynamicImportHook`: intercepts `js_dynamic_import` for `importModuleDynamically` callbacks and can select the default loader context within the same runtime. Returning `JS_UNINITIALIZED` preserves the original referrer, attributes and caller promise.
 - `JS_EVAL_FLAG_NO_RESOLVE`, `JS_READ_OBJ_NO_RESOLVE`, `JS_ValueToModule`, `JS_GetModuleReqCount`, `JS_GetModuleReqName`, `JS_GetModuleReqAttributes`, `JS_SetModuleReqModule`, `JS_SetModuleResolved`, `JS_VmLinkModule`, `JS_VmEvaluateModule`, `JS_GetModuleStatus`, `JS_GetModuleEvalException`, and `JS_ModuleHasTLA` for `vm.SourceTextModule` and `vm.SyntheticModule`.
 
-### 5. Historical note
+- `JS_RequireModule` can provide a separate live namespace for CommonJS callers when an ESM default needs the `__esModule` marker. Both namespaces reference the original export cells. The original namespace stays visible to `import()`.
+- `JS_VmOwnSyntheticModule` transfers a synthetic definition from the context's host-module list to a GC-traced owner. `JS_SetModuleReqModule` retains that owner for synthetic dependencies because the native request entry contains a raw module pointer.
+
+### 5. Lifetime and diagnostic behavior
+
+- Finalization registry unregister tokens are weak. The engine unlinks target and token records separately, including when the same object fills both roles or cleanup is already pending.
+- A bounded heap can trigger collection earlier as available space shrinks. The normal allocation threshold still applies to unlimited runtimes. Timing hooks run before and after the collector's traversal.
+- Structured clone reads boxed primitives and identifies non-serializable native objects by class ID. Getter-only assignment diagnostics can use a native prototype's data tag without running JavaScript.
+- `Error.captureStackTrace()` preserves the error heading after all frames have been filtered. Rethrowing a formatted error does not invoke a custom formatter a second time.
+- `JS_RecordHostErrorStack` preserves a host-generated error stack for the first async rethrow. QuickJS appends the awaiting frame only if the original stack string is still installed. It leaves user replacements and accessors alone.
+- The diagnostic syntax enabled by `--allow-natives-syntax` recognizes only `%IsSmi`, `%HaveSameMap`, `%DebugPrint` and `%CollectGarbage`. The map comparison uses native QuickJS shape identity. The printer reports class or tag and layout metadata without walking properties. The collector runs the QuickJS cycle collector.
+
+### 6. Historical note
 
 An earlier Lexe approach forced a wrapper Promise on every `await`. That was
 removed in favor of reaction-resource hooks, which also cover plain `.then()`

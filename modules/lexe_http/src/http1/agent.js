@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 const pool = Symbol("pool");
 const opening = Symbol("creating");
-const queue = Symbol("queued");
+const queuedOptions = new WeakMap();
 const assigned = Symbol("assigned");
 function Agent(opts) {
   if (!(this instanceof Agent)) return new Agent(opts);
@@ -144,8 +144,7 @@ Agent.prototype.createSocket = function (req, options, callback) {
   }
   connectWith(this.createConnection, this, options, callback);
 };
-function startSocket(agent, req, key) {
-  const options = req[queue];
+function startSocket(agent, req, key, options = queuedOptions.get(req)) {
   if (!options || req.destroyed) return;
   if ((agent.sockets[key]?.length || 0) + (agent[opening].get(key) || 0) >= agent.maxSockets) return;
   let socket;
@@ -164,7 +163,7 @@ function startSocket(agent, req, key) {
     return;
   }
   const queued = removeEntry(agent.requests, key, req);
-  delete req[queue];
+  if (queued) queuedOptions.delete(req);
   if (socket) {
     agent.reuseSocket(socket, req);
     (agent.sockets[key] ??= []).push(socket);
@@ -224,6 +223,10 @@ Agent.prototype.addRequest = function (req, options, port, localAddress) {
   if (req[assigned]) return;
   req[assigned] = true;
   opts._agentKey = key;
-  req[queue] = opts;
-  if (!startSocket(this, req, key)) (this.requests[key] ??= []).push(req);
+  // The common path needs no queue entry. Adding and deleting a temporary
+  // property here otherwise gives each request a private object shape.
+  if (!startSocket(this, req, key, opts)) {
+    queuedOptions.set(req, opts);
+    (this.requests[key] ??= []).push(req);
+  }
 };

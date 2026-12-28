@@ -7,7 +7,7 @@ use lexe_buffer::Buffer;
 use lexe_context::CtxExtension;
 use lexe_encoding::NodeEncoding;
 use lexe_utils::primordials::{BasePrimordials, Primordial};
-use rquickjs::{function::Opt, Class, Ctx, Error, FromJs, IntoJs, Object, Result, Value};
+use rquickjs::{function::Opt, Class, Coerced, Ctx, Error, FromJs, IntoJs, Object, Result, Value};
 use tokio::{fs, io::AsyncReadExt};
 
 use crate::errors::throw_fs_error;
@@ -43,21 +43,25 @@ pub(crate) fn signal_from_options<'js>(
         return Ok(None);
     }
     let invalid = || {
-        fd_sync::throw_invalid_arg_type(
+        lexe_utils::error::invalid_arg_with_expectation(
             ctx,
-            "The \"options.signal\" property must be an instance of AbortSignal",
+            "options.signal",
+            "an instance of AbortSignal",
+            Some(&signal),
         )
     };
-    let signal = signal.into_object().ok_or_else(invalid)?;
-    if !signal.get::<_, Value>("aborted")?.is_bool() {
+    let object = signal.as_object().ok_or_else(invalid)?;
+    // Validation only checks for the property. Read the live value when
+    // a cancellable operation checks for an abort, never just to parse options.
+    if signal.is_function() || !object.contains_key("aborted")? {
         return Err(invalid());
     }
-    Ok(Some(signal))
+    Ok(Some(object.clone()))
 }
 
 pub(crate) fn check_abort<'js>(ctx: &Ctx<'js>, signal: Option<&Object<'js>>) -> Result<()> {
     if let Some(signal) = signal {
-        if signal.get::<_, bool>("aborted")? {
+        if signal.get::<_, Coerced<bool>>("aborted")?.0 {
             let err: Object = BasePrimordials::get(ctx)?
                 .constructor_error
                 .construct(("The operation was aborted",))?;
@@ -186,6 +190,22 @@ pub fn read_callback<'js>(
             Err(err) => return Err(err),
             Ok(_) => None,
         };
+        // Dropping a Tokio file completes the close synchronously. When
+        // hooks observe the previous read, deliver close after its destroy
+        // checkpoint, just as for separate asynchronous I/O completions.
+        if lexe_async_hooks::has_pending_destroy_hooks(&ctx) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let resume = rquickjs::Function::new(
+                ctx.clone(),
+                rquickjs::function::OnceFn::new(move || {
+                    let _ = tx.send(());
+                }),
+            )?;
+            lexe_utils::ctx::enqueue_host_job(ctx.clone(), resume, true)?;
+            if rx.await.is_err() {
+                return Ok(());
+            }
+        }
         let _scope = request.as_ref().map(NativeRequest::enter).transpose()?;
         let completion = match result {
             Ok(value) => callback.call::<_, ()>((rquickjs::Null, value)),

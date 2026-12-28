@@ -1,7 +1,35 @@
+import assert from "node:assert/strict";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { spawnCapture } from "./test-utils";
+
+it("warns on garbage-collected file handles only if still owned and open", async () => {
+  const result = await spawnCapture(process.execPath, ["--expose-gc", "--no-warnings", "-e", `
+    const fs = require("node:fs/promises");
+    const assert = require("node:assert/strict");
+    const warnings = [];
+    process.on("warning", w => warnings.push(w.code || w.message));
+    async function create() {
+      const a = await fs.open("Cargo.toml");
+      const b = await fs.open("Cargo.toml");
+      const c = await fs.open("Cargo.toml");
+      await a.close();
+      await structuredClone(b, { transfer: [b] }).close();
+      return c.fd;
+    }
+    create().then(fd => setImmediate(() => {
+      gc();
+      setImmediate(() => {
+        assert.deepEqual(warnings, ["Closing file descriptor " + fd + " on garbage collection", "DEP0137"]);
+        console.log("ok");
+      });
+    }));
+  `]);
+  assert.equal(result.code, 0, result.stderr);
+  expect(result.stdout).toBe("ok\n");
+});
 
 const F = fs as any;
 const FP = fsp as any;
@@ -211,12 +239,62 @@ describe("fs and fs/promises full Node.js parity", () => {
     }
   });
 
+  it("keeps both paths on failed filesystem operations and names the failing syscall", async () => {
+    const dir = makeTmpDir();
+    try {
+      const src = path.join(dir, "missing");
+      const dest = path.join(dir, "absent", "file");
+      for (const op of ["link", "rename", "copyFile"] as const) {
+        const syscall = op.toLowerCase();
+        const fields = { code: "ENOENT", syscall, path: src, dest,
+          message: "ENOENT: no such file or directory, " + syscall + " '" + src + "' -> '" + dest + "'" };
+        assert.throws(() => F[op + "Sync"](src, dest), fields);
+        await assert.rejects(FP[op](src, dest), fields);
+      }
+      assert.throws(() => F.access(src, 0), { code: "ERR_INVALID_ARG_TYPE" });
+      await assert.rejects(fsp.rm(src), { code: "ENOENT", syscall: "lstat", path: src });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves access modes and synchronous append aliases across file APIs", async () => {
+    const dir = makeTmpDir();
+    try {
+      const file = path.join(dir, "flags");
+      fs.writeFileSync(file, "a");
+      fs.writeFileSync(file, "b", { flag: "sa" });
+      const handle = await fsp.open(file, "sa+");
+      try {
+        await handle.write("c");
+      } finally {
+        await handle.close();
+      }
+      if (process.platform !== "win32") {
+        const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_APPEND);
+        try {
+          assert.throws(() => fs.writeSync(fd, "wrong"), { code: "EBADF" });
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+      assert.throws(() => F.openSync(file, true), { code: "ERR_INVALID_ARG_VALUE" });
+      assert.equal(fs.readFileSync(file, "utf8"), "abc");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("copyFile, copyFileSync, and fsp.copyFile support flags and error metadata", async () => {
     const dir = makeTmpDir();
     try {
       const src = path.join(dir, "src.txt");
       const dst = path.join(dir, "dst.txt");
       fs.writeFileSync(src, "copy-payload");
+      for (const [mode, code] of [["r", "ERR_INVALID_ARG_TYPE"], [8, "ERR_OUT_OF_RANGE"]] as const) {
+        assert.throws(() => F.copyFile(src, dst, mode, () => assert.fail()), { code });
+        assert.equal(fs.existsSync(dst), false);
+      }
 
       F.copyFileSync(src, dst);
       expect(fs.readFileSync(dst, "utf8")).toBe("copy-payload");

@@ -746,7 +746,15 @@ fn from_hmac<'js>(
     let obj = obj.or_throw(ctx)?;
     let hash = extract_sha_hash(ctx, &obj)?;
     let requested: Option<u32> = obj.get_optional("length")?;
-    let mut length = requested.unwrap_or_default();
+    // Raw imports get their length from the actual bytes. For generation
+    // and derivation an omitted HMAC length means one hash block in bits.
+    let mut length = requested.unwrap_or_else(|| {
+        if matches!(mode, KeyAlgorithmMode::Import { .. }) {
+            0
+        } else {
+            (hash.block_len() * 8) as u32
+        }
+    });
 
     #[cfg(feature = "_subtle-full")]
     #[inline]
@@ -786,21 +794,19 @@ fn from_hmac<'js>(
     }
 
     let key_kind = import(ctx, mode, algorithm_name, &hash, &mut length)?;
-    if key_kind.is_some() {
-        if requested == Some(0) || length == 0 {
-            return Err(super::dom_error(
-                ctx,
-                "DataError",
-                "Zero-length key is not supported",
-            ));
-        }
-        if length % 8 != 0 {
-            return Err(super::dom_error(
-                ctx,
-                "NotSupportedError",
-                "Unsupported algorithm.length",
-            ));
-        }
+    if requested == Some(0) || length == 0 {
+        return Err(super::dom_error(
+            ctx,
+            "DataError",
+            "Zero-length key is not supported",
+        ));
+    }
+    if length % 8 != 0 {
+        return Err(super::dom_error(
+            ctx,
+            "NotSupportedError",
+            "Unsupported algorithm.length",
+        ));
     }
 
     KeyUsage::classify_and_check_usages(
@@ -908,141 +914,56 @@ fn from_rsa<'js>(
     })
 }
 
-fn from_hkdf<'js>(
+// HKDF and PBKDF2 describe the resulting key here. Salt, iterations and
+// hash belong to the later derivation operation, not the stored key.
+fn from_kdf<'js>(
     ctx: &Ctx<'js>,
     mode: KeyAlgorithmMode<'_, 'js>,
-    obj: std::result::Result<Object<'js>, &str>,
     algorithm_name: &str,
     usages: &Array<'js>,
     private_usages: &mut Vec<String>,
     public_usages: &mut Vec<String>,
 ) -> Result<KeyAlgorithm> {
-    #[cfg(feature = "_subtle-full")]
-    #[inline]
-    fn import<'js>(
-        ctx: &Ctx<'js>,
-        mode: KeyAlgorithmMode<'_, 'js>,
-        obj: std::result::Result<Object<'js>, &str>,
-        algorithm_name: &str,
-    ) -> Result<(KeyAlgorithm, Option<KeyKind>)> {
-        match mode {
-            KeyAlgorithmMode::Import { format, kind, data } => {
-                import_derive_key(ctx, format, kind, data, algorithm_name)?;
-                Ok((KeyAlgorithm::HkdfImport, Some(*kind)))
-            },
-            KeyAlgorithmMode::Derive => {
-                let obj = obj.or_throw(ctx)?;
-                Ok((
-                    KeyAlgorithm::Derive(KeyDerivation::for_hkdf_object(ctx, obj)?),
-                    None,
-                ))
-            },
-            _ => algorithm_not_supported_error(ctx),
-        }
+    match mode {
+        #[cfg(feature = "_subtle-full")]
+        KeyAlgorithmMode::Import { format, kind, data } => {
+            import_derive_key(ctx, format, kind, data, algorithm_name)?;
+        },
+        KeyAlgorithmMode::Derive => {},
+        _ => return algorithm_not_supported_error(ctx),
     }
-
-    #[cfg(not(feature = "_subtle-full"))]
-    #[inline]
-    fn import<'js>(
-        ctx: &Ctx<'js>,
-        mode: KeyAlgorithmMode<'_, 'js>,
-        obj: std::result::Result<Object<'js>, &str>,
-        _algorithm_name: &str,
-    ) -> Result<(KeyAlgorithm, Option<KeyKind>)> {
-        match mode {
-            KeyAlgorithmMode::Derive => {
-                let obj = obj.or_throw(ctx)?;
-                Ok((
-                    KeyAlgorithm::Derive(KeyDerivation::for_hkdf_object(ctx, obj)?),
-                    None,
-                ))
-            },
-            _ => algorithm_not_supported_error(ctx),
-        }
-    }
-
-    let (algorithm, key_kind) = import(ctx, mode, obj, algorithm_name)?;
-
     KeyUsage::classify_and_check_usages(
         ctx,
         KeyUsageAlgorithm::Derive,
         usages,
         private_usages,
         public_usages,
-        key_kind.as_ref(),
+        Some(&KeyKind::Secret),
     )?;
-
-    Ok(algorithm)
-}
-
-fn from_pbkdf2<'js>(
-    ctx: &Ctx<'js>,
-    mode: KeyAlgorithmMode<'_, 'js>,
-    obj: std::result::Result<Object<'js>, &str>,
-    algorithm_name: &str,
-    usages: &Array<'js>,
-    private_usages: &mut Vec<String>,
-    public_usages: &mut Vec<String>,
-) -> Result<KeyAlgorithm> {
-    #[cfg(feature = "_subtle-full")]
-    #[inline]
-    fn import<'js>(
-        ctx: &Ctx<'js>,
-        mode: KeyAlgorithmMode<'_, 'js>,
-        obj: std::result::Result<Object<'js>, &str>,
-        algorithm_name: &str,
-    ) -> Result<(KeyAlgorithm, Option<KeyKind>)> {
-        match mode {
-            KeyAlgorithmMode::Import { format, kind, data } => {
-                import_derive_key(ctx, format, kind, data, algorithm_name)?;
-                Ok((KeyAlgorithm::Pbkdf2Import, Some(*kind)))
-            },
-            KeyAlgorithmMode::Derive => {
-                let obj = obj.or_throw(ctx)?;
-                Ok((
-                    KeyAlgorithm::Derive(KeyDerivation::for_pbkf2_object(&ctx, obj)?),
-                    None,
-                ))
-            },
-            _ => algorithm_not_supported_error(ctx),
-        }
-    }
-
-    #[cfg(not(feature = "_subtle-full"))]
-    #[inline]
-    fn import<'js>(
-        ctx: &Ctx<'js>,
-        mode: KeyAlgorithmMode<'_, 'js>,
-        obj: std::result::Result<Object<'js>, &str>,
-        _algorithm_name: &str,
-    ) -> Result<(KeyAlgorithm, Option<KeyKind>)> {
-        match mode {
-            KeyAlgorithmMode::Derive => {
-                let obj = obj.or_throw(ctx)?;
-                Ok((
-                    KeyAlgorithm::Derive(KeyDerivation::for_pbkf2_object(&ctx, obj)?),
-                    None,
-                ))
-            },
-            _ => algorithm_not_supported_error(ctx),
-        }
-    }
-
-    let (algorithm, key_kind) = import(ctx, mode, obj, algorithm_name)?;
-
-    KeyUsage::classify_and_check_usages(
-        ctx,
-        KeyUsageAlgorithm::Derive,
-        usages,
-        private_usages,
-        public_usages,
-        key_kind.as_ref(),
-    )?;
-
-    Ok(algorithm)
+    Ok(match algorithm_name {
+        "HKDF" => KeyAlgorithm::HkdfImport,
+        "PBKDF2" => KeyAlgorithm::Pbkdf2Import,
+        _ => return algorithm_not_supported_error(ctx),
+    })
 }
 
 impl KeyAlgorithm {
+    pub(super) fn check_extractable(
+        &self,
+        ctx: &Ctx<'_>,
+        name: &str,
+        extractable: bool,
+    ) -> Result<()> {
+        if extractable && matches!(self, Self::HkdfImport | Self::Pbkdf2Import) {
+            return Err(super::dom_error(
+                ctx,
+                "SyntaxError",
+                &format!("{name} keys are not extractable"),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn from_js<'js>(
         ctx: &Ctx<'js>,
         mode: KeyAlgorithmMode<'_, 'js>,
@@ -1164,19 +1085,9 @@ impl KeyAlgorithm {
                 &mut private_usages,
                 &mut public_usages,
             )?,
-            "HKDF" => from_hkdf(
+            "HKDF" | "PBKDF2" => from_kdf(
                 ctx,
                 mode,
-                obj,
-                algorithm_name,
-                &usages,
-                &mut private_usages,
-                &mut public_usages,
-            )?,
-            "PBKDF2" => from_pbkdf2(
-                ctx,
-                mode,
-                obj,
                 algorithm_name,
                 &usages,
                 &mut private_usages,

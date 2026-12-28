@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { parseEnv } from "node:util";
+import { spawn } from "node:child_process";
+import { once as eventOnce } from "node:events";
 import process from "node:process";
 
 import defaultImport from "node:process";
@@ -9,11 +12,111 @@ import {
   id as namedId,
   pid as namedPid,
 } from "node:process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnCapture } from "./test-utils";
+
+it("applies --disable-proto in the main realm, vm contexts, and inherited workers", async () => {
+  for (const mode of ["delete", "throw"]) {
+    const run = await spawnCapture(process.execPath, ["--disable-proto=" + mode, "-e", `
+      const { Worker } = require("node:worker_threads");
+      function check() {
+        if (!Object.hasOwn(Object.prototype, "__proto__")) return "delete";
+        try { ({}).__proto__ = {}; } catch (err) {
+          if (err.code === "ERR_PROTO_ACCESS") {
+            try { return ({}).__proto__; } catch (read) { if (read.code === err.code) return "throw"; }
+          }
+        }
+        throw Error("unexpected prototype access");
+      }
+      const expr = "(" + check + ")()";
+      console.log(check(), require("node:vm").runInNewContext(expr));
+      new Worker("require('worker_threads').parentPort.postMessage(" + expr + ")", { eval: true })
+        .once("message", value => console.log(value));
+    `]);
+    expect(run).toEqual({ code: 0, stdout: `${mode} ${mode}\n${mode}\n`, stderr: "" });
+  }
+  expect((await spawnCapture(process.execPath, ["--disable-proto=invalid", "-e", ""])).code).toBe(9);
+});
+
+it("keeps frozen intrinsic methods immutable while allowing instance overrides", async () => {
+  const run = await spawnCapture(process.execPath, ["--no-warnings", "--frozen-intrinsics", "-e", `
+    "use strict";
+    const assert = require("node:assert/strict");
+    assert.ok(Object.isFrozen(Object.prototype.toString));
+    assert.throws(() => { Object.prototype.toString = () => ""; }, TypeError);
+    assert.throws(() => { globalThis.globalThis = null; }, TypeError);
+    assert.throws(() => { console.log = null; }, TypeError);
+    const x = {};
+    x.toString = () => "own";
+    assert.equal(String(x), "own");
+    assert.deepEqual(Object.keys(x), ["toString"]);
+  `]);
+  expect(run).toEqual({ code: 0, stdout: "", stderr: "" });
+});
+
+it("separates CLI network defaults and Worker overrides", async () => {
+  const run = await spawnCapture(process.execPath, [
+    "--dns-result-order=ipv6first", "--no-network-family-autoselection",
+    "--network-family-autoselection-attempt-timeout=123", "--no-experimental-websocket", "-e", `
+      const { Worker } = require("node:worker_threads");
+      function show() {
+        const net = require("node:net");
+        return [require("node:dns").getDefaultResultOrder(), require("node:dns/promises").getDefaultResultOrder(),
+          net.getDefaultAutoSelectFamily(), net.getDefaultAutoSelectFamilyAttemptTimeout(),
+          typeof WebSocket, typeof CloseEvent].join(" ");
+      }
+      new Worker("require('worker_threads').parentPort.postMessage((" + show + ")())", {
+        eval: true, execArgv: ["--dns-result-order=ipv4first", "--network-family-autoselection-attempt-timeout=20"],
+      }).once("message", value => { console.log(value); console.log(show()); });
+    `,
+  ]);
+  expect(run).toEqual({ code: 0, stdout: "ipv4first ipv4first true 20 function function\nipv6first ipv6first false 123 undefined undefined\n", stderr: "" });
+});
+
+it("exits cleanly when the reader of --help closes its pipe early", async () => {
+  const child = spawn(process.execPath, ["--help"]);
+  const closed = eventOnce(child, "close");
+  child.stdout.destroy();
+  expect(await closed).toEqual([0, null]);
+});
+
+it("warns on late rejection handling with the original rejection ID unless a listener handles it", async () => {
+  const run = await spawnCapture(process.execPath, ["--unhandled-rejections=warn", "--no-warnings", "-e", `
+    process.on("warning", warning => {
+      if (warning.message.includes("rejection id:"))
+        console.log(warning.name, warning.message.match(/rejection id: (\\d+)/)[1]);
+    });
+    const first = Promise.reject(Symbol()), second = Promise.reject(42);
+    setImmediate(() => {
+      first.catch(() => {});
+      setImmediate(() => {
+        process.on("rejectionHandled", promise => console.log("handled", promise === second));
+        second.catch(() => {});
+      });
+    });
+  `]);
+  expect(run).toEqual({ code: 0, stderr: "", stdout: [
+    "UnhandledPromiseRejectionWarning 1", "UnhandledPromiseRejectionWarning 2",
+    "PromiseRejectionHandledWarning 1", "handled true", "",
+  ].join("\n") });
+});
+
+it("does not run pending callbacks after the synchronous exit event", async () => {
+  const run = await spawnCapture(process.execPath, ["--expose-gc", "-e", `
+    const registry = new FinalizationRegistry(() => console.log("cleanup"));
+    process.on("exit", () => {
+      console.log("exit");
+      registry.register({});
+      gc();
+      process.nextTick(() => console.log("tick"));
+      Promise.resolve().then(() => console.log("then"));
+    });
+  `]);
+  expect(run).toEqual({ code: 0, stdout: "exit\n", stderr: "" });
+});
 
 it("node:process should be the same as process", () => {
   expect(defaultImport).toStrictEqual(legacyImport);
@@ -588,6 +691,37 @@ describe("extended Node process APIs", () => {
     }
   });
 
+  it("shares dotenv handling across parseEnv, loadEnvFile, and the CLI", async () => {
+    const file = join(tmpdir(), `lexe-env-shared-${process.pid}-${Date.now()}.env`);
+    const source = [
+      "LEXE_DOT_EMPTY=",
+      "LEXE_DOT_QUOTED=''",
+      "LEXE_DOT_REFRESH=old",
+      "LEXE_DOT_REFRESH=new#trailing",
+      'export LEXE_DOT_MULTI="值\nline\\nend\\t"',
+      'LEXE_DOT_INCOMPLETE="',
+      "LEXE_DOT_LAST=value",
+    ].join("\r\n");
+    const expected = {
+      LEXE_DOT_EMPTY: "", LEXE_DOT_QUOTED: "", LEXE_DOT_REFRESH: "new",
+      LEXE_DOT_MULTI: "值\nline\nend\\t", LEXE_DOT_INCOMPLETE: '"', LEXE_DOT_LAST: "value",
+    };
+    writeFileSync(file, source);
+    try {
+      assert.deepEqual(parseEnv(source), expected);
+      const run = await spawnCapture(process.execPath, ["--env-file", file, "-e",
+        `console.log(JSON.stringify(${JSON.stringify(Object.keys(expected))}.map(key => process.env[key])))`,
+      ]);
+      expect(run.code).toBe(0);
+      assert.deepEqual(JSON.parse(run.stdout), Object.values(expected));
+      process.loadEnvFile(file);
+      for (const [key, value] of Object.entries(expected)) expect(process.env[key]).toBe(value);
+    } finally {
+      for (const key of Object.keys(expected)) delete process.env[key];
+      rmSync(file, { force: true });
+    }
+  });
+
   it("loads .env files without overwriting existing env vars and throws ENOENT when missing", () => {
     const envPath = join(tmpdir(), `lexe-env-${process.pid}-${Date.now()}.env`);
     writeFileSync(
@@ -865,6 +999,75 @@ describe("Node CLI execution phases", () => {
     } finally {rmSync(dir,{recursive:true,force:true});}
   });
 
+  it("authorizes entry files separately and checks restricted operations before side effects", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "lexe-permissions-")));
+    const entry = join(root, "entry.cjs");
+    const allowed = join(root, "data");
+    const sibling = join(root, "data-old");
+    const report = join(root, "denied.json");
+    try {
+      mkdirSync(allowed);
+      mkdirSync(sibling);
+      const denied = join(sibling, "secret.txt");
+      writeFileSync(denied, "unchanged");
+      writeFileSync(entry, `
+        const assert = require("node:assert/strict");
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const { Worker } = require("node:worker_threads");
+        const { WASI } = require("node:wasi");
+        const cp = require("node:child_process");
+        const [allowed, denied, report] = process.argv.slice(2);
+        const { has } = process.permission;
+        assert.ok(fs.readFileSync(__filename).length > 0);
+        assert.equal(has("fs.read", __dirname), false);
+        assert.equal(has("fs.read", Buffer.from(allowed)), true);
+        assert.equal(has("fs.read", denied), false);
+        assert.equal(has("fs.write", path.join(allowed, "..", "data-old")), false);
+        assert.throws(() => has("fs", {}), { code: "ERR_INVALID_ARG_TYPE" });
+        const deniedOp = (fn, permission, resource) => {
+          const err = { code: "ERR_ACCESS_DENIED", permission };
+          if (resource !== undefined) err.resource = resource;
+          assert.throws(fn, err);
+        };
+        deniedOp(() => new Worker("0", { eval: true }), "WorkerThreads");
+        deniedOp(() => new WASI({ version: "preview1" }), "WASI");
+        deniedOp(() => cp.spawnSync(process.execPath), "ChildProcess", process.execPath);
+        deniedOp(() => process.report.writeReport(report), "FileSystemWrite", report);
+        deniedOp(() => fs.statSync(denied), "FileSystemRead");
+        deniedOp(() => fs.existsSync(denied), "FileSystemRead");
+        deniedOp(() => fs.chmod(denied, 0o777, () => {}), "FileSystemWrite");
+        deniedOp(() => fs.utimes(denied, 0, 0, () => {}), "FileSystemWrite");
+        deniedOp(() => fs.writeFileSync(denied, "wrong"), "FileSystemWrite");
+        assert.throws(() => fs.symlinkSync("../secret", path.join(allowed, "link")),
+                      { code: "ERR_ACCESS_DENIED" });
+        const safe = path.join(allowed, "ok");
+        fs.writeFileSync(safe, "allowed");
+        process.chdir(allowed);
+        assert.equal(fs.readFileSync("ok", "utf8"), "allowed");
+        let counts = 0;
+        for (const fn of [fs.stat, fs.open, fs.access, fs.readFile]) {
+          fn(denied, err => {
+            assert.equal(err.code, "ERR_ACCESS_DENIED");
+            assert.equal(err.permission, "FileSystemRead");
+            if (++counts === 4) console.log("done");
+          });
+        }
+      `);
+      const grant = join(allowed, "*");
+      const run = await spawnCapture(process.execPath, [
+        "--permission", "--no-warnings", "--allow-fs-read=" + grant,
+        "--allow-fs-write=" + grant, entry, allowed, denied, report,
+      ]);
+      assert.equal(run.code, 0, run.stderr);
+      expect(run.stdout.trim()).toBe("done");
+      expect(existsSync(report)).toBe(false);
+      expect(readFileSync(denied, "utf8")).toBe("unchanged");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("keeps compile cache writes inside the permission grants, including NODE_COMPILE_CACHE", async () => {
     const dir = mkdtempSync(join(tmpdir(), "lexe-denied-cache-"));
     const denied = join(dir, "denied");
@@ -909,6 +1112,46 @@ it("observes new local time zones without changing earlier formatters or the sta
     });
   `], { env: { ...process.env, LC_ALL: "fr_FR.UTF-8", TZ: "UTC" } });
   expect(child.code).toBe(0);
+  expect(child.stdout).toBe("ok\n");
+});
+
+it("reports parsed isolation and Unicode warning options in the current isolate", async () => {
+  const child = await spawnCapture(process.execPath, [
+    "--expose-internals", "--no-warnings", "--test-isolation=none", "-e",
+    'const { getOptionValue } = require("internal/options");' +
+      'console.log(getOptionValue("--test-isolation"), getOptionValue("--redirect-warnings"));',
+  ], { env: { ...process.env, NODE_OPTIONS: "--redirect-warnings=警告.log" } });
+  assert.equal(child.code, 0, child.stderr);
+  expect(child.stdout.trim()).toBe("none 警告.log");
+});
+
+it("scopes exposed internal modules to Worker arguments while sharing engine flags", async () => {
+  const child = await spawnCapture(process.execPath, ["--expose-internals", "--expose-gc", "-e", `
+    const { Worker } = require("node:worker_threads");
+    const { once } = require("node:events");
+    const assert = require("node:assert/strict");
+    const code = [
+      'const { parentPort } = require("node:worker_threads")',
+      'let option',
+      'try { option = require("internal/options").getOptionValue } catch (err) { if (err.code !== "MODULE_NOT_FOUND") throw err }',
+      'parentPort.postMessage([typeof gc, !!option, option?.("--no-warnings")])',
+    ].join(";");
+    (async () => {
+      for (const [execArgv, expected] of [
+        [undefined, ["function", true, false]],
+        [[], ["function", false, undefined]],
+        [["--expose-internals", "--no-warnings"], ["function", true, true]],
+      ]) {
+        const worker = new Worker(code, { eval: true, execArgv });
+        const [message] = await once(worker, "message");
+        assert.deepEqual(message, expected);
+      }
+      assert.throws(() => new Worker(code, { eval: true, execArgv: ["--expose-gc"] }),
+                    err => err.code === "ERR_WORKER_INVALID_EXEC_ARGV" && String(err).includes("[ERR_WORKER_INVALID_EXEC_ARGV]"));
+      console.log("ok");
+    })();
+  `]);
+  assert.equal(child.code, 0, child.stderr);
   expect(child.stdout).toBe("ok\n");
 });
 
@@ -961,4 +1204,33 @@ it("honors the current Error stack data properties without invoking accessors on
     Object.defineProperty(Error, "prepareStackTrace", prepare);
   }
   expect(reads).toBe(0);
+});
+
+it("only warns on user access to deprecated module, env and zlib APIs", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lexe-deprecations-"));
+  try {
+    const entry = join(root, "entry.cjs");
+    writeFileSync(entry, `
+      const codes = [];
+      process.on("warning", warning => codes.push(warning.code));
+      require("node:fs");
+      const zlib = require("node:zlib");
+      for (let i = 0; i < 2; i++) {
+        void module.parent;
+        process.env.LEXE_TEST_COERCION = {};
+        zlib.Gzip().destroy();
+      }
+      process.on("exit", () => console.log(codes.join(",")));
+    `);
+    const result = await spawnCapture(process.execPath, ["--no-warnings", "--pending-deprecation", entry]);
+    expect(result).toEqual({ code: 0, stdout: "DEP0144,DEP0104,DEP0184\n", stderr: "" });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("preserves the error heading if captureStackTrace filters every frame", () => {
+  const error = new TypeError("probe");
+  Error.captureStackTrace(error, function absent() {});
+  expect(error.stack).toBe("TypeError: probe");
 });

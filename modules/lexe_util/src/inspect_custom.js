@@ -97,26 +97,32 @@
     return text;
   }
 
-  function textDecoderToInspect(depth, options) {
-    const decoder = this;
-    void depth;
-    void options;
-    return (
-      "TextDecoder { encoding: " +
-      quote(decoder.encoding) +
-      ", fatal: " +
-      decoder.fatal +
-      ", ignoreBOM: " +
-      decoder.ignoreBOM +
-      " }"
-    );
+  function encodingInspector(ctor, decoderHandle) {
+    const proto = ctor.prototype;
+    const getter = key => Object.getOwnPropertyDescriptor(proto, key).get;
+    const encoding = getter("encoding");
+    const decoder = !!decoderHandle;
+    const fatal = decoder && getter("fatal");
+    const bom = decoder && getter("ignoreBOM");
+    return function(depth, options) {
+      const fields = { encoding: encoding.call(this) };
+      if (depth < 0) return "[" + ctor.name + "]";
+      if (decoder) {
+        fields.fatal = fatal.call(this);
+        fields.ignoreBOM = bom.call(this);
+        if (options?.showHidden) {
+          fields[Symbol("flags")] = (fields.fatal ? 2 : 0) | (fields.ignoreBOM ? 4 : 0);
+          fields[Symbol("handle")] = decoderHandle(this);
+        }
+      }
+      return (decoder ? "TextDecoder " : "") + inspect(fields, options);
+    };
   }
 
-  function abortSignalToInspect(depth, options) {
-    const signal = this;
-    void depth;
-    void options;
-    return "AbortSignal { aborted: " + signal.aborted + " }";
+  function inspectAbort(name, fields, depth, options) {
+    if (depth < 0) return "[" + name + "]";
+    const opts = { ...options, depth: options.depth === null ? null : options.depth - 1 };
+    return name + " " + inspect(fields, opts);
   }
 
   // Buffer keeps the dedicated `<Buffer 00 01 ff>` form; exposing it here lets
@@ -141,7 +147,7 @@
   };
 
   // Returns the installer so the host can hand it a real `inspect`.
-  return function installAll(inspectFn) {
+  return function installAll(inspectFn, decoderHandle) {
     inspect = inspectFn;
     install(
       Buffer.prototype,
@@ -159,7 +165,13 @@
         return urlSearchParamsToInspect.call(this, depth, options);
       },
     }[symbol]);
-    install(TextDecoder.prototype, textDecoderToInspect);
-    install(AbortSignal.prototype, abortSignalToInspect);
+    install(TextEncoder.prototype, encodingInspector(TextEncoder));
+    install(TextDecoder.prototype, encodingInspector(TextDecoder, decoderHandle));
+    install(AbortSignal.prototype, function(depth, options) {
+      return inspectAbort("AbortSignal", { aborted: this.aborted }, depth, options);
+    });
+    install(AbortController.prototype, function(depth, options) {
+      return inspectAbort("AbortController", { signal: this.signal }, depth, options);
+    });
   };
 });

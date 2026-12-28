@@ -562,3 +562,16 @@ describe("URL path and authority transitions", () => {
     expect(() => new URLSearchParams({ [Symbol()]: "value" } as any)).toThrow(TypeError);
   });
 });
+
+it("enumerates URL and URLSearchParams members in Web IDL order", () => {
+  const properties = [];
+  for (const key in new URL("https://example.org")) properties.push(key);
+  expect(properties).toEqual([
+    "toString", "href", "origin", "protocol", "username", "password", "host", "hostname",
+    "port", "pathname", "search", "searchParams", "hash", "toJSON",
+  ]);
+  expect(Object.keys(URLSearchParams.prototype)).toEqual([
+    "size", "append", "delete", "get", "getAll", "has", "set", "sort",
+    "entries", "forEach", "keys", "values", "toString",
+  ]);
+});

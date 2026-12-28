@@ -158,11 +158,12 @@ client.destroy = function (err) {
   this.destroyed = true;
   this._error = err;
   this.res?._dump();
-  if (this[queue]) {
-    const key = this[queue]._agentKey;
+  const queued = queuedOptions.get(this);
+  if (queued) {
+    const key = queued._agentKey;
     nextTick(() => {
       removeEntry(this.agent.requests, key, this);
-      delete this[queue];
+      queuedOptions.delete(this);
       wakeQueued(this.agent);
     });
   }

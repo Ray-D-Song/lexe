@@ -1,4 +1,4 @@
-(write, { invalidType, coded }) => {
+(write, openSnapshot, { invalidType, coded }) => {
   function validate(options) {
     if (options === undefined) return;
     if (!options || typeof options !== "object" || Array.isArray(options))
@@ -29,16 +29,18 @@
 
   function getHeapSnapshot(options) {
     validate(options);
-    const fs = require('node:fs');
-    const os = require('node:os');
-    const path = require('node:path');
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lexe-heap-'));
-    let filename;
-    try { filename = write(path.join(dir, 'heap.heapsnapshot')); }
-    catch (error) { fs.rmSync(dir, { recursive: true, force: true }); throw error; }
-    const stream = fs.createReadStream(filename);
-    stream.once('close', () => fs.rmSync(dir, { recursive: true, force: true }));
-    return stream;
+    const { Readable } = require("node:stream");
+    const next = openSnapshot();
+    return new Readable({
+      read() {
+        const chunk = next(false);
+        this.push(chunk == null ? null : Buffer.from(chunk));
+      },
+      destroy(error, callback) {
+        next(true);
+        callback(error);
+      },
+    });
   }
   return { writeHeapSnapshot, getHeapSnapshot };
 }

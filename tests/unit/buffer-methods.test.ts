@@ -1,6 +1,22 @@
 // @ts-nocheck
 import { Buffer } from "node:buffer";
 
+it("respects an overridden string writer when constructing a Buffer", () => {
+  const original = Buffer.prototype.utf8Write;
+  const originalBytes = Buffer.from("string");
+  let bytes;
+  try {
+    Buffer.prototype.utf8Write = function(value, start, length) {
+      return original.call(this, "é", start, length);
+    };
+    bytes = Buffer.from("string", "UTF-8");
+  } finally {
+    Buffer.prototype.utf8Write = original;
+  }
+  expect(bytes.toString()).toBe("é");
+  expect(originalBytes.toString()).toBe("string");
+});
+
 // EXPECTED holds results recorded from Node v24.21.0 by running exactly the cases below, one
 // newline separated JSON-ish value per case, grouped by method. They are measured results, not
 // expectations derived from this implementation.

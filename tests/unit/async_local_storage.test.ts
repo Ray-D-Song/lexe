@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import {
   AsyncLocalStorage,
   AsyncResource,
@@ -193,6 +194,33 @@ it("snapshot restores captured store and clean snapshot blocks later outer store
   expect(later.getStore()).toBe("should-not-leak");
 });
 
+it("restores just the changed store and preserves contexts captured by other resources", async () => {
+  const a = new AsyncLocalStorage<number>();
+  const b = new AsyncLocalStorage<string>();
+  const captured = a.run(7, () => {
+    b.enterWith("first");
+    return AsyncLocalStorage.snapshot();
+  });
+  try {
+    assert.equal(a.getStore(), undefined);
+    assert.equal(b.getStore(), "first");
+    b.enterWith("second");
+    a.disable();
+    assert.deepEqual(await captured(async () => {
+      await Promise.resolve();
+      return [a.getStore(), b.getStore()];
+    }), [7, "first"]);
+    assert.equal(a.getStore(), undefined);
+    assert.equal(b.getStore(), "second");
+    const before = AsyncLocalStorage.snapshot();
+    b.run("third", () => assert.equal(b.getStore(), "third"));
+    b.disable();
+    assert.equal(before(() => b.getStore()), "second");
+  } finally {
+    b.disable();
+  }
+});
+
 it("disable clears and allows re-enable via run", () => {
   const als = new AsyncLocalStorage<string>();
   als.run("a", () => {
@@ -220,8 +248,9 @@ it("works without relying on user createHook events", async () => {
 });
 
 it("supports AsyncLocalStorage({ defaultValue, name }) options", async () => {
-  expect(() => new AsyncLocalStorage("bad" as unknown as object)).toThrow(TypeError);
-  expect(() => new AsyncLocalStorage(null as unknown as object)).toThrow(TypeError);
+  for (const options of ["bad", null, []]) {
+    assert.throws(() => new AsyncLocalStorage(options as any), { code: "ERR_INVALID_ARG_TYPE" });
+  }
 
   const plain = new AsyncLocalStorage<number>();
   expect(plain.name).toBe("");

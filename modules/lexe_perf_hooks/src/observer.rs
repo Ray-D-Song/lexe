@@ -710,10 +710,6 @@ pub const PERF_OBSERVER_JS: &str = r#"(function () {
       configurable: true,
     });
   }
-  if (typeof EventTarget === "function" && Object.getPrototypeOf(proto) === Object.prototype) {
-    Object.setPrototypeOf(proto, EventTarget.prototype);
-    for (const key of ["addEventListener", "removeEventListener", "dispatchEvent"]) delete proto[key];
-  }
 
   const getEntries = () => {
     const all = [];
@@ -1161,18 +1157,13 @@ pub fn install_globals<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         return Ok(existing);
     }
 
-    if ctx
-        .globals()
-        .get::<_, Option<Value<'_>>>("performance")?
-        .is_none()
-    {
-        let instance = Class::instance(ctx.clone(), Performance::new())?;
-        Performance::add_event_target_prototype(ctx)?;
-        ctx.globals().set("performance", instance)?;
-    }
-
+    // QuickJS exposes a plain performance object. Always replace it before
+    // installing Web Performance methods onto the instance's prototype.
+    let instance = Class::instance(ctx.clone(), Performance::new())?;
+    ctx.globals().set("performance", instance)?;
     install_native_bridge(ctx)?;
     let exports_obj: Object = ctx.eval(PERF_OBSERVER_JS)?;
+    Performance::inherit_event_target(ctx, &exports_obj.get("Performance")?)?;
     Ok(exports_obj)
 }
 

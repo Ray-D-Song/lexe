@@ -1,6 +1,15 @@
 import { getEventListeners } from "node:events";
 
 describe("DOM Events", () => {
+  it("trusts only the abort event dispatched by the runtime", () => {
+    const controller = new AbortController();
+    const trust: boolean[] = [];
+    controller.signal.addEventListener("abort", event => trust.push(event.isTrusted));
+    controller.signal.dispatchEvent(new Event("abort"));
+    controller.abort();
+    expect(trust).toEqual([false, true]);
+  });
+
   it("tracks listener objects by identity and removes aborted listeners during dispatch", () => {
     const target = new EventTarget();
     const ac = new AbortController();
@@ -110,6 +119,43 @@ describe("DOM Events", () => {
     expect(ev.eventPhase).toBe(Event.NONE);
   });
 
+  it("warns about null listeners only when registration would be active", async () => {
+    const target = new EventTarget();
+    const warnings: string[] = [];
+    const collect = (warning: any) => {
+      if (warning.target === target) warnings.push(warning.name + ":" + warning.type);
+    };
+    process.on("warning", collect);
+    try {
+      target.addEventListener("active", null);
+      target.removeEventListener("active", null);
+      target.addEventListener("inactive", null, { signal: AbortSignal.abort() });
+      await new Promise<void>(resolve => process.nextTick(resolve));
+      expect(warnings).toEqual(["AddEventListenerArgumentTypeWarning:active"]);
+      expect(getEventListeners(target, "active")).toEqual([]);
+    } finally {
+      process.off("warning", collect);
+    }
+  });
+
+  it("preserves propagation state without consuming skipped once listeners", () => {
+    const target = new EventTarget();
+    const stopped = new Event("ping");
+    stopped.stopImmediatePropagation();
+    let calls = 0;
+    target.addEventListener("ping", () => calls++, { once: true });
+    target.dispatchEvent(stopped);
+    target.dispatchEvent(stopped);
+    expect(stopped.cancelBubble).toBe(true);
+    expect(calls).toBe(0);
+
+    const other = new Event("ping");
+    other.stopPropagation();
+    target.dispatchEvent(other);
+    expect(other.cancelBubble).toBe(true);
+    expect(calls).toBe(1);
+  });
+
   it("ignores preventDefault when cancelable is false and supports ErrorEvent & CloseEvent", () => {
     const nonCancelable = new CustomEvent("ping", { detail: { ok: true }, bubbles: true });
     nonCancelable.preventDefault();
@@ -168,4 +214,47 @@ describe("DOM Events", () => {
     expect(defaultClose.code).toBe(0);
     expect(defaultClose.reason).toBe("");
   });
+});
+
+it("validates EventTarget receivers and does not accept lookalike events", async () => {
+  const { default: assert } = await import("node:assert/strict");
+  const target = new EventTarget();
+  const missing = { code: "ERR_MISSING_ARGS" };
+  assert.throws(() => new (Event as any)(), missing);
+  assert.throws(() => new (CustomEvent as any)(), missing);
+  assert.throws(() => (target as any).addEventListener("x"), missing);
+  assert.throws(() => target.dispatchEvent({ type: "x" } as Event), { code: "ERR_INVALID_ARG_TYPE" });
+  assert.throws(() => Reflect.get(Event.prototype, "target", {}), { code: "ERR_INVALID_THIS" });
+  assert.throws(() => target.dispatchEvent.call({}, new Event("x")), { code: "ERR_INVALID_THIS" });
+  assert.throws(() => target.addEventListener.call({}, "x", () => {}), { code: "ERR_INVALID_THIS" });
+});
+
+it("shares listener identity and cancellation across the MessagePort APIs", async () => {
+  const { MessageChannel } = await import("node:worker_threads");
+  const { port1, port2 } = new MessageChannel();
+  try {
+    const received: unknown[] = [];
+    const listener = (input: unknown) => received.push(input);
+    const controller = new AbortController();
+    port1.on("foo", listener);
+    port1.addEventListener("foo", listener);
+    expect(getEventListeners(port1, "foo")).toEqual([listener]);
+    const event = new CustomEvent("foo", { detail: "detail" });
+    port1.dispatchEvent(event);
+    port1.emit("foo", "raw");
+    expect(received).toEqual([event, "raw"]);
+    port1.removeEventListener("foo", listener);
+    expect(port1.listenerCount("foo")).toBe(0);
+    port1.addEventListener("foo", listener, { signal: controller.signal });
+    controller.abort();
+    expect(port1.listenerCount("foo")).toBe(0);
+    expect(port1.emit("foo", 1)).toBe(false);
+    port1.once("foo", listener);
+    port1.emit("foo", 2);
+    expect(port1.listenerCount("foo")).toBe(0);
+    expect(received).toEqual([event, "raw", 2]);
+  } finally {
+    port1.close();
+    port2.close();
+  }
 });

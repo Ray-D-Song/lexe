@@ -134,6 +134,8 @@ impl Resolver for ModuleResolver {
                 .and_then(|names| names.resolve_builtin(&x))
                 .map(|id| id.trim_start_matches("node:").to_owned())
         });
+        // A load hook can provide source for a node: URL returned by a
+        // resolve hook. Check unknown builtins only after the load chain.
         // QuickJS calls the loader with the normalized name (e.g. "zlib"
         // for "node:zlib"). Remember user resolutions even without a hint.
         let format = result
@@ -339,34 +341,35 @@ fn module_not_found_esm(ctx: &Ctx<'_>, spec: &str, parent: &str) -> Result<Strin
 }
 
 pub fn default_esm_resolve(ctx: &Ctx<'_>, spec: &str, parent_url_or_path: &str) -> Result<String> {
-    let trimmed = spec.trim_end_matches('/');
-    if trimmed.is_empty() {
+    if spec.is_empty() {
         return module_not_found_esm(ctx, spec, parent_url_or_path);
     }
-
-    if let Some(names) = ctx.userdata::<ModuleNames>() {
-        if let Some(builtin_request) = names.disabled_node_builtin_error_request(trimmed) {
-            unknown_builtin_module(ctx, &builtin_request)?;
-            unreachable!();
+    if !spec.ends_with('/') {
+        if let Some(names) = ctx.userdata::<ModuleNames>() {
+            if let Some(builtin_request) = names.disabled_node_builtin_error_request(spec) {
+                unknown_builtin_module(ctx, &builtin_request)?;
+                unreachable!();
+            }
+            if names.resolve_builtin(spec).is_some() {
+                let bare = spec.strip_prefix("node:").unwrap_or(spec);
+                return Ok(format!("node:{bare}"));
+            }
         }
-        if names.resolve_builtin(trimmed).is_some() {
-            let bare = trimmed.strip_prefix("node:").unwrap_or(trimmed);
-            return Ok(format!("node:{bare}"));
+
+        if let Ok(hooked_fn) = ctx.globals().get::<_, Function>("__require_hook") {
+            let embedded_spec = spec.strip_prefix("node:").unwrap_or(spec);
+            if hooked_fn
+                .call::<_, String>((embedded_spec, parent_url_or_path))
+                .is_ok()
+            {
+                return Ok(format!("node:{embedded_spec}"));
+            }
         }
     }
-
-    if let Ok(hooked_fn) = ctx.globals().get::<_, Function>("__require_hook") {
-        let embedded_spec = trimmed.strip_prefix("node:").unwrap_or(trimmed);
-        if hooked_fn
-            .call::<_, String>((embedded_spec, parent_url_or_path))
-            .is_ok()
-        {
-            return Ok(format!("node:{embedded_spec}"));
+    if !spec.starts_with("file:") && !path::is_absolute(spec) {
+        if let Ok(url) = Url::parse(spec) {
+            return Ok(url.into());
         }
-    }
-
-    if !spec.starts_with("file:") && Url::parse(spec).is_ok() && !path::is_absolute(spec) {
-        return Ok(spec.to_string());
     }
     if spec.starts_with('/') || crate::package::resolver::is_relative(spec) {
         if let Ok(parent) = Url::parse(parent_url_or_path) {
@@ -378,6 +381,24 @@ pub fn default_esm_resolve(ctx: &Ctx<'_>, spec: &str, parent_url_or_path: &str) 
         }
     }
 
+    if !spec.starts_with("file:") && !path::is_absolute(parent_url_or_path) {
+        if let Ok(base) = Url::parse(parent_url_or_path) {
+            if base.cannot_be_a_base() {
+                let err = rquickjs::Exception::throw_type(ctx, &format!(
+                    "Failed to resolve module specifier \"{spec}\" from \"{base}\": Invalid relative URL or base scheme is not hierarchical."
+                ));
+                return Err(lexe_utils::error::with_code(
+                    ctx,
+                    err,
+                    "ERR_UNSUPPORTED_RESOLVE_REQUEST",
+                ));
+            }
+            if base.scheme() != "file" {
+                let err = rquickjs::Exception::throw_type(ctx, "Invalid URL");
+                return Err(lexe_utils::error::with_code(ctx, err, "ERR_INVALID_URL"));
+            }
+        }
+    }
     let parent_fs = url_or_path_to_fs_path(parent_url_or_path);
 
     if let Some(url) = file_specifier_url(spec, parent_url_or_path) {
@@ -392,11 +413,48 @@ pub fn default_esm_resolve(ctx: &Ctx<'_>, spec: &str, parent_url_or_path: &str) 
             {
                 return Ok(format!("node:{}", resolved.trim_start_matches("node:")));
             }
-            Ok(path_or_url_to_file_url(&resolved))
+            let mut url = path_or_url_to_file_url(&resolved);
+            if spec.ends_with('/') && !url.ends_with('/') {
+                url.push('/');
+            }
+            Ok(url)
         },
         Err(err) if err.is_resolving() => module_not_found_esm(ctx, spec, parent_url_or_path),
         Err(err) => Err(err),
     }
+}
+
+// The default resolver supplied to a loader validates its file target.
+// import.meta.resolve itself can still describe a nonexistent file URL.
+pub fn default_hook_resolve(
+    ctx: &Ctx<'_>,
+    spec: &str,
+    parent: &str,
+    conditions: Option<Vec<String>>,
+) -> Result<String> {
+    let url = crate::package::resolver::with_hook_conditions(conditions, || {
+        default_esm_resolve(ctx, spec, parent)
+    })?;
+    if let Some((path, _)) = file_url_to_path_and_query(&url) {
+        lexe_utils::permissions::ensure_fs_read(ctx, &path)?;
+        let file = Path::new(&path);
+        if !file.is_file() {
+            let directory = file.is_dir();
+            let (code, message) = if directory {
+                ("ERR_UNSUPPORTED_DIR_IMPORT", format!("Directory import '{path}' is not supported resolving ES modules imported from {parent}"))
+            } else {
+                (
+                    "ERR_MODULE_NOT_FOUND",
+                    format!("Cannot find module '{path}' imported from {parent}"),
+                )
+            };
+            let error = rquickjs::Exception::from_message(ctx.clone(), &message)?;
+            error.set("code", code)?;
+            error.set("url", url)?;
+            return Err(error.throw());
+        }
+    }
+    Ok(url)
 }
 
 pub fn resolve_import_meta(ctx: &Ctx<'_>, parent_url: &str, spec: &str) -> Result<String> {
@@ -404,7 +462,26 @@ pub fn resolve_import_meta(ctx: &Ctx<'_>, parent_url: &str, spec: &str) -> Resul
         .userdata::<RefCell<ModuleHookState>>()
         .is_some_and(|b| !b.borrow().hooks.is_empty());
     if has_hooks {
-        let (_, _, resolved) = module_hook_resolve(ctx, spec, parent_url)?;
+        let resolved = match module_hook_resolve(ctx, spec, parent_url) {
+            Ok((_, _, resolved)) => resolved,
+            Err(e) if e.is_exception() => {
+                // The hook receives the same validation errors as import().
+                // import.meta.resolve can still return their resolved URL.
+                let err = ctx.catch();
+                if let Some(obj) = err.as_object() {
+                    if matches!(
+                        obj.get::<_, String>("code").as_deref(),
+                        Ok("ERR_MODULE_NOT_FOUND" | "ERR_UNSUPPORTED_DIR_IMPORT")
+                    ) {
+                        if let Ok(url) = obj.get::<_, String>("url") {
+                            return Ok(url);
+                        }
+                    }
+                }
+                return Err(ctx.throw(err));
+            },
+            Err(e) => return Err(e),
+        };
         if resolved.contains("://")
             || resolved.starts_with("node:")
             || resolved.starts_with("data:")
@@ -416,6 +493,23 @@ pub fn resolve_import_meta(ctx: &Ctx<'_>, parent_url: &str, spec: &str) -> Resul
     } else {
         default_esm_resolve(ctx, spec, parent_url)
     }
+}
+
+#[cfg(feature = "process")]
+fn import_meta_parent(ctx: &Ctx<'_>, value: &rquickjs::Value<'_>) -> Result<String> {
+    if let Some(name) = value.as_string() {
+        return name.to_string();
+    }
+    #[cfg(feature = "url")]
+    if let Ok(url) = rquickjs::Class::<lexe_url::url_class::URL>::from_value(value) {
+        return Ok(url.try_borrow()?.href());
+    }
+    Err(lexe_utils::error::invalid_arg(
+        ctx,
+        "parentURL",
+        "string or an instance of URL",
+        Some(value),
+    ))
 }
 
 pub fn populate_import_meta<'js>(ctx: &Ctx<'js>, meta: &Object<'js>, url: &str) -> Result<()> {
@@ -444,9 +538,23 @@ pub fn populate_import_meta<'js>(ctx: &Ctx<'js>, meta: &Object<'js>, url: &str) 
     let parent_url = path_or_url_to_file_url(url);
     meta.set(
         "resolve",
-        Func::from(move |ctx: Ctx<'_>, spec: String| -> Result<String> {
-            resolve_import_meta(&ctx, &parent_url, &spec)
-        }),
+        Func::from(
+            move |ctx: Ctx<'_>,
+                  spec: rquickjs::Coerced<String>,
+                  parent: rquickjs::function::Opt<rquickjs::Value>|
+                  -> Result<String> {
+                #[cfg(feature = "process")]
+                if lexe_process::has_exec_flag("--experimental-import-meta-resolve") {
+                    if let Some(value) = parent.0.filter(|v| !v.is_undefined()) {
+                        let base = import_meta_parent(&ctx, &value)?;
+                        return resolve_import_meta(&ctx, &base, &spec.0);
+                    }
+                }
+                #[cfg(not(feature = "process"))]
+                let _ = parent;
+                resolve_import_meta(&ctx, &parent_url, &spec.0)
+            },
+        ),
     )?;
     meta.set("url", url)?;
     Ok(())
@@ -524,7 +632,10 @@ fn resolve_hooks_with_attrs<'js>(
             let url = if require {
                 let obj = Object::new(ctx.clone())?;
                 obj.set("filename", url_or_path_to_fs_path(&parent))?;
-                let resolved = super::facade::call_resolve_filename(&ctx, &spec, Some(obj), None)?;
+                let resolved = crate::package::resolver::with_hook_conditions(
+                    context.get("conditions")?,
+                    || super::facade::call_resolve_filename(&ctx, &spec, Some(obj), None),
+                )?;
                 if ctx
                     .userdata::<ModuleNames>()
                     .is_some_and(|names| names.resolve_builtin(&resolved).is_some())
@@ -534,7 +645,7 @@ fn resolve_hooks_with_attrs<'js>(
                     path_or_url_to_file_url(&resolved)
                 }
             } else {
-                default_esm_resolve(&ctx, &spec, &parent)?
+                default_hook_resolve(&ctx, &spec, &parent, context.get("conditions")?)?
             };
             let obj = Object::new(ctx)?;
             super::loader::set_resolve_format(&obj, &url, require)?;

@@ -158,6 +158,9 @@ fn build_wasi_import_object<'js>(
 impl<'js> WasiClass {
     #[qjs(constructor)]
     pub fn new(ctx: Ctx<'js>, options: Opt<Value<'js>>) -> Result<Class<'js, Self>> {
+        if !lexe_utils::permissions::has("wasi", None) {
+            return Err(lexe_utils::permissions::deny_error(&ctx, "WASI", None));
+        }
         let realm = crate::realm::realm(&ctx)?;
         let Some(opts_val) = options.0.filter(|v| !v.is_undefined()) else {
             return Err(Exception::throw_type(

@@ -1,4 +1,5 @@
 import Module from "node:module";
+import { spawnCapture } from "./test-utils";
 import v8 from "node:v8";
 import legacy from "v8";
 import {
@@ -281,9 +282,16 @@ it("keeps diagnostic syntax opt-in and reports real collections and object count
     v8.setFlagsFromString("--allow-natives-syntax");
     assert.notStrictEqual(tag, v8.cachedDataVersionTag());
     assert(eval("%IsSmi(2)") && !eval("%IsSmi(2.5)"));
+    const left = { a: 1 }, right = { a: 2 };
+    assert(eval("%HaveSameMap(left, right)"));
+    right.b = true;
+    assert(!eval("%HaveSameMap(left, right)"));
+    assert.strictEqual(eval("%CollectGarbage(0)"), undefined);
+    assert.throws(() => eval("%UnknownNative(1)"), SyntaxError);
     v8.setFlagsFromString("--noallow-natives-syntax");
     assert.equal(v8.cachedDataVersionTag(), tag);
     assert.throws(() => eval("%IsSmi(2)"), SyntaxError);
+    assert.throws(() => eval("%CollectGarbage(0)"), SyntaxError);
     class Box {
       [require("util").inspect.custom]() { throw Error("must not be invoked"); }
     }
@@ -292,6 +300,7 @@ it("keeps diagnostic syntax opt-in and reports real collections and object count
     assert.strictEqual(v8.queryObjects(Box), 2);
     assert.strictEqual(v8.queryObjects(Derived, { format: "summary" }).length, 1);
     const a = new v8.GCProfiler(), b = new v8.GCProfiler();
+    const live = new Uint8Array(4096);
     a.start(); b.start();
     global.gc();
     const first = a.stop();
@@ -300,6 +309,12 @@ it("keeps diagnostic syntax opt-in and reports real collections and object count
     global.gc();
     const second = b.stop();
     assert(second.statistics.length > first.statistics.length);
+    const last = second.statistics.at(-1).afterGC.heapStatistics;
+    assert(last.peakMallocedMemory >= last.mallocedMemory);
+    assert(last.externalMemory >= live.byteLength);
+    assert(last.totalHeapSizeExecutable > 0);
+    assert.equal(last.usedGlobalHandlesSize, 0);
+    assert.equal(last.totalGlobalHandlesSize, 0);
     assert(second.statistics.every(e => e.cost >= 0 && e.beforeGC.heapStatistics.usedHeapSize > 0));
     assert(box instanceof Box);
   `], { encoding: "utf8", timeout: 5000 });
@@ -390,4 +405,38 @@ it("writes function coverage with UTF-16 offsets and resets intervals independen
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+it("can take a heap snapshot in a Promise hook without reentering it", async () => {
+  const run = await spawnCapture(process.execPath, ["-e", `
+    const assert = require("node:assert/strict");
+    const v8 = require("node:v8");
+    const seen = [];
+    const hook = require("node:async_hooks").createHook({
+      init(id, type) {
+        if (type !== "PROMISE" && type !== "TIMERWRAP") return;
+        seen.push(type);
+        if (seen.length > 1) return;
+        require("node:fs");
+        const snapshot = v8.getHeapSnapshot();
+        snapshot.once("data", chunk => {
+          assert.ok(Buffer.isBuffer(chunk));
+          assert.equal(chunk[0], 123);
+          snapshot.destroy();
+        });
+        snapshot.once("close", () => console.log(seen.join(",")));
+      }
+    }).enable();
+    Promise.resolve(1);
+    setImmediate(() => hook.disable());
+  `]);
+  expect(run).toEqual({ code: 0, stdout: "PROMISE\n", stderr: "" });
+});
+
+it("traces real cycle collections only while the CLI flag is enabled", async () => {
+  const trace = await spawnCapture(process.execPath, ["--trace-gc", "--expose-gc", "-e", "gc()"]);
+  expect(trace.code).toBe(0);
+  expect(trace.stdout).toMatch(/QuickJS CycleCollection: [0-9]+ -> [0-9]+ bytes, [0-9.]+ ms/);
+  const quiet = await spawnCapture(process.execPath, ["--trace-gc", "--no-trace-gc", "--expose-gc", "-e", "gc()"]);
+  expect(quiet).toEqual({ code: 0, stdout: "", stderr: "" });
 });

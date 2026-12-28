@@ -145,9 +145,7 @@ fn ensure_worker_client(ctx: &Ctx<'_>) -> Result<HooksWorkerClient> {
     if let Some(client) = binding.borrow().worker.clone() {
         return Ok(client);
     }
-    if !lexe_utils::permissions::has("worker", None) {
-        return Err(lexe_utils::permissions::deny_error(ctx, "worker", None));
-    }
+    lexe_utils::permissions::ensure_worker(ctx)?;
     let client = HooksWorkerClient::start().map_err(|e| Exception::throw_message(ctx, &e))?;
     binding.borrow_mut().worker = Some(client.clone());
     Ok(client)

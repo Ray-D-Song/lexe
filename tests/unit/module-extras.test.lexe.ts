@@ -4,6 +4,7 @@
 // probes ran on (documented in the PR) or cannot be observed through Vitest's
 // module wrapper, which turns ES namespaces into plain objects.
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -20,6 +21,63 @@ import * as osNs from "node:os";
 import * as pathNs from "node:path";
 
 const requireHere = createRequire(path.join(os.tmpdir(), "module-extras-require.js"));
+
+it("keeps source maps for live module instances and preserves the original throwing frame", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lexe-module-map-"));
+  try {
+    const main = path.join(dir, "main.cjs");
+    fs.writeFileSync(main, `
+      const fs = require("node:fs");
+      const { findSourceMap } = require("node:module");
+      const assert = require("node:assert/strict");
+      const file = __dirname + "/mapped.cjs";
+      function source(name) {
+        const map = { version: 3, sources: [name], mappings: "AAAA", names: [] };
+        return "module.exports = 1;\\n//# sourceMappingURL=data:application/json;base64," +
+          Buffer.from(JSON.stringify(map)).toString("base64");
+      }
+      fs.writeFileSync(file, source("old.ts"));
+      assert.equal(findSourceMap(file), undefined);
+      require(file);
+      fs.writeFileSync(file, source("new.ts"));
+      assert.ok(findSourceMap(file).payload.sources[0].endsWith("old.ts"));
+      function drop() {
+        const record = require.cache[file];
+        delete require.cache[file];
+        module.children.splice(module.children.indexOf(record), 1);
+      }
+      drop();
+      require(file);
+      setImmediate(() => {
+        gc();
+        setImmediate(() => {
+          assert.ok(findSourceMap(file).payload.sources[0].endsWith("new.ts"));
+          drop();
+          gc();
+          setImmediate(() => {
+            assert.equal(findSourceMap(file), undefined);
+            console.log("collected");
+          });
+        });
+      });
+      const saved = Error.prepareStackTrace;
+      const frames = [];
+      Error.prepareStackTrace = (error, trace) => {
+        if (error.message === "probe") frames.push(trace[0].getFunctionName());
+      };
+      function first() { throw Error("probe"); }
+      function second() { first(); }
+      try { second(); } catch (err) { void err.stack; }
+      Error.prepareStackTrace = saved;
+      assert.deepEqual(frames, ["first"]);
+    `);
+    const result = spawnSync(process.execPath, ["--enable-source-maps", "--expose-gc", main], { encoding: "utf8" });
+    expect({ status: result.status, stdout: result.stdout, stderr: result.stderr })
+      .toEqual({ status: 0, stdout: "collected\n", stderr: "" });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 const codeOf = (fn: () => unknown): string | undefined => {
   try {

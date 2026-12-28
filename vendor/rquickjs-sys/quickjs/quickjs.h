@@ -843,6 +843,7 @@ JS_EXTERN JSValue JS_Throw(JSContext *ctx, JSValue obj);
 JS_EXTERN JSValue JS_GetException(JSContext *ctx);
 JS_EXTERN bool JS_HasException(JSContext *ctx);
 JS_EXTERN bool JS_IsError(JSValueConst val);
+JS_EXTERN void JS_RecordHostErrorStack(JSValueConst val);
 JS_EXTERN JSValue JS_GetSavedErrorStack(JSValueConst val);
 JS_EXTERN JSValue JS_NewRegExpScope(JSContext *ctx);
 JS_EXTERN bool JS_IsOneByteString(JSValueConst v);
@@ -977,6 +978,8 @@ JS_EXTERN bool JS_SetConstructorBit(JSContext *ctx, JSValueConst func_obj, bool 
 JS_EXTERN bool JS_IsRegExp(JSValueConst val);
 JS_EXTERN bool JS_IsMap(JSValueConst val);
 JS_EXTERN bool JS_IsSet(JSValueConst val);
+JS_EXTERN JSValue JS_GetBoxedPrimitive(JSValueConst val);
+JS_EXTERN const char *JS_UncloneableName(JSValueConst val);
 JS_EXTERN bool JS_IsWeakRef(JSValueConst val);
 JS_EXTERN bool JS_IsWeakSet(JSValueConst val);
 JS_EXTERN bool JS_IsWeakMap(JSValueConst val);
@@ -1306,7 +1309,8 @@ JS_EXTERN JSValue JS_ModuleToValue(JSContext *ctx, JSModuleDef *m);
 JS_EXTERN int JS_GetModuleReqCount(JSModuleDef *m);
 JS_EXTERN JSValue JS_GetModuleReqName(JSContext *ctx, JSModuleDef *m, int idx);
 JS_EXTERN JSValue JS_GetModuleReqAttributes(JSContext *ctx, JSModuleDef *m, int idx);
-JS_EXTERN int JS_SetModuleReqModule(JSModuleDef *m, int idx, JSModuleDef *dep);
+JS_EXTERN JSValue JS_VmOwnSyntheticModule(JSContext *ctx, JSModuleDef *m);
+JS_EXTERN int JS_SetModuleReqModule(JSContext *ctx, JSModuleDef *m, int idx, JSModuleDef *dep, JSValueConst owner);
 JS_EXTERN void JS_SetModuleResolved(JSModuleDef *m, bool resolved);
 JS_EXTERN int JS_VmLinkModule(JSContext *ctx, JSModuleDef *m);
 JS_EXTERN JSValue JS_VmEvaluateModule(JSContext *ctx, JSModuleDef *m);
@@ -1314,7 +1318,8 @@ JS_EXTERN int JS_GetModuleStatus(JSModuleDef *m);
 JS_EXTERN JSValue JS_GetModuleEvalException(JSContext *ctx, JSModuleDef *m);
 JS_EXTERN bool JS_ModuleHasTLA(JSModuleDef *m);
 JS_EXTERN JSValue JS_RequireModule(JSContext *ctx, const char *base,
-                                  const char *name, JSValueConst declared_meta);
+                                  const char *name, JSValueConst declared_meta,
+                                  bool interop);
 
 /* JS Job support */
 

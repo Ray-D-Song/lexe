@@ -12,7 +12,8 @@
  *   COMPAT_SCENARIO=implicit node isolation.mjs
  */
 
-const Database = require("better-sqlite3");
+import Database from "better-sqlite3";
+import assert from "node:assert/strict";
 
 const scenario = process.env.COMPAT_SCENARIO ?? "full";
 
@@ -76,7 +77,7 @@ switch (scenario) {
     db.exec("CREATE TABLE t (v TEXT)");
     const stmt = db.prepare("INSERT INTO t (v) VALUES (?)");
     stmt.run("x");
-    stmt.get();
+    assert.equal(db.prepare("SELECT v FROM t").get().v, "x");
     done("better-sqlite3 isolation OK: prepare");
     break;
   }

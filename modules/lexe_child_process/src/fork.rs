@@ -11,7 +11,6 @@ pub fn fork<'js>(
     module_path: String,
     args_and_opts: Rest<Value<'js>>,
 ) -> Result<Class<'js, ChildProcess<'js>>> {
-    lexe_utils::permissions::ensure_child_process(&ctx)?;
     let options = match args_and_opts.first() {
         Some(v) if v.is_object() && !v.is_array() => v.as_object(),
         _ => args_and_opts.get(1).and_then(Value::as_object),

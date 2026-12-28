@@ -1,13 +1,10 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use lexe_events::Emitter;
 use lexe_utils::module::{export_default, ModuleInfo};
 use rquickjs::{
     module::{Declarations, Exports, ModuleDef},
-    Class, Ctx, Result,
+    Ctx, Result,
 };
-
-use crate::performance::Performance;
 
 mod histogram;
 mod observer;
@@ -56,10 +53,6 @@ impl From<PerfHooksModule> for ModuleInfo<PerfHooksModule> {
 }
 
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
-    let instance = Class::instance(ctx.clone(), Performance::new())?;
-    Performance::add_event_target_prototype(ctx)?;
-
-    ctx.globals().set("performance", instance)?;
     observer::install_globals(ctx)?;
     Ok(())
 }

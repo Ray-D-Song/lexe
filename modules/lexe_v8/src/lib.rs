@@ -79,7 +79,9 @@ fn record_gc(ctx: Ctx<'_>) -> Result<Function<'_>> {
         let mut events = Vec::new();
         if let Some(profile) = profile.lock().unwrap().take() {
             for event in profile.lock().unwrap().drain(..) {
-                events.push([event.before as u64, event.after as u64, event.elapsed_ns]);
+                let values =
+                    |s: lexe_utils::perf::HeapSample| [s.allocated, s.used, s.external, s.code];
+                events.push((values(event.before), values(event.after), event.elapsed_ns));
             }
         }
         serde_json::json!({"limit":limit,"events":events}).to_string()

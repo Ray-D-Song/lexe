@@ -63,24 +63,19 @@ fn throw_range_with_code<T>(ctx: &Ctx<'_>, code: &str, msg: &str) -> Result<T> {
 }
 
 pub fn timing_safe_equal<'js>(ctx: Ctx<'js>, a: Value<'js>, b: Value<'js>) -> Result<bool> {
-    let a_bytes = ObjectBytes::from_array_buffer_view(a.as_object().ok_or_else(|| {
-        Exception::throw_type(&ctx, "Arguments must be Buffer, TypedArray, or DataView")
-    })?)?
-    .ok_or_else(|| {
-        Exception::throw_type(
-            &ctx,
-            "The \"a\" argument must be an instance of Buffer, TypedArray, or DataView",
-        )
-    })?;
-    let b_bytes = ObjectBytes::from_array_buffer_view(b.as_object().ok_or_else(|| {
-        Exception::throw_type(&ctx, "Arguments must be Buffer, TypedArray, or DataView")
-    })?)?
-    .ok_or_else(|| {
-        Exception::throw_type(
-            &ctx,
-            "The \"b\" argument must be an instance of Buffer, TypedArray, or DataView",
-        )
-    })?;
+    let input = |value: Value<'js>, name: &str| -> Result<ObjectBytes<'js>> {
+        let invalid = || {
+            lexe_utils::error::with_code(
+                &ctx,
+                Exception::throw_type(&ctx, &format!("The \"{name}\" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.")),
+                "ERR_INVALID_ARG_TYPE",
+            )
+        };
+        let obj = value.as_object().ok_or_else(invalid)?;
+        ObjectBytes::from_array_buffer(obj)?.ok_or_else(invalid)
+    };
+    let a_bytes = input(a, "buf1")?;
+    let b_bytes = input(b, "buf2")?;
 
     let a_slice = a_bytes.as_bytes(&ctx)?;
     let b_slice = b_bytes.as_bytes(&ctx)?;

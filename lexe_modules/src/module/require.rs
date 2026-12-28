@@ -263,6 +263,9 @@ fn require_impl<'js>(
             if record.get::<_, bool>("loaded").unwrap_or(false)
                 || (!record.contains_key("loaded")? && record.contains_key("exports")?)
             {
+                if let Some(parent) = record_parent.as_ref().filter(|_| !is_builtin) {
+                    super::facade::link_child_to_parent(parent, &record, true)?;
+                }
                 return record.get("exports");
             }
         }
@@ -301,6 +304,9 @@ fn require_impl<'js>(
                 let record = record.clone();
                 drop(state);
                 drop(binding);
+                if let Some(parent) = record_parent.as_ref().filter(|_| !is_builtin) {
+                    super::facade::link_child_to_parent(parent, &record, true)?;
+                }
                 {
                     let exports = record.get::<_, Value>("exports")?;
                     circular_exports(&ctx, &exports, true)?;

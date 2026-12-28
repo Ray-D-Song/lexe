@@ -172,6 +172,28 @@ pub use rustls_client::*;
 #[cfg(feature = "tls-openssl")]
 pub use openssl_client::*;
 
+/// An empty redirect can return its HTTP/1.1 connection to the pool before
+/// the transport has observed the peer's FIN. Retire just that connection
+/// when persistence is implicit. A POST may already have reached the peer
+/// by the time a send fails, so retrying it would be unsafe.
+pub async fn fetch_request(
+    client: &HyperClient,
+    mut request: hyper::Request<BoxBody<Bytes, HyperBodyError>>,
+) -> Result<hyper::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
+    let connection = hyper_util::client::legacy::connect::capture_connection(&mut request);
+    let response = client.request(request).await?;
+    if response.version() == hyper::Version::HTTP_11
+        && matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
+        && response.headers().contains_key(hyper::header::LOCATION)
+        && !response.headers().contains_key(hyper::header::CONNECTION)
+    {
+        if let Some(info) = connection.connection_metadata().as_ref() {
+            info.poison();
+        }
+    }
+    Ok(response)
+}
+
 pub(crate) fn client_from_connector(connector: RequestConnector) -> HyperClient {
     Client::builder(TokioExecutor::new())
         .pool_idle_timeout(get_pool_idle_timeout())

@@ -1,3 +1,5 @@
+import assert from "node:assert/strict";
+import * as consumers from "node:stream/consumers";
 import { Readable, isDisturbed } from "node:stream";
 import * as streamWeb from "node:stream/web";
 import vm from "node:vm";
@@ -446,6 +448,32 @@ describe("QueuingStrategy and Symbol.toStringTag parity", () => {
       expect(Object.prototype.toString.call(target)).toBe(`[object ${tag}]`);
     }
   });
+});
+
+it("keeps binary and text consumer conversion distinct and reports locked streams", async () => {
+  const objects = Readable.from([{ toString: () => "hello" }, new Uint8Array([33])]);
+  expect((await consumers.buffer(objects)).toString()).toBe("hello!");
+  await expect(consumers.text(Readable.from([{}]))).rejects.toMatchObject({ code: "ERR_INVALID_ARG_TYPE" });
+  const bytes = new ReadableStream({ type: "bytes" });
+  const reader = bytes.getReader();
+  try {
+    await expect(consumers.blob(bytes)).rejects.toMatchObject({ code: "ERR_INVALID_STATE" });
+    assert.throws(() => bytes.getReader({ mode: "byob" }), { code: "ERR_INVALID_STATE" });
+  } finally {
+    reader.releaseLock();
+  }
+  const output = new WritableStream();
+  const writer = output.getWriter();
+  assert.throws(() => output.getWriter(), { code: "ERR_INVALID_STATE" });
+  writer.releaseLock();
+});
+
+it("uses Node error codes for invalid compression formats and decoder options", () => {
+  for (const Stream of [CompressionStream, DecompressionStream]) {
+    assert.throws(() => new Stream("bad" as any), { code: "ERR_INVALID_ARG_VALUE" });
+  }
+  assert.throws(() => new TextDecoderStream(undefined, false as any), { code: "ERR_INVALID_ARG_TYPE" });
+  expect(new TextDecoder(undefined, { fatal: 1 as any }).fatal).toBe(true);
 });
 
 describe("CompressionStream and DecompressionStream web parity", () => {

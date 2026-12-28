@@ -267,14 +267,14 @@ pub fn bind_js_value<'js>(
         if value.is_null() {
             let r = ffi::sqlite3_bind_null(stmt, index);
             if r != ffi::SQLITE_OK {
-                return Err(throw_sqlite_error(ctx, ptr::null_mut()));
+                return Err(throw_sqlite_error(ctx, ffi::sqlite3_db_handle(stmt)));
             }
             return Ok(());
         }
         if value.is_number() {
             let r = ffi::sqlite3_bind_double(stmt, index, value.as_number().unwrap());
             if r != ffi::SQLITE_OK {
-                return Err(throw_sqlite_error(ctx, ptr::null_mut()));
+                return Err(throw_sqlite_error(ctx, ffi::sqlite3_db_handle(stmt)));
             }
             return Ok(());
         }
@@ -284,7 +284,7 @@ pub fn bind_js_value<'js>(
             let len = checked_sqlite_len(ctx, bytes.len())?;
             let r = ffi::lexe_sqlite3_bind_text_transient(stmt, index, bytes.as_ptr().cast(), len);
             if r != ffi::SQLITE_OK {
-                return Err(throw_sqlite_error(ctx, ptr::null_mut()));
+                return Err(throw_sqlite_error(ctx, ffi::sqlite3_db_handle(stmt)));
             }
             return Ok(());
         }
@@ -294,7 +294,7 @@ pub fn bind_js_value<'js>(
             })?;
             let r = ffi::sqlite3_bind_int64(stmt, index, v);
             if r != ffi::SQLITE_OK {
-                return Err(throw_sqlite_error(ctx, ptr::null_mut()));
+                return Err(throw_sqlite_error(ctx, ffi::sqlite3_db_handle(stmt)));
             }
             return Ok(());
         }
@@ -305,7 +305,7 @@ pub fn bind_js_value<'js>(
                 let r =
                     ffi::lexe_sqlite3_bind_blob_transient(stmt, index, data.as_ptr().cast(), len);
                 if r != ffi::SQLITE_OK {
-                    return Err(throw_sqlite_error(ctx, ptr::null_mut()));
+                    return Err(throw_sqlite_error(ctx, ffi::sqlite3_db_handle(stmt)));
                 }
                 return Ok(());
             }
@@ -317,8 +317,6 @@ pub fn bind_js_value<'js>(
         ))
     }
 }
-
-use std::ptr;
 
 pub fn is_plain_named_params<'js>(value: &Value<'js>) -> bool {
     if let Some(obj) = value.as_object() {

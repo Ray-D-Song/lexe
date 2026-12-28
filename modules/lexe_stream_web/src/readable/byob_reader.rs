@@ -66,10 +66,7 @@ impl<'js> ReadableStreamBYOBReader<'js> {
     ) -> Result<(ReadableStreamOwned<'js>, Class<'js, Self>)> {
         // If ! IsReadableStreamLocked(stream) is true, throw a TypeError exception.
         if stream.is_readable_stream_locked() {
-            return Err(Exception::throw_type(
-                &ctx,
-                "This stream has already been locked for exclusive reading by another reader",
-            ));
+            return Err(crate::locked_stream_error(&ctx, "Readable"));
         }
 
         // If stream.[[controller]] does not implement ReadableByteStreamController, throw a TypeError exception.

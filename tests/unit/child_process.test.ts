@@ -1,4 +1,5 @@
 import defaultImport from "node:child_process";
+import assert from "node:assert/strict";
 import legacyImport from "child_process";
 
 import { openSync, closeSync, readFileSync, rmSync } from "node:fs";
@@ -43,6 +44,9 @@ describe("spawn", () => {
     child.on("exit", (code) => {
       try {
         expect(code).toEqual(0);
+        // A descendant can inherit the read end of this pipe. An exit
+        // listener must already see the parent writer as destroyed.
+        expect(child.stdin.destroyed).toBe(true);
         done();
       } catch (error) {
         done(error);
@@ -275,6 +279,10 @@ describe("fork (unix IPC)", () => {
     const child = fork(childPath, [], { serialization: "advanced" });
     expect(child instanceof ChildProcess).toBe(true);
     expect(child.connected).toBe(true);
+    assert.throws(() => (child as any).send(), { code: "ERR_MISSING_ARGS" });
+    for (const value of [123n, Symbol("x"), () => {}]) {
+      assert.throws(() => (child as any).send(value), { code: "ERR_INVALID_ARG_TYPE" });
+    }
     const reply = new Promise<unknown>((resolve) => {
       child.once("message", resolve);
     });
@@ -291,6 +299,13 @@ describe("fork (unix IPC)", () => {
     const childPath = join(process.cwd(), "tests/unit/child_process_fork.fixture.mjs");
     const child = fork(childPath, [], { serialization: "json" });
     expect(child.connected).toBe(true);
+    expect((child as any)._channel).toBe(child.channel);
+    expect(Object.keys(child).includes("_channel")).toBe(false);
+    assert.throws(() => (child as any).send(undefined), { code: "ERR_MISSING_ARGS" });
+    assert.throws(() => (child as any).send(Symbol()), {
+      code: "ERR_INVALID_ARG_TYPE",
+      message: /one of type string, object, number, or boolean.*symbol/,
+    });
     const reply = new Promise<unknown>((resolve) => {
       child.once("message", resolve);
     });
@@ -303,6 +318,7 @@ describe("fork (unix IPC)", () => {
     child.disconnect();
     await disconnected;
     expect(child.connected).toBe(false);
+    expect((child as any)._channel).toBe(null);
 
     child.kill();
     await new Promise<void>((resolve) => child.once("exit", () => resolve()));

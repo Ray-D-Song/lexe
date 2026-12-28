@@ -107,7 +107,9 @@ struct PerfRuntimeState {
 
     observer_mask: AtomicU32,
     gc_start_ns: AtomicU64,
+    tracing_gc: AtomicBool,
     profiling_gc: AtomicBool,
+    before_sample: Mutex<Option<HeapSample>>,
     before_gc: AtomicUsize,
     gc_profiles: Mutex<Vec<std::sync::Weak<Mutex<Vec<Collection>>>>>,
     has_pending_gc: AtomicBool,
@@ -135,7 +137,9 @@ impl PerfRuntimeState {
             events_waiting: AtomicU64::new(0),
             observer_mask: AtomicU32::new(0),
             gc_start_ns: AtomicU64::new(0),
+            tracing_gc: AtomicBool::new(false),
             profiling_gc: AtomicBool::new(false),
+            before_sample: Mutex::new(None),
             before_gc: AtomicUsize::new(0),
             gc_profiles: Mutex::new(Vec::new()),
             has_pending_gc: AtomicBool::new(false),
@@ -355,9 +359,36 @@ pub fn has_observers(rt: RtKey, kind: PerfEntryKind) -> bool {
     (state.observer_mask.load(Ordering::Acquire) & (kind as u32)) != 0
 }
 
+pub fn set_gc_tracing(ctx: &Ctx<'_>, enabled: bool) {
+    state_for(rt_key_for_ctx(ctx))
+        .tracing_gc
+        .store(enabled, Ordering::Release);
+}
+
+#[derive(Clone, Copy)]
+pub struct HeapSample {
+    pub allocated: u64,
+    pub used: u64,
+    pub external: u64,
+    pub code: u64,
+}
+
+unsafe fn sample_heap(rt: *mut qjs::JSRuntime) -> HeapSample {
+    // JS_RunGC invokes the hook before gc_decref and after gc_free_cycles.
+    // Only an explicit GCProfiler pays for walking the heap at these safe
+    // boundaries. The visitor reads native fields and never calls into JS.
+    let (usage, buffers) = unsafe { crate::sysinfo::runtime_heap_usage(rt) };
+    HeapSample {
+        allocated: usage.malloc_size.max(0) as u64,
+        used: usage.memory_used_size.max(0) as u64,
+        external: buffers.max(0) as u64,
+        code: usage.js_func_code_size.max(0) as u64,
+    }
+}
+
 pub struct Collection {
-    pub before: usize,
-    pub after: usize,
+    pub before: HeapSample,
+    pub after: HeapSample,
     pub elapsed_ns: u64,
 }
 
@@ -385,29 +416,54 @@ unsafe extern "C" fn gc_hook_trampoline(
     let state = state_for(rt_key);
     let observing = state.observer_mask.load(Ordering::Acquire) & (PerfEntryKind::Gc as u32) != 0;
     let profiling = state.profiling_gc.load(Ordering::Acquire);
-    if !observing && !profiling {
+    let tracing = state.tracing_gc.load(Ordering::Acquire);
+    if !observing && !profiling && !tracing {
         return;
     }
 
-    let now_ns = time::monotonic_elapsed_nanos();
     if phase == 0 {
         if profiling {
+            let sample = unsafe { sample_heap(rt) };
+            if let Ok(mut before) = state.before_sample.lock() {
+                *before = Some(sample);
+            }
+        }
+        if tracing {
             state
                 .before_gc
                 .store(qjs::JS_GetCurrentMallocSize(rt) as usize, Ordering::Relaxed);
         }
-        state.gc_start_ns.store(now_ns, Ordering::Release);
+        state
+            .gc_start_ns
+            .store(time::monotonic_elapsed_nanos(), Ordering::Release);
         return;
     }
 
+    let now_ns = time::monotonic_elapsed_nanos();
     let start_ns = state.gc_start_ns.swap(0, Ordering::AcqRel);
     let effective_start = if start_ns == 0 { now_ns } else { start_ns };
     let duration_ns = now_ns.saturating_sub(effective_start);
-    if profiling {
-        // O(1) allocator counters only. Do not re-enter JS or walk the heap
-        // from inside its own cycle collector.
+    if tracing {
+        use std::io::Write;
         let before = state.before_gc.load(Ordering::Relaxed);
-        let after = qjs::JS_GetCurrentMallocSize(rt) as usize;
+        let after = qjs::JS_GetCurrentMallocSize(rt);
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "[{}] QuickJS CycleCollection: {} -> {} bytes, {:.3} ms",
+            std::process::id(),
+            before,
+            after,
+            duration_ns as f64 / 1e6
+        );
+    }
+    if profiling {
+        let after = unsafe { sample_heap(rt) };
+        let before = state
+            .before_sample
+            .lock()
+            .ok()
+            .and_then(|mut sample| sample.take())
+            .unwrap_or(after);
         if let Ok(mut profiles) = state.gc_profiles.lock() {
             profiles.retain(|p| {
                 let Some(samples) = p.upgrade() else {

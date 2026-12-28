@@ -932,7 +932,20 @@ pub fn fchmod_sync(ctx: Ctx<'_>, fd: Value<'_>, mode: Value<'_>) -> Result<()> {
     fchmod(&ctx, fd, mode)
 }
 
+pub(crate) fn ensure_fd_metadata(ctx: &Ctx<'_>, api: &str) -> Result<()> {
+    if lexe_utils::permissions::is_enabled() {
+        let message = format!("{api} API is disabled when Permission Model is enabled.");
+        return Err(lexe_utils::error::with_code(
+            ctx,
+            rquickjs::Exception::throw_message(ctx, &message),
+            "ERR_ACCESS_DENIED",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn fchmod(ctx: &Ctx<'_>, fd: i32, mode: u32) -> Result<()> {
+    ensure_fd_metadata(ctx, "fchmod")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -965,6 +978,7 @@ pub fn fchown_sync<'js>(
 }
 
 pub(crate) fn fchown(ctx: Ctx<'_>, fd: i32, uid: u32, gid: u32) -> Result<()> {
+    ensure_fd_metadata(&ctx, "fchown")?;
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -1020,7 +1034,7 @@ pub fn futimes_sync<'js>(
     let fd = crate::validate::fd(&ctx, &fd)?;
     let atime_secs = utimes_value_to_secs(&ctx, atime)?;
     let mtime_secs = utimes_value_to_secs(&ctx, mtime)?;
-    with_fd(&ctx, fd, "futimes", |entry| {
+    with_fd(&ctx, fd, "futime", |entry| {
         set_file_times_fd(&entry.file, atime_secs, mtime_secs)
     })
 }

@@ -35,6 +35,11 @@ fn has_native_response_brand<'js>(value: Value<'js>) -> bool {
     Class::<Response>::from_value(&value).is_ok()
 }
 
+/// Install only in isolates that explicitly enable the experimental API.
+pub fn install_event_source(ctx: &Ctx<'_>) -> Result<()> {
+    ctx.eval(include_str!("event_source.js"))
+}
+
 pub fn init(ctx: &Ctx) -> Result<()> {
     let globals = ctx.globals();
 

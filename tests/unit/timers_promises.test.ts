@@ -109,6 +109,19 @@ describe("setInterval (async iterator)", () => {
     expect(seen).toEqual(["tick", "tick", "tick"]);
   });
 
+  it("validates promise delays and keeps ticks that accumulated before cancellation", async () => {
+    await expect(defaultImport.setTimeout("10" as any)).rejects.toMatchObject({ code: "ERR_INVALID_ARG_TYPE" });
+    const controller = new AbortController();
+    controller.signal.addEventListener("abort", event => event.stopImmediatePropagation());
+    const ticks = defaultImport.setInterval(3, "tick", { signal: controller.signal });
+    await ticks.next();
+    await defaultImport.setTimeout(30);
+    controller.abort("end");
+    expect((await ticks.next()).value).toBe("tick");
+    const drain = async () => { for await (const _ of ticks) {} };
+    await expect(drain()).rejects.toMatchObject({ name: "AbortError", code: "ABORT_ERR", cause: "end" });
+  });
+
   it("stops when the consumer returns early", async () => {
     // First tick is required; breaking must not wait for a second one.
     const start = Date.now();

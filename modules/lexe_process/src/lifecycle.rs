@@ -153,6 +153,7 @@ pub(crate) fn set_exit_code(ctx: &Ctx<'_>, code: Option<i32>) {
 }
 
 pub fn emit_before_exit<'js>(ctx: &Ctx<'js>) -> Result<()> {
+    let _span = lexe_utils::trace_events::environment("BeforeExit");
     let process = super::process_object(ctx)?;
     let code = current_exit_code(ctx);
     let emit: Function = process.get("emit")?;
@@ -167,7 +168,7 @@ pub fn emit_before_exit<'js>(ctx: &Ctx<'js>) -> Result<()> {
 pub fn emit_process_exit<'js>(ctx: &Ctx<'js>) -> Result<()> {
     let process = super::process_object(ctx)?;
     let code = current_exit_code(ctx);
-    match emit_exit(ctx, &process, code) {
+    let result = match emit_exit(ctx, &process, code) {
         Err(err) if err.is_exception() => {
             let error = ctx.catch();
             if super::dispatch_uncaught_exception(ctx, error.clone()) {
@@ -177,7 +178,11 @@ pub fn emit_process_exit<'js>(ctx: &Ctx<'js>) -> Result<()> {
             }
         },
         result => result,
-    }
+    };
+    // Exit listeners are synchronous. Native teardown still drives the
+    // runtime, but jobs scheduled by an exit listener must not run there.
+    unsafe { rquickjs::qjs::JS_DiscardPendingJobsForContext(ctx.as_raw().as_ptr()) };
+    result
 }
 
 // Mirror only the signal names across threads. Request IDs and hook

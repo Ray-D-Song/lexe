@@ -251,6 +251,40 @@ it("restores mocked properties and virtual time after a test", async () => {
   expect(object.x).toBe(1);
 });
 
+it("preserves scalar error fields when reporting child test failures", async () => {
+  const fs = require("node:fs");
+  const { join } = require("node:path");
+  const dir = fs.mkdtempSync(join(require("node:os").tmpdir(), "lexe-error-fields-"));
+  try {
+    const file = join(dir, "diagnostics.cjs");
+    fs.writeFileSync(file, `
+      require("node:test")("denied", () => {
+        const error = Object.assign(Error("access denied"), {
+          code: "ERR_ACCESS_DENIED", permission: "WorkerThreads", resource: ""
+        });
+        error.self = error;
+        Object.defineProperty(error, "sensitive", {
+          enumerable: true, get() { throw Error("getter ran"); }
+        });
+        throw error;
+      });
+    `);
+    const events = await run({ files: [file] }).toArray();
+    const error = events.find(event => event.type === "test:fail").data.details.error;
+    expect(error.code).toBe("ERR_TEST_FAILURE");
+    expect(error.cause.code).toBe("ERR_ACCESS_DENIED");
+    expect(error.cause.permission).toBe("WorkerThreads");
+    expect(error.cause.resource).toBe("");
+    const { dot } = await import("node:test/reporters");
+    let report = "";
+    for await (const chunk of dot(events)) report += chunk;
+    expect(report).toContain("Error: access denied");
+    expect(report).toContain("permission: 'WorkerThreads'");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("keeps dynamic test imports in their run scope and reports a single plan", async () => {
   const fs = await import("node:fs");
   const { join } = await import("node:path");

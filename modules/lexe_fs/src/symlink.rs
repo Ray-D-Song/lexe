@@ -3,7 +3,7 @@
 
 use std::io;
 
-use lexe_utils::result::ResultExt;
+use lexe_utils::permissions::{ensure_fs_read, ensure_fs_write, is_enabled};
 use rquickjs::{function::Opt, Ctx, Result, Value};
 
 fn symlink_blocking(target: &str, path: &str, type_value: Option<String>) -> io::Result<()> {
@@ -51,6 +51,20 @@ pub fn symlink_type(ctx: Ctx<'_>, value: Opt<Value<'_>>) -> Result<Option<String
     ))
 }
 
+fn authorize(ctx: &Ctx<'_>, target: &str, path: &str) -> Result<()> {
+    if is_enabled() {
+        if !std::path::Path::new(target).is_absolute() {
+            return Err(lexe_utils::error::with_code(ctx, rquickjs::Exception::throw_message(
+                ctx, "Access to a relative symbolic link target is not allowed with the permission model",
+            ), "ERR_ACCESS_DENIED"));
+        }
+        ensure_fs_read(ctx, target)?;
+        ensure_fs_write(ctx, target)?;
+        ensure_fs_write(ctx, path)?;
+    }
+    Ok(())
+}
+
 pub async fn symlink<'js>(
     ctx: Ctx<'js>,
     target: Value<'js>,
@@ -60,14 +74,17 @@ pub async fn symlink<'js>(
     let _event = crate::trace::request("symlink");
     let target = crate::realpath::named_path(&ctx, target, "target")?;
     let path = crate::realpath::validated_path(&ctx, path)?;
-    lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
+    authorize(&ctx, &target, &path)?;
     let path_clone = path.clone();
     let type_value = symlink_type(ctx.clone(), type_value)?;
 
-    tokio::task::spawn_blocking(move || symlink_blocking(&target, &path_clone, type_value))
-        .await
-        .map_err(io::Error::other)?
-        .or_throw_msg(&ctx, &["Can't create symlink \"", &path, "\""].concat())
+    let (target, result) = tokio::task::spawn_blocking(move || {
+        let result = symlink_blocking(&target, &path_clone, type_value);
+        (target, result)
+    })
+    .await
+    .map_err(io::Error::other)?;
+    result.map_err(|e| crate::errors::throw_fs_dest_error(&ctx, e, "symlink", &target, &path))
 }
 
 pub fn symlink_sync<'js>(
@@ -79,7 +96,7 @@ pub fn symlink_sync<'js>(
     let _event = crate::trace::sync("fs.sync.symlink");
     let target = crate::realpath::named_path(&ctx, target, "target")?;
     let path = crate::realpath::validated_path(&ctx, path)?;
-    lexe_utils::permissions::ensure_fs_write(&ctx, &path)?;
+    authorize(&ctx, &target, &path)?;
     symlink_blocking(&target, &path, symlink_type(ctx.clone(), type_value)?)
-        .or_throw_msg(&ctx, &["Can't create symlink \"", &path, "\""].concat())
+        .map_err(|e| crate::errors::throw_fs_dest_error(&ctx, e, "symlink", &target, &path))
 }

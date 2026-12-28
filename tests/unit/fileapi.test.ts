@@ -159,6 +159,11 @@ describe("FILEAPI: FileReader and FileReaderSync", () => {
 
     const reader = new FileReader();
     expect(reader instanceof EventTarget).toBe(true);
+    let calls = 0;
+    EventTarget.prototype.addEventListener.call(reader, "custom", () => calls++, { once: true });
+    reader.dispatchEvent(new Event("custom"));
+    reader.dispatchEvent(new Event("custom"));
+    expect(calls).toBe(1);
     expect(reader.readyState).toBe(FileReader.EMPTY);
     expect(reader.result).toBeNull();
     expect(reader.error).toBeNull();

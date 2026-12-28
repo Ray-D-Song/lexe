@@ -466,11 +466,13 @@ impl<'js> ChildProcess<'js> {
                 )?;
                 let mut pipes = Vec::new();
                 if let Some(stdin) = &stdin_instance {
-                    pipes.push(lexe_async_hooks::NativeRequest::with_handle(
+                    let resource = lexe_async_hooks::NativeRequest::with_handle(
                         &ctx,
                         "PIPEWRAP",
                         (**stdin).clone(),
-                    )?);
+                    )?;
+                    stdin.borrow_mut().inner_mut().write_resource = resource.identity();
+                    pipes.push(resource);
                 }
                 for pipe in [&stdout_instance, &stderr_instance].into_iter().flatten() {
                     let resource = lexe_async_hooks::NativeRequest::with_handle(
@@ -490,13 +492,19 @@ impl<'js> ChildProcess<'js> {
                         .configurable(),
                 )?;
 
-                if let (Some(stdin_inst), Some(child_stdin)) =
+                let stdin_join_receiver = if let (Some(stdin_inst), Some(child_stdin)) =
                     (stdin_instance.as_ref(), child.stdin.take())
                 {
                     #[cfg(unix)]
                     let child_stdin = pipe_fd::attach(&ctx, stdin_inst, child_stdin)?;
-                    DefaultWritableStream::process(stdin_inst.clone(), &ctx, child_stdin)?;
-                }
+                    Some(DefaultWritableStream::process(
+                        stdin_inst.clone(),
+                        &ctx,
+                        child_stdin,
+                    )?)
+                } else {
+                    None
+                };
 
                 let stdout_join_receiver = match (stdout_instance.as_ref(), child.stdout.take()) {
                     (Some(inst), Some(pipe)) => {
@@ -626,6 +634,12 @@ impl<'js> ChildProcess<'js> {
 
                         instance2.set("exitCode", code.clone())?;
                         instance2.set("signalCode", signal.clone())?;
+                        // No reader is guaranteed after the direct child exits.
+                        // A descendant can still hold stdin open without reading.
+                        // Cancel any blocked write before notifying exit listeners.
+                        if let Some(stdin_inst) = stdin_inst_clone {
+                            WritableStream::destroy(This(stdin_inst), Opt(None));
+                        }
                         {
                             let _scope = process_resource.enter()?;
                             ChildProcess::emit_completion(
@@ -637,9 +651,6 @@ impl<'js> ChildProcess<'js> {
                             );
                         }
 
-                        if let Some(stdin_inst) = stdin_inst_clone {
-                            WritableStream::end(This(stdin_inst));
-                        }
                         // exit reports the process. close must wait for every
                         // pipe, even if the consumer pauses for more than a tick.
                         for pipe in [&stdout_inst_clone, &stderr_inst_clone]
@@ -660,9 +671,13 @@ impl<'js> ChildProcess<'js> {
                                 ReadableStream::finish_unconsumed(pipe.clone(), &ctx3)?;
                             }
                         }
-                        for rx in [stdout_join_receiver, stderr_join_receiver]
-                            .into_iter()
-                            .flatten()
+                        for rx in [
+                            stdin_join_receiver,
+                            stdout_join_receiver,
+                            stderr_join_receiver,
+                        ]
+                        .into_iter()
+                        .flatten()
                         {
                             let _ = rx.await;
                         }
@@ -671,10 +686,21 @@ impl<'js> ChildProcess<'js> {
                             let _ = rx.await;
                         }
 
+                        // PROCESSWRAP dispatches exit once. Deliver close on
+                        // a child tick after all pipes have drained, inheriting
+                        // the spawning context even if the last pipe had no I/O.
                         drop(pipes);
-                        let _scope = process_resource.enter()?;
-                        ChildProcess::emit_completion(&instance2, &ctx3, "close", code, signal);
-                        drop(_scope);
+                        let completion = process_resource.child("TickObject")?;
+                        let child = instance2.clone();
+                        let on_close = Function::new(
+                            ctx3.clone(),
+                            rquickjs::function::OnceFn::from(move |ctx: Ctx<'js>| -> Result<()> {
+                                let _scope = completion.enter()?;
+                                ChildProcess::emit_completion(&child, &ctx, "close", code, signal);
+                                Ok(())
+                            }),
+                        )?;
+                        lexe_utils::ctx::enqueue_host_job(ctx3.clone(), on_close, false)?;
 
                         if let Some(stdout_inst) = stdout_inst_clone {
                             ReadableStream::destroy(This(stdout_inst), Opt(None));
@@ -886,7 +912,6 @@ fn spawn<'js>(
     cmd_val: Value<'js>,
     args_and_opts: Rest<Value<'js>>,
 ) -> Result<Class<'js, ChildProcess<'js>>> {
-    lexe_utils::permissions::ensure_child_process(&ctx)?;
     let args_val = args_and_opts.first().cloned();
     let opts_val = args_and_opts.get(1).cloned();
     let (raw_cmd, raw_args, opts) = parse_cmd_args_and_opts(
@@ -917,6 +942,7 @@ fn spawn_with_options<'js>(
 ) -> Result<Class<'js, ChildProcess<'js>>> {
     let (mut std_cmd, spawnfile, spawnargs) =
         build_command(raw_cmd.clone(), raw_args.clone(), &opts);
+    lexe_utils::permissions::ensure_child_process(&ctx, &spawnfile)?;
 
     #[cfg(unix)]
     let mut fd_maps: Vec<(i32, i32)> = Vec::new();

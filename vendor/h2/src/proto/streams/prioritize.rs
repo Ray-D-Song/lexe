@@ -137,6 +137,10 @@ impl Prioritize {
         }
     }
 
+    pub fn cancel_open(&mut self, stream: &mut store::Ptr) {
+        self.pending_open.remove_queued(stream);
+    }
+
     pub fn queue_open(&mut self, stream: &mut store::Ptr) {
         self.pending_open.push(stream);
     }

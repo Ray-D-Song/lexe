@@ -16,6 +16,14 @@ pub const ARCH: &str = std::env::consts::ARCH;
 /// serialized-bytecode counters. QuickJS includes every backing store in
 /// memory_used_size but only allocator-owned ones in malloc_size.
 pub fn heap_usage(ctx: &rquickjs::Ctx<'_>) -> (rquickjs::qjs::JSMemoryUsage, i64) {
+    unsafe { runtime_heap_usage(rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) }
+}
+
+/// # Safety
+/// The runtime must be live, on its owning thread, outside a GC traversal.
+pub(crate) unsafe fn runtime_heap_usage(
+    rt: *mut rquickjs::qjs::JSRuntime,
+) -> (rquickjs::qjs::JSMemoryUsage, i64) {
     use std::{collections::HashSet, ffi::c_void};
 
     #[derive(Default)]
@@ -47,7 +55,6 @@ pub fn heap_usage(ctx: &rquickjs::Ctx<'_>) -> (rquickjs::qjs::JSMemoryUsage, i64
     let mut buffers = Buffers::default();
     let mut usage = unsafe {
         let mut usage = std::mem::zeroed();
-        let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
         rquickjs::qjs::JS_ComputeMemoryUsageWithBuffers(
             rt,
             &mut usage,

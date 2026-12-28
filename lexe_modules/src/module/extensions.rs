@@ -56,11 +56,9 @@ pub fn resolve_extension_candidates<'js>(ctx: &Ctx<'js>) -> Result<Vec<String>> 
         }
     }
 
-    for ext in SUPPORTED_EXTENSIONS {
-        if !candidates.iter().any(|candidate| candidate == ext) {
-            candidates.push((*ext).to_string());
-        }
-    }
+    // Explicit .mjs and .cjs paths are supported, but Node does not probe
+    // them for extensionless require() unless the application registered one.
+    candidates.push(lexe_utils::io::BYTECODE_FILE_EXT.to_string());
 
     Ok(candidates)
 }
@@ -295,6 +293,14 @@ pub fn module_compile<'js>(
         return load_esm_source_via_import(&ctx, module, &filename, code.to_string());
     }
 
+    super::facade::register_source_map(&ctx, &filename, code, Some(&module))?;
+    if code.starts_with('\0') {
+        return Err(rquickjs::Exception::throw_syntax(
+            &ctx,
+            "Invalid or unexpected token",
+        ));
+    }
+
     let ctor = ctx
         .userdata::<RefCell<ModuleFacadeState>>()
         .or_throw(&ctx)?
@@ -309,7 +315,7 @@ pub fn module_compile<'js>(
             // _compile. Only commit the CommonJS main after parsing succeeds.
             if entry {
                 module.set("id", ".")?;
-                module.set("parent", Value::new_null(ctx.clone()))?;
+                super::facade::set_module_parent(&module, None)?;
                 if let Ok(process) = ctx.globals().get::<_, Object>("process") {
                     process.set("mainModule", module.clone())?;
                 }
@@ -331,6 +337,15 @@ pub fn module_compile<'js>(
             Ok(())
         },
         Err(cjs_err) => {
+            // Disabling require(esm) does not disable syntax detection for
+            // the process entry. An ambiguous required file stays CommonJS.
+            #[cfg(feature = "process")]
+            if !entry
+                && format.allow_esm_loader_fallback()
+                && lexe_process::has_exec_flag("--no-experimental-require-module")
+            {
+                return Err(cjs_err);
+            }
             if !format.allow_esm_loader_fallback() {
                 if !cjs_err.is_exception() {
                     return Err(cjs_err);
@@ -514,7 +529,7 @@ fn rollback_failed_load<'js>(ctx: &Ctx<'js>, import_name: &str) -> Result<()> {
     // A failed require is absent from both the cache and its parent's
     // dependency list. Keep the original exception while undoing the link.
     if let Ok(child) = js_cache.get::<_, Object>(import_name) {
-        if let Ok(parent) = child.get::<_, Object>("parent") {
+        if let Ok(parent) = super::facade::module_parent(&child) {
             if let Ok(children) = parent.get::<_, rquickjs::Array>("children") {
                 if let Some(index) = children
                     .iter::<Value>()
@@ -601,6 +616,20 @@ pub fn load_via_extensions<'js>(
     };
     if let Err(err) = load() {
         let error = err.is_exception().then(|| ctx.catch());
+        if let Some(thrown) = error.as_ref().filter(|v| v.is_object()) {
+            let track = ctx
+                .userdata::<RefCell<ModuleFacadeState>>()
+                .map(|state| state.borrow().record_failed_module.clone());
+            if let Some(track) = track {
+                if track
+                    .call::<_, ()>((thrown.clone(), import_name.as_ref(), record.clone()))
+                    .is_err()
+                    && ctx.has_exception()
+                {
+                    let _ = ctx.catch();
+                }
+            }
+        }
         if rollback_failed_load(&ctx, import_name.as_ref()).is_err() && ctx.has_exception() {
             let _ = ctx.catch();
         }

@@ -373,13 +373,16 @@
   }
 
   function sourceMapFromDataUrl(sourceURL, url) {
-    const { 0: format, 1: data } = url.split(",", 2);
+    const comma = url.indexOf(",");
+    if (comma < 0) return null;
+    const format = url.slice(0, comma);
+    const data = url.slice(comma + 1);
     const splitFormat = format.split(";");
     const contentType = splitFormat[0];
     const base64 = splitFormat[splitFormat.length - 1] === "base64";
     if (contentType !== "application/json") return null;
     try {
-      const decoded = base64 ? Buffer.from(data, "base64").toString("utf8") : data;
+      const decoded = base64 ? Buffer.from(data, "base64").toString("utf8") : decodeURIComponent(data);
       return sourcesToAbsolute(sourceURL, JSON.parse(decoded));
     } catch {
       return null;
@@ -395,6 +398,7 @@
     }
     if (url != null) {
       if (url.protocol === "data:") return sourceMapFromDataUrl(sourceURL, url.pathname);
+      if (url.protocol === "file:") return sourceMapFromFile(url.href);
       return null;
     }
     return sourceMapFromFile(new URL(sourceMappingURL, sourceURL).href);
@@ -402,36 +406,54 @@
 
   const sourceMapCache = new Map();
 
-  // The TypeScript loader transforms in memory. The original file on disk
-  // cannot supply the mappings for this generated code.
-  function cacheSourceMap(url, mappings) {
-    sourceMapCache.set(url, {
-      __proto__: null,
-      data: { version: 3, sources: [url], names: [], mappings },
-    });
+  let sourceMapOwners;
+  const failures = new WeakMap();
+  const failedModule = failures.get.bind(failures);
+  const rememberFailure = failures.set.bind(failures);
+
+  // Cache rollback severs the last strong reference to a failed module.
+  // Keep the innermost filename and its map alive with the exception, never
+  // the module record or its exports. Neither hook is exported to userland.
+  function recordFailedModule(error, filename, module) {
+    if (failedModule(error) !== undefined) return;
+    rememberFailure(error, filename);
+    if (sourceMapOwners?.unregister(module)) {
+      const url = load("node:url").pathToFileURL(filename).href;
+      const entry = sourceMapCache.get(url);
+      if (entry) sourceMapOwners.register(error, { url, entry });
+    }
   }
 
-  function cacheFromDisk(sourceURL) {
-    const { fileURLToPath } = load("node:url");
-    let content;
-    try {
-      content = load("node:fs").readFileSync(fileURLToPath(sourceURL), "utf8");
-    } catch {
-      return undefined;
+  // Register the exact content passed to the loader. Looking up an arbitrary
+  // URL must neither read its current contents nor resurrect an unloaded map.
+  function cacheSourceMap(url, mappings, content, owner) {
+    if (mappings !== undefined) {
+      // The TypeScript loader transforms in memory.
+      sourceMapCache.set(url, {
+        __proto__: null,
+        data: { version: 3, sources: [url], names: [], mappings },
+      });
+      return;
     }
-    if (!content.includes("sourceMappingURL=")) return undefined;
-    const sourceMapURL = extractSourceMapURLMagicComment(content);
-    if (typeof sourceMapURL !== "string") return undefined;
-    const data = dataFromUrl(sourceURL, sourceMapURL);
-    const entry = {
-      __proto__: null,
-      lineLengths: lineLengths(content),
-      data,
-      sourceMapURL: data ? null : sourceMapURL,
-      sourceURL: undefined,
-    };
-    sourceMapCache.set(sourceURL, entry);
-    return entry;
+    const support = getSourceMapsSupport();
+    if (!support.enabled || (!support.nodeModules && isUnderNodeModules(url))) return;
+    try {
+      const mapURL = extractSourceMapURLMagicComment(content);
+      if (typeof mapURL !== "string") return;
+      const data = dataFromUrl(url, mapURL);
+      if (data == null) return;
+      const entry = { __proto__: null, lineLengths: lineLengths(content), data };
+      if (owner) {
+        sourceMapOwners ??= new FinalizationRegistry(({ url, entry }) => {
+          // A newer module may already own the same URL.
+          if (sourceMapCache.get(url) === entry) sourceMapCache.delete(url);
+        });
+        sourceMapOwners.register(owner, { url, entry }, owner);
+      }
+      sourceMapCache.set(url, entry);
+    } catch {
+      // Malformed maps do not affect execution of the containing script.
+    }
   }
 
   function findSourceMap(sourceURL) {
@@ -445,10 +467,7 @@
       if (kLeadingProtocol.exec(sourceURL) === null) {
         sourceURL = load("node:url").pathToFileURL(sourceURL).href;
       }
-      let entry = sourceMapCache.get(sourceURL);
-      if (entry === undefined && support.enabled && sourceURL.startsWith("file:")) {
-        entry = cacheFromDisk(sourceURL);
-      }
+      const entry = sourceMapCache.get(sourceURL);
       if (entry?.data == null) return undefined;
 
       let sourceMap = entry.sourceMap;
@@ -702,6 +721,8 @@
   return {
     SourceMap,
     cacheSourceMap,
+    failedModule,
+    recordFailedModule,
     findSourceMap,
     getSourceMapsSupport,
     setSourceMapsSupport,

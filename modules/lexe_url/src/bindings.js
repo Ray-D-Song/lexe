@@ -39,9 +39,16 @@
     const proto = ctor.prototype;
     define(globalThis, ctor.name, { enumerable: false });
     define(proto, Symbol.toStringTag, { value: ctor.name, configurable: true });
-    for (const name of Object.getOwnPropertyNames(proto)) {
-      if (name === "constructor") continue;
+    // Register in Web IDL order independently of the native class's
+    // method and accessor tables. Redefining a property keeps its position.
+    const members = params
+      ? ["size", "append", "delete", "get", "getAll", "has", "set", "sort",
+         "entries", "forEach", "keys", "values", "toString"]
+      : ["toString", "href", "origin", "protocol", "username", "password",
+         "host", "hostname", "port", "pathname", "search", "searchParams", "hash", "toJSON"];
+    for (const name of members) {
       const { value, get, set } = descriptor(proto, name);
+      delete proto[name];
       if (get) {
         const accessor = descriptor(
           {
@@ -86,7 +93,7 @@
         },
       }[name];
       define(wrapper, "length", { value: arity });
-      define(proto, name, { value: wrapper, enumerable: true });
+      define(proto, name, { value: wrapper, enumerable: true, writable: true, configurable: true });
     }
   }
   const proto = URLSearchParams.prototype;

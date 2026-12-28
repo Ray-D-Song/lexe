@@ -710,6 +710,9 @@ pub fn declare_esm_with_cache<'js>(
     module_name: &str,
     source: &[u8],
 ) -> Result<Module<'js>> {
+    if let Ok(source) = std::str::from_utf8(source) {
+        super::facade::register_source_map(ctx, module_name, source, None)?;
+    }
     // Coverage requires original input positions and a registration for
     // every function, neither of which is in serialized bytecode.
     let enabled = is_enabled() && !lexe_utils::coverage::active(ctx);

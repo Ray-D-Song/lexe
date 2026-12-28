@@ -532,6 +532,7 @@
   function checkString(value) {
     if (typeof value !== "string") throw makeError(TypeError, "ERR_INVALID_ARG_TYPE", "argument must be a string");
   }
+  const originalWrites = Object.create(null);
   const jsWrapped = new Set(["utf8", "latin1", "ascii"]);
   const toStaticIndex = (v) => {
     const n = typeof v === "bigint" ? Number(v) : +v;
@@ -566,6 +567,7 @@
       } }[name + "Write"];
     }
     Object.defineProperty(fn, "name", { value: "" });
+    originalWrites[enc] = { key: name + "Write", fn };
     proto[name + "Write"] = fn;
   }
   Object.defineProperty(proto.toString, "name", { value: "toString" });
@@ -723,6 +725,20 @@
     return natives.allocUnsafe(Math.trunc(size));
   };
   Buffer.from = function from(value, encodingOrOffset, length) {
+    // String construction uses the corresponding Buffer writer. Keep the
+    // native allocation/encoding fast path while that writer is unchanged.
+    if (typeof value === "string" && value.length !== 0) {
+      const ops = !encodingOrOffset || typeof encodingOrOffset !== "string"
+        ? encodingOps.utf8 : getEncodingOps(encodingOrOffset);
+      const writer = ops && originalWrites[ops.encodingVal];
+      if (writer && proto[writer.key] !== writer.fn) {
+        const size = value.length * 4 < (Buffer.poolSize >>> 1)
+          ? value.length * 4 : natives.byteLength(value, ops.encoding);
+        const out = natives.allocUnsafe(size);
+        const used = out[writer.key](value, 0, size);
+        return new FastBuffer(out.buffer, out.byteOffset, used);
+      }
+    }
     const result = natives.from(value, encodingOrOffset, length);
     if (result === undefined)
       throw invalidArgType("first argument", ["string", "Buffer", "ArrayBuffer", "Array", "Array-like Object"], value);

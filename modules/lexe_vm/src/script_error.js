@@ -46,7 +46,13 @@
     const head = display
       ? filename + ":" + line + "\n" + text + "\n" + text.slice(0, caret).replace(/[^\t]/g, " ") + "^\n\n"
       : "";
-    descriptor.value = head + stack.slice(0, at) + line + ":" + column + ")" + stack.slice(at + location[0].length);
+    // An anonymous top-level script has no function name in a Node stack.
+    const prefix = stack.slice(0, start);
+    const topLevel = prefix.endsWith("at <eval> ");
+    const frame = topLevel
+      ? prefix.slice(0, -"<eval> ".length) + filename + ":" + line + ":" + column
+      : stack.slice(0, at) + line + ":" + column + ")";
+    descriptor.value = head + frame + stack.slice(at + location[0].length);
     defineProperty(error, "stack", descriptor);
   };
 })();

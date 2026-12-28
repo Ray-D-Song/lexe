@@ -55,6 +55,11 @@ pub(super) struct Counts {
     /// Current number of locally initiated streams
     num_recv_streams: usize,
 
+    /// When explicitly configured, promised streams have their own budget
+    /// before the first non-informational response HEADERS.
+    pub(super) max_reserved_remote: Option<usize>,
+    num_reserved_remote: usize,
+
     /// Maximum number of pending locally reset streams
     max_local_reset_streams: usize,
 
@@ -97,6 +102,8 @@ impl Counts {
             num_send_streams: 0,
             max_recv_streams: config.remote_max_initiated.unwrap_or(usize::MAX),
             num_recv_streams: 0,
+            max_reserved_remote: None,
+            num_reserved_remote: 0,
             max_local_reset_streams: config.local_reset_max,
             num_local_reset_streams: 0,
             max_remote_reset_streams: config.remote_reset_max,
@@ -160,7 +167,7 @@ impl Counts {
     }
 
     pub fn has_streams(&self) -> bool {
-        self.num_send_streams != 0 || self.num_recv_streams != 0
+        self.num_send_streams != 0 || self.num_recv_streams != 0 || self.num_reserved_remote != 0
     }
 
     /// Returns true if we can issue another local reset due to protocol error.
@@ -181,6 +188,27 @@ impl Counts {
 
     pub(crate) fn max_local_error_resets(&self) -> Option<usize> {
         self.max_local_error_reset_streams
+    }
+
+    pub fn reserve_remote(&mut self, stream: &mut store::Ptr) -> Result<(), Error> {
+        if let Some(limit) = self.max_reserved_remote {
+            if self.num_reserved_remote >= limit {
+                return Err(Error::library_reset(stream.id, crate::Reason::CANCEL));
+            }
+            self.num_reserved_remote += 1;
+            stream.counted_as_reserved = true;
+        } else {
+            // Other h2 consumers retain the shared receive limit.
+            self.inc_num_recv_streams(stream);
+        }
+        Ok(())
+    }
+
+    pub fn release_remote_reservation(&mut self, stream: &mut store::Ptr) {
+        if stream.counted_as_reserved {
+            self.num_reserved_remote -= 1;
+            stream.counted_as_reserved = false;
+        }
     }
 
     /// Returns true if the receive stream concurrency can be incremented
@@ -306,6 +334,7 @@ impl Counts {
         );
 
         if stream.is_closed() {
+            self.release_remote_reservation(&mut stream);
             if !stream.is_pending_reset_expiration() {
                 stream.unlink();
             }

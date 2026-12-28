@@ -74,4 +74,5 @@ declare module "qjs" {
   }
   function ComputeMemoryUsage(): MemoryInfo;
   function createRegExpScope(): <T>(callback: () => T) => T;
+  function failedModuleFilename(error: Error): string | null;
 }

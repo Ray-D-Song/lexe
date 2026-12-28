@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::{
     any::Any,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock, RwLock,
     },
 };
 
-use lexe_events::{Emitter, EventEmitter, EventList};
+use lexe_events::{Emitter, EventEmitter, EventKey, EventList};
 use lexe_exceptions::{DOMException, DOMExceptionName};
 use lexe_utils::{
     clone_wire::{
@@ -53,15 +53,28 @@ struct TransferredAbortSignalHandle {
 pub(crate) struct SignalPrimordials<'js> {
     weak: Constructor<'js>,
     deref: Function<'js>,
+    compose: Function<'js>,
+    dependents: Function<'js>,
+    retain: Function<'js>,
+    release: Function<'js>,
+    #[cfg(feature = "sleep-timers")]
+    track_timer: Function<'js>,
 }
 
 impl<'js> Primordial<'js> for SignalPrimordials<'js> {
     fn new(ctx: &Ctx<'js>) -> Result<Self> {
         let weak: Constructor = ctx.globals().get("WeakRef")?;
         let proto: Object = weak.get(PredefinedAtom::Prototype)?;
+        let lifecycle: Object = ctx.eval(include_str!("signal_lifecycle.js"))?;
         Ok(Self {
             weak,
             deref: proto.get("deref")?,
+            compose: lifecycle.get("compose")?,
+            dependents: lifecycle.get("dependents")?,
+            retain: lifecycle.get("retain")?,
+            release: lifecycle.get("release")?,
+            #[cfg(feature = "sleep-timers")]
+            track_timer: lifecycle.get("trackTimer")?,
         })
     }
 }
@@ -71,14 +84,13 @@ impl<'js> Primordial<'js> for SignalPrimordials<'js> {
 pub struct AbortSignal<'js> {
     emitter: EventEmitter<'js>,
     pub aborted: bool,
+    timed: bool,
     reason: Option<Value<'js>>,
     pub sender: mc_oneshot::Sender<Value<'js>>,
     pub transferable: bool,
     pub shared_id: Option<u64>,
-    // Flatten nested composites onto the original sources. Weak links back
-    // to dependents keep a long-lived controller from retaining abandoned work.
-    sources: Vec<Class<'js, Self>>,
-    dependents: Vec<Object<'js>>,
+    composite: bool,
+    has_dependents: bool,
 }
 
 unsafe impl<'js> JsLifetime<'js> for AbortSignal<'js> {
@@ -90,8 +102,6 @@ impl<'js> Trace<'js> for AbortSignal<'js> {
         if let Some(reason) = &self.reason {
             tracer.mark(reason);
         }
-        self.sources.trace(tracer);
-        self.dependents.trace(tracer);
         self.emitter.trace(tracer);
         self.sender.trace(tracer);
     }
@@ -100,6 +110,19 @@ impl<'js> Trace<'js> for AbortSignal<'js> {
 impl<'js> Emitter<'js> for AbortSignal<'js> {
     fn get_event_list(&self) -> Arc<RwLock<EventList<'js>>> {
         self.emitter.get_event_list()
+    }
+
+    fn listener_changed(this: Class<'js, Self>, key: &EventKey<'js>, added: bool) -> Result<()> {
+        if !matches!(key, EventKey::String(name) if name.as_ref() == "abort") {
+            return Ok(());
+        }
+        let signal = this.try_borrow()?;
+        if signal.aborted || (!signal.timed && !signal.composite) {
+            return Ok(());
+        }
+        drop(signal);
+        let retain = SignalPrimordials::get(this.ctx())?.retain.clone();
+        retain.call((this, added))
     }
 }
 
@@ -120,12 +143,13 @@ impl<'js> AbortSignal<'js> {
         Self {
             emitter: EventEmitter::new(),
             aborted: false,
+            timed: false,
             reason: None,
             sender,
             transferable: false,
             shared_id: None,
-            sources: Vec::new(),
-            dependents: Vec::new(),
+            composite: false,
+            has_dependents: false,
         }
     }
 
@@ -175,8 +199,6 @@ impl<'js> AbortSignal<'js> {
         }
         let from = BasePrimordials::get(&ctx)?.function_array_from.clone();
         let values: Array = from.call((input.clone(),))?;
-        let mut sources = Vec::new();
-        let mut seen = HashSet::new();
         let mut reason = None;
         for (index, value) in values.iter::<Value>().enumerate() {
             let value = value?;
@@ -185,21 +207,14 @@ impl<'js> AbortSignal<'js> {
                 let msg = format!("The \"signals[{index}]\" argument must be an instance of AbortSignal. Received {received}");
                 lexe_utils::error::with_code(&ctx, Exception::throw_type(&ctx, &msg), "ERR_INVALID_ARG_TYPE")
             })?;
-            let origin = signal.try_borrow()?;
+            let mut origin = signal.try_borrow_mut()?;
             if origin.aborted {
                 if reason.is_none() {
                     reason = origin.reason();
                 }
-            } else if origin.sources.is_empty() {
-                if seen.insert(value) {
-                    sources.push(signal.clone());
-                }
-            } else {
-                for source in &origin.sources {
-                    if seen.insert(source.clone().into_value()) {
-                        sources.push(source.clone());
-                    }
-                }
+            } else if !origin.composite {
+                // Composites point directly at their original sources.
+                origin.has_dependents = true;
             }
         }
         // Validate the whole input before returning an already aborted signal.
@@ -207,24 +222,10 @@ impl<'js> AbortSignal<'js> {
             return Self::abort(ctx, Opt(reason));
         }
         let result = Class::instance(ctx.clone(), Self::new())?;
-        let refs = SignalPrimordials::get(&ctx)?;
-        let weak: Object = refs.weak.construct((result.clone(),))?;
-        for source in &sources {
-            let mut origin = source.try_borrow_mut()?;
-            let list = &mut origin.dependents;
-            if list.len() >= 64 && list.len().is_power_of_two() {
-                let mut kept = Vec::with_capacity(list.len());
-                for entry in list.iter() {
-                    let signal: Value = refs.deref.call((This(entry.clone()),))?;
-                    if !signal.is_undefined() {
-                        kept.push(entry.clone());
-                    }
-                }
-                *list = kept;
-            }
-            list.push(weak.clone());
-        }
-        result.borrow_mut().sources = sources;
+        result.borrow_mut().composite = true;
+        SignalPrimordials::get(&ctx)?
+            .compose
+            .call::<_, ()>((result.clone(), values))?;
         Ok(result)
     }
 
@@ -269,15 +270,13 @@ impl<'js> AbortSignal<'js> {
         let reason =
             get_reason_or_dom_exception(&ctx, initial.as_ref(), DOMExceptionName::AbortError)?;
         let mut targets = vec![this.0];
-        let dependents = std::mem::take(&mut targets[0].try_borrow_mut()?.dependents);
-        if !dependents.is_empty() {
-            let deref = SignalPrimordials::get(&ctx)?.deref.clone();
-            for weak in dependents {
-                let target: Option<Class<Self>> = deref.call((This(weak),))?;
-                if let Some(signal) = target {
-                    if !signal.try_borrow()?.aborted {
-                        targets.push(signal);
-                    }
+        if targets[0].try_borrow()?.has_dependents {
+            let dependents: Vec<Class<Self>> = SignalPrimordials::get(&ctx)?
+                .dependents
+                .call((targets[0].clone(),))?;
+            for signal in dependents {
+                if !signal.try_borrow()?.aborted {
+                    targets.push(signal);
                 }
             }
         }
@@ -287,7 +286,13 @@ impl<'js> AbortSignal<'js> {
             let mut signal = target.try_borrow_mut()?;
             signal.aborted = true;
             signal.reason = Some(reason.clone());
-            signal.sources.clear();
+            let release = signal.timed || signal.composite;
+            drop(signal);
+            if release {
+                SignalPrimordials::get(&ctx)?
+                    .release
+                    .call::<_, ()>((target.clone(),))?;
+            }
         }
         for target in targets {
             Self::dispatch_abort(&ctx, target, reason.clone())?;
@@ -323,7 +328,7 @@ impl<'js> AbortSignal<'js> {
             }
         }
 
-        let event = lexe_events::event::Event::new(rquickjs::Coerced("abort".into()), Opt(None))?;
+        let event = lexe_events::event::Event::trusted("abort");
         let event = Class::instance(ctx.clone(), event)?;
         Self::evt_dispatch_event(This(target.into_inner()), ctx.clone(), event.into_value())?;
         Ok(())
@@ -340,20 +345,23 @@ impl<'js> AbortSignal<'js> {
 
     #[qjs(static)]
     pub fn timeout(ctx: Ctx<'js>, milliseconds: u64) -> Result<Class<'js, Self>> {
-        let timeout_error =
-            get_reason_or_dom_exception(&ctx, None, DOMExceptionName::TimeoutError)?;
-
-        let signal = Self::new();
+        let mut signal = Self::new();
+        signal.timed = true;
         let signal_instance = Class::instance(ctx.clone(), signal)?;
-        let signal_instance2 = signal_instance.clone();
-
+        let weak: Object = SignalPrimordials::get(&ctx)?
+            .weak
+            .construct((signal_instance.clone(),))?;
         let cb = Function::new(
             ctx.clone(),
-            OnceFn::from(move |ctx| {
-                let mut borrow = signal_instance.borrow_mut();
-                borrow.set_reason(Opt(Some(timeout_error)));
-                drop(borrow);
-                Self::send_aborted(This(signal_instance), ctx)?;
+            OnceFn::from(move |ctx: Ctx<'js>| {
+                let signal: Option<Class<Self>> =
+                    SignalPrimordials::get(&ctx)?.deref.call((This(weak),))?;
+                if let Some(signal) = signal {
+                    let error =
+                        get_reason_or_dom_exception(&ctx, None, DOMExceptionName::TimeoutError)?;
+                    signal.try_borrow_mut()?.set_reason(Opt(Some(error)));
+                    Self::send_aborted(This(signal), ctx)?;
+                }
                 Ok::<_, Error>(())
             }),
         )?;
@@ -361,13 +369,16 @@ impl<'js> AbortSignal<'js> {
         #[cfg(feature = "sleep-timers")]
         {
             // AbortSignal.timeout() must not keep the event loop alive on its own.
-            lexe_timers::set_timeout_interval(
+            let handle = lexe_timers::set_timeout_interval(
                 &ctx,
                 cb,
                 milliseconds,
                 lexe_utils::provider::ProviderType::Timeout,
                 false,
             )?;
+            SignalPrimordials::get(&ctx)?
+                .track_timer
+                .call::<_, ()>((signal_instance.clone(), handle))?;
         }
         #[cfg(all(not(feature = "sleep-timers"), feature = "sleep-tokio"))]
         {
@@ -383,7 +394,7 @@ impl<'js> AbortSignal<'js> {
             compile_error!("Either the `sleep-tokio` or `sleep-timers` feature must be enabled")
         }
 
-        Ok(signal_instance2)
+        Ok(signal_instance)
     }
 }
 

@@ -3,6 +3,20 @@
     !ArrayBuffer.isView(data) &&
     (typeof data[Symbol.asyncIterator] === "function" || typeof data[Symbol.iterator] === "function");
 
+  // Native Drop owns the descriptors. This registry only reports a missed
+  // close, and must follow ownership when a handle moves to another isolate.
+  let warned = false;
+  const abandoned = new FinalizationRegistry(fd => {
+    process.emitWarning(`Closing file descriptor ${fd} on garbage collection`);
+    if (warned) return;
+    warned = true;
+    process.emitWarning(
+      "Closing a FileHandle object on garbage collection is deprecated. " +
+      "Please close FileHandle objects explicitly using FileHandle.prototype.close(). " +
+      "In the future, an error will be thrown if a file descriptor is closed during garbage collection.",
+      "DeprecationWarning", "DEP0137");
+  });
+
   if (!Object.hasOwn(proto, "createReadStream")) {
     // A native operation borrows the file until its promise settles. Queue
     // overlapping operations on this handle only, including the final close.
@@ -39,6 +53,7 @@
     proto.close = function closeHandle() {
       const pending = closing.get(this);
       if (pending) return pending.done;
+      abandoned.unregister(this);
       // A stream owns a reference until its final write and optional sync
       // have settled. Ask every owner to finish before queuing native close.
       let start;
@@ -165,4 +180,9 @@
       await handle.close();
     }
   }
+
+  return (source, target, fd) => {
+    if (target) abandoned.register(target, fd, target);
+    if (source) abandoned.unregister(source);
+  };
 })

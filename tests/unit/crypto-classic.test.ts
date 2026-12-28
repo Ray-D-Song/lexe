@@ -158,6 +158,13 @@ describe("crypto classic & KeyObject & X509", () => {
   });
 
   it("supports timingSafeEqual and throws RangeError with ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH", () => {
+    const raw = new Uint8Array([2, 3]).buffer;
+    expect(timingSafeEqual(raw, Buffer.from([1, 2, 3]).subarray(1))).toBe(true);
+    for (const [a, b, name] of [["x", raw, "buf1"], [raw, {}, "buf2"]] as const) {
+      assert.throws(() => timingSafeEqual(a as any, b as any), {
+        code: "ERR_INVALID_ARG_TYPE", name: "TypeError", message: new RegExp(name),
+      });
+    }
     expect(timingSafeEqual(Buffer.from("abc"), Buffer.from("abc"))).toBe(true);
     expect(timingSafeEqual(Buffer.from("abc"), Buffer.from("abd"))).toBe(false);
     expect(

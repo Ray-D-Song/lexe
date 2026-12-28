@@ -27,19 +27,9 @@ pub mod crt_flags {
     pub const O_BINARY: i32 = 0x8000;
 }
 
-/// Map Node-style open flags to CRT `_open_osfhandle` access flags.
-pub fn crt_flags_for_node_open(flags: &str) -> i32 {
-    use crt_flags::*;
-    match flags {
-        "r" | "rs" | "sr" => O_RDONLY | O_BINARY,
-        "r+" | "rs+" | "sr+" => O_RDWR | O_BINARY,
-        "w" | "wx" | "xw" => O_WRONLY | O_BINARY,
-        "w+" | "wx+" | "xw+" => O_RDWR | O_BINARY,
-        "a" | "as" | "ax" | "xa" => O_WRONLY | O_APPEND | O_BINARY,
-        "a+" | "as+" | "ax+" | "xa+" => O_RDWR | O_APPEND | O_BINARY,
-        // Default read (same as open default "r").
-        _ => O_RDONLY | O_BINARY,
-    }
+#[cfg(test)]
+fn crt_flags_for_node_open(flags: &str) -> i32 {
+    super::open::crt_access(super::open::named_flags(flags).unwrap()).unwrap()
 }
 
 #[cfg(windows)]
@@ -159,7 +149,7 @@ impl FileHandle {
     }
 
     /// Create a FileHandle. On Windows, `crt_flags` must match open access
-    /// (`crt_flags_for_node_open`); ignored on Unix.
+    /// (see `open::crt_access`), ignored on Unix.
     pub fn new(file: File, path: PathBuf) -> io::Result<Self> {
         Self::new_with_crt_flags(file, path, {
             #[cfg(windows)]
@@ -245,6 +235,7 @@ impl FileHandle {
     #[allow(unused_variables)]
     async fn chmod(&self, ctx: Ctx<'_>, mode: Value<'_>) -> Result<()> {
         let mode = crate::validate::mode(&ctx, &mode)?;
+        crate::fd_sync::ensure_fd_metadata(&ctx, "fchmod")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1058,6 +1049,11 @@ mod tests {
         assert_eq!(crt_flags_for_node_open("w+"), O_RDWR | O_BINARY);
         assert_eq!(crt_flags_for_node_open("a"), O_WRONLY | O_APPEND | O_BINARY);
         assert_eq!(crt_flags_for_node_open("a+"), O_RDWR | O_APPEND | O_BINARY);
+        assert_eq!(
+            crt_flags_for_node_open("sa"),
+            O_WRONLY | O_APPEND | O_BINARY
+        );
+        assert_eq!(crt_flags_for_node_open("sa+"), O_RDWR | O_APPEND | O_BINARY);
         // Write modes must not be read-only.
         assert_ne!(crt_flags_for_node_open("w") & O_WRONLY, 0);
         assert_ne!(crt_flags_for_node_open("r+") & O_RDWR, 0);
