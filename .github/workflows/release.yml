@@ -15,7 +15,8 @@ on:
         default: false
 
 env:
-  RUST_TOOLCHAIN: "nightly"
+  # Queued builds must use the same compiler even across nightly rollovers.
+  RUST_TOOLCHAIN: "nightly-2026-12-28"
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
   BUILD_STD_FLAGS: "-Z build-std=std,panic_abort -Z build-std-features=optimize_for_size"
   SIZE_RUSTFLAGS: "-Zunstable-options -Cpanic=immediate-abort"

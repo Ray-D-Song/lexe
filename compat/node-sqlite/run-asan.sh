@@ -38,8 +38,9 @@ export CC="${CC:-clang}"
 export CXX="${CXX:-clang++}"
 export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1:abort_on_error=1}"
 
-if ! rustup toolchain list | grep -q nightly; then
-  rustup toolchain install nightly
+NIGHTLY_TOOLCHAIN="${NIGHTLY_TOOLCHAIN:-nightly}"
+if ! rustup run "$NIGHTLY_TOOLCHAIN" rustc --version >/dev/null 2>&1; then
+  rustup toolchain install "$NIGHTLY_TOOLCHAIN"
 fi
 
 # Consume full stdin so pipefail + early-exit grep cannot yield SIGPIPE (141).
@@ -121,7 +122,7 @@ build_log="$(mktemp)"
 trap 'rm -f "$build_log"' EXIT
 
 set +e
-cargo +nightly build \
+cargo "+$NIGHTLY_TOOLCHAIN" build \
   -p lexe \
   --target "$TARGET" 2>&1 | tee "$build_log"
 build_status=${PIPESTATUS[0]}
@@ -133,7 +134,7 @@ if [[ "$build_status" -ne 0 ]]; then
   if grep -Eq 'rquickjs_macro|E0463|rquickjs-sys|linking with' "$build_log"; then
     echo "[sqlite-asan] re-running failed build with -vv (macro / E0463 / link)" >&2
     echo "[sqlite-asan] inspect: rquickjs_macro rustc line, artifact path, --extern, ldd" >&2
-    cargo +nightly build \
+    cargo "+$NIGHTLY_TOOLCHAIN" build \
       -p lexe \
       --target "$TARGET" \
       -vv || true

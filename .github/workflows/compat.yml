@@ -21,6 +21,8 @@ concurrency:
 
 env:
   RUST_TOOLCHAIN: "1.100.0"
+  # Match the release compiler for the two builds that require ASan.
+  NIGHTLY_TOOLCHAIN: "nightly-2026-12-28"
 
 jobs:
   changes:
@@ -647,7 +649,7 @@ jobs:
       - run: yarn install --frozen-lockfile
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ matrix.sanitizer == 'address' && 'nightly' || env.RUST_TOOLCHAIN }}
+          toolchain: ${{ matrix.sanitizer == 'address' && env.NIGHTLY_TOOLCHAIN || env.RUST_TOOLCHAIN }}
           targets: x86_64-unknown-linux-gnu
       - uses: mlugg/setup-zig@v2
         with:
@@ -671,7 +673,9 @@ jobs:
         with:
           node-version: 24.3.0
           cache: yarn
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1

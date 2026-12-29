@@ -13,7 +13,7 @@ cd "${ROOT}"
 
 TARGET="${TARGET:-x86_64-unknown-linux-gnu}"
 if [[ "${SANITIZER}" == "address" ]]; then
-  TOOLCHAIN="${TOOLCHAIN:-+nightly}"
+  TOOLCHAIN="${TOOLCHAIN:-+${NIGHTLY_TOOLCHAIN:-nightly}}"
 else
   TOOLCHAIN="${TOOLCHAIN:-}"
 fi
