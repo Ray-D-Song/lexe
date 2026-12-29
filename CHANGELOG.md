@@ -4,6 +4,16 @@ All notable changes to Lexe are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.22] - 2026-12-29
+
+- Improve Temporal calendar arithmetic, time zone handling, nanosecond precision and integration with Date and Intl. Lexe passes all 9,149 pinned Temporal Test262 invocations.
+- Fix cross-realm Intl constructors, currency names, English day periods, typed array operations and JSON source text for duplicate keys.
+- Normalize Fetch URLs and referrers, preserve header spelling and retry replayable HTTP 421 responses on a fresh connection. Snapshot upload buffers and keep body locks, cancellation and read errors consistent.
+- Preserve HTTP/2 settings order and avoid a process exit when a session closes with a backpressured write pending. Improve socket shutdown and TLS session expiry.
+- Fix file operations, worker transfers, asynchronous context propagation, module loading and Node.js option validation.
+- Report source-mapped errors, async stack frames, VM diagnostics and inspector context events more accurately. Keep the JavaScript stack limit in effect across native callbacks.
+- Align WebCrypto digest input conversion and signing errors with Node.js. Support RSA-PSS keys that specify a separate MGF1 digest.
+
 ## [0.1.21] - 2026-12-28
 
 - Fix QuickJS scope, iterator, RegExp, resizable buffer and function metadata behavior. Preserve module bindings across bytecode cache loads.

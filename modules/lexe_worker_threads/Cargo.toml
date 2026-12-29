@@ -1,7 +1,7 @@
 [package]
 name = "lexe_worker_threads"
 description = "lexe worker_threads native support"
-version = "0.1.21"
+version = "0.1.22"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -10,13 +10,13 @@ name = "lexe_worker_threads"
 path = "src/lib.rs"
 
 [dependencies]
-lexe_process = { version = "0.1.21", path = "../lexe_process", default-features = false }
+lexe_process = { version = "0.1.22", path = "../lexe_process", default-features = false }
 shlex = "1.3"
-lexe_async_hooks = { version = "0.1.21", path = "../lexe_async_hooks" }
-lexe_context = { version = "0.1.21", path = "../../libs/lexe_context" }
-lexe_events = { version = "0.1.21", path = "../lexe_events" }
-lexe_exceptions = { version = "0.1.21", path = "../lexe_exceptions" }
-lexe_utils = { version = "0.1.21", path = "../../libs/lexe_utils", default-features = false }
+lexe_async_hooks = { version = "0.1.22", path = "../lexe_async_hooks" }
+lexe_context = { version = "0.1.22", path = "../../libs/lexe_context" }
+lexe_events = { version = "0.1.22", path = "../lexe_events" }
+lexe_exceptions = { version = "0.1.22", path = "../lexe_exceptions" }
+lexe_utils = { version = "0.1.22", path = "../../libs/lexe_utils", default-features = false }
 rquickjs = { version = "=0.12.1", features = ["std"], default-features = false }
 tokio = { version = "1", features = ["sync", "macros", "time"], default-features = false }
 tracing = { version = "0.1", default-features = false }
