@@ -709,6 +709,11 @@ impl<'js> Http2Stream<'js> {
                 // transport. Give readable callbacks a turn before drain.
                 loop {
                     state.wait_empty().await;
+                    // Destroying a session discards queued DATA and detaches
+                    // stream.session before this drain task can resume.
+                    if stream.borrow().closed {
+                        break;
+                    }
                     let session: Object = stream.get("session")?;
                     let transport = if let Some(s) =
                         session.as_class::<crate::server::ServerHttp2Session>()

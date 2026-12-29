@@ -727,6 +727,30 @@ it("finishes concurrent Duplex exchanges before exit without a timer keeping the
   expect(result.stdout.trim()).toBe("01234567");
 });
 
+it("exits cleanly when the session is destroyed with a drain pending", () => {
+  const { spawnSync } = require("node:child_process");
+  const result = spawnSync(process.execPath, ["-e", `
+    const http2 = require("node:http2");
+    const server = http2.createServer();
+    server.on("stream", stream => {
+      stream.once("drain", () => console.log("unexpected drain"));
+      stream.once("close", () => console.log("closed"));
+      stream.respond();
+      console.log(stream.write(Buffer.alloc(512 * 1024)));
+      stream.session.destroy();
+    });
+    server.listen(0, "127.0.0.1", () => {
+      const client = http2.connect("http://127.0.0.1:" + server.address().port);
+      client.once("close", () => server.close());
+      const req = client.request();
+      req.resume();
+      req.end();
+    });
+  `], { encoding: "utf8", timeout: 5000 });
+  assert.equal(result.status, 0, result.stderr);
+  expect(result.stdout.trim().split(/\r?\n/)).toEqual(["false", "closed"]);
+});
+
 it("sends the first HTTP/2 write before buffering the write that triggers backpressure", async () => {
   const { duplexPair } = await import("node:stream");
   const [a, b] = duplexPair();

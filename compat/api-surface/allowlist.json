@@ -18,14 +18,6 @@
         "_createSocketHandle"
       ]
     },
-    "fs": {
-      "platformTypeMismatches": {
-        "linux": [
-          "lchmod:undefined!=function",
-          "lchmodSync:undefined!=function"
-        ]
-      }
-    },
     "net": {
       "missingExports": [
         "_createServerHandle"
